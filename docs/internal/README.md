@@ -6,6 +6,7 @@
 | --- | --- | --- | --- |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Current architecture map | 作成時点のコード構造、モジュールの責務、主要な処理フロー | [エントリーポイント](../../src/main.rs)、[コマンド実装](../../src/commands/) |
 | [INVARIANTS.md](INVARIANTS.md) | Current behavioral contracts | 動作の保証・拒否条件・非保証範囲を引くための索引。コード構造と処理フローは ARCHITECTURE.md を参照 | 各契約に記載した本番コードと回帰テスト |
+| [RELEASE.md](RELEASE.md) | Current release procedure | 現行のリリース手順書。リリース前の確認、バージョン更新、リリース前 CI、タグと公開、公開後の確認、失敗時の対応 | [Release](../../.github/workflows/release.yml)、[共通の検証](../../.github/workflows/verify.yml)、[CI](../../.github/workflows/ci.yml) |
 | [cross-contest-watch-validation.md](cross-contest-watch-validation.md) | Validation procedure | Cross-Contest Watch の OS 別の回帰・長時間検証手順 | [Workspace 監視](../../src/commands/workspace_watch.rs)、[notify のアダプター](../../src/watcher.rs) |
 | [cross-contest-watch-phase8b-windows.md](cross-contest-watch-phase8b-windows.md) | Scope-limited validation record | 2026-11-26 の Phase 8B。Windows 回帰検証、Contest Open の起動計測、改善案 | [Contest TUI](../../src/commands/watch_tui.rs)、[Workspace 監視](../../src/commands/workspace_watch.rs) |
 | [cross-contest-watch-phase8b1-windows.md](cross-contest-watch-phase8b1-windows.md) | Scope-limited validation record | 2026-11-26 の Phase 8B-1。重複 I/O の削減と Windows の前後比較 | [Contest 診断](../../src/workspace/diagnosis.rs)、[Workspace 監視](../../src/commands/workspace_watch.rs) |

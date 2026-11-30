@@ -54,12 +54,23 @@ git diff --check
 Report what ran and what was skipped. Claim success only for checks that ran
 and passed. Existing unrelated warnings are outside the task unless requested.
 
+## Releases
+
+[RELEASE.md](docs/internal/RELEASE.md) is the single source for the release
+procedure, for every agent. Link to it instead of copying its steps into agent
+instructions.
+
+- Bump versions or prepare a release only when the user explicitly asks.
+- The user performs release operations. Never create, move, or delete tags,
+  push, or create or delete GitHub Releases on your own.
+
 ## References by task
 
 | When you need to | Read |
 | --- | --- |
 | Locate a module, identify its responsibilities, or trace a data flow | The relevant part of [ARCHITECTURE.md](docs/internal/ARCHITECTURE.md) |
 | Work on contracts such as file preservation, ownership checks, recovery, verdicts, authentication, submission, or concurrency | The relevant contracts in [INVARIANTS.md](docs/internal/INVARIANTS.md) |
+| Prepare, verify, or troubleshoot a release, or change the CI and release workflows | [RELEASE.md](docs/internal/RELEASE.md) |
 | Identify an internal document's purpose or status | The [internal index](docs/internal/README.md) |
 | Change user-visible behavior | The relevant user-facing guides under `docs/*.md` and the [README](README.md) where relevant |
 
