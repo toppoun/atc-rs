@@ -3307,7 +3307,8 @@ mod tests {
     }
 
     impl SavedViewTerminal {
-        fn wait<T>(mut read: impl FnMut() -> Option<T>) -> T {
+        #[track_caller]
+        fn wait<T>(stage: &str, mut read: impl FnMut() -> Option<T>) -> T {
             let deadline = std::time::Instant::now() + Duration::from_secs(8);
             loop {
                 if let Some(value) = read() {
@@ -3315,7 +3316,7 @@ mod tests {
                 }
                 assert!(
                     std::time::Instant::now() < deadline,
-                    "saved Workspace view did not settle"
+                    "saved Workspace view did not settle while {stage}"
                 );
                 thread::sleep(Duration::from_millis(10));
             }
@@ -3324,7 +3325,15 @@ mod tests {
         fn save(&self, relative: &str) {
             let before = self.receipts.accepted_sequence();
             std::fs::write(self.root.join(relative), "/* saved source */\n").unwrap();
-            Self::wait(|| self.receipts.latest_after(before).0);
+            let deadline = std::time::Instant::now() + Duration::from_secs(8);
+            while self.receipts.latest_after(before).0.is_none() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{relative} was not admitted as a notification: {}",
+                    self.receipts.describe_for_test()
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
         }
     }
 
@@ -3395,7 +3404,7 @@ mod tests {
                 1 => {
                     assert_eq!(app.contest_id(), "abc481");
                     self.save("abc481/B.py");
-                    Self::wait(|| {
+                    Self::wait("selecting the saved problem in the current view", || {
                         let (_, switching) = poll_saved_view(
                             &mut view,
                             &mut app,
@@ -3429,7 +3438,7 @@ mod tests {
                     assert_eq!(app.contest_id(), "abc483");
                     assert_eq!(app.current_problem().unwrap().index, "C");
                     assert_eq!(app.current_source_language(), Some(Language::Cpp));
-                    Self::wait(|| {
+                    Self::wait("running the saved C++ source", || {
                         app.apply_execution_updates();
                         (app.current_problem().unwrap().run.phase == RunPhase::NoSamples)
                             .then_some(())
@@ -3464,7 +3473,7 @@ mod tests {
                 }
                 _ => panic!("an extra view was opened"),
             }
-            Self::wait(|| {
+            Self::wait("switching to the saved contest", || {
                 poll_saved_view(
                     &mut view,
                     &mut app,
@@ -3509,6 +3518,14 @@ mod tests {
         )
         .unwrap();
         let receipts = runs.workspace_watcher.borrow().as_ref().unwrap().saves();
+        // Saves below are real notifications. Start them only after the initial fingerprint
+        // pass, which does not switch views, can no longer admit them first.
+        runs.workspace_watcher
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .settle_native_for_test(root.path())
+            .unwrap();
         let worker = runs.worker().unwrap().clone();
         let mut terminal = SavedViewTerminal {
             root: root.path().to_path_buf(),
@@ -3612,7 +3629,7 @@ mod tests {
                     .run_tx
                     .send(RunWorkerCommand::Run(app.queue_run(index).unwrap()))
                     .unwrap();
-                SavedViewTerminal::wait(|| {
+                SavedViewTerminal::wait("completing the sample run", || {
                     app.apply_execution_updates();
                     (app.problems()[index].run.phase == RunPhase::NoSamples).then_some(())
                 });

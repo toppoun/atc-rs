@@ -239,6 +239,8 @@ fn prepare(
 mod tests {
     use super::*;
     use crate::commands::watch_tui::{ContestEnvironment, WorkspaceRuns};
+    use crate::commands::workspace_watch::WorkspaceWatcher;
+    use crate::tui::app::{RunPhase, WatchApp};
     use crate::tui::message::RunGeneration;
     use std::fs;
     use std::sync::mpsc;
@@ -286,33 +288,46 @@ mod tests {
                 &runs,
             )
             .unwrap();
-            Self {
+            let fixture = Self {
                 root,
                 runs,
                 session,
-            }
+            };
+            // These tests order view preparation against admissions. Native delivery can
+            // lose that order to the initial fingerprint pass; it is covered by
+            // `actual_saves_drive_workspace_view_transitions_and_restore_the_original_generation`.
+            fixture.watch(WorkspaceWatcher::isolate_from_backend);
+            fixture
+        }
+
+        fn watch<T>(&self, use_watcher: impl FnOnce(&WorkspaceWatcher) -> io::Result<T>) -> T {
+            use_watcher(self.runs.workspace_watcher.borrow().as_ref().unwrap()).unwrap()
         }
 
         fn coordinator(&self) -> SavedViewSwitch {
             SavedViewSwitch::new(
                 self.root.path().to_path_buf(),
-                self.runs
-                    .workspace_watcher
-                    .borrow()
-                    .as_ref()
-                    .unwrap()
-                    .saves(),
+                self.watch(|watcher| Ok(watcher.saves())),
             )
         }
 
+        fn write(&self, id: &str, content: &str) -> PathBuf {
+            let source = self.root.path().join(id).join("A.py");
+            fs::write(&source, content).unwrap();
+            source
+        }
+
+        /// A write admitted as an ordinary notification.
         fn save(&self, switch: &SavedViewSwitch, id: &str) -> SaveReceipt {
             let before = switch.receipts.accepted_sequence();
-            fs::write(
-                self.root.path().join(id).join("A.py"),
-                format!("print({before})\n"),
-            )
-            .unwrap();
-            await_value(|| switch.receipts.latest_after(before).0)
+            let source = self.write(id, &format!("print({before})\n"));
+            self.watch(|watcher| watcher.notify_for_test(&source));
+            switch.receipts.latest_after(before).0.unwrap_or_else(|| {
+                panic!(
+                    "{id} was not admitted as a notification: {}",
+                    switch.receipts.describe_for_test()
+                )
+            })
         }
 
         fn visible(&self) -> &RunGeneration {
@@ -343,18 +358,47 @@ mod tests {
         }
     }
 
-    fn await_value<T>(mut progress: impl FnMut() -> Option<T>) -> T {
+    /// `progress` reports what it last observed while the stage is incomplete.
+    #[track_caller]
+    fn await_value<T>(stage: &str, mut progress: impl FnMut() -> Result<T, String>) -> T {
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
-            if let Some(value) = progress() {
-                return value;
-            }
+            let observed = match progress() {
+                Ok(value) => return value,
+                Err(observed) => observed,
+            };
             assert!(
                 Instant::now() < deadline,
-                "saved source navigation did not settle"
+                "saved source navigation did not settle while {stage}: {observed}"
             );
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    fn describe(update: &SavedViewUpdate, switch: &SavedViewSwitch) -> String {
+        let update = match update {
+            SavedViewUpdate::Status(status) => format!("status {status:?}"),
+            SavedViewUpdate::Select(source) => {
+                format!("select {}", source.target.scope.contest_id())
+            }
+            SavedViewUpdate::Switch => "switch".to_owned(),
+        };
+        format!(
+            "last update={update}, preparing={:?}, handled through={}, {}",
+            switch.job.as_ref().map(|job| job.save.sequence),
+            switch.handled_through,
+            switch.receipts.describe_for_test()
+        )
+    }
+
+    #[track_caller]
+    fn await_switch(fixture: &Fixture, switch: &mut SavedViewSwitch) {
+        await_value("waiting for the view switch", || {
+            match fixture.poll(switch, false) {
+                SavedViewUpdate::Switch => Ok(()),
+                update => Err(describe(&update, switch)),
+            }
+        });
     }
 
     #[test]
@@ -370,9 +414,7 @@ mod tests {
         ));
         release.send(()).unwrap();
 
-        await_value(|| {
-            matches!(fixture.poll(&mut switch, false), SavedViewUpdate::Switch).then_some(())
-        });
+        await_switch(&fixture, &mut switch);
         let (session, selection) = switch.take_next().unwrap();
         assert_eq!(session.input.contest.contest_id, "abc483");
         assert_eq!(session.run_generation.scope(), &newest.target.scope);
@@ -386,6 +428,58 @@ mod tests {
     }
 
     #[test]
+    fn recovered_write_runs_without_switching_even_when_its_notification_arrives_later() {
+        let fixture = Fixture::new();
+        let mut switch = fixture.coordinator();
+        let source = fixture.write("abc482", "pass\n");
+        fixture.watch(WorkspaceWatcher::recover_for_test);
+        let recovered = await_value("waiting for the fingerprint pass", || {
+            fixture
+                .watch(|watcher| Ok(watcher.status().latest_save))
+                .ok_or_else(|| switch.receipts.describe_for_test())
+        });
+        assert!(recovered.origin == SaveOrigin::Reconciliation);
+        assert_eq!(recovered.target.scope.contest_id(), "abc482");
+
+        // The run was really issued: its result reaches a view of the saved contest.
+        let input =
+            super::super::PreparedWatchInput::load(source.parent().unwrap(), Some("abc482"))
+                .unwrap();
+        let mut app = WatchApp::new_with_run_generation(
+            &input.contest,
+            recovered.context.generation.clone(),
+            input.sample_counts,
+            input.stress_cases,
+            input.user_inputs,
+        )
+        .unwrap();
+        // The subscription lasts only while its receiver does.
+        let (tx, _rx) = mpsc::channel();
+        app.attach_run_view(recovered.results.attach(tx).unwrap())
+            .unwrap();
+        await_value("waiting for the recovered run", || {
+            app.apply_execution_updates();
+            let phase = app.problems()[0].run.phase;
+            (phase == RunPhase::NoSamples)
+                .then_some(())
+                .ok_or_else(|| format!("{phase:?}"))
+        });
+
+        for late_notification in [false, true] {
+            if late_notification {
+                fixture.watch(|watcher| watcher.notify_for_test(&source));
+            }
+            assert_eq!(switch.receipts.accepted_sequence(), recovered.sequence);
+            assert!(matches!(
+                fixture.poll(&mut switch, false),
+                SavedViewUpdate::Status(None)
+            ));
+            assert!(switch.job.is_none());
+            assert!(switch.take_next().is_none());
+        }
+    }
+
+    #[test]
     fn latest_failure_keeps_current_view_and_never_reuses_the_earlier_candidate() {
         let fixture = Fixture::new();
         let mut switch = fixture.coordinator();
@@ -395,12 +489,14 @@ mod tests {
         fs::remove_file(&newest.path).unwrap();
         release.send(()).unwrap();
 
-        let failure = await_value(|| match fixture.poll(&mut switch, false) {
-            SavedViewUpdate::Status(Some(status)) if status.contains("failed") => Some(status),
-            SavedViewUpdate::Switch | SavedViewUpdate::Select(_) => {
-                panic!("invalid source changed the view")
+        let failure = await_value("waiting for the preparation failure", || {
+            match fixture.poll(&mut switch, false) {
+                SavedViewUpdate::Status(Some(status)) if status.contains("failed") => Ok(status),
+                SavedViewUpdate::Switch | SavedViewUpdate::Select(_) => {
+                    panic!("invalid source changed the view")
+                }
+                update => Err(describe(&update, &switch)),
             }
-            _ => None,
         });
         assert!(failure.contains("abc483") && failure.contains("no longer exists"));
         assert!(switch.take_next().is_none());
@@ -426,20 +522,19 @@ mod tests {
             &fixture.session.run_tx,
         );
         release.send(()).unwrap();
-        await_value(|| {
-            assert!(matches!(
-                fixture.poll(&mut switch, false),
-                SavedViewUpdate::Status(None)
-            ));
-            switch.job.is_none().then_some(())
+        await_value("draining the fenced preparation", || {
+            let update = fixture.poll(&mut switch, false);
+            assert!(matches!(update, SavedViewUpdate::Status(None)));
+            match switch.job {
+                None => Ok(()),
+                Some(_) => Err(describe(&update, &switch)),
+            }
         });
         assert_eq!(switch.handled_through, deferred.sequence);
         assert!(earlier.results.is_registered());
         assert!(deferred.results.is_registered());
         let next = fixture.save(&switch, "abc482");
-        await_value(|| {
-            matches!(fixture.poll(&mut switch, false), SavedViewUpdate::Switch).then_some(())
-        });
+        await_switch(&fixture, &mut switch);
         assert_eq!(switch.take_next().unwrap().1.target, next.target);
     }
 
@@ -449,21 +544,16 @@ mod tests {
         let mut switch = fixture.coordinator();
         let prior = fixture.save(&switch, "abc482");
         let release = fixture.pause_prepared(&mut switch, prior.clone());
-        fixture
-            .runs
-            .workspace_watcher
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .pause("abc482")
-            .unwrap();
+        fixture.watch(|watcher| watcher.pause("abc482"));
         release.send(()).unwrap();
-        await_value(|| match fixture.poll(&mut switch, false) {
-            SavedViewUpdate::Status(Some(status)) if status.contains("expired") => Some(()),
-            SavedViewUpdate::Switch | SavedViewUpdate::Select(_) => {
-                panic!("expired source changed the view")
+        await_value("waiting for the expired generation", || {
+            match fixture.poll(&mut switch, false) {
+                SavedViewUpdate::Status(Some(status)) if status.contains("expired") => Ok(()),
+                SavedViewUpdate::Switch | SavedViewUpdate::Select(_) => {
+                    panic!("expired source changed the view")
+                }
+                update => Err(describe(&update, &switch)),
             }
-            _ => None,
         });
         assert!(switch.take_next().is_none());
         assert!(!prior.results.is_registered());

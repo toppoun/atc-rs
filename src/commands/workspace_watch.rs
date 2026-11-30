@@ -116,6 +116,36 @@ impl SaveReceipts {
                 .as_ref()
                 .is_some_and(|save| save.sequence == sequence)
     }
+
+    /// The admission state a test was waiting on, for its failure message.
+    #[cfg(test)]
+    pub(super) fn describe_for_test(&self) -> String {
+        let status = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let describe = |save: &Option<SaveReceipt>| {
+            save.as_ref().map_or_else(
+                || "none".to_owned(),
+                |save| {
+                    format!(
+                        "#{} {} {:?}",
+                        save.sequence,
+                        save.target.scope.contest_id(),
+                        save.origin
+                    )
+                },
+            )
+        };
+        format!(
+            "accepted={}, latest save={}, latest notification={}, pending notification={}, warning={:?}",
+            status.accepted,
+            describe(&status.latest_save),
+            describe(&status.latest_notification),
+            describe(&status.pending_notification),
+            status.warning,
+        )
+    }
 }
 
 type RunRegistration = (RunGeneration, RunResults);
@@ -143,6 +173,12 @@ enum Command {
     DropNotifications(mpsc::Sender<io::Result<()>>),
     #[cfg(test)]
     SourceBatch(Vec<PathBuf>, mpsc::Sender<io::Result<()>>),
+    #[cfg(test)]
+    Isolate(mpsc::Sender<io::Result<()>>),
+    #[cfg(test)]
+    Settled(mpsc::Sender<io::Result<bool>>),
+    #[cfg(test)]
+    Recover(mpsc::Sender<io::Result<()>>),
 }
 
 impl WorkspaceWatcher {
@@ -229,6 +265,47 @@ impl WorkspaceWatcher {
     #[cfg(test)]
     pub(super) fn reconcile(&self, rescan: bool) -> io::Result<()> {
         self.request(|reply| Command::Reconcile { rescan, reply })
+    }
+
+    /// Detaches native delivery and cancels pending fingerprint passes, so that a test
+    /// alone decides how each later write is admitted. A reconciliation that changes
+    /// registrations attaches the backend again.
+    #[cfg(test)]
+    pub(super) fn isolate_from_backend(&self) -> io::Result<()> {
+        self.request(Command::Isolate)
+    }
+
+    /// Requests a fingerprint pass without reconciling, which would attach an isolated
+    /// backend again.
+    #[cfg(test)]
+    pub(super) fn recover_for_test(&self) -> io::Result<()> {
+        self.request(Command::Recover)
+    }
+
+    /// Runs one existing source through the production notification batch, and returns
+    /// after its admission.
+    #[cfg(test)]
+    pub(super) fn notify_for_test(&self, source: &Path) -> io::Result<()> {
+        let directory = watcher::watch_directory(source.parent().expect("source has a parent"))?;
+        let observed = directory.join(source.file_name().expect("source has a name"));
+        self.request(|reply| Command::SourceBatch(vec![observed], reply))
+    }
+
+    /// Waits until the native stream delivers and no registration or fingerprint work
+    /// remains. Before this, a pass can admit a write ahead of its delayed notification.
+    #[cfg(test)]
+    pub(super) fn settle_native_for_test(&self, root: &Path) -> io::Result<()> {
+        std::fs::write(root.join(watcher::PROBE_NAME_FOR_TEST), "probe")?;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !self.request(Command::Settled)? {
+            assert!(
+                Instant::now() < deadline,
+                "native Workspace watch did not settle: {}",
+                self.saves().describe_for_test()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
     }
 
     fn request<T>(
@@ -512,6 +589,25 @@ impl WatchIndex {
                     error: None,
                     peak_paths: 0,
                 }));
+            }
+            #[cfg(test)]
+            Command::Isolate(reply) => {
+                self.file_watcher.drop_notifications();
+                self.recovery = None;
+                self.recovery_requested = false;
+                self.topology_dirty = false;
+                let _ = reply.send(Ok(()));
+            }
+            #[cfg(test)]
+            Command::Recover(reply) => {
+                self.recovery_requested = true;
+                let _ = reply.send(Ok(()));
+            }
+            #[cfg(test)]
+            Command::Settled(reply) => {
+                let _ = reply.send(Ok(self.file_watcher.probe_drained_for_test()
+                    && !self.has_recovery_work()
+                    && !self.topology_dirty));
             }
         }
     }

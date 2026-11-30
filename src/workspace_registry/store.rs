@@ -259,6 +259,10 @@ impl RegistryStore {
             hook(WriteStep::SyncStaged)
                 .and_then(|()| staged_file.sync_all())
                 .map_err(Error::BeforePublish)?;
+            // Publication consumes the staged handle. Unix also keeps the staged file open
+            // through cleanup and verification, so its identity cannot be reused there.
+            #[cfg(unix)]
+            let _identity_pin = staged_file.try_clone().map_err(Error::BeforePublish)?;
             let stage_handle = files::stage_handle(staged_file, baseline.is_some())
                 .map_err(Error::BeforePublish)?;
 

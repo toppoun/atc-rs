@@ -14,6 +14,9 @@ mod macos_workspace;
 
 const DEBOUNCE_DURATION: Duration = Duration::from_millis(150);
 const MAX_WORKSPACE_PATHS_PER_BATCH: usize = 4096;
+/// Not a contest ID or a source, so the inbox ignores it apart from recording its delivery.
+#[cfg(test)]
+pub(crate) const PROBE_NAME_FOR_TEST: &str = ".atc-test-probe";
 
 /// Shared backend for the Workspace path registrations. Callback storage contains one
 /// entry per interested path. The backend never waits on an application channel.
@@ -74,6 +77,8 @@ struct WorkspaceInbox {
     recover: bool,
     error: Option<String>,
     peak_paths: usize,
+    #[cfg(test)]
+    probe_delivered: bool,
 }
 
 pub(crate) struct WorkspaceBatch {
@@ -89,6 +94,13 @@ impl WorkspaceInbox {
     fn record(&mut self, result: notify::Result<Event>, now: Instant) {
         match result {
             Ok(event) => {
+                #[cfg(test)]
+                {
+                    self.probe_delivered |= event
+                        .paths
+                        .iter()
+                        .any(|path| path.ends_with(PROBE_NAME_FOR_TEST));
+                }
                 if event.need_rescan() {
                     self.rescan = true;
                     self.deadline.get_or_insert(now + DEBOUNCE_DURATION);
@@ -257,6 +269,17 @@ impl WorkspaceFileWatcher {
             .inbox
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = WorkspaceInbox::default();
+    }
+
+    /// The probe's callback arrived and no batch is waiting. A stream delivers in event
+    /// order, so callbacks for earlier writes have arrived and been drained as well.
+    #[cfg(test)]
+    pub(crate) fn probe_drained_for_test(&self) -> bool {
+        let inbox = self
+            .inbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inbox.probe_delivered && inbox.deadline.is_none()
     }
 
     #[cfg(test)]
