@@ -13,7 +13,22 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        // Every Registry test runs under the rc14 CI failure condition (a legacy,
+        // non-auto-inherited parent DACL), independent of the host %TEMP% ACL.
+        #[cfg(windows)]
+        return Self::with_parent(crate::safe_file::windows_acl_test_support::ParentAcl::Legacy);
+        #[cfg(not(windows))]
+        Self::in_temp(tempfile::tempdir().unwrap())
+    }
+
+    #[cfg(windows)]
+    fn with_parent(parent: crate::safe_file::windows_acl_test_support::ParentAcl) -> Self {
         let temp = tempfile::tempdir().unwrap();
+        crate::safe_file::windows_acl_test_support::set_parent_acl(temp.path(), parent);
+        Self::in_temp(temp)
+    }
+
+    fn in_temp(temp: tempfile::TempDir) -> Self {
         let base = temp.path().join("state-base");
         let location = RegistryLocation::from_platform_base(base).unwrap();
         let state = location.file().parent().unwrap().to_path_buf();
@@ -860,3 +875,6 @@ impl Drop for ChildProcess {
         }
     }
 }
+
+#[cfg(windows)]
+mod windows_acl;

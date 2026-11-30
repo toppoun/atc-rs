@@ -10,6 +10,12 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
+        // The rc14 CI failure condition, independent of the host %TEMP% ACL.
+        #[cfg(windows)]
+        crate::safe_file::windows_acl_test_support::set_parent_acl(
+            root.path(),
+            crate::safe_file::windows_acl_test_support::ParentAcl::Legacy,
+        );
         let store = test_registry(root.path());
         Self { root, store }
     }

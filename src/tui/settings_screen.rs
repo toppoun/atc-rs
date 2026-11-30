@@ -2087,10 +2087,10 @@ mod tests {
                 SettingValue::String("saved-python".to_string()),
             )
             .unwrap();
-        let result = candidate
-            .save_existing_with_test_hooks(crate::safe_file::replace_file, |_| {
-                Err(std::io::Error::other("injected directory sync failure"))
-            });
+        let result = candidate.save_existing_with_test_hooks(
+            |publication| publication.publish(),
+            |_| Err(std::io::Error::other("injected directory sync failure")),
+        );
 
         let error = screen.reconcile_save_result(candidate, result).unwrap_err();
 
@@ -2139,7 +2139,7 @@ mod tests {
             )
             .unwrap();
         let result = candidate.save_existing_with_test_hooks(
-            |_, _| Err(std::io::Error::other("injected replace failure")),
+            |_| Err(std::io::Error::other("injected replace failure")),
             |_| Ok(()),
         );
         let error = screen.reconcile_save_result(candidate, result).unwrap_err();
@@ -2171,8 +2171,9 @@ mod tests {
             )
             .unwrap();
         let result = candidate.save_existing_with_test_hooks(
-            |staging, target| {
-                crate::safe_file::replace_file(staging, target)?;
+            |publication| {
+                let target = publication.target().to_path_buf();
+                publication.publish()?;
                 fs::write(target, original)
             },
             |_| Err(std::io::Error::other("injected directory sync failure")),
@@ -2218,8 +2219,9 @@ mod tests {
             )
             .unwrap();
         let result = candidate.save_existing_with_test_hooks(
-            |staging, target| {
-                crate::safe_file::replace_file(staging, target)?;
+            |publication| {
+                let target = publication.target().to_path_buf();
+                publication.publish()?;
                 fs::write(target, "[runner]\npython = \"external-python\"\n")
             },
             |_| Err(std::io::Error::other("injected directory sync failure")),

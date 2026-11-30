@@ -74,7 +74,7 @@ fn metadata_change_after_copy_is_a_conflict(change_acl: bool) {
             }
             staging.sync_all()
         },
-        safe_file::replace_file,
+        |publication| publication.publish(),
         sync_parent,
     );
 
@@ -159,7 +159,7 @@ fn metadata_mutations_are_conflicts(after_copy: bool, no_op: bool) {
                     mutate();
                     staging.sync_all()
                 },
-                |_, _| panic!("conflicting metadata must never reach replacement"),
+                |_| panic!("conflicting metadata must never reach replacement"),
                 sync_parent,
             )
         } else {
@@ -216,18 +216,20 @@ fn atomic_replacement_preserves_mode_acl_and_binary_empty_and_resource_fork_xatt
     let candidate = store.document().candidate();
 
     let result = store.save_existing_with_test_hooks(
-        |staged, destination| {
-            assert_eq!(fs::read_to_string(destination).unwrap(), original);
-            assert_eq!(observed_metadata(staged), expected);
-            safe_file::replace_file(staged, destination)?;
+        |publication| {
+            let staged = publication.staged().to_path_buf();
+            let destination = publication.target().to_path_buf();
+            assert_eq!(fs::read_to_string(&destination).unwrap(), original);
+            assert_eq!(observed_metadata(&staged), expected);
+            publication.publish()?;
             // An already-open reader retains the complete original inode;
             // opening the path after rename sees the complete candidate.
             let mut old_contents = String::new();
             original_handle.read_to_string(&mut old_contents)?;
             assert_eq!(old_contents, original);
             assert_eq!(original_handle.metadata()?.ino(), inode);
-            assert_ne!(fs::metadata(destination)?.ino(), inode);
-            assert_eq!(fs::read_to_string(destination)?, candidate);
+            assert_ne!(fs::metadata(&destination)?.ino(), inode);
+            assert_eq!(fs::read_to_string(&destination)?, candidate);
             Ok(())
         },
         sync_parent,
@@ -267,7 +269,7 @@ fn staged_metadata_mismatch_is_rejected_before_replacement() {
                 command(program, args, &staged[0]);
                 staging.sync_all()
             },
-            |_, _| panic!("unverified staging metadata must never reach replacement"),
+            |_| panic!("unverified staging metadata must never reach replacement"),
             sync_parent,
         );
         assert!(matches!(result, Err(SettingsSaveError::BeforeCommit(_))));
@@ -305,7 +307,7 @@ fn unreadable_metadata_after_copy_refuses_write(denied: &str) {
             }
             staging.sync_all()
         },
-        |_, _| panic!("unreadable metadata must never reach replacement"),
+        |_| panic!("unreadable metadata must never reach replacement"),
         sync_parent,
     );
     assert!(
@@ -394,7 +396,7 @@ fn oversized_resource_fork_after_copy_refuses_write_and_cleans_staging() {
                 .set_len(length)?;
             staging.sync_all()
         },
-        |_, _| panic!("oversized metadata must never reach replacement"),
+        |_| panic!("oversized metadata must never reach replacement"),
         sync_parent,
     );
     assert!(

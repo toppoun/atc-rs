@@ -13,6 +13,12 @@ const SNAPSHOT_READ_CHUNK: usize = 64 * 1024;
 pub(crate) mod macos_metadata;
 
 #[cfg(windows)]
+pub(crate) mod windows_replace;
+
+#[cfg(all(windows, test))]
+pub(crate) mod windows_acl_test_support;
+
+#[cfg(windows)]
 pub(crate) fn protected_windows_attributes(metadata: &fs::Metadata) -> u32 {
     use std::os::windows::fs::MetadataExt as _;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -933,7 +939,9 @@ pub(crate) fn rename_noclobber_at(
 
 /// Atomically replaces an existing regular file with a staged file in the same
 /// directory. The caller is responsible for validating the destination and for
-/// syncing both the staged file and its parent directory.
+/// syncing both the staged file and its parent directory. Windows uses
+/// [`windows_replace`] instead, which also preserves the file's metadata.
+#[cfg(not(windows))]
 pub(crate) fn replace_file(source: &Path, destination: &Path) -> io::Result<()> {
     replace_file_platform(source, destination)
 }
@@ -966,30 +974,6 @@ fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
     }
     wide.push(0);
     Ok(wide)
-}
-
-#[cfg(windows)]
-fn replace_file_platform(source: &Path, destination: &Path) -> io::Result<()> {
-    use std::ptr;
-    use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
-
-    let source = wide_path(&resolved_parent_path(source)?)?;
-    let destination = wide_path(&resolved_parent_path(destination)?)?;
-    let replaced = unsafe {
-        ReplaceFileW(
-            destination.as_ptr(),
-            source.as_ptr(),
-            ptr::null(),
-            0,
-            ptr::null_mut(),
-            ptr::null_mut(),
-        )
-    };
-    if replaced == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
 }
 
 #[cfg(unix)]

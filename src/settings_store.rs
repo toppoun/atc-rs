@@ -158,6 +158,60 @@ struct MetadataContract {
     mode: u32,
     #[cfg(windows)]
     protected_attributes: u32,
+    /// The complete Windows contract, including the DACL. A file whose
+    /// metadata cannot be read stays viewable, but it is never replaced.
+    #[cfg(windows)]
+    windows: Result<safe_file::windows_replace::WindowsMetadata, io::ErrorKind>,
+}
+
+/// The final step of an existing-file save: replaces the target with the
+/// prepared, verified candidate. Tests use it to inject failures around the
+/// publication.
+pub(crate) struct Publication<'a> {
+    staged: PathBuf,
+    target: &'a Path,
+    #[cfg(windows)]
+    windows: WindowsPublication,
+}
+
+#[cfg(windows)]
+struct WindowsPublication {
+    directory: cap_std::fs::Dir,
+    staged: safe_file::windows_replace::StagedReplacement,
+    name: std::ffi::OsString,
+    identity: FileIdentity,
+}
+
+impl Publication<'_> {
+    #[cfg(test)]
+    pub(crate) fn staged(&self) -> &Path {
+        &self.staged
+    }
+
+    #[cfg(test)]
+    pub(crate) fn target(&self) -> &Path {
+        self.target
+    }
+
+    pub(crate) fn publish(self) -> io::Result<()> {
+        #[cfg(windows)]
+        {
+            let _ = (self.staged, self.target);
+            let WindowsPublication {
+                directory,
+                staged,
+                name,
+                identity,
+            } = self.windows;
+            staged.publish(&directory, &name, |target| {
+                Ok(file_identity(&target.metadata()?, target)? == identity)
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            safe_file::replace_file(&self.staged, self.target)
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -337,7 +391,7 @@ impl SettingsStore {
             candidate,
             baseline,
             |file| file.sync_all(),
-            safe_file::replace_file,
+            |publication| publication.publish(),
             sync_parent,
         )
     }
@@ -347,16 +401,21 @@ impl SettingsStore {
         candidate: Vec<u8>,
         baseline: FileSnapshot,
         sync_staging: impl FnOnce(&mut File) -> io::Result<()>,
-        replace: impl FnOnce(&Path, &Path) -> io::Result<()>,
+        replace: impl FnOnce(Publication<'_>) -> io::Result<()>,
         sync_directory: impl FnOnce(&Path) -> io::Result<()>,
     ) -> Result<SaveOutcome, SettingsSaveError> {
         #[cfg(target_os = "macos")]
         self.confirm_unchanged_baseline()?;
         let parent = parent_directory(&self.path).map_err(SettingsSaveError::BeforeCommit)?;
+        #[cfg(windows)]
+        let (directory, staged) =
+            self.stage_windows(&candidate, &baseline, parent, sync_staging)?;
+        #[cfg(not(windows))]
         let mut staging = tempfile::Builder::new()
             .prefix(STAGING_PREFIX)
             .tempfile_in(parent)
             .map_err(SettingsSaveError::BeforeCommit)?;
+        #[cfg(not(windows))]
         staging
             .write_all(&candidate)
             .map_err(SettingsSaveError::BeforeCommit)?;
@@ -364,9 +423,10 @@ impl SettingsStore {
         open_nofollow(&self.path)
             .and_then(|source| macos::preserve_metadata(&source, staging.as_file()))
             .map_err(SettingsSaveError::BeforeCommit)?;
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(all(unix, not(target_os = "macos")))]
         preserve_metadata(&self.path, staging.path(), &baseline)
             .map_err(SettingsSaveError::BeforeCommit)?;
+        #[cfg(not(windows))]
         sync_staging(staging.as_file_mut()).map_err(SettingsSaveError::BeforeCommit)?;
         #[cfg(target_os = "macos")]
         {
@@ -385,6 +445,7 @@ impl SettingsStore {
                 )));
             }
         }
+        #[cfg(not(windows))]
         let staged_path = staging.into_temp_path();
 
         let current = inspect_writable(&self.path).map_err(|error| match error {
@@ -403,7 +464,27 @@ impl SettingsStore {
             ));
         }
 
-        if let Err(error) = replace(&staged_path, &self.path) {
+        #[cfg(windows)]
+        let publication = Publication {
+            staged: parent.join(staged.name()),
+            target: &self.path,
+            windows: WindowsPublication {
+                directory,
+                name: self
+                    .path
+                    .file_name()
+                    .expect("stage_windows checked the file name")
+                    .to_owned(),
+                staged,
+                identity: baseline.identity.clone(),
+            },
+        };
+        #[cfg(not(windows))]
+        let publication = Publication {
+            staged: staged_path.to_path_buf(),
+            target: &self.path,
+        };
+        if let Err(error) = replace(publication) {
             return Err(self.post_commit_error(error, &candidate, Some(&baseline)));
         }
         if let Err(error) = sync_directory(parent) {
@@ -412,10 +493,78 @@ impl SettingsStore {
         self.accept_saved_candidate(&candidate, Some(&baseline.metadata))
     }
 
+    /// Stages the candidate next to the target in a directory handle bound to
+    /// the loaded file, and gives it the baseline's Windows metadata.
+    #[cfg(windows)]
+    fn stage_windows(
+        &self,
+        candidate: &[u8],
+        baseline: &FileSnapshot,
+        parent: &Path,
+        sync_staging: impl FnOnce(&mut File) -> io::Result<()>,
+    ) -> Result<
+        (
+            cap_std::fs::Dir,
+            safe_file::windows_replace::StagedReplacement,
+        ),
+        SettingsSaveError,
+    > {
+        use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt as _};
+        let windows = baseline.metadata.windows.as_ref().map_err(|kind| {
+            SettingsSaveError::BeforeCommit(io::Error::new(
+                *kind,
+                "the Windows metadata of the Global Config could not be read, so a \
+                 replacement could not preserve it",
+            ))
+        })?;
+        let name = self.path.file_name().ok_or_else(|| {
+            SettingsSaveError::BeforeCommit(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Global Config path has no file name",
+            ))
+        })?;
+        let directory = cap_std::fs::Dir::open_ambient_dir(parent, cap_std::ambient_authority())
+            .map_err(SettingsSaveError::BeforeCommit)?;
+        // Bind the directory handle to the loaded file. The same open file is the
+        // source of the named streams copied to the candidate.
+        let mut options = cap_std::fs::OpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No);
+        let changed = || {
+            SettingsSaveError::Conflict(
+                "the file was deleted, replaced, changed type, or changed while being read"
+                    .to_string(),
+            )
+        };
+        let source = match directory.open_with(name, &options) {
+            Ok(file) => file.into_std(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(changed()),
+            Err(error) => return Err(SettingsSaveError::BeforeCommit(error)),
+        };
+        let source_metadata = source.metadata().map_err(SettingsSaveError::BeforeCommit)?;
+        if !source_metadata.is_file()
+            || is_link_or_reparse(&source_metadata)
+            || file_identity(&source_metadata, &source).map_err(SettingsSaveError::BeforeCommit)?
+                != baseline.identity
+        {
+            return Err(changed());
+        }
+        let mut staged =
+            safe_file::windows_replace::StagedReplacement::create(&directory, STAGING_PREFIX)
+                .map_err(SettingsSaveError::BeforeCommit)?;
+        staged
+            .file_mut()
+            .write_all(candidate)
+            .map_err(SettingsSaveError::BeforeCommit)?;
+        safe_file::windows_replace::preserve(&source, windows, staged.file())
+            .map_err(SettingsSaveError::BeforeCommit)?;
+        sync_staging(staged.file_mut()).map_err(SettingsSaveError::BeforeCommit)?;
+        Ok((directory, staged))
+    }
+
     #[cfg(test)]
     pub(crate) fn save_existing_with_test_hooks(
         &mut self,
-        replace: impl FnOnce(&Path, &Path) -> io::Result<()>,
+        replace: impl FnOnce(Publication<'_>) -> io::Result<()>,
         sync_directory: impl FnOnce(&Path) -> io::Result<()>,
     ) -> Result<SaveOutcome, SettingsSaveError> {
         let candidate = self.document.candidate().into_bytes();
@@ -706,7 +855,7 @@ fn snapshot_from_parts(
         #[cfg(target_os = "macos")]
         metadata: macos::metadata_contract(metadata, file)?,
         #[cfg(not(target_os = "macos"))]
-        metadata: metadata_contract(metadata),
+        metadata: metadata_contract(metadata, file),
         #[cfg(unix)]
         permissions: metadata.permissions(),
     })
@@ -748,7 +897,7 @@ fn file_identity(_metadata: &Metadata, _file: &File) -> io::Result<FileIdentity>
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn metadata_contract(metadata: &Metadata) -> MetadataContract {
+fn metadata_contract(metadata: &Metadata, _file: &File) -> MetadataContract {
     use std::os::unix::fs::MetadataExt;
     MetadataContract {
         mode: metadata.mode(),
@@ -756,14 +905,16 @@ fn metadata_contract(metadata: &Metadata) -> MetadataContract {
 }
 
 #[cfg(windows)]
-fn metadata_contract(metadata: &Metadata) -> MetadataContract {
+fn metadata_contract(metadata: &Metadata, file: &File) -> MetadataContract {
     MetadataContract {
         protected_attributes: safe_file::protected_windows_attributes(metadata),
+        windows: safe_file::windows_replace::WindowsMetadata::read(file)
+            .map_err(|error| error.kind()),
     }
 }
 
 #[cfg(not(any(unix, windows)))]
-fn metadata_contract(_metadata: &Metadata) -> MetadataContract {
+fn metadata_contract(_metadata: &Metadata, _file: &File) -> MetadataContract {
     MetadataContract {}
 }
 
@@ -789,17 +940,6 @@ fn preserve_metadata(
     fs::set_permissions(destination, baseline.permissions.clone())
 }
 
-#[cfg(windows)]
-fn preserve_metadata(
-    _source: &Path,
-    _destination: &Path,
-    _baseline: &FileSnapshot,
-) -> io::Result<()> {
-    // ReplaceFileW merges the original file's ACLs, attributes, named streams,
-    // compression, and encryption state into the replacement file.
-    Ok(())
-}
-
 #[cfg(not(any(unix, windows)))]
 fn preserve_metadata(
     _source: &Path,
@@ -820,8 +960,7 @@ fn sync_parent(parent: &Path) -> io::Result<()> {
 #[cfg(windows)]
 fn sync_parent(_parent: &Path) -> io::Result<()> {
     // Rust does not expose a portable directory-sync operation on Windows.
-    // The staged file is synced before ReplaceFileW, which performs the atomic
-    // name replacement and metadata merge.
+    // The staged file is synced before the atomic rename that publishes it.
     Ok(())
 }
 
@@ -852,6 +991,10 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[path = "macos_tests.rs"]
     mod macos;
+
+    #[cfg(windows)]
+    #[path = "windows_tests.rs"]
+    mod windows;
 
     fn set_python(store: &mut SettingsStore, value: &str) {
         assert_eq!(
@@ -1167,7 +1310,7 @@ mod tests {
                 candidate,
                 baseline,
                 |_| Err(io::Error::other("injected staging sync failure")),
-                safe_file::replace_file,
+                |publication| publication.publish(),
                 sync_parent,
             )
             .unwrap_err();
@@ -1195,7 +1338,7 @@ mod tests {
                 candidate,
                 baseline,
                 |file| file.sync_all(),
-                |_, _| Err(io::Error::other("injected replace failure")),
+                |_| Err(io::Error::other("injected replace failure")),
                 sync_parent,
             )
             .unwrap_err();
@@ -1222,7 +1365,7 @@ mod tests {
                 candidate,
                 baseline,
                 |file| file.sync_all(),
-                safe_file::replace_file,
+                |publication| publication.publish(),
                 |_| Err(io::Error::other("injected directory sync failure")),
             )
             .unwrap_err();

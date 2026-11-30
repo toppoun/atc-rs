@@ -294,6 +294,15 @@ impl StateDirectory {
             })
             .disable_cleanup(true)
             .make_in(".", |path| {
+                // A replacement candidate starts owner-only until it receives
+                // the baseline DACL (see safe_file::windows_replace).
+                #[cfg(windows)]
+                if replacing {
+                    return crate::safe_file::windows_replace::create_staged(
+                        &self.dir,
+                        file_name(path),
+                    );
+                }
                 self.dir
                     .open_with(file_name(path), &options)
                     .map(cap_std::fs::File::into_std)
@@ -335,11 +344,18 @@ impl StagedFile<'_> {
         self.cleanup_on_drop = false;
     }
 
-    pub(super) fn publish(&self, replace: bool) -> io::Result<()> {
+    /// Publishes the candidate. `baseline` is the verified file to replace, or
+    /// `None` for the first, no-clobber creation.
+    pub(super) fn publish(
+        &self,
+        baseline: Option<&FileSnapshot>,
+        handle: StageHandle,
+    ) -> io::Result<()> {
         #[cfg(unix)]
         {
+            let _ = handle;
             let dir = &self.state.dir;
-            if replace {
+            if baseline.is_some() {
                 dir.rename(&self.name, dir, REGISTRY_FILE)
             } else {
                 // Link publication fails atomically if the destination already exists.
@@ -348,15 +364,26 @@ impl StagedFile<'_> {
             }
         }
         #[cfg(windows)]
-        {
-            use crate::safe_file;
-            let source = self.state.path.join(&self.name);
-            let destination = self.state.path.join(REGISTRY_FILE);
-            if replace {
-                safe_file::replace_file(&source, &destination)
-            } else {
-                safe_file::rename_noclobber_platform(&source, &destination)
+        match (baseline, handle) {
+            (Some(baseline), StageHandle::Replacement(staged)) => {
+                // The handle is released when this call returns, so readers and
+                // writers that follow are not blocked by the published file.
+                crate::safe_file::windows_replace::publish(
+                    &self.state.dir,
+                    &staged,
+                    OsStr::new(REGISTRY_FILE),
+                    |target| Ok(DirectoryIdentity::of_handle(target)? == baseline.identity),
+                )
+                .map_err(io::Error::from)
             }
+            (None, StageHandle::Guard(_guard)) => {
+                let source = self.state.path.join(&self.name);
+                let destination = self.state.path.join(REGISTRY_FILE);
+                crate::safe_file::rename_noclobber_platform(&source, &destination)
+            }
+            _ => Err(io::Error::other(
+                "Registry staging handle does not match the publication",
+            )),
         }
     }
 
@@ -399,9 +426,7 @@ pub(super) use crate::safe_file::macos_metadata::MetadataContract as FileMetadat
 #[derive(PartialEq, Eq)]
 pub(super) struct FileMetadata {
     #[cfg(windows)]
-    attributes: u32,
-    #[cfg(windows)]
-    dacl: Vec<u32>,
+    windows: crate::safe_file::windows_replace::WindowsMetadata,
     #[cfg(unix)]
     mode: u32,
 }
@@ -411,17 +436,18 @@ impl FileMetadata {
     fn read(before: &fs::Metadata, file: &File) -> io::Result<Self> {
         #[cfg(windows)]
         {
-            let attributes = crate::safe_file::protected_windows_attributes(before);
-            let dacl = read_dacl(file)?;
-            if dacl != read_dacl(file)?
-                || attributes != crate::safe_file::protected_windows_attributes(&file.metadata()?)
+            // DACL (all bytes with control bits), owner, group, label,
+            // attributes, creation time, and named streams; read twice.
+            let windows = crate::safe_file::windows_replace::WindowsMetadata::read(file)?;
+            if windows.protected_attributes()
+                != crate::safe_file::protected_windows_attributes(before)
             {
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
                     "Registry attributes changed during read",
                 ));
             }
-            Ok(Self { attributes, dacl })
+            Ok(Self { windows })
         }
         #[cfg(unix)]
         {
@@ -452,10 +478,11 @@ pub(super) fn preserve_metadata(baseline: &FileSnapshot, staged: &File) -> io::R
     #[cfg(all(unix, not(target_os = "macos")))]
     staged.set_permissions(baseline.file.metadata()?.permissions())?;
     #[cfg(windows)]
-    {
-        // ReplaceFileW merges the existing DACL and file attributes at publication.
-        let _ = (&baseline.file, staged);
-    }
+    crate::safe_file::windows_replace::preserve(
+        &baseline.file,
+        &baseline.metadata.windows,
+        staged,
+    )?;
     Ok(())
 }
 
@@ -525,16 +552,44 @@ fn sync_directory(_dir: &Dir) -> io::Result<()> {
     Ok(())
 }
 
+/// The staged file kept open from staging through publication.
 #[cfg(windows)]
-pub(super) fn stage_identity_guard(file: File) -> io::Result<File> {
+pub(super) enum StageHandle {
+    /// A first creation, published by name with a no-clobber move.
+    Guard(File),
+    /// A replacement, renamed through this handle.
+    Replacement(File),
+}
+
+#[cfg(unix)]
+pub(super) struct StageHandle(#[allow(dead_code)] File);
+
+pub(super) fn stage_handle(file: File, replacing: bool) -> io::Result<StageHandle> {
+    #[cfg(windows)]
+    {
+        if replacing {
+            Ok(StageHandle::Replacement(file))
+        } else {
+            Ok(StageHandle::Guard(stage_identity_guard(file)?))
+        }
+    }
+    #[cfg(unix)]
+    {
+        let _ = replacing;
+        Ok(StageHandle(file))
+    }
+}
+
+#[cfg(windows)]
+fn stage_identity_guard(file: File) -> io::Result<File> {
     use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _};
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, ReOpenFile,
     };
 
-    // ReplaceFileW opens the replacement without sharing data access. An
-    // attributes-only handle keeps its identity live without blocking that open.
+    // The no-clobber move takes names. An attributes-only handle keeps the
+    // staged identity live without blocking that move.
     // SAFETY: the source handle is live; a successful ReOpenFile returns an owned handle.
     let handle = unsafe {
         ReOpenFile(
@@ -558,8 +613,8 @@ fn guard_windows_directory(dir: &Dir, path: &Path) -> Result<File, RegistryReadE
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
-    // ReplaceFileW takes names, so also hold the resolved directory chain open
-    // without delete sharing through the commit and its verification.
+    // The no-clobber move takes names, so also hold the resolved directory chain
+    // open without delete sharing through the commit and its verification.
     let guard = fs::OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
@@ -586,53 +641,6 @@ fn windows_link_count(file: &File) -> io::Result<u32> {
         return Err(io::Error::last_os_error());
     }
     Ok(info.nNumberOfLinks)
-}
-
-#[cfg(windows)]
-fn read_dacl(file: &File) -> io::Result<Vec<u32>> {
-    use std::os::windows::io::AsRawHandle as _;
-    use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
-    use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, GetKernelObjectSecurity};
-    let mut size = 0;
-    // SAFETY: a zero-size request reports the required buffer length in size.
-    let result = unsafe {
-        GetKernelObjectSecurity(
-            file.as_raw_handle(),
-            DACL_SECURITY_INFORMATION,
-            std::ptr::null_mut(),
-            0,
-            &mut size,
-        )
-    };
-    let error = io::Error::last_os_error();
-    if result == 0 && error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
-        return Err(error);
-    }
-    if result != 0 || size == 0 || size > 128 * 1024 {
-        return Err(io::Error::other("invalid Registry DACL length"));
-    }
-    let mut descriptor = vec![0_u32; (size as usize).div_ceil(size_of::<u32>())];
-    let mut written = 0;
-    // SAFETY: descriptor is aligned and has at least size writable bytes.
-    if unsafe {
-        GetKernelObjectSecurity(
-            file.as_raw_handle(),
-            DACL_SECURITY_INFORMATION,
-            descriptor.as_mut_ptr().cast(),
-            size,
-            &mut written,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    if written != size {
-        return Err(io::Error::new(
-            io::ErrorKind::Interrupted,
-            "Registry DACL changed during read",
-        ));
-    }
-    Ok(descriptor)
 }
 
 pub(super) fn read_io(target: &'static str, source: io::Error) -> RegistryReadError {

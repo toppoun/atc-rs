@@ -259,11 +259,8 @@ impl RegistryStore {
             hook(WriteStep::SyncStaged)
                 .and_then(|()| staged_file.sync_all())
                 .map_err(Error::BeforePublish)?;
-            #[cfg(windows)]
-            let _stage_guard =
-                files::stage_identity_guard(staged_file).map_err(Error::BeforePublish)?;
-            #[cfg(unix)]
-            let _stage_guard = staged_file;
+            let stage_handle = files::stage_handle(staged_file, baseline.is_some())
+                .map_err(Error::BeforePublish)?;
 
             hook(WriteStep::BeforeRecheck).map_err(Error::BeforePublish)?;
             self.verify_lock(&state, &lock)?;
@@ -279,7 +276,7 @@ impl RegistryStore {
             }
             hook(WriteStep::BeforePublish).map_err(Error::BeforePublish)?;
 
-            let published = staged.publish(baseline.is_some());
+            let published = staged.publish(baseline.as_ref(), stage_handle);
             if baseline.is_none()
                 && published
                     .as_ref()

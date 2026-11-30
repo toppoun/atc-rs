@@ -36,7 +36,7 @@ CLI の進捗と Test・Stress の実行結果は `ui::Event` / `Reporter` で�
 | [src/tui/folder_selection.rs](../../src/tui/folder_selection.rs)、[src/tui/terminal.rs](../../src/tui/terminal.rs) | `FolderPicker` は同期で OS ダイアログの結果を返す。`select_folder` は端末の退避・復帰を介して、候補パス、キャンセル、Explorer への遷移、ダイアログの失敗を呼び出し側へ返す。`TerminaSession` は入力リーダーと端末モードを管理する | 同ファイルの模擬アダプターと端末ライフサイクルのテスト |
 | [src/config.rs](../../src/config.rs)、[src/settings.rs](../../src/settings.rs)、[src/settings_store.rs](../../src/settings_store.rs)、[src/paths.rs](../../src/paths.rs) | 実行用設定の既定値と検証、Global Settings の TOML 編集と保存、OS 別のパス解決 | 同ファイル、[src/settings_store/tests/macos_tests.rs](../../src/settings_store/tests/macos_tests.rs)、[tests/config_init_cli.rs](../../tests/config_init_cli.rs) |
 | [src/auth.rs](../../src/auth.rs) | Cookie の読込・更新・削除、`AuthSnapshot` から作る `SessionAuth`、HTTP 応答に伴う Cookie 更新の永続化。Home の Authentication と `AtCoderClient` が利用 | 同ファイル、[src/tui/authentication_modal.rs](../../src/tui/authentication_modal.rs)、[src/atcoder.rs](../../src/atcoder.rs) |
-| [src/safe_file.rs](../../src/safe_file.rs)、[src/user_config_fs.rs](../../src/user_config_fs.rs) | 上書きしない配置、ファイル置換、スナップショット、復旧レコードの共通部品。`user_config_fs` は設定・テンプレート用のファイル調査などを担当 | 同ファイル、呼び出し元の `workspace.rs`、`stress.rs`、`settings_store.rs` |
+| [src/safe_file.rs](../../src/safe_file.rs)、[src/user_config_fs.rs](../../src/user_config_fs.rs) | 上書きしない配置、ファイル置換、スナップショット、復旧レコードの共通部品。Windows で既存ファイルのメタデータ（DACL など）を保って置き換える処理は [windows_replace.rs](../../src/safe_file/windows_replace.rs) が担当し、Global Settings と Workspace Registry が使う。ロック・再照合・公開後の状態の分類は各ストアに残る。`user_config_fs` は設定・テンプレート用のファイル調査などを担当 | 同ファイル、呼び出し元の `workspace.rs`、`stress.rs`、`settings_store.rs` |
 
 ## 3. 主要な処理フロー
 
