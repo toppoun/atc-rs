@@ -74,3 +74,4 @@ mv abc1002/replacement.tmp abc1002/B.py
 - Linux では `/proc/sys/fs/inotify/` の `max_user_watches`、`max_user_instances`、`max_queued_events` を記録する。必要なら隔離した環境で上限近くを試す。登録数の不足と通知バッファの飽和を区別し、部分失敗後の監視継続と Rescan からの最終状態回収を確認する。`/proc/PID/status` の `VmRSS`、`VmHWM`、`Threads` と `/proc/PID/fd` で資源推移を確認する。
 - Windows の Private Bytes、Working Set、ピーク Working Set は別の値として報告する。OS をまたいで同じ種類のメモリ量として比較しない。
 - Windows では Ready 前の初期指紋照合の完了と、Ready 後の定期照合・通知欠落からの回復を分けて確認する。NTFS で同じ内容の再保存、後着通知、Refresh と Contest 移動による世代失効を試す。稼働中の照合に手動切り替え、Home 復帰、終了を重ね、監視ディレクトリのハンドルが解放されることを確認する。
+- Windows で実際の利用に近い Workspace を使う性能計測は、[tools/cross-contest-perf](../../tools/cross-contest-perf/README.md) のハーネスで行う。複製の作り方、APPDATA と LOCALAPPDATA の隔離、ファイルを初めて開く状態とウォームの区別、計測版の作り方は [P0・P1 の記録](windows-cross-contest-performance-p0-p1.md#2-p0-計測基盤) を参照する。

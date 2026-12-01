@@ -486,22 +486,7 @@ fn plan_action(
 }
 
 fn repair_description(reason: &RepairReason) -> String {
-    match reason {
-        RepairReason::Metadata(issue) => format!("contest metadata needs repair ({issue:?})"),
-        RepairReason::TestsDirectoryMissing => "tests directory is missing".into(),
-        RepairReason::ProblemTestsDirectoryMissing { index } => {
-            format!("tests for problem {index} are missing")
-        }
-        RepairReason::SampleLayout { index, issue } => {
-            format!("problem {index} has an invalid sample layout ({issue:?})")
-        }
-        RepairReason::SampleCountMismatch {
-            index,
-            expected,
-            found,
-        } => format!("problem {index} has {found} sample pairs; expected {expected}"),
-        RepairReason::InvalidSamples { index } => format!("problem {index} has invalid samples"),
-    }
+    reason.description()
 }
 
 impl Update {

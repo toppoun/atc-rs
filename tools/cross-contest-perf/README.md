@@ -1,0 +1,59 @@
+# Cross-Contest Watch performance harness (Windows)
+
+Developer tool for timing Cross-Contest Watch on a copy of a real Workspace. It drives
+the unmodified TUI through a Windows ConPTY and reads process counters. Results and
+procedures are recorded in
+[docs/internal/windows-cross-contest-performance-p0-p1.md](../../docs/internal/windows-cross-contest-performance-p0-p1.md).
+Requires Windows 10 1809 or later and Python 3 (standard library only).
+
+| File | Role |
+| --- | --- |
+| `bench.py` | `copy`, `open`, `runtime` and `summary` subcommands |
+| `console.py` | ConPTY console, screen model, process counters (handles, CPU, memory, threads) |
+| `instrument.py` | Writes an instrumented copy of a source tree for phase timings and file-open counts |
+| `probe.rs` | Measurement module injected by `instrument.py`; never part of the product |
+
+## Safety
+
+- Every run sets `APPDATA` and `LOCALAPPDATA` to new directories under
+  `target/perf-p0p1/env`, so the user's Global Config, Cookie and Registry are not used.
+  Config contains only `watch.cross_contest` and `runner.python`.
+- `copy` reads the source Workspace and skips `.git`. Measure only the copies.
+  `runtime` overwrites `A.py` in a few contests of the copy with `print(input())`.
+- Keep Workspaces, traces and results under `target/` (not tracked). Do not commit
+  them or quote source or sample contents in reports.
+
+## Usage
+
+From the repository root in Git Bash or PowerShell:
+
+```sh
+# Builds: release under test, plus instrumented copies of the before/after trees.
+cargo build --locked --release
+git archive <base> | tar -x -C target/perf-p0p1/src-before
+python -I tools/cross-contest-perf/instrument.py --source . --out target/perf-p0p1/after-probe --name p1_after_probe
+cargo build --locked --release --manifest-path target/perf-p0p1/after-probe/Cargo.toml --target-dir target
+
+# Workspace copies. A new copy is the "first access" state (files never opened before).
+python -I tools/cross-contest-perf/bench.py copy --source <workspace> --dest target/perf-p0p1/ws/template
+python -I tools/cross-contest-perf/bench.py copy --source target/perf-p0p1/ws/template --dest target/perf-p0p1/ws/warm
+
+# Measurements append JSON lines.
+python -I tools/cross-contest-perf/bench.py open --binary target/release/atc.exe --root target/perf-p0p1/ws/warm --runs 5 --label after --out target/perf-p0p1/results.jsonl
+python -I tools/cross-contest-perf/bench.py runtime --binary target/release/p1_after_probe.exe --root target/perf-p0p1/ws/warm --runs 3 --modes on --label after-runtime --out target/perf-p0p1/results.jsonl
+python -I tools/cross-contest-perf/bench.py summary target/perf-p0p1/results.jsonl
+```
+
+`open` measures Enter on the Contest modal to the drawn contest screen for the first
+Open, a manual switch, Workspace Home return and re-Open, alternating OFF/ON per run.
+With an instrumented binary it also stores span counters per confirmation
+(`first_trace`, ...), for example `regular_open_nofollow` (no-follow opens of regular
+files), `diagnose_owner`, `deferred_sample_check` and `sample_utf8_validate`.
+
+`runtime` opens `--ids[0]`, waits `--idle` seconds for idle CPU, then saves `A.py` in each
+`--hidden` contest, once more in the first one, and twice in the displayed contest. Only an
+instrumented binary reports save -> admission (`accepted`), save -> Sample Test start
+(`run-started`), samples loaded (`samples-loaded`) and the deferred sample check.
+
+`instrument.py` anchors its edits to source text and asserts each match count. When a
+function it measures is renamed, update the table in the script instead of loosening it.

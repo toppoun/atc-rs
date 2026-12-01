@@ -168,6 +168,23 @@ impl RunContext {
         workspace::watched_source_exists(path, self.watched_directory_identity())
     }
 
+    pub(super) fn destination(&self) -> &Path {
+        &self.destination
+    }
+
+    /// Contest-level sample check deferred from Workspace watch registration. It uses the
+    /// problems of this generation's manifest and the directory identity bound at
+    /// registration. Each run still reloads and checks its own problem's samples.
+    pub(super) fn verify_watch_samples(
+        &self,
+    ) -> io::Result<Option<workspace::diagnosis::RepairReason>> {
+        workspace::diagnosis::verify_watch_samples(
+            &self.destination,
+            self.watched_directory_identity(),
+            &self.problems,
+        )
+    }
+
     fn watched_directory_identity(&self) -> &workspace::PhysicalDirectoryIdentity {
         self.binding
             .as_ref()

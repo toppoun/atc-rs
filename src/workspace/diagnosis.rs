@@ -1,12 +1,12 @@
 use super::{
     CapDir, ContestMetadataHealth, ContestRecoveryError, ContestTaskSnapshot, ExplicitContestRoute,
-    MAX_CONTEST_METADATA_BYTES, SampleLayoutError, UnownedTestEntry, contest_directory_exists,
-    find_unowned_test_entry, inspect_contest_metadata_text, inspect_contest_recovery_state,
-    metadata_contest_owner, open_contest_destination_nofollow, open_managed_directory,
-    opened_directory_identity, problem_indices, validate_path_component,
+    MAX_CONTEST_METADATA_BYTES, PhysicalDirectoryIdentity, SampleLayoutError, UnownedTestEntry,
+    contest_directory_exists, find_unowned_test_entry, inspect_contest_metadata_text,
+    inspect_contest_recovery_state, metadata_contest_owner, open_contest_destination_nofollow,
+    open_managed_directory, opened_directory_identity, problem_indices, validate_path_component,
     visit_problem_sample_pairs,
 };
-use crate::model::Contest;
+use crate::model::{Contest, Problem};
 use crate::safe_file;
 use std::ffi::OsStr;
 use std::io;
@@ -29,6 +29,10 @@ pub(crate) enum SampleVerification {
     /// File names, pairs, counts and UTF-8 were checked against the local manifest.
     /// The sample text was not compared with AtCoder.
     StructureOnly,
+    /// Workspace watch registration checked ownership, recovery, the manifest and the
+    /// tests directory entry only. Sample files are checked by
+    /// [`verify_watch_samples`] before the contest is used.
+    Deferred,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,7 +42,7 @@ pub(crate) enum MetadataIssue {
     Repairable,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RepairReason {
     Metadata(MetadataIssue),
     TestsDirectoryMissing,
@@ -57,6 +61,27 @@ pub(crate) enum RepairReason {
     InvalidSamples {
         index: String,
     },
+}
+
+impl RepairReason {
+    pub(crate) fn description(&self) -> String {
+        match self {
+            Self::Metadata(issue) => format!("contest metadata needs repair ({issue:?})"),
+            Self::TestsDirectoryMissing => "tests directory is missing".into(),
+            Self::ProblemTestsDirectoryMissing { index } => {
+                format!("tests for problem {index} are missing")
+            }
+            Self::SampleLayout { index, issue } => {
+                format!("problem {index} has an invalid sample layout ({issue:?})")
+            }
+            Self::SampleCountMismatch {
+                index,
+                expected,
+                found,
+            } => format!("problem {index} has {found} sample pairs; expected {expected}"),
+            Self::InvalidSamples { index } => format!("problem {index} has invalid samples"),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -157,8 +182,10 @@ pub(crate) fn diagnose_watch_contest(
         .map_err(blocked_io_error)?,
         None => ContestMetadataHealth::Missing,
     };
+    // Sample files are verified on first use (`verify_watch_samples`), not for every
+    // contest at registration. The tests directory entry itself is still checked here.
     let ContestDiagnosis::Healthy { contest, .. } =
-        inspect_opened(destination, &directory, health, false).map_err(blocked_io_error)?
+        inspect_opened(destination, &directory, health, false, false).map_err(blocked_io_error)?
     else {
         return Ok(None);
     };
@@ -192,7 +219,34 @@ fn inspect(destination: &Path, contest_id: &str) -> Result<ContestDiagnosis, Blo
         Some(content) => inspect_manifest(&content, contest_id)?,
         None => ContestMetadataHealth::Missing,
     };
-    inspect_opened(destination, &directory, health, true)
+    inspect_opened(destination, &directory, health, true, true)
+}
+
+/// Contest-level sample check deferred from Workspace watch registration.
+///
+/// Reopens the registered destination without following links, requires the directory
+/// identity bound at registration, and applies the same structure and UTF-8 checks as
+/// [`diagnose_contest`] to every problem of the registered manifest. `Ok(Some(_))` means
+/// the contest requires repair and must not run; `Err` means the check could not be
+/// completed (unsafe entry, replaced directory, or filesystem error).
+pub(crate) fn verify_watch_samples(
+    destination: &Path,
+    identity: &PhysicalDirectoryIdentity,
+    problems: &[Problem],
+) -> io::Result<Option<RepairReason>> {
+    let open_path = destination.components().as_path();
+    let directory = open_contest_destination_nofollow(open_path)
+        .map_err(|error| blocked_io_error(entry_error(destination, error)))?;
+    if opened_directory_identity(&directory, destination)? != *identity {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "contest directory changed after Workspace watch registration",
+        ));
+    }
+    let tests_path = destination.join("tests");
+    let tests = open_directory(&directory, "tests", &tests_path, "tests directory")
+        .map_err(blocked_io_error)?;
+    inspect_samples(&tests_path, tests.as_ref(), problems).map_err(blocked_io_error)
 }
 
 fn inspect_opened(
@@ -200,6 +254,7 @@ fn inspect_opened(
     directory: &CapDir,
     health: ContestMetadataHealth,
     require_owned_tests: bool,
+    verify_samples: bool,
 ) -> Result<ContestDiagnosis, BlockReason> {
     use ContestDiagnosis::{Healthy, MigrationRequired, RepairRequired};
 
@@ -254,7 +309,13 @@ fn inspect_opened(
     if let Some(issue) = metadata_issue {
         return Ok(RepairRequired(RepairReason::Metadata(issue)));
     }
-    if let Some(reason) = inspect_samples(&tests_path, tests.as_ref(), &contest)? {
+    if !verify_samples {
+        return Ok(Healthy {
+            contest,
+            samples: SampleVerification::Deferred,
+        });
+    }
+    if let Some(reason) = inspect_samples(&tests_path, tests.as_ref(), &contest.problems)? {
         return Ok(RepairRequired(reason));
     }
     Ok(Healthy {
@@ -303,16 +364,15 @@ fn inspect_manifest(content: &str, contest_id: &str) -> Result<ContestMetadataHe
 fn inspect_samples(
     tests_path: &Path,
     tests: Option<&CapDir>,
-    contest: &Contest,
+    problems: &[Problem],
 ) -> Result<Option<RepairReason>, BlockReason> {
     let Some(tests) = tests else {
-        return Ok(contest
-            .problems
+        return Ok(problems
             .iter()
             .any(|problem| problem.sample_count != 0)
             .then_some(RepairReason::TestsDirectoryMissing));
     };
-    for problem in &contest.problems {
+    for problem in problems {
         let index = &problem.index;
         let path = tests_path.join(index);
         let Some(directory) = open_directory(tests, index, &path, "problem tests directory")?

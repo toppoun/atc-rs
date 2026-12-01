@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::ops::Bound::{Excluded, Included, Unbounded};
@@ -18,7 +19,7 @@ use crate::watcher::{
     self, WatchInterests, WorkspaceBatch, WorkspaceFileWatcher, WorkspaceRegistration,
 };
 use crate::workspace::batch::BatchWorkspace;
-use crate::workspace::diagnosis::diagnose_watch_contest;
+use crate::workspace::diagnosis::{RepairReason, diagnose_watch_contest};
 use crate::workspace::update_cancellation::UpdateCancellation;
 use crate::workspace::{self, ExplicitContestRoute, PhysicalDirectoryIdentity, WatchManifestStamp};
 
@@ -367,6 +368,10 @@ struct WatchIndex {
     installed: BTreeMap<PathBuf, WorkspaceRegistration>,
     manifests: HashMap<PathBuf, Option<WatchManifestStamp>>,
     paused: HashSet<String>,
+    /// Diagnostics of the latest reconciliation, republished with sample warnings.
+    diagnostics: Diagnostics,
+    /// Contests whose deferred sample check failed on their latest use.
+    sample_warnings: BTreeMap<String, String>,
     next_epoch: u64,
     retry: bool,
     topology_dirty: bool,
@@ -394,6 +399,24 @@ struct WatchedContest {
     context: Arc<RunContext>,
     results: RunResults,
     epoch: u64,
+    /// Registration does not read sample files. The contest-level sample check runs on
+    /// first use of this generation and only a pass is cached. A new generation (Refresh,
+    /// Migrate, manifest or route change) starts unverified, and so does every contest
+    /// after a topology notification, which covers replacing or removing `tests`.
+    samples_verified: Cell<bool>,
+}
+
+impl WatchedContest {
+    /// `Ok(None)` admits the contest. `Ok(Some(_))` requires repair and `Err` means the
+    /// check could not complete; neither may run.
+    fn admit_samples(&self) -> io::Result<Option<RepairReason>> {
+        if self.samples_verified.get() {
+            return Ok(None);
+        }
+        let rejection = self.context.verify_watch_samples()?;
+        self.samples_verified.set(rejection.is_none());
+        Ok(rejection)
+    }
 }
 
 struct SourceEntry {
@@ -428,6 +451,8 @@ impl WatchIndex {
             installed: BTreeMap::new(),
             manifests: HashMap::new(),
             paused: HashSet::new(),
+            diagnostics: Diagnostics::default(),
+            sample_warnings: BTreeMap::new(),
             next_epoch: 0,
             retry: false,
             topology_dirty: false,
@@ -629,6 +654,16 @@ impl WatchIndex {
                 "contest changed before attaching its Workspace view",
             ));
         }
+        if let Some(reason) = watched.admit_samples()? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "contest data requires repair: {}: {}",
+                    destination.display(),
+                    reason.description()
+                ),
+            ));
+        }
         Ok((watched.context.generation.clone(), watched.results.clone()))
     }
 
@@ -639,6 +674,13 @@ impl WatchIndex {
             .peak_paths = batch.peak_paths;
         // Refresh topology before applying saved paths. Their captured epoch must still match.
         let reconcile = batch.reconcile || batch.rescan || self.retry;
+        if batch.reconcile || batch.rescan {
+            // Topology notifications include replacing or removing a contest's `tests`
+            // entry. Sample files inside it are not watched; check them again on next use.
+            for contest in self.contests.values() {
+                contest.samples_verified.set(false);
+            }
+        }
         if reconcile {
             self.reconcile(batch.error.as_deref())?;
         }
@@ -798,6 +840,51 @@ impl WatchIndex {
         {
             return Ok(());
         }
+        if !unchanged {
+            let rejection = match contest.admit_samples() {
+                Ok(None) => None,
+                Ok(Some(reason)) => Some(format!(
+                    "{}: contest data requires repair ({}); saves are not run",
+                    contest.context.destination().display(),
+                    reason.description()
+                )),
+                Err(error) => {
+                    // A replaced directory is retired by the next reconciliation.
+                    self.retry = true;
+                    Some(format!(
+                        "{}: cannot verify samples ({error}); saves are not run",
+                        contest.context.destination().display()
+                    ))
+                }
+            };
+            let id = source.target.scope.contest_id().to_owned();
+            if let Some(warning) = rejection {
+                // Same outcome as an unhealthy contest before deferral: the write becomes
+                // the baseline and is never run, even after the samples are repaired.
+                source.stamp = stamp;
+                source.require_new_write = !notified;
+                self.sample_warnings.insert(id, warning);
+                self.publish_status();
+                return Ok(());
+            }
+            if self.sample_warnings.remove(&id).is_some() {
+                self.publish_status();
+            }
+        }
+        let Some(source) = self
+            .sources
+            .get_mut(path)
+            .filter(|source| source.epoch == epoch)
+        else {
+            return Ok(());
+        };
+        let Some(contest) = self
+            .contests
+            .get(source.target.scope.contest_id())
+            .filter(|contest| contest.epoch == epoch)
+        else {
+            return Ok(());
+        };
         // A callback may have arrived while the file or ownership was being checked.
         // Once this check passes, later delivery of the same write is deduplicated.
         if self.stop.load(Ordering::Acquire) || self.worker.is_stopping() || pending_notification()
@@ -883,6 +970,7 @@ impl WatchIndex {
         let mut epochs = HashSet::new();
         let mut scopes = HashSet::new();
         for id in ids {
+            self.sample_warnings.remove(&id);
             if let Some(contest) = self.contests.remove(&id) {
                 let _ = contest.results.send(Message::WorkspaceWatchInvalidated);
                 epochs.insert(contest.epoch);
@@ -1054,7 +1142,8 @@ impl WatchIndex {
             self.recovery_requested |= changed || previous_epoch != self.next_epoch;
         }
 
-        self.publish_status(diagnostics);
+        self.diagnostics = diagnostics;
+        self.publish_status();
         Ok(())
     }
 
@@ -1146,12 +1235,17 @@ impl WatchIndex {
                 context,
                 results,
                 epoch,
+                samples_verified: Cell::new(false),
             },
         );
         Ok(())
     }
 
-    fn publish_status(&self, diagnostics: Diagnostics) {
+    fn publish_status(&self) {
+        let mut diagnostics = self.diagnostics.clone();
+        for warning in self.sample_warnings.values() {
+            diagnostics.report(warning.clone());
+        }
         let warning = diagnostics.summary();
         {
             let mut status = self
@@ -1170,7 +1264,7 @@ impl WatchIndex {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Diagnostics {
     first: Option<String>,
     count: usize,
@@ -1688,6 +1782,404 @@ mod tests {
         index.retire_all().unwrap();
         assert!(results.attach(mpsc::channel().0).is_err());
         assert_eq!(saves.accepted_sequence(), 0);
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum BrokenSample {
+        Missing,
+        InvalidUtf8,
+        NonRegular,
+        Link,
+    }
+
+    const BROKEN_SAMPLES: [BrokenSample; 4] = [
+        BrokenSample::Missing,
+        BrokenSample::InvalidUtf8,
+        BrokenSample::NonRegular,
+        BrokenSample::Link,
+    ];
+
+    /// A directory junction on Windows and a symbolic link on Unix.
+    #[cfg(any(unix, windows))]
+    fn link_to(link: &Path, target: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+
+            let result = ProcessCommand::new("cmd")
+                .args(["/d", "/c"])
+                .raw_arg(r#"mklink /J "%ATC_TEST_JUNCTION%" "%ATC_TEST_JUNCTION_TARGET%""#)
+                .env("ATC_TEST_JUNCTION", link)
+                .env("ATC_TEST_JUNCTION_TARGET", target)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+    }
+
+    fn break_samples(root: &Path, id: &str, kind: BrokenSample) {
+        let problem = root.join(id).join("tests/A");
+        let output = problem.join("sample-1.out");
+        match kind {
+            BrokenSample::Missing => fs::remove_file(output).unwrap(),
+            BrokenSample::InvalidUtf8 => {
+                fs::write(problem.join("sample-1.in"), [0xff, 0xfe, b'\n']).unwrap();
+            }
+            BrokenSample::NonRegular => {
+                fs::remove_file(&output).unwrap();
+                fs::create_dir(&output).unwrap();
+            }
+            BrokenSample::Link => {
+                // A link to valid text outside the contest must not be followed.
+                let outside = root.join(format!("{id}-outside"));
+                fs::create_dir(&outside).unwrap();
+                fs::write(outside.join("sample-1.out"), format!("expected-{id}\n")).unwrap();
+                fs::remove_file(&output).unwrap();
+                #[cfg(unix)]
+                link_to(&output, &outside.join("sample-1.out"));
+                #[cfg(windows)]
+                link_to(&output, &outside);
+            }
+        }
+    }
+
+    fn repair_samples(root: &Path, contest: &Contest) {
+        let directory = root.join(&contest.contest_id);
+        let problem = directory.join("tests/A");
+        let output = problem.join("sample-1.out");
+        if fs::symlink_metadata(&output).is_ok_and(|metadata| metadata.is_symlink()) {
+            #[cfg(unix)]
+            fs::remove_file(&output).unwrap();
+            #[cfg(windows)]
+            fs::remove_dir(&output).unwrap();
+        }
+        fs::remove_dir_all(&problem).unwrap();
+        let id = &contest.contest_id;
+        workspace::save_samples(
+            &directory,
+            &contest.problems[0],
+            &[Sample {
+                input: format!("expected-{id}\n"),
+                output: format!("expected-{id}\n"),
+            }],
+        )
+        .unwrap();
+    }
+
+    fn notify(index: &mut WatchIndex, path: &Path) {
+        let observed = observed(path);
+        let epoch = index.sources[&observed].epoch;
+        index
+            .process(WorkspaceBatch {
+                paths: vec![(observed, epoch)],
+                reconcile: false,
+                rescan: false,
+                recover: false,
+                error: None,
+                peak_paths: 0,
+            })
+            .unwrap();
+    }
+
+    fn topology_notification(index: &mut WatchIndex) {
+        index
+            .process(WorkspaceBatch {
+                paths: Vec::new(),
+                reconcile: true,
+                rescan: false,
+                recover: false,
+                error: None,
+                peak_paths: 0,
+            })
+            .unwrap();
+    }
+
+    fn accepted(index: &WatchIndex) -> u64 {
+        index.status.lock().unwrap().accepted
+    }
+
+    fn warning(index: &WatchIndex) -> String {
+        index
+            .status
+            .lock()
+            .unwrap()
+            .warning
+            .clone()
+            .unwrap_or_default()
+    }
+
+    fn verified(index: &WatchIndex, id: &str) -> bool {
+        index.contests[id].samples_verified.get()
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn registration_defers_sample_files_but_keeps_directory_and_tests_entry_checks() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        let healthy = fixture(root, "abc483", true);
+        let broken = fixture(root, "abc480", true);
+        break_samples(root, "abc480", BrokenSample::InvalidUtf8);
+        fixture(root, "abc481", true);
+        let tests = root.join("abc481/tests");
+        let moved = root.join("abc481-tests");
+        fs::rename(&tests, &moved).unwrap();
+        link_to(&tests, &moved);
+
+        let index = stepped_index(root);
+        // Sample files are not read at registration. A linked tests entry still blocks it.
+        assert!(index.contests.contains_key("abc483"));
+        assert!(index.contests.contains_key("abc480"));
+        assert!(!index.contests.contains_key("abc481"));
+        assert!(warning(&index).contains("abc481"));
+        assert!(!warning(&index).contains("abc480"));
+        assert!(!verified(&index, "abc483") && !verified(&index, "abc480"));
+
+        // Display attachment is a use of the contest: it applies the deferred check.
+        assert!(index.open(&root.join("abc483"), &healthy).is_ok());
+        assert!(verified(&index, "abc483"));
+        let error = index.open(&root.join("abc480"), &broken).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("problem A has invalid samples"));
+        assert!(!verified(&index, "abc480"));
+        assert!(moved.join("A/sample-1.in").is_file());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn saves_in_a_contest_with_broken_samples_are_not_run_until_repaired() {
+        for kind in BROKEN_SAMPLES {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            config(root, "");
+            fixture(root, "abc483", true);
+            let broken = fixture(root, "abc480", true);
+            break_samples(root, "abc480", kind);
+            let mut index = stepped_index(root);
+            let source = root.join("abc480/A.py");
+
+            fs::write(&source, "print('broken')\n").unwrap();
+            notify(&mut index, &source);
+            assert_eq!(accepted(&index), 0, "{kind:?}");
+            assert!(index.status.lock().unwrap().latest_save.is_none());
+            let message = warning(&index);
+            assert!(message.contains("abc480"), "{kind:?}: {message}");
+            assert!(message.contains("saves are not run"), "{kind:?}: {message}");
+            assert!(!verified(&index, "abc480"), "{kind:?}");
+
+            // A periodic recovery pass treats the rejected write as the baseline.
+            index.recovery_requested = true;
+            finish_pass(&mut index);
+            assert_eq!(accepted(&index), 0, "{kind:?}");
+
+            // Other contests are unaffected.
+            let other = root.join("abc483/A.py");
+            fs::write(&other, "print('healthy')\n").unwrap();
+            notify(&mut index, &other);
+            assert_eq!(accepted(&index), 1, "{kind:?}");
+
+            // A failed check is not cached. The next save after repair runs.
+            repair_samples(root, &broken);
+            fs::write(&source, "print('repaired')\n").unwrap();
+            notify(&mut index, &source);
+            assert_eq!(accepted(&index), 2, "{kind:?}");
+            let latest = index.status.lock().unwrap().latest_save.clone().unwrap();
+            assert_eq!(latest.target.scope.contest_id(), "abc480");
+            assert!(!warning(&index).contains("abc480"), "{kind:?}");
+            assert!(verified(&index, "abc480"), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_verified_generation_is_rechecked_after_topology_and_generation_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        let mut contest = fixture(root, "abc480", true);
+        let destination = root.join("abc480");
+        let source = destination.join("A.py");
+        let mut index = stepped_index(root);
+        let (old, _) = index.open(&destination, &contest).unwrap();
+        assert!(verified(&index, "abc480"));
+
+        // Replacing `tests` is a topology notification for the contest directory.
+        fs::rename(destination.join("tests"), root.join("old-tests")).unwrap();
+        fs::create_dir_all(destination.join("tests/A")).unwrap();
+        fs::write(destination.join("tests/A/sample-1.in"), "1\n").unwrap();
+        topology_notification(&mut index);
+        assert!(!verified(&index, "abc480"));
+        fs::write(&source, "print('after replacement')\n").unwrap();
+        notify(&mut index, &source);
+        assert_eq!(accepted(&index), 0);
+        assert!(warning(&index).contains("abc480"));
+
+        // Refresh and Migrate rewrite the manifest. The new generation does not inherit
+        // the old result: a manifest requiring two samples is rejected on first use.
+        fs::remove_dir_all(destination.join("tests")).unwrap();
+        fs::rename(root.join("old-tests"), destination.join("tests")).unwrap();
+        contest.problems[0].sample_count = 2;
+        workspace::save_metadata(&destination, &contest).unwrap();
+        index.reconcile(None).unwrap();
+        assert!(!warning(&index).contains("abc480"));
+        assert!(!verified(&index, "abc480"));
+        let error = index.open(&destination, &contest).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("expected 2"));
+        contest.problems[0].sample_count = 1;
+        workspace::save_metadata(&destination, &contest).unwrap();
+        index.reconcile(None).unwrap();
+        let (new, _) = index.open(&destination, &contest).unwrap();
+        assert_ne!(new.scope(), old.scope());
+        assert!(verified(&index, "abc480"));
+    }
+
+    #[test]
+    fn a_sample_changed_after_verification_fails_its_run_instead_of_passing() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        let contest = fixture(root, "abc480", true);
+        let destination = root.join("abc480");
+        let mut index = stepped_index(root);
+        let (generation, results) = index.open(&destination, &contest).unwrap();
+        let (mut app, _inbox) = display(&contest, generation, &results);
+
+        // Sample files are not watched. The cached contest-level result admits the save,
+        // and the run reloads and checks the selected problem's samples itself.
+        break_samples(root, "abc480", BrokenSample::InvalidUtf8);
+        let source = destination.join("A.py");
+        fs::write(&source, "print('expected-abc480')\n").unwrap();
+        notify(&mut index, &source);
+        assert_eq!(accepted(&index), 1);
+        let run = wait_for(|| {
+            app.apply_execution_updates();
+            let run = &app.current_problem().unwrap().run;
+            matches!(run.phase, RunPhase::Failed | RunPhase::Finished).then(|| run.clone())
+        });
+        assert_eq!(run.phase, RunPhase::Failed, "changed samples must not pass");
+        let error = run.error.as_deref().unwrap();
+        assert!(error.to_ascii_lowercase().contains("utf-8"), "{error}");
+    }
+
+    /// Contest-level sample health is decided when a generation is first checked. Sample
+    /// files under `tests/<problem>/` are not watched, so corrupting problem B's sample later
+    /// does not stop problem A, before or after periodic reconciliation. B's own run reloads
+    /// and rejects its samples. This test uses only APIs that predate deferred checks.
+    #[test]
+    fn a_problem_still_runs_after_another_problems_sample_breaks_externally() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        let problem = |index: &str| Problem {
+            index: index.into(),
+            title: format!("Problem {index}"),
+            task_id: format!("abc480_{}", index.to_ascii_lowercase()),
+            url: format!(
+                "https://atcoder.jp/contests/abc480/tasks/abc480_{}",
+                index.to_ascii_lowercase()
+            ),
+            sample_count: 1,
+        };
+        let contest = Contest {
+            contest_id: "abc480".into(),
+            problems: vec![problem("A"), problem("B")],
+        };
+        let destination = root.join("abc480");
+        workspace::save_metadata(&destination, &contest).unwrap();
+        for problem in &contest.problems {
+            workspace::save_samples(
+                &destination,
+                problem,
+                &[Sample {
+                    input: format!("sample-{}\n", problem.index),
+                    output: format!("sample-{}\n", problem.index),
+                }],
+            )
+            .unwrap();
+        }
+        let mut index = WatchIndex::new(
+            std::path::absolute(root).unwrap(),
+            workspace::contest_directory_identity(root).unwrap(),
+            python(),
+            Arc::new(RunWorker::start_workspace().unwrap()),
+            WorkspaceFileWatcher::new().unwrap(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(WatchStatus::default())),
+        );
+        index.initialize().unwrap();
+        index.file_watcher.drop_notifications();
+        // Display attachment: every sample of every problem passes the contest-level check.
+        let (generation, results) = index.open(&destination, &contest).unwrap();
+        let (tx, _inbox) = mpsc::channel();
+        let mut app = WatchApp::new_with_run_generation(
+            &contest,
+            generation,
+            vec![1, 1],
+            vec![None, None],
+            vec![UserInputState::default(), UserInputState::default()],
+        )
+        .unwrap();
+        app.attach_run_view(results.attach(tx).unwrap()).unwrap();
+
+        // Corrupt only B's sample file. The manifest and `tests` entries are unchanged.
+        fs::write(destination.join("tests/B/sample-1.in"), [0xff, 0xfe, b'\n']).unwrap();
+        let save = |index: &mut WatchIndex, name: &str, text: &str| {
+            let path = destination.join(name);
+            fs::write(&path, text).unwrap();
+            let observed = observed(&path);
+            let epoch = index.sources[&observed].epoch;
+            index
+                .process(WorkspaceBatch {
+                    paths: vec![(observed, epoch)],
+                    reconcile: false,
+                    rescan: false,
+                    recover: false,
+                    error: None,
+                    peak_paths: 0,
+                })
+                .unwrap();
+        };
+        let finished = |app: &mut WatchApp, problem: usize, after: u64| {
+            app.select_problem(problem);
+            wait_for(|| {
+                app.apply_execution_updates();
+                let run = &app.current_problem().unwrap().run;
+                (run.id.is_some_and(|id| id > after)
+                    && matches!(run.phase, RunPhase::Failed | RunPhase::Finished))
+                .then(|| run.clone())
+            })
+        };
+
+        save(&mut index, "A.py", "print(input())\n");
+        assert_eq!(index.status.lock().unwrap().accepted, 1);
+        let a = finished(&mut app, 0, 0);
+        assert_eq!(a.phase, RunPhase::Finished);
+        assert_eq!(a.cases[0].verdict, CaseVerdict::Accepted);
+
+        // Periodic reconciliation and recovery revalidate route and manifest only.
+        index.reconcile(None).unwrap();
+        index.recovery_requested = true;
+        finish_pass(&mut index);
+        save(&mut index, "A.py", "print(input())\n# again\n");
+        assert_eq!(index.status.lock().unwrap().accepted, 2);
+        let a = finished(&mut app, 0, a.id.unwrap());
+        assert_eq!(a.phase, RunPhase::Finished);
+        assert_eq!(a.cases[0].verdict, CaseVerdict::Accepted);
+
+        // B's own run reloads its samples and fails instead of passing.
+        save(&mut index, "B.py", "print(input())\n");
+        assert_eq!(index.status.lock().unwrap().accepted, 3);
+        let b = finished(&mut app, 1, 0);
+        assert_eq!(b.phase, RunPhase::Failed);
+        let error = b.error.as_deref().unwrap().to_ascii_lowercase();
+        assert!(error.contains("utf-8"), "{error}");
     }
 
     fn python() -> RunnerConfig {
