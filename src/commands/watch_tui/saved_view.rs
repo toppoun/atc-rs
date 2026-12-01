@@ -239,9 +239,13 @@ fn prepare(
 mod tests {
     use super::*;
     use crate::commands::watch_tui::{ContestEnvironment, WorkspaceRuns};
+    #[cfg(not(target_os = "macos"))]
+    use crate::commands::workspace_watch::StartupPoint;
     use crate::commands::workspace_watch::WorkspaceWatcher;
     use crate::tui::app::{RunPhase, WatchApp};
     use crate::tui::message::RunGeneration;
+    #[cfg(not(target_os = "macos"))]
+    use crate::watcher::{PROBE_NAME_FOR_TEST, WorkspaceFileWatcher};
     use std::fs;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
@@ -254,6 +258,34 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
+            let fixture = Self::build(|_, _, _| {});
+            // These tests order view preparation against admissions. Native delivery can
+            // lose that order to an initial or periodic fingerprint pass; it is covered by
+            // `actual_saves_drive_workspace_view_transitions_and_restore_the_original_generation`.
+            fixture.watch(WorkspaceWatcher::isolate_from_backend);
+            fixture
+        }
+
+        /// Starts the Workspace watcher like the first Open, with `hook` called during its
+        /// initialization, then attaches the abc481 view to it. Native delivery stays on.
+        #[cfg(not(target_os = "macos"))]
+        fn with_startup(
+            mut hook: impl FnMut(&Path, StartupPoint<'_>, &WorkspaceFileWatcher) + Send + 'static,
+        ) -> Self {
+            Self::build(move |root, runs, config| {
+                let root_path = root.to_path_buf();
+                let watcher = WorkspaceWatcher::start_with_startup_hook_for_test(
+                    root,
+                    config.runner.clone(),
+                    runs.worker().unwrap().clone(),
+                    Box::new(move |point, watcher| hook(&root_path, point, watcher)),
+                )
+                .unwrap();
+                *runs.workspace_watcher.borrow_mut() = Some(watcher);
+            })
+        }
+
+        fn build(prestart: impl FnOnce(&Path, &WorkspaceRuns, &crate::config::Config)) -> Self {
             let root = tempfile::tempdir().unwrap();
             fs::write(root.path().join(".atc-workspace.toml"), "version = 1\n").unwrap();
             for id in ["abc481", "abc482", "abc483"] {
@@ -276,6 +308,7 @@ mod tests {
             let runs = WorkspaceRuns::default();
             let config = crate::config::Config::parse("[watch]\ncross_contest = true\n").unwrap();
             let context = AppContext::from_launch_root(root.path()).unwrap();
+            prestart(root.path(), &runs, &config);
             let input =
                 super::super::PreparedWatchInput::load(&root.path().join("abc481"), Some("abc481"))
                     .unwrap();
@@ -288,16 +321,11 @@ mod tests {
                 &runs,
             )
             .unwrap();
-            let fixture = Self {
+            Self {
                 root,
                 runs,
                 session,
-            };
-            // These tests order view preparation against admissions. Native delivery can
-            // lose that order to the initial fingerprint pass; it is covered by
-            // `actual_saves_drive_workspace_view_transitions_and_restore_the_original_generation`.
-            fixture.watch(WorkspaceWatcher::isolate_from_backend);
-            fixture
+            }
         }
 
         fn watch<T>(&self, use_watcher: impl FnOnce(&WorkspaceWatcher) -> io::Result<T>) -> T {
@@ -558,5 +586,116 @@ mod tests {
         assert!(switch.take_next().is_none());
         assert!(!prior.results.is_registered());
         assert!(fixture.session.results.is_registered());
+    }
+
+    /// Saves `ids` in order once the initial registrations are done, before any baseline,
+    /// and waits until each notification is held for the first batch after Ready.
+    #[cfg(not(target_os = "macos"))]
+    fn saves_during_startup(
+        ids: [&'static str; 2],
+    ) -> impl FnMut(&Path, StartupPoint<'_>, &WorkspaceFileWatcher) + Send + 'static {
+        let mut pending = true;
+        move |root, point, watcher| {
+            if pending && matches!(point, StartupPoint::Registered) {
+                pending = false;
+                for (i, id) in ids.into_iter().enumerate() {
+                    let source = root.join(id).join("A.py");
+                    fs::write(&source, format!("print({i})\n")).unwrap();
+                    watcher.wait_received_for_test(&source);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[track_caller]
+    fn await_startup_saves(switch: &SavedViewSwitch) -> SaveReceipt {
+        await_value("waiting for the saves made during startup", || match switch
+            .receipts
+            .latest_after(0)
+            .0
+        {
+            Some(save) if save.sequence == 2 => Ok(save),
+            _ => Err(switch.receipts.describe_for_test()),
+        })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn saves_during_startup_switch_to_the_latest_contest_after_ready() {
+        let fixture = Fixture::with_startup(saves_during_startup(["abc482", "abc483"]));
+        let mut switch = fixture.coordinator();
+        let latest = await_startup_saves(&switch);
+        assert!(latest.origin == SaveOrigin::Notification);
+        assert_eq!(latest.target.scope.contest_id(), "abc483");
+
+        await_switch(&fixture, &mut switch);
+        let (session, selection) = switch.take_next().unwrap();
+        assert_eq!(session.input.contest.contest_id, "abc483");
+        assert_eq!(selection.target, latest.target);
+        // Each save was admitted once, and no later delivery admits it again.
+        fixture.watch(|watcher| watcher.settle_native_for_test(fixture.root.path()));
+        assert_eq!(switch.receipts.accepted_sequence(), 2);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_manual_switch_after_ready_fences_saves_made_during_startup() {
+        let fixture = Fixture::with_startup(saves_during_startup(["abc482", "abc483"]));
+        let mut switch = fixture.coordinator();
+        await_startup_saves(&switch);
+        switch.update(
+            SavedViewEvent::ManualCommit,
+            fixture.visible().scope(),
+            &fixture.session.run_tx,
+        );
+        assert!(matches!(
+            fixture.poll(&mut switch, false),
+            SavedViewUpdate::Status(None)
+        ));
+        assert!(switch.job.is_none());
+        assert!(switch.take_next().is_none());
+
+        let next = fixture.save(&switch, "abc482");
+        await_switch(&fixture, &mut switch);
+        assert_eq!(switch.take_next().unwrap().1.target, next.target);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_startup_save_recovered_after_a_lost_notification_runs_without_switching() {
+        let fixture = Fixture::with_startup(|root, point, watcher| {
+            if matches!(point, StartupPoint::BaselineTaken) {
+                let directory = root.join("abc482");
+                fs::write(directory.join("A.py"), "pass\n").unwrap();
+                // Wait for a later change in the same directory, then lose both.
+                fs::write(directory.join(PROBE_NAME_FOR_TEST), "probe").unwrap();
+                watcher.wait_probe_for_test();
+                watcher.lose_received_for_test();
+            }
+        });
+        let mut switch = fixture.coordinator();
+        let source = fixture.root.path().join("abc482").join("A.py");
+        fixture.watch(WorkspaceWatcher::recover_for_test);
+        let recovered = await_value("waiting for the fingerprint pass", || {
+            fixture
+                .watch(|watcher| Ok(watcher.status().latest_save))
+                .ok_or_else(|| switch.receipts.describe_for_test())
+        });
+        assert!(recovered.origin == SaveOrigin::Reconciliation);
+        assert_eq!(recovered.target.scope.contest_id(), "abc482");
+
+        for late_notification in [false, true] {
+            if late_notification {
+                fixture.watch(|watcher| watcher.notify_for_test(&source));
+            }
+            assert_eq!(switch.receipts.accepted_sequence(), recovered.sequence);
+            assert!(matches!(
+                fixture.poll(&mut switch, false),
+                SavedViewUpdate::Status(None)
+            ));
+            assert!(switch.job.is_none());
+            assert!(switch.take_next().is_none());
+        }
     }
 }

@@ -3,7 +3,8 @@
 Developer tool for timing Cross-Contest Watch on a copy of a real Workspace. It drives
 the unmodified TUI through a Windows ConPTY and reads process counters. Results and
 procedures are recorded in
-[docs/internal/windows-cross-contest-performance-p0-p1.md](../../docs/internal/windows-cross-contest-performance-p0-p1.md).
+[docs/internal/windows-cross-contest-performance-p0-p1.md](../../docs/internal/windows-cross-contest-performance-p0-p1.md)
+and [docs/internal/windows-cross-contest-performance-p2.md](../../docs/internal/windows-cross-contest-performance-p2.md).
 Requires Windows 10 1809 or later and Python 3 (standard library only).
 
 | File | Role |

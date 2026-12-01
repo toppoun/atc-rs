@@ -271,6 +271,57 @@ impl WorkspaceFileWatcher {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = WorkspaceInbox::default();
     }
 
+    /// Waits until a callback for `path` is held for the next batch.
+    #[cfg(all(test, not(target_os = "macos")))]
+    pub(crate) fn wait_received_for_test(&self, path: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !self
+            .inbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .paths
+            .contains_key(path)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "no notification for {}",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Waits until the probe's callback arrived.
+    #[cfg(all(test, not(target_os = "macos")))]
+    pub(crate) fn wait_probe_for_test(&self) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !self
+            .inbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .probe_delivered
+        {
+            assert!(Instant::now() < deadline, "probe was not delivered");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Loses the callbacks received so far, like a backend overflow, but keeps the
+    /// interests so that later callbacks are still delivered.
+    #[cfg(all(test, not(target_os = "macos")))]
+    pub(crate) fn lose_received_for_test(&self) {
+        let mut inbox = self
+            .inbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inbox.paths.clear();
+        inbox.deadline = None;
+        inbox.reconcile = false;
+        inbox.rescan = false;
+        inbox.recover = false;
+        inbox.probe_delivered = false;
+    }
+
     /// The probe's callback arrived and no batch is waiting. A stream delivers in event
     /// order, so callbacks for earlier writes have arrived and been drained as well.
     #[cfg(test)]

@@ -179,14 +179,24 @@ edit(WATCH, "                let _ = ready.send(",
      "                let _ = ready.send(")
 edit(WATCH, "                let result = initial.and_then",
      "                drop(ready_probe);\n                let result = initial.and_then")
+# Before P2 only: Windows reads every source again before Ready.
 edit(WATCH, "            self.recovery_requested = true;\n            while self.has_recovery_work()",
      "            " + span("initial_reconcile_sources") +
-     "\n            self.recovery_requested = true;\n            while self.has_recovery_work()")
-edit(WATCH, "let stamp = context.source_stamp(&source.path).unwrap_or(None);",
-     "let stamp = " + measure("baseline_fingerprint", "context.source_stamp(&source.path)") +
-     ".unwrap_or(None);")
-edit(WATCH, "            self.sources.insert(\n                observed.join(name),",
-     "            " + span("source_index_insert") + "\n            self.sources.insert(\n                observed.join(name),")
+     "\n            self.recovery_requested = true;\n            while self.has_recovery_work()",
+     optional=True)
+# P2 and later read the baselines in one pass after the registrations.
+fn(WATCH, "take_baselines", "baseline_pass", 1, optional=True)
+before_p2 = "fn take_baselines" not in read(WATCH)
+for old, expression in [
+    ("let stamp = context.source_stamp(&source.path).unwrap_or(None);", "context.source_stamp(&source.path)"),
+    ("let stamp = context.source_stamp(&source).unwrap_or(None);", "context.source_stamp(&source)"),
+]:
+    edit(WATCH, old, "let stamp = " + measure("baseline_fingerprint", expression) + ".unwrap_or(None);",
+         optional=True)
+assert "baseline_fingerprint" in names, "baseline fingerprint not found"
+inserted = "observed.join(name)," if before_p2 else "observed,"
+edit(WATCH, "            self.sources.insert(\n                " + inserted,
+     "            " + span("source_index_insert") + "\n            self.sources.insert(\n                " + inserted)
 edit(WATCH, "        if now >= *periodic {\n            self.reconcile(None)?;",
      '        if now >= *periodic {\n            let profile_periodic = crate::phase8b::runtime_enabled();\n'
      '            if profile_periodic { crate::phase8b::begin(); }\n'

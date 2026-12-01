@@ -271,7 +271,9 @@ def summary(path):
                       f"values {[round(item[key], 1) for item in items]}")
             for key in ("regular_open_nofollow", "diagnose_owner", "add_contest",
                         "deferred_sample_check", "sample_utf8_validate",
-                        "workspace_start_ui_wait", "baseline_fingerprint", "initial_reconcile_sources",
+                        "workspace_start_ui_wait", "workspace_initialize", "baseline_pass",
+                        "baseline_fingerprint", "initial_reconcile_sources",
+                        "source_read_and_sha256", "notify_registration_batch",
                         "load_display_samples", "inspect_display_target"):
                 traced = [item.get("first_trace", {}).get(key) for item in items]
                 traced = [value for value in traced if value]

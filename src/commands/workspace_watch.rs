@@ -188,6 +188,28 @@ impl WorkspaceWatcher {
         config: RunnerConfig,
         worker: Arc<RunWorker>,
     ) -> io::Result<Self> {
+        Self::start_with(root, config, worker, |_| {})
+    }
+
+    /// `start` with a hook at each startup point of the initial reconciliation.
+    #[cfg(test)]
+    pub(super) fn start_with_startup_hook_for_test(
+        root: &Path,
+        config: RunnerConfig,
+        worker: Arc<RunWorker>,
+        hook: Box<StartupHook>,
+    ) -> io::Result<Self> {
+        Self::start_with(root, config, worker, move |index| {
+            index.startup_hook = Some(hook);
+        })
+    }
+
+    fn start_with(
+        root: &Path,
+        config: RunnerConfig,
+        worker: Arc<RunWorker>,
+        configure: impl FnOnce(&mut WatchIndex) + Send + 'static,
+    ) -> io::Result<Self> {
         let root = std::path::absolute(root)?;
         let root_identity = workspace::contest_directory_identity(&root)?;
         let file_watcher = WorkspaceFileWatcher::new()?;
@@ -209,7 +231,12 @@ impl WorkspaceWatcher {
                     thread_stop,
                     thread_status,
                 );
+                configure(&mut index);
                 let initial = index.initialize();
+                #[cfg(test)]
+                {
+                    index.startup_hook = None;
+                }
                 let _ = ready.send(
                     initial
                         .as_ref()
@@ -379,7 +406,30 @@ struct WatchIndex {
     // Rescan and backend gaps provide no affected paths. Coalesce them into one
     // follow-up pass over the live index without resetting the current cursor.
     recovery_requested: bool,
+    /// Sources indexed by the current reconciliation whose baseline is not taken yet.
+    unstamped: Vec<PathBuf>,
+    #[cfg(test)]
+    startup_hook: Option<Box<StartupHook>>,
+    #[cfg(all(test, not(target_os = "macos")))]
+    refused_registrations: HashSet<PathBuf>,
 }
+
+/// Points of a reconciliation at which a test can change files or notifications.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(super) enum StartupPoint<'a> {
+    /// Directory registrations are updated and no baseline is taken yet. FSEvents takes
+    /// the baselines first and does not reach this point.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    Registered,
+    /// This source's baseline is about to be read.
+    Baseline(&'a Path),
+    /// Every new source has its baseline.
+    BaselineTaken,
+}
+
+#[cfg(test)]
+pub(super) type StartupHook = dyn FnMut(StartupPoint<'_>, &WorkspaceFileWatcher) + Send;
 
 struct SourcePass {
     after: Option<PathBuf>,
@@ -391,8 +441,6 @@ struct SourcePass {
 enum SourceEvent {
     Notification,
     Recovery,
-    #[cfg(not(target_os = "macos"))]
-    InitialRecovery,
 }
 
 struct WatchedContest {
@@ -458,17 +506,15 @@ impl WatchIndex {
             topology_dirty: false,
             recovery: None,
             recovery_requested: false,
+            unstamped: Vec::new(),
+            #[cfg(test)]
+            startup_hook: None,
+            #[cfg(all(test, not(target_os = "macos")))]
+            refused_registrations: HashSet::new(),
         }
     }
 
     fn initialize(&mut self) -> io::Result<()> {
-        self.initialize_after_registration(|| {})
-    }
-
-    fn initialize_after_registration(
-        &mut self,
-        after_registration: impl FnOnce(),
-    ) -> io::Result<()> {
         self.reconcile(None)?;
         #[cfg(target_os = "macos")]
         if self.installed.is_empty() {
@@ -480,15 +526,13 @@ impl WatchIndex {
                 || "No FSEvents registration could be started".into(),
             )));
         }
-        after_registration();
-        // Keep the pre-Ready comparison on backends without deferred registration recovery.
+        // Each baseline was read after its directory registration returned, so a later write
+        // reaches the inbox and runs as an ordinary notification after Ready. A write before
+        // the baseline is part of the starting state, as before. A lost notification is
+        // recovered by the periodic pass, the same as during normal operation.
         #[cfg(not(target_os = "macos"))]
         {
-            self.recovery_requested = true;
-            while self.has_recovery_work() && !self.is_stopping() {
-                self.advance_recovery(SourceEvent::InitialRecovery)?;
-            }
-            self.topology_dirty = false;
+            self.recovery_requested = false;
         }
         Ok(())
     }
@@ -1123,6 +1167,10 @@ impl WatchIndex {
                     .epoch = Some(contest.epoch);
             }
         }
+        // FSEvents keeps the earlier order: baselines, then registrations whose deferred
+        // recovery runs after Ready.
+        #[cfg(target_os = "macos")]
+        self.take_baselines();
         for (path, source) in &self.sources {
             interests.paths.insert(path.clone(), Some(source.epoch));
         }
@@ -1138,9 +1186,16 @@ impl WatchIndex {
         )?;
         #[cfg(not(target_os = "macos"))]
         {
+            // Interests are installed and each registration has issued its first read
+            // before any new baseline is taken, so no write after registration is missed.
             let changed = self.update_registrations(desired, &mut diagnostics);
+            #[cfg(test)]
+            self.reach(StartupPoint::Registered);
+            self.take_baselines();
             self.recovery_requested |= changed || previous_epoch != self.next_epoch;
         }
+        #[cfg(test)]
+        self.reach(StartupPoint::BaselineTaken);
 
         self.diagnostics = diagnostics;
         self.publish_status();
@@ -1173,7 +1228,15 @@ impl WatchIndex {
             if self.installed.contains_key(&path) {
                 continue;
             }
-            match self.file_watcher.register(&path) {
+            #[cfg(test)]
+            let registered = if self.refused_registrations.contains(&path) {
+                Err(io::Error::other("registration refused for test"))
+            } else {
+                self.file_watcher.register(&path)
+            };
+            #[cfg(not(test))]
+            let registered = self.file_watcher.register(&path);
+            match registered {
                 Ok(()) => {
                     self.installed.insert(path, identity);
                     changed = true;
@@ -1212,9 +1275,10 @@ impl WatchIndex {
             let Some(name) = source.path.file_name() else {
                 continue;
             };
-            let stamp = context.source_stamp(&source.path).unwrap_or(None);
+            let observed = observed.join(name);
+            self.unstamped.push(observed.clone());
             self.sources.insert(
-                observed.join(name),
+                observed,
                 SourceEntry {
                     target: generation
                         .scope()
@@ -1222,7 +1286,7 @@ impl WatchIndex {
                     path: source.path,
                     language: source.language,
                     epoch,
-                    stamp,
+                    stamp: None,
                     // A native event with the baseline's file stamp can be a delayed
                     // coalesced FSEvents notification from before this watch existed.
                     require_new_write: cfg!(target_os = "macos"),
@@ -1239,6 +1303,38 @@ impl WatchIndex {
             },
         );
         Ok(())
+    }
+
+    /// Reads the baseline of each source indexed by this reconciliation. Windows and Linux
+    /// call this after the registrations; see `initialize`.
+    fn take_baselines(&mut self) {
+        for path in std::mem::take(&mut self.unstamped) {
+            if self.is_stopping() {
+                return;
+            }
+            let Some((source, context)) = self.sources.get(&path).and_then(|source| {
+                let contest = self
+                    .contests
+                    .get(source.target.scope.contest_id())
+                    .filter(|contest| contest.epoch == source.epoch)?;
+                Some((source.path.clone(), contest.context.clone()))
+            }) else {
+                continue;
+            };
+            #[cfg(test)]
+            self.reach(StartupPoint::Baseline(&path));
+            let stamp = context.source_stamp(&source).unwrap_or(None);
+            if let Some(entry) = self.sources.get_mut(&path) {
+                entry.stamp = stamp;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn reach(&mut self, point: StartupPoint<'_>) {
+        if let Some(hook) = self.startup_hook.as_mut() {
+            hook(point, &self.file_watcher);
+        }
     }
 
     fn publish_status(&self) {
@@ -1530,15 +1626,13 @@ mod tests {
         assert!(moved.join("contest.toml").is_file());
     }
 
+    /// Initializes like `WorkspaceWatcher::start` and calls `hook` at each startup point.
     #[cfg(not(target_os = "macos"))]
-    #[test]
-    fn startup_recovers_a_save_between_registration_and_ready() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        config(root, "");
-        fixture(root, "abc483", false);
-        let path = root.join("abc483/A.py");
-        fs::write(&path, "print(41)\n").unwrap();
+    fn start_index_with(
+        root: &Path,
+        configure: impl FnOnce(&mut WatchIndex),
+        hook: impl FnMut(StartupPoint<'_>, &WorkspaceFileWatcher) + Send + 'static,
+    ) -> WatchIndex {
         let mut index = WatchIndex::new(
             std::path::absolute(root).unwrap(),
             workspace::contest_directory_identity(root).unwrap(),
@@ -1548,14 +1642,535 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             Arc::new(Mutex::new(WatchStatus::default())),
         );
+        configure(&mut index);
+        index.startup_hook = Some(Box::new(hook));
+        index.initialize().unwrap();
+        index.startup_hook = None;
         index
-            .initialize_after_registration(|| fs::write(&path, "print(42)\n").unwrap())
+    }
+
+    /// Calls `act` once, at the first point that `at` selects.
+    #[cfg(not(target_os = "macos"))]
+    fn once_at(
+        at: fn(StartupPoint<'_>) -> bool,
+        act: impl FnOnce(&WorkspaceFileWatcher) + Send + 'static,
+    ) -> impl FnMut(StartupPoint<'_>, &WorkspaceFileWatcher) + Send + 'static {
+        let mut act = Some(act);
+        move |point, watcher| {
+            if at(point)
+                && let Some(act) = act.take()
+            {
+                act(watcher);
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn registered(point: StartupPoint<'_>) -> bool {
+        matches!(point, StartupPoint::Registered)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn baselines_taken(point: StartupPoint<'_>) -> bool {
+        matches!(point, StartupPoint::BaselineTaken)
+    }
+
+    /// Admits the native notifications received for `paths` as one production batch.
+    #[cfg(not(target_os = "macos"))]
+    fn admit_received(index: &mut WatchIndex, paths: &[&Path]) {
+        for path in paths {
+            index.file_watcher.wait_received_for_test(&observed(path));
+        }
+        let batch = index
+            .file_watcher
+            .take_ready_at(Instant::now() + Duration::from_secs(1))
             .unwrap();
-        let status = index.status.lock().unwrap();
-        let saved = status.latest_save.as_ref().unwrap();
+        index.process(batch).unwrap();
+    }
+
+    /// Waits for a probe written after every earlier change in `directory`. One directory's
+    /// changes are reported in order, so its earlier notifications were admitted as well.
+    /// Use once per index: the probe flag is not reset.
+    #[cfg(not(target_os = "macos"))]
+    fn drain_directory(index: &mut WatchIndex, directory: &Path) {
+        fs::write(directory.join(watcher::PROBE_NAME_FOR_TEST), "probe").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            if let Some(batch) = index
+                .file_watcher
+                .take_ready_at(Instant::now() + Duration::from_secs(1))
+            {
+                index.process(batch).unwrap();
+            }
+            if index.file_watcher.probe_drained_for_test() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "probe was not delivered");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Loses every notification for earlier changes in `directory`, like a backend overflow.
+    /// One write can be reported more than once, so first wait for a later probe there.
+    #[cfg(not(target_os = "macos"))]
+    fn lose_directory_notifications(watcher: &WorkspaceFileWatcher, directory: &Path) {
+        fs::write(directory.join(watcher::PROBE_NAME_FOR_TEST), "probe").unwrap();
+        watcher.wait_probe_for_test();
+        watcher.lose_received_for_test();
+    }
+
+    /// A complete periodic fingerprint pass.
+    #[cfg(not(target_os = "macos"))]
+    fn periodic_pass(index: &mut WatchIndex) {
+        index.recovery_requested = true;
+        while index.has_recovery_work() {
+            index.advance_recovery(SourceEvent::Recovery).unwrap();
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn latest(index: &WatchIndex) -> SaveReceipt {
+        index.status.lock().unwrap().latest_save.clone().unwrap()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn startup_reads_each_source_once_and_runs_nothing_without_a_save() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        fixture(root, "abc483", false);
+        fixture(root, "abc480", false);
+        fs::write(root.join("abc483/A.py"), "print(1)\n").unwrap();
+        fs::write(root.join("abc480/A.cpp"), "int main() {}\n").unwrap();
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let seen = reads.clone();
+        let mut index = start_index_with(
+            root,
+            |_| {},
+            move |point, _| {
+                if let StartupPoint::Baseline(path) = point {
+                    seen.lock().unwrap().push(path.to_path_buf());
+                }
+            },
+        );
+        let mut reads = reads.lock().unwrap().clone();
+        reads.sort();
+        let indexed: Vec<_> = index.sources.keys().cloned().collect();
+        assert_eq!(reads, indexed, "each source has exactly one baseline read");
+        assert_eq!(
+            index
+                .sources
+                .values()
+                .filter(|source| source.stamp.is_some())
+                .count(),
+            2
+        );
+        assert!(
+            !index.has_recovery_work(),
+            "no pass over all sources before Ready"
+        );
+        drain_directory(&mut index, &root.join("abc483"));
+        assert_eq!(accepted(&index), 0);
+        periodic_pass(&mut index);
+        assert_eq!(accepted(&index), 0);
+    }
+
+    /// Before P2 the pre-Ready pass recovered this write. Registration now precedes the
+    /// baseline, so the write is an ordinary notification and is admitted once.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn startup_recovers_a_save_between_registration_and_ready() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        fixture(root, "abc483", false);
+        let path = root.join("abc483/A.py");
+        fs::write(&path, "print(41)\n").unwrap();
+        let written = path.clone();
+        let mut index = start_index_with(
+            root,
+            |_| {},
+            once_at(baselines_taken, move |_| {
+                fs::write(&written, "print(42)\n").unwrap()
+            }),
+        );
+        assert_eq!(accepted(&index), 0, "nothing runs before Ready");
+        admit_received(&mut index, &[&path]);
+        let saved = latest(&index);
         assert_eq!(saved.sequence, 1);
         assert_eq!(saved.target.scope.contest_id(), "abc483");
-        assert_eq!(saved.origin, SaveOrigin::Reconciliation);
+        assert_eq!(saved.origin, SaveOrigin::Notification);
+        let saves = SaveReceipts(index.status.clone());
+        assert_eq!(saves.latest_after(0).0.unwrap().sequence, 1);
+        periodic_pass(&mut index);
+        assert_eq!(accepted(&index), 1, "the pass does not admit it again");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn startup_runs_saves_made_before_and_during_baselines_as_notifications() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        fixture(root, "abc483", false);
+        fixture(root, "abc480", false);
+        let registered_save = root.join("abc480/A.py");
+        let during = [root.join("abc483/A.cpp"), root.join("abc483/A.py")];
+        let early = observed(&registered_save);
+        // Each baseline already contains its write, which must not hide the notification.
+        let mut index = start_index_with(root, |_| {}, {
+            let mut read = Vec::<PathBuf>::new();
+            let mut registered = Some(early);
+            move |point, _| match point {
+                StartupPoint::Registered => {
+                    if let Some(path) = registered.take() {
+                        fs::write(path, "print('registered')\n").unwrap();
+                    }
+                }
+                StartupPoint::Baseline(path) if path.parent().unwrap().ends_with("abc483") => {
+                    match read.len() {
+                        // Written just before its own baseline read.
+                        0 => fs::write(path, "first\n").unwrap(),
+                        // Written after the first source's baseline read.
+                        1 => fs::write(&read[0], "first, again\n").unwrap(),
+                        _ => {}
+                    }
+                    read.push(path.to_path_buf());
+                }
+                _ => {}
+            }
+        });
+        let candidates: Vec<_> = index
+            .sources
+            .keys()
+            .filter(|path| path.parent().unwrap().ends_with("abc483"))
+            .cloned()
+            .collect();
+        assert_eq!(candidates, during.each_ref().map(|path| observed(path)));
+        admit_received(&mut index, &[&registered_save, &during[0]]);
+        let saves = SaveReceipts(index.status.clone());
+        assert_eq!(accepted(&index), 2, "{}", saves.describe_for_test());
+        assert_eq!(latest(&index).origin, SaveOrigin::Notification);
+        periodic_pass(&mut index);
+        assert_eq!(accepted(&index), 2);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn startup_runs_same_content_atomic_and_recreated_saves_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        for id in ["abc483", "abc480", "abc478"] {
+            fixture(root, id, false);
+            fs::write(root.join(id).join("A.py"), "print(0)\n").unwrap();
+        }
+        let same = root.join("abc483/A.py");
+        let atomic = root.join("abc480/A.py");
+        let recreated = root.join("abc478/A.py");
+        let (s, a, r) = (observed(&same), observed(&atomic), observed(&recreated));
+        let mut index = start_index_with(
+            root,
+            |_| {},
+            move |point, _| match point {
+                StartupPoint::Registered => {
+                    // An editor's atomic save: a temporary file renamed over the source.
+                    let temporary = a.with_file_name("A.py.tmp");
+                    fs::write(&temporary, "print(1)\n").unwrap();
+                    fs::rename(&temporary, &a).unwrap();
+                    fs::remove_file(&r).unwrap();
+                }
+                StartupPoint::BaselineTaken => {
+                    // The same bytes as the baseline.
+                    fs::write(&s, "print(0)\n").unwrap();
+                    fs::write(&r, "print(0)\n").unwrap();
+                }
+                _ => {}
+            },
+        );
+        admit_received(&mut index, &[&same, &atomic, &recreated]);
+        let saves = SaveReceipts(index.status.clone());
+        assert_eq!(accepted(&index), 3, "{}", saves.describe_for_test());
+        periodic_pass(&mut index);
+        assert_eq!(accepted(&index), 3);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn startup_saves_keep_their_order_and_the_latest_is_the_view_candidate() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        fixture(root, "abc483", false);
+        fixture(root, "abc480", false);
+        let first = root.join("abc483/A.py");
+        let last = root.join("abc480/A.py");
+        let (f, l) = (observed(&first), observed(&last));
+        let mut index = start_index_with(
+            root,
+            |_| {},
+            once_at(registered, move |watcher| {
+                fs::write(&f, "print(1)\n").unwrap();
+                watcher.wait_received_for_test(&f);
+                fs::write(&l, "print(2)\n").unwrap();
+                watcher.wait_received_for_test(&l);
+            }),
+        );
+        admit_received(&mut index, &[&first, &last]);
+        assert_eq!(accepted(&index), 2);
+        let saves = SaveReceipts(index.status.clone());
+        let candidate = saves.latest_after(0).0.unwrap();
+        assert_eq!(candidate.sequence, 2);
+        assert_eq!(candidate.target.scope.contest_id(), "abc480");
+        assert_eq!(candidate.origin, SaveOrigin::Notification);
+        assert!(!saves.is_current(1));
+        assert!(saves.is_current(2));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn startup_notification_lost_after_the_baseline_is_recovered_without_switching() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        fixture(root, "abc483", false);
+        let path = root.join("abc483/A.py");
+        let written = observed(&path);
+        let mut index = start_index_with(
+            root,
+            |_| {},
+            once_at(baselines_taken, move |watcher| {
+                fs::write(&written, "print(1)\n").unwrap();
+                lose_directory_notifications(watcher, written.parent().unwrap());
+            }),
+        );
+        drain_directory(&mut index, &root.join("abc483"));
+        assert_eq!(accepted(&index), 0);
+        periodic_pass(&mut index);
+        let recovered = latest(&index);
+        assert_eq!(recovered.sequence, 1);
+        assert_eq!(recovered.origin, SaveOrigin::Reconciliation);
+        let saves = SaveReceipts(index.status.clone());
+        assert!(
+            saves.latest_after(0).0.is_none(),
+            "recovery does not switch the view"
+        );
+
+        // A late notification of the recovered write is not admitted again.
+        notify(&mut index, &path);
+        assert_eq!(accepted(&index), 1);
+        // A same-content resave with a new write time is a new save.
+        let before = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path, "print(1)\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(before + Duration::from_secs(2))
+            .unwrap();
+        notify(&mut index, &path);
+        assert_eq!(accepted(&index), 2);
+        assert_eq!(saves.latest_after(0).0.unwrap().sequence, 2);
+    }
+
+    /// The documented boundary: the baseline is the starting state. A write before it whose
+    /// notification is lost is not recovered, like any write before the baseline in the
+    /// earlier baseline-first order.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn startup_notification_lost_before_the_baseline_leaves_the_write_as_the_start_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        fixture(root, "abc483", false);
+        let path = root.join("abc483/A.py");
+        let written = observed(&path);
+        let mut index = start_index_with(
+            root,
+            |_| {},
+            once_at(registered, move |watcher| {
+                fs::write(&written, "print(1)\n").unwrap();
+                lose_directory_notifications(watcher, written.parent().unwrap());
+            }),
+        );
+        drain_directory(&mut index, &root.join("abc483"));
+        periodic_pass(&mut index);
+        assert_eq!(accepted(&index), 0);
+        fs::write(&path, "print(2)\n").unwrap();
+        admit_received(&mut index, &[&path]);
+        assert_eq!(accepted(&index), 1);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn startup_notification_is_left_to_its_batch_by_an_earlier_pass() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        fixture(root, "abc483", false);
+        let path = root.join("abc483/A.py");
+        let written = observed(&path);
+        let mut index = start_index_with(
+            root,
+            |_| {},
+            once_at(baselines_taken, move |watcher| {
+                fs::write(&written, "print(1)\n").unwrap();
+                watcher.wait_received_for_test(&written);
+            }),
+        );
+        // The pass reaches the path while its notification waits in the fixed window.
+        periodic_pass(&mut index);
+        assert_eq!(accepted(&index), 0);
+        admit_received(&mut index, &[]);
+        assert_eq!(latest(&index).origin, SaveOrigin::Notification);
+        periodic_pass(&mut index);
+        assert_eq!(accepted(&index), 1);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn startup_notification_of_a_replaced_generation_is_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        let mut contest = fixture(root, "abc483", false);
+        let destination = root.join("abc483");
+        let path = destination.join("A.py");
+        let written = observed(&path);
+        let mut index = start_index_with(
+            root,
+            |_| {},
+            once_at(baselines_taken, move |watcher| {
+                fs::write(&written, "print(1)\n").unwrap();
+                watcher.wait_received_for_test(&written);
+                // A Migrate or manifest edit by another process during initialization.
+                contest.problems[0].title = "Renamed".into();
+                workspace::save_metadata(&destination, &contest).unwrap();
+            }),
+        );
+        let old = index.contests["abc483"].results.clone();
+        admit_received(&mut index, &[]);
+        assert_eq!(accepted(&index), 0, "the old generation does not run");
+        index.reconcile(None).unwrap();
+        assert!(!old.is_registered(), "the old generation is retired");
+        assert!(index.contests["abc483"].results.is_registered());
+        periodic_pass(&mut index);
+        assert_eq!(
+            accepted(&index),
+            0,
+            "the new generation starts from the write"
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn startup_registration_failure_is_reported_and_recovered_by_the_periodic_pass() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        fixture(root, "abc483", false);
+        fixture(root, "abc480", false);
+        let refused =
+            watcher::watch_directory(&std::path::absolute(root.join("abc480")).unwrap()).unwrap();
+        let mut index = start_index_with(
+            root,
+            |index| {
+                index.refused_registrations.insert(refused.clone());
+            },
+            |_, _| {},
+        );
+        assert!(warning(&index).contains("registration refused for test"));
+        assert!(!index.installed.contains_key(&refused));
+        assert!(
+            index.contests.contains_key("abc480"),
+            "the contest stays indexed"
+        );
+        let path = root.join("abc480/A.py");
+        fs::write(&path, "print(1)\n").unwrap();
+        periodic_pass(&mut index);
+        let recovered = latest(&index);
+        assert_eq!(recovered.target.scope.contest_id(), "abc480");
+        assert_eq!(recovered.origin, SaveOrigin::Reconciliation);
+
+        index.refused_registrations.clear();
+        index.reconcile(None).unwrap();
+        assert!(index.installed.contains_key(&refused));
+        assert!(
+            index.recovery_requested,
+            "a new registration is followed by a pass"
+        );
+        periodic_pass(&mut index);
+        assert_eq!(accepted(&index), 1);
+        fs::write(&path, "print(2)\n").unwrap();
+        admit_received(&mut index, &[&path]);
+        assert_eq!(accepted(&index), 2);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn stop_during_baselines_ends_initialization_and_releases_generations() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        fixture(root, "abc483", false);
+        fixture(root, "abc480", false);
+        let stop = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(Mutex::new(0));
+        let mut index = start_index_with(root, |index| index.stop = stop.clone(), {
+            let stop = stop.clone();
+            let reads = reads.clone();
+            move |point, _| {
+                if let StartupPoint::Baseline(_) = point {
+                    *reads.lock().unwrap() += 1;
+                    stop.store(true, Ordering::Release);
+                }
+            }
+        });
+        assert_eq!(*reads.lock().unwrap(), 1, "no baseline is read after stop");
+        assert!(index.sources.len() > 1);
+        let results: Vec<_> = index
+            .contests
+            .values()
+            .map(|contest| contest.results.clone())
+            .collect();
+        let (_commands, inbox) = mpsc::channel();
+        index.run(&inbox).unwrap();
+        index.retire_all().unwrap();
+        assert!(index.contests.is_empty() && index.sources.is_empty());
+        assert!(results.iter().all(|results| !results.is_registered()));
+        assert_eq!(accepted(&index), 0);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn startup_saves_still_pass_the_deferred_sample_check() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        fixture(root, "abc483", true);
+        fixture(root, "abc480", true);
+        break_samples(root, "abc480", BrokenSample::InvalidUtf8);
+        let healthy = root.join("abc483/A.py");
+        let broken = root.join("abc480/A.py");
+        let (h, b) = (observed(&healthy), observed(&broken));
+        let mut index = start_index_with(
+            root,
+            |_| {},
+            once_at(registered, move |_| {
+                fs::write(&h, "print(1)\n").unwrap();
+                fs::write(&b, "print(1)\n").unwrap();
+            }),
+        );
+        assert!(!verified(&index, "abc483") && !verified(&index, "abc480"));
+        admit_received(&mut index, &[&healthy, &broken]);
+        assert_eq!(accepted(&index), 1);
+        assert_eq!(latest(&index).target.scope.contest_id(), "abc483");
+        assert!(verified(&index, "abc483"));
+        let message = warning(&index);
+        assert!(message.contains("abc480") && message.contains("saves are not run"));
+        periodic_pass(&mut index);
+        assert_eq!(accepted(&index), 1);
     }
 
     #[test]
