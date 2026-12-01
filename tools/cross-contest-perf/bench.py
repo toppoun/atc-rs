@@ -5,6 +5,8 @@ Subcommands (run from the repository root with `python -I`):
   copy     Copy a Workspace without `.git` into a new directory (read-only on the source).
   open     Home -> Open -> manual switch -> Home -> re-Open, per run in a new process.
   runtime  Open, idle window, then saves to hidden and displayed contests.
+  cycles   Open, idle in the contest, then repeated Home (idle) -> re-Open, then quit from
+           Home. Idle CPU, memory, handles and threads per state and per cycle.
   summary  Medians of a results file.
 
 Every run points APPDATA (Global Config, Cookie) and LOCALAPPDATA (Registry) at new
@@ -253,6 +255,52 @@ def run_runtime(args, enabled, index):
     return result
 
 
+def idle(console, seconds):
+    """Process counters after `seconds` without input, with the CPU share of that window."""
+    begin = stats(console)
+    time.sleep(seconds)
+    end = stats(console)
+    end["cpu_percent"] = 100 * (end["cpu"] - begin["cpu"]) / (end["at"] - begin["at"])
+    return end
+
+
+def run_cycles(args, enabled, index):
+    tag = f"{args.label}-{int(enabled)}-{index}-{time.time_ns()}"
+    config = isolated(args.env, enabled, tag)
+    os.environ["ATC_PHASE8B_TRACE"] = str(args.trace / "cycles")
+    os.environ["ATC_PHASE8B_TAG"] = tag
+    os.environ.pop("ATC_PHASE8B_RUNTIME", None)
+    first = args.ids[0]
+    console = Console(args.binary, [], args.root, config)
+    result = dict(cycles=[])
+    finished = False
+    try:
+        home(console)
+        result["home_before_open"] = idle(console, args.idle)
+        result["first_ms"] = open_modal(console, first, "Open Contest", enabled)
+        result["contest_idle"] = idle(console, args.idle)
+        for _ in range(args.cycles):
+            start = time.perf_counter()
+            console.send(b":Back to Workspace Home\r")
+            row = dict(return_ms=(home(console) - start) * 1000)
+            row["home_idle"] = idle(console, args.idle)
+            row["reopen_ms"] = open_modal(console, first, "Open Contest", enabled)
+            row["reopened"] = stats(console)
+            result["cycles"].append(row)
+        console.send(b":Back to Workspace Home\r")
+        home(console)
+        result["home_final"] = stats(console)
+        start = time.perf_counter()
+        console.send(b"q")
+        console.end(True)
+        result["quit_ms"] = (time.perf_counter() - start) * 1000
+        finished = True
+    finally:
+        if not finished:
+            console.end(False)
+    return result
+
+
 def summary(path):
     rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
     groups = {}
@@ -265,6 +313,27 @@ def summary(path):
 
     for (label, scenario, enabled), items in groups.items():
         print(f"== {label} {scenario} {'ON' if enabled else 'OFF'} (n={len(items)})")
+        if scenario == "cycles":
+            def counter(key, field):
+                return med([item[key][field] for item in items])
+            print(f"  first_ms {med([i['first_ms'] for i in items])} quit_ms "
+                  f"{med([i['quit_ms'] for i in items])}")
+            for key in ("home_before_open", "contest_idle"):
+                print(f"  {key}: cpu% {counter(key, 'cpu_percent')} private MiB "
+                      f"{round(counter(key, 'private') / 2**20, 1)} handles {counter(key, 'handles')} "
+                      f"threads {counter(key, 'threads')}")
+            cycles = len(items[0]["cycles"])
+            for number in range(cycles):
+                rows = [item["cycles"][number] for item in items]
+                print(f"  cycle {number + 1}: return {med([r['return_ms'] for r in rows])} ms, "
+                      f"reopen {med([r['reopen_ms'] for r in rows])} ms, Home cpu% "
+                      f"{med([r['home_idle']['cpu_percent'] for r in rows])} private MiB "
+                      f"{round(med([r['home_idle']['private'] for r in rows]) / 2**20, 1)} handles "
+                      f"{med([r['home_idle']['handles'] for r in rows])} threads "
+                      f"{med([r['home_idle']['threads'] for r in rows])}; reopened handles "
+                      f"{med([r['reopened']['handles'] for r in rows])} private MiB "
+                      f"{round(med([r['reopened']['private'] for r in rows]) / 2**20, 1)}")
+            continue
         if scenario == "open":
             for key in ("first_ms", "switch_ms", "return_ms", "reopen_ms"):
                 print(f"  {key}: median {med([item[key] for item in items])} "
@@ -305,7 +374,7 @@ def main():
     copy = sub.add_parser("copy")
     copy.add_argument("--source", type=Path, required=True)
     copy.add_argument("--dest", type=Path, required=True)
-    for name in ("open", "runtime"):
+    for name in ("open", "runtime", "cycles"):
         item = sub.add_parser(name)
         item.add_argument("--binary", type=Path, required=True)
         item.add_argument("--root", type=Path, required=True)
@@ -321,6 +390,9 @@ def main():
             item.add_argument("--hidden", nargs="+", default=["abc466", "abc467", "abc468"])
             item.add_argument("--idle", type=float, default=30)
             item.add_argument("--gap", type=float, default=2)
+        if name == "cycles":
+            item.add_argument("--cycles", type=int, default=5)
+            item.add_argument("--idle", type=float, default=10)
     summarize = sub.add_parser("summary")
     summarize.add_argument("results", type=Path)
     args = parser.parse_args()
@@ -338,7 +410,7 @@ def main():
     args.trace = args.trace.resolve()
     args.trace.mkdir(parents=True, exist_ok=True)
     modes = [mode == "on" for mode in args.modes.split(",")]
-    scenario = run_open if args.command == "open" else run_runtime
+    scenario = dict(open=run_open, runtime=run_runtime, cycles=run_cycles)[args.command]
     with args.out.open("a", encoding="utf-8") as output:
         for index in range(args.runs):
             # Alternate the order so neither mode always runs on a warmer cache.

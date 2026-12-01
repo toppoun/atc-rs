@@ -32,12 +32,16 @@ const MANIFEST_POLL: Duration = Duration::from_secs(1);
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(15);
 const SOURCE_SLICE_TIME: Duration = Duration::from_millis(2);
 const SOURCE_SLICE_CANDIDATES: usize = 24;
+/// Upper bound on waiting for the notify backend to close the handles of a stopped watcher.
+#[cfg(not(target_os = "macos"))]
+const RELEASE_LIMIT: Duration = Duration::from_secs(5);
 
 pub(super) struct WorkspaceWatcher {
     stop: Arc<AtomicBool>,
     commands: mpsc::SyncSender<Command>,
     handle: Option<JoinHandle<io::Result<()>>>,
     status: Arc<Mutex<WatchStatus>>,
+    config: RunnerConfig,
 }
 
 #[derive(Clone, Default)]
@@ -151,12 +155,20 @@ impl SaveReceipts {
 
 type RunRegistration = (RunGeneration, RunResults);
 
+/// A registration for a view. `resumed_through` is set when the open ended a Home
+/// suspension: saves accepted through it belong to an earlier execution session.
+pub(super) struct Attached {
+    pub(super) registration: RunRegistration,
+    pub(super) resumed_through: Option<u64>,
+}
+
 enum Command {
     Open {
         destination: PathBuf,
         contest: Contest,
-        reply: mpsc::Sender<io::Result<RunRegistration>>,
+        reply: mpsc::Sender<io::Result<Attached>>,
     },
+    Suspend(mpsc::Sender<io::Result<()>>),
     Pause {
         id: String,
         reply: mpsc::Sender<io::Result<()>>,
@@ -213,6 +225,7 @@ impl WorkspaceWatcher {
         let root = std::path::absolute(root)?;
         let root_identity = workspace::contest_directory_identity(&root)?;
         let file_watcher = WorkspaceFileWatcher::new()?;
+        let watcher_config = config.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let status = Arc::new(Mutex::new(WatchStatus::default()));
         let (commands, inbox) = mpsc::sync_channel(8);
@@ -245,13 +258,15 @@ impl WorkspaceWatcher {
                 );
                 let result = initial.and_then(|()| index.run(&inbox));
                 let cleanup = index.retire_all();
-                result.and(cleanup)
+                let released = index.release_registrations();
+                result.and(cleanup).and(released)
             })?;
         let mut watcher = Self {
             stop,
             commands,
             handle: Some(handle),
             status,
+            config: watcher_config,
         };
         if let Err(error) = started.recv().map_err(|_| closed())? {
             let _ = watcher.join();
@@ -264,16 +279,51 @@ impl WorkspaceWatcher {
         SaveReceipts(self.status.clone())
     }
 
-    pub(super) fn attach_registration(
+    /// Registers a view of `contest`. If the watcher is suspended for Workspace Home, the
+    /// open first absorbs every callback already received and then resumes admission.
+    pub(super) fn attach_view(
         &self,
         destination: &Path,
         contest: &Contest,
-    ) -> io::Result<RunRegistration> {
+    ) -> io::Result<Attached> {
         self.request(|reply| Command::Open {
             destination: destination.to_path_buf(),
             contest: contest.clone(),
             reply,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn attach_registration(
+        &self,
+        destination: &Path,
+        contest: &Contest,
+    ) -> io::Result<RunRegistration> {
+        self.attach_view(destination, contest)
+            .map(|attached| attached.registration)
+    }
+
+    /// Workspace Home: stops admitting saves, ends the current execution session (active
+    /// attempts are cancelled and joined, queued work and results are discarded) and
+    /// renews every generation. Registrations, the index and the baselines are kept, and
+    /// saves are absorbed into the baselines until the next open.
+    pub(super) fn suspend(&self) -> io::Result<()> {
+        self.request(Command::Suspend)
+    }
+
+    /// The thread has ended, by stop or failure. A finished watcher must not be reused.
+    pub(super) fn is_finished(&self) -> bool {
+        self.handle.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    pub(super) fn config(&self) -> &RunnerConfig {
+        &self.config
+    }
+
+    /// The watcher thread. A new thread means a new initialization.
+    #[cfg(test)]
+    pub(super) fn thread_id_for_test(&self) -> thread::ThreadId {
+        self.handle.as_ref().unwrap().thread().id()
     }
 
     pub(super) fn pause(&self, id: &str) -> io::Result<()> {
@@ -395,6 +445,8 @@ struct WatchIndex {
     installed: BTreeMap<PathBuf, WorkspaceRegistration>,
     manifests: HashMap<PathBuf, Option<WatchManifestStamp>>,
     paused: HashSet<String>,
+    /// Workspace Home: saves update the baselines and are never run or offered to a view.
+    suspended: bool,
     /// Diagnostics of the latest reconciliation, republished with sample warnings.
     diagnostics: Diagnostics,
     /// Contests whose deferred sample check failed on their latest use.
@@ -499,6 +551,7 @@ impl WatchIndex {
             installed: BTreeMap::new(),
             manifests: HashMap::new(),
             paused: HashSet::new(),
+            suspended: false,
             diagnostics: Diagnostics::default(),
             sample_warnings: BTreeMap::new(),
             next_epoch: 0,
@@ -616,11 +669,10 @@ impl WatchIndex {
                 contest,
                 reply,
             } => {
-                let found = self.open(&destination, &contest).or_else(|_| {
-                    self.reconcile(None)?;
-                    self.open(&destination, &contest)
-                });
-                let _ = reply.send(found);
+                let _ = reply.send(self.attach(&destination, &contest));
+            }
+            Command::Suspend(reply) => {
+                let _ = reply.send(self.suspend());
             }
             Command::Pause { id, reply } => {
                 self.paused.insert(id.clone());
@@ -679,6 +731,76 @@ impl WatchIndex {
                     && !self.topology_dirty));
             }
         }
+    }
+
+    fn attach(&mut self, destination: &Path, contest: &Contest) -> io::Result<Attached> {
+        if self.suspended {
+            // A callback received before this point is for a write made before the open,
+            // whatever its fixed window, and is absorbed. A callback delivered later cannot
+            // be told apart from a save made after the open and is admitted.
+            if let Some(batch) = self.file_watcher.take_received() {
+                self.process(batch)?;
+            }
+        }
+        let registration = self.open(destination, contest).or_else(|_| {
+            self.reconcile(None)?;
+            self.open(destination, contest)
+        })?;
+        let resumed_through = self.suspended.then(|| {
+            self.status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .accepted
+        });
+        self.suspended = false;
+        Ok(Attached {
+            registration,
+            resumed_through,
+        })
+    }
+
+    fn suspend(&mut self) -> io::Result<()> {
+        // Every later batch, pass and reconciliation runs on this thread after this
+        // assignment, so nothing more is admitted. Admitted work is retired below.
+        self.suspended = true;
+        {
+            let mut status = self
+                .status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            status.latest_save = None;
+            status.latest_notification = None;
+            status.pending_notification = None;
+        }
+        // A Refresh pause belongs to its contest view.
+        if !self.paused.is_empty() {
+            self.paused.clear();
+            self.topology_dirty = true;
+        }
+        let scopes = self
+            .contests
+            .values()
+            .map(|contest| contest.context.generation.scope().clone())
+            .collect();
+        self.worker.invalidate_scopes_and_join(scopes)?;
+        // The next session gets new scopes, so no result, run ID or command of the ended
+        // one can reach it. Epochs are kept: callbacks in the inbox are still absorbed.
+        let mut renewed = HashMap::new();
+        for contest in self.contests.values_mut() {
+            let context = Arc::new(contest.context.renewed());
+            let (generation, results) = self.worker.register_shared(context.clone())?;
+            renewed.insert(contest.epoch, generation.scope().clone());
+            contest.context = context;
+            contest.results = results;
+            contest.samples_verified.set(false);
+        }
+        for source in self.sources.values_mut() {
+            if let Some(scope) = renewed.get(&source.epoch) {
+                source.target = scope.target(&source.target.task_id);
+            }
+        }
+        self.publish_status();
+        Ok(())
     }
 
     fn open(&self, destination: &Path, contest: &Contest) -> io::Result<RunRegistration> {
@@ -865,6 +987,13 @@ impl WatchIndex {
         {
             return Ok(());
         }
+        if self.suspended {
+            // A later callback for this write, delivered after the next open, is then
+            // deduplicated like a late notification of a recovered write.
+            source.stamp = stamp;
+            source.require_new_write = true;
+            return Ok(());
+        }
         if let (Some(current), Some(previous)) = (&stamp, &source.stamp)
             && (!notified || source.require_new_write)
             && current.same_write_as(previous)
@@ -1038,6 +1167,18 @@ impl WatchIndex {
     fn retire_all(&mut self) -> io::Result<()> {
         let ids: Vec<_> = self.contests.keys().cloned().collect();
         self.retire_many(ids)
+    }
+
+    /// Ends the index and closes every directory handle before the thread ends, so that a
+    /// stopped watcher no longer blocks a rename. FSEvents holds no directory handles.
+    fn release_registrations(self) -> io::Result<()> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            let directories = self.installed.into_keys().collect();
+            self.file_watcher.close(directories, RELEASE_LIMIT)
+        }
+        #[cfg(target_os = "macos")]
+        Ok(())
     }
 
     fn reconcile(&mut self, backend_error: Option<&str>) -> io::Result<()> {
@@ -1224,6 +1365,9 @@ impl WatchIndex {
                 Err(error) => diagnostics.report(format!("unwatch {}: {error}", path.display())),
             }
         }
+        // Removing a registration does not wait for its handle to close: no later step of
+        // a running watcher renames an ancestor of it, and the notify server's wait for the
+        // cancelled read has no limit. Only stopping the watcher confirms the release.
         for (path, identity) in desired {
             if self.installed.contains_key(&path) {
                 continue;
@@ -2206,7 +2350,7 @@ mod tests {
                     reply,
                 }),
             );
-            let (generation, _) = result.try_recv().unwrap().unwrap();
+            let (generation, _) = result.try_recv().unwrap().unwrap().registration;
             assert_eq!(generation.scope().contest_id(), contest.contest_id);
             let (notification, pending) = saves.latest_after(0);
             assert!(!pending);
@@ -3359,5 +3503,389 @@ mod tests {
         assert!(a_results.attach(mpsc::channel().0).is_err());
         assert!(b_results.attach(mpsc::channel().0).is_err());
         fs::remove_dir_all(root.join("abc480")).unwrap();
+    }
+
+    // Workspace Home (P3): the watcher keeps its registrations, index and baselines, and
+    // suspends admission. Saves made in Home become baselines and never run.
+
+    fn suspend(index: &mut WatchIndex) {
+        index.suspend().unwrap();
+    }
+
+    fn reopen(index: &mut WatchIndex, root: &Path, contest: &Contest) -> Attached {
+        index
+            .attach(&root.join(&contest.contest_id), contest)
+            .unwrap()
+    }
+
+    /// Writes `content` with a distinct modification time, so that a same-content save is
+    /// a new write regardless of the timestamp resolution.
+    fn save_at(path: &Path, content: &str, seconds: u64) {
+        fs::write(path, content).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(
+                std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + seconds),
+            )
+            .unwrap();
+    }
+
+    fn scope_of(index: &WatchIndex, id: &str) -> crate::tui::message::RunScope {
+        index.contests[id].context.generation.scope().clone()
+    }
+
+    #[test]
+    fn home_ends_the_execution_session_and_keeps_the_index_and_baselines() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        let a = fixture(root, "abc483", false);
+        fixture(root, "abc480", false);
+        let source = root.join("abc483/A.py");
+        save_at(&source, "print(0)\n", 1);
+        let mut index = stepped_index(root);
+        let before = scope_of(&index, "abc483");
+        let (_, old_results) = index.open(&root.join("abc483"), &a).unwrap();
+        save_at(&source, "print(1)\n", 2);
+        notify(&mut index, &source);
+        assert_eq!(accepted(&index), 1);
+        let registered = index.installed.len();
+        let stamps: Vec<_> = index
+            .sources
+            .values()
+            .map(|s| format!("{:?}", s.stamp.as_ref().map(|s| &s.fingerprint)))
+            .collect();
+
+        suspend(&mut index);
+        let saves = SaveReceipts(index.status.clone());
+        assert!(
+            saves.latest_after(0).0.is_none(),
+            "no earlier save is a candidate"
+        );
+        assert!(index.status.lock().unwrap().latest_save.is_none());
+        assert!(
+            !old_results.is_registered(),
+            "the session's results are discarded"
+        );
+        let renewed = scope_of(&index, "abc483");
+        assert_ne!(renewed, before);
+        assert!(index.sources.values().all(|source| {
+            &source.target.scope
+                == index.contests[source.target.scope.contest_id()]
+                    .context
+                    .generation
+                    .scope()
+        }));
+        assert_eq!(index.installed.len(), registered, "registrations are kept");
+        assert_eq!(
+            index
+                .sources
+                .values()
+                .map(|s| format!("{:?}", s.stamp.as_ref().map(|s| &s.fingerprint)))
+                .collect::<Vec<_>>(),
+            stamps,
+            "baselines are kept"
+        );
+        assert!(
+            index
+                .contests
+                .values()
+                .all(|contest| !contest.samples_verified.get())
+        );
+
+        let attached = reopen(&mut index, root, &a);
+        assert_eq!(attached.resumed_through, Some(1));
+        assert_eq!(attached.registration.0.scope(), &renewed);
+        assert!(attached.registration.1.is_registered());
+        // An open that is not a reopen resumes nothing.
+        assert_eq!(reopen(&mut index, root, &a).resumed_through, None);
+    }
+
+    #[test]
+    fn home_saves_are_absorbed_and_only_saves_after_reopen_run() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        let a = fixture(root, "abc483", false);
+        fixture(root, "abc480", false);
+        let notified = root.join("abc483/A.py");
+        let lost = root.join("abc480/A.py");
+        save_at(&notified, "print(0)\n", 1);
+        save_at(&lost, "print(0)\n", 1);
+        let mut index = stepped_index(root);
+        suspend(&mut index);
+
+        // A notified save, a save whose notification is lost and an atomic save in Home.
+        save_at(&notified, "print('home')\n", 2);
+        notify(&mut index, &notified);
+        save_at(&lost, "print('home')\n", 2);
+        periodic_pass(&mut index);
+        let temporary = notified.with_file_name("A.py.tmp");
+        save_at(&temporary, "print('atomic')\n", 3);
+        fs::rename(&temporary, &notified).unwrap();
+        notify(&mut index, &notified);
+        assert_eq!(accepted(&index), 0, "nothing in Home runs");
+
+        let attached = reopen(&mut index, root, &a);
+        assert_eq!(attached.resumed_through, Some(0));
+        periodic_pass(&mut index);
+        // A late callback for the absorbed write is a duplicate.
+        notify(&mut index, &notified);
+        assert_eq!(accepted(&index), 0, "Home saves do not run after reopen");
+
+        // The same bytes as the absorbed write, saved again after reopen, are a new save.
+        save_at(&notified, "print('atomic')\n", 4);
+        notify(&mut index, &notified);
+        assert_eq!(accepted(&index), 1);
+        let save = latest(&index);
+        assert_eq!(save.origin, SaveOrigin::Notification);
+        assert_eq!(&save.target.scope, &scope_of(&index, "abc483"));
+        let saves = SaveReceipts(index.status.clone());
+        assert_eq!(
+            saves
+                .latest_after(attached.resumed_through.unwrap())
+                .0
+                .map(|save| save.sequence),
+            Some(1)
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_lost_home_notification_before_any_home_pass_is_recovered_without_a_view_candidate() {
+        // Not guaranteed: neither the notification nor a pass in Home observed the write,
+        // so the first pass after reopen recovers it. Recovery never switches the view.
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        let a = fixture(root, "abc483", false);
+        let source = root.join("abc483/A.py");
+        save_at(&source, "print(0)\n", 1);
+        let mut index = stepped_index(root);
+        suspend(&mut index);
+        save_at(&source, "print('home')\n", 2);
+        lose_directory_notifications(&index.file_watcher, &root.join("abc483"));
+        let attached = reopen(&mut index, root, &a);
+        periodic_pass(&mut index);
+        assert_eq!(accepted(&index), 1);
+        assert_eq!(latest(&index).origin, SaveOrigin::Reconciliation);
+        let saves = SaveReceipts(index.status.clone());
+        assert!(
+            saves
+                .latest_after(attached.resumed_through.unwrap())
+                .0
+                .is_none()
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn native_callbacks_received_before_reopen_are_absorbed_whatever_their_window() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        let a = fixture(root, "abc483", false);
+        fixture(root, "abc480", false);
+        let before_home = root.join("abc483/A.py");
+        let in_home = root.join("abc480/A.py");
+        save_at(&before_home, "print(0)\n", 1);
+        save_at(&in_home, "print(0)\n", 1);
+        let mut index = stepped_index(root);
+        // `stepped_index` cleared the inbox with its interests.
+        index.reconcile(None).unwrap();
+        drain_directory(&mut index, &root.join("abc480"));
+        let accepted_before = accepted(&index);
+
+        // Saved just before Home: the callback is still in its fixed window at suspension.
+        save_at(&before_home, "print('before home')\n", 2);
+        index
+            .file_watcher
+            .wait_received_for_test(&observed(&before_home));
+        suspend(&mut index);
+        admit_received(&mut index, &[]);
+        // Saved in Home: its callback has arrived but its window has not ended at reopen.
+        save_at(&in_home, "print('in home')\n", 2);
+        index
+            .file_watcher
+            .wait_received_for_test(&observed(&in_home));
+        let attached = reopen(&mut index, root, &a);
+        assert!(
+            index.file_watcher.take_received().is_none(),
+            "reopen took the inbox"
+        );
+        assert_eq!(accepted(&index), accepted_before);
+
+        save_at(&in_home, "print('after reopen')\n", 3);
+        admit_received(&mut index, &[&in_home]);
+        assert_eq!(accepted(&index), accepted_before + 1);
+        assert_eq!(latest(&index).target.scope.contest_id(), "abc480");
+        assert!(latest(&index).sequence > attached.resumed_through.unwrap());
+    }
+
+    #[test]
+    fn home_topology_changes_are_reconciled_and_reopen_rejects_retired_contests() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        let a = fixture(root, "abc483", false);
+        let b = fixture(root, "abc480", false);
+        let mut index = stepped_index(root);
+        suspend(&mut index);
+        fs::remove_dir_all(root.join("abc480")).unwrap();
+        let c = fixture(root, "abc478", false);
+        topology_notification(&mut index);
+        assert!(!index.contests.contains_key("abc480"));
+        assert!(index.contests.contains_key("abc478"));
+        // A contest discovered in Home is registered for the next session, still absorbed.
+        fs::write(root.join("abc478/A.py"), "print(1)\n").unwrap();
+        notify(&mut index, &root.join("abc478/A.py"));
+        assert_eq!(accepted(&index), 0);
+        let error = match index.attach(&root.join("abc480"), &b) {
+            Err(error) => error,
+            Ok(_) => panic!("a deleted contest cannot be reopened"),
+        };
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(index.suspended, "a failed open keeps Home suspended");
+        reopen(&mut index, root, &c);
+        reopen(&mut index, root, &a);
+        assert!(!index.suspended);
+    }
+
+    #[test]
+    fn suspend_cancels_the_running_attempt_and_discards_queued_work_and_results() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        let a = fixture(root, "abc483", true);
+        let b = fixture(root, "abc480", true);
+        let mut runner = python();
+        runner.timeout_seconds = 30.0;
+        let (worker, watcher) = start(root, runner);
+        let (a_generation, a_results) = watcher
+            .attach_registration(&root.join("abc483"), &a)
+            .unwrap();
+        let (b_generation, b_results) = watcher
+            .attach_registration(&root.join("abc480"), &b)
+            .unwrap();
+        let (mut a_display, _a_messages) = display(&a, a_generation, &a_results);
+        let (mut b_display, _b_messages) = display(&b, b_generation, &b_results);
+        fs::write(root.join("abc483/A.py"), "import time\ntime.sleep(20)\n").unwrap();
+        wait_for(|| {
+            a_display.apply_execution_updates();
+            (a_display.current_problem().unwrap().run.phase == RunPhase::Running).then_some(())
+        });
+        fs::write(root.join("abc480/A.py"), "import time\ntime.sleep(20)\n").unwrap();
+        wait_for(|| {
+            a_display.apply_execution_updates();
+            b_display.apply_execution_updates();
+            (a_display.current_problem().unwrap().run.phase == RunPhase::Queued
+                && b_display.current_problem().unwrap().run.phase == RunPhase::Running)
+                .then_some(())
+        });
+
+        let suspended_at = Instant::now();
+        watcher.suspend().unwrap();
+        // The attempts sleep for 20 seconds: returning earlier means the running one was
+        // cancelled and joined, and the queued one never starts.
+        assert!(suspended_at.elapsed() < Duration::from_secs(10));
+        assert!(!a_results.is_registered() && !b_results.is_registered());
+        assert!(watcher.saves().latest_after(0).0.is_none());
+
+        let attached = watcher.attach_view(&root.join("abc483"), &a).unwrap();
+        let through = attached.resumed_through.unwrap();
+        assert!(through >= 2);
+        let (generation, results) = attached.registration;
+        let (mut reopened, _messages) = display(&a, generation, &results);
+        reopened.apply_execution_updates();
+        assert_eq!(
+            reopened.current_problem().unwrap().run.phase,
+            RunPhase::Idle
+        );
+
+        fs::write(root.join("abc483/A.py"), "print(input())\n").unwrap();
+        wait_for(|| {
+            reopened.apply_execution_updates();
+            (reopened.current_problem().unwrap().run.phase == RunPhase::Finished).then_some(())
+        });
+        assert_eq!(
+            reopened.current_problem().unwrap().run.cases[0].verdict,
+            CaseVerdict::Accepted
+        );
+        let save = watcher.saves().latest_after(through).0.unwrap();
+        assert_eq!(save.sequence, through + 1);
+        stop(worker, watcher);
+    }
+
+    /// Windows: a directory with an open handle below it cannot be renamed. The handles of
+    /// a stopped watcher are closed before `stop` returns, so the rename succeeds at once.
+    #[cfg(windows)]
+    #[test]
+    fn stop_closes_every_directory_handle_before_returning() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(
+            root,
+            "[[paths]]\npattern = '^abc483$'\npath = 'Group A/Inner B'\n",
+        );
+        let mapped = root.join("Group A/Inner B");
+        fs::create_dir_all(&mapped).unwrap();
+        let a = fixture(&mapped, "abc483", false);
+        for _ in 0..5 {
+            let (worker, watcher) = start(root, RunnerConfig::default());
+            assert_eq!(watcher.status().registered, 4);
+            watcher
+                .attach_registration(&mapped.join("abc483"), &a)
+                .unwrap();
+            watcher.suspend().unwrap();
+            stop(worker, watcher);
+            fs::rename(root.join("Group A"), root.join("Group A moved")).unwrap();
+            fs::rename(root.join("Group A moved"), root.join("Group A")).unwrap();
+        }
+    }
+
+    /// Windows: the handles kept in Home are on the Workspace root, the route parents and
+    /// each contest directory, not below them. Moving, deleting and replacing contest data
+    /// in Home succeeds, and the watcher follows the change.
+    #[cfg(windows)]
+    #[test]
+    fn home_keeps_handles_that_allow_moving_deleting_and_replacing_contest_data() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        let a = fixture(root, "abc483", true);
+        fixture(root, "abc480", true);
+        let c = fixture(root, "abc478", true);
+        let (worker, watcher) = start(root, RunnerConfig::default());
+        watcher.attach_view(&root.join("abc483"), &a).unwrap();
+        watcher.suspend().unwrap();
+
+        // Move a contest out of the Workspace and back, delete another, and replace the
+        // tests directory and the manifest of a third, as Refresh and Migrate do.
+        let outside = tempfile::tempdir().unwrap();
+        fs::rename(root.join("abc483"), outside.path().join("abc483")).unwrap();
+        fs::remove_dir_all(root.join("abc480")).unwrap();
+        let staged = root.join("abc478/.tests-staged");
+        fs::create_dir(&staged).unwrap();
+        fs::rename(root.join("abc478/tests"), root.join("abc478/.tests-old")).unwrap();
+        fs::rename(&staged, root.join("abc478/tests")).unwrap();
+        fs::remove_dir_all(root.join("abc478/.tests-old")).unwrap();
+        let manifest = root.join("abc478/.atc/contest.toml");
+        let replacement = root.join("abc478/.atc/contest.toml.new");
+        fs::copy(&manifest, &replacement).unwrap();
+        fs::rename(&replacement, &manifest).unwrap();
+        wait_for(|| (watcher.status().indexed == 1).then_some(()));
+        fs::rename(outside.path().join("abc483"), root.join("abc483")).unwrap();
+        wait_for(|| (watcher.status().indexed == 2).then_some(()));
+
+        // The replaced tests directory is checked again on the next use.
+        let error = match watcher.attach_view(&root.join("abc478"), &c) {
+            Err(error) => error,
+            Ok(_) => panic!("an empty tests directory requires repair"),
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        watcher.attach_view(&root.join("abc483"), &a).unwrap();
+        stop(worker, watcher);
     }
 }

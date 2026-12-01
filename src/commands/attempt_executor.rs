@@ -36,7 +36,8 @@ pub(super) struct RunContext {
     pub(super) generation: RunGeneration,
     problems: Vec<Problem>,
     runner_config: RunnerConfig,
-    binding: Option<RunBinding>,
+    // Shared by the generations a Workspace watch renews from one registration.
+    binding: Option<Arc<RunBinding>>,
     stale: AtomicBool,
     workspace_watch: bool,
 }
@@ -69,7 +70,7 @@ impl RunContext {
             generation: RunGeneration::new(&contest.contest_id),
             problems: contest.problems.clone(),
             runner_config,
-            binding: Some(RunBinding { metadata, route }),
+            binding: Some(Arc::new(RunBinding { metadata, route })),
             stale: AtomicBool::new(false),
             workspace_watch: false,
         };
@@ -93,13 +94,27 @@ impl RunContext {
             generation: RunGeneration::new(&contest.contest_id),
             problems: contest.problems.clone(),
             runner_config,
-            binding: Some(RunBinding {
+            binding: Some(Arc::new(RunBinding {
                 metadata,
                 route: Some((root.to_path_buf(), route)),
-            }),
+            })),
             stale: AtomicBool::new(false),
             workspace_watch: true,
         })
+    }
+
+    /// The same registration under a new execution generation. Nothing is read: every use
+    /// of the result revalidates the binding first, as with the original generation.
+    pub(super) fn renewed(&self) -> Self {
+        Self {
+            destination: self.destination.clone(),
+            generation: RunGeneration::new(self.generation.scope().contest_id()),
+            problems: self.problems.clone(),
+            runner_config: self.runner_config.clone(),
+            binding: self.binding.clone(),
+            stale: AtomicBool::new(self.is_stale()),
+            workspace_watch: self.workspace_watch,
+        }
     }
 
     pub(super) fn reconcile_watch_route(

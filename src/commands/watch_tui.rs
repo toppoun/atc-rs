@@ -545,6 +545,8 @@ struct WorkspaceRuntime<S = crate::tui::SubmissionHub> {
     runs: WorkspaceRuns,
 }
 
+/// The Workspace watcher and its run worker live for the Workspace runtime. Workspace Home
+/// suspends the watcher and ends the execution session; it does not stop either thread.
 #[derive(Default)]
 struct WorkspaceRuns {
     worker: OnceCell<Arc<RunWorker>>,
@@ -552,6 +554,9 @@ struct WorkspaceRuns {
     // Keep the chosen mode through display switches and Refresh until Workspace Home.
     cross_contest: Cell<Option<bool>>,
     workspace_watcher: RefCell<Option<WorkspaceWatcher>>,
+    /// Saves accepted through this sequence belong to an execution session that Workspace
+    /// Home ended, so a saved source view never offers them.
+    saves_from: Cell<u64>,
 }
 
 impl WorkspaceRuns {
@@ -589,11 +594,63 @@ impl WorkspaceRuns {
                 config.clone(),
                 self.worker()?.clone(),
             )?);
+            self.saves_from.set(0);
         }
-        watcher
+        let attached = watcher
             .as_ref()
             .unwrap()
-            .attach_registration(destination, contest)
+            .attach_view(destination, contest)?;
+        if let Some(through) = attached.resumed_through {
+            self.saves_from.set(through);
+        }
+        Ok(attached.registration)
+    }
+
+    /// Before an entry from Workspace Home: keep a suspended watcher only if it can serve
+    /// the entry's Config. Turning Cross-Contest Watch off, a changed Runner Config, or a
+    /// watcher or worker that has ended rebuilds both threads as a first entry does.
+    fn prepare_home_entry(&mut self, config: &Config) -> io::Result<()> {
+        let (reusable, finished) = match self.workspace_watcher.borrow().as_ref() {
+            None => return Ok(()),
+            Some(watcher) => (
+                config.watch.cross_contest
+                    && !watcher.is_finished()
+                    && watcher.config() == &config.runner
+                    && self
+                        .worker
+                        .get()
+                        .is_some_and(|worker| !worker.is_stopping()),
+                watcher.is_finished(),
+            ),
+        };
+        if reusable {
+            return Ok(());
+        }
+        let stopped = self.stop_workspace_runs();
+        // An ended watcher already ended its session. Its error is not this entry's: the new
+        // watcher checks the Workspace again.
+        if finished { Ok(()) } else { stopped }
+    }
+
+    /// Workspace Home: suspends a Workspace watcher and ends its execution session. If the
+    /// watcher cannot be suspended, both threads are stopped so nothing runs in Home.
+    fn enter_home(&mut self) -> io::Result<()> {
+        let suspended = match self.workspace_watcher.borrow().as_ref() {
+            None => return Ok(()),
+            Some(watcher) => watcher.suspend(),
+        };
+        suspended.or_else(|error| {
+            combine_primary_and_cleanup_results(
+                Err(error),
+                [("Workspace watch shutdown", self.stop_workspace_runs())],
+            )
+        })
+    }
+
+    fn stop_workspace_runs(&mut self) -> io::Result<()> {
+        let watching = self.stop_workspace_watch();
+        let execution = self.stop_worker();
+        combine_primary_and_cleanup_results(watching, [("Workspace execution shutdown", execution)])
     }
 
     fn request_stop(&self) {
@@ -629,25 +686,11 @@ impl WorkspaceRuns {
     }
 
     fn return_home(&mut self, session: ContestSession) -> io::Result<()> {
-        let workspace_watched = session.workspace_watched;
-        if let Some(watcher) = self.workspace_watcher.borrow().as_ref() {
-            watcher.request_stop();
-        }
+        // Close admission and stop the attempt before the view is shut down.
+        let home = self.enter_home();
         let view = self.retire_contest(session);
-        let watching = self.stop_workspace_watch();
-        let execution = if workspace_watched {
-            self.stop_worker()
-        } else {
-            Ok(())
-        };
         self.cross_contest.set(None);
-        combine_primary_and_cleanup_results(
-            view,
-            [
-                ("Workspace watcher shutdown", watching),
-                ("Workspace execution shutdown", execution),
-            ],
-        )
+        combine_primary_and_cleanup_results(view, [("Workspace watch suspension", home)])
     }
 
     // Workspace-watched views detach from a live generation. Legacy navigation retires it.
@@ -656,11 +699,9 @@ impl WorkspaceRuns {
         if session.workspace_watched {
             return session.shutdown();
         }
-        let retirement = self
-            .worker
-            .get()
-            .expect("Contest requires a workspace run worker")
-            .invalidate_and_join(session.run_generation.scope());
+        let retirement = self.worker.get().map_or(Ok(()), |worker| {
+            worker.invalidate_and_join(session.run_generation.scope())
+        });
         combine_primary_and_cleanup_results(
             retirement,
             [("contest view shutdown", session.shutdown())],
@@ -1420,28 +1461,7 @@ where
                 Arc::clone(&home_open_task),
                 || {
                     let prepared = take_prepared_open(&start_prepared)?;
-                    match start_prepared_contest_entry(prepared, app_context, runs) {
-                        Ok(session) => Ok(session),
-                        Err(error) => {
-                            // A failed entry must not leave a Workspace watcher running in Home.
-                            let workspace_watched = runs.workspace_watcher.borrow().is_some();
-                            let watching = runs.stop_workspace_watch();
-                            let execution = if workspace_watched {
-                                runs.stop_worker()
-                            } else {
-                                Ok(())
-                            };
-                            let error = combine_primary_and_cleanup_results(
-                                Err(error),
-                                [
-                                    ("Workspace watcher shutdown", watching),
-                                    ("Workspace execution shutdown", execution),
-                                ],
-                            )
-                            .expect_err("contest entry failed");
-                            Err(error.to_string())
-                        }
-                    }
+                    start_home_entry(prepared, app_context, runs).map_err(|error| error.to_string())
                 },
                 || first_home_draw.take().and_then(|record| record()),
             ) {
@@ -1492,6 +1512,7 @@ where
                             .as_ref()
                             .expect("Workspace view has a watcher")
                             .saves(),
+                        runs.saves_from.get(),
                     )))
                 })
                 .clone();
@@ -1782,6 +1803,24 @@ fn finalize_prepared_contest_entry_with_hook(
         }
     }
     Ok(FinalizedContestEntry(entry))
+}
+
+/// An entry from Workspace Home. A failed entry leaves nothing admitting or running in Home.
+fn start_home_entry(
+    entry: PreparedContestEntry,
+    app_context: &AppContext,
+    runs: &mut WorkspaceRuns,
+) -> io::Result<ContestSession> {
+    let started = runs
+        .prepare_home_entry(&entry.environment.config)
+        .and_then(|()| start_prepared_contest_entry(entry, app_context, runs));
+    started.map_err(|error| {
+        combine_primary_and_cleanup_results(
+            Err(error),
+            [("Workspace watch suspension", runs.enter_home())],
+        )
+        .expect_err("contest entry failed")
+    })
 }
 
 fn start_prepared_contest_entry(
@@ -6944,19 +6983,20 @@ mod tests {
         write_empty_workspace(root.path());
         let app_context = AppContext::from_launch_root(root.path()).unwrap();
         let config_path = root.path().join("global-config.toml");
-        let open = |runs: &WorkspaceRuns, id| {
+        let entry = |id| {
             let destination = root.path().join(id);
-            let input = PreparedWatchInput::load(&destination, Some(id)).unwrap();
-            ContestSession::start_entry(
-                PreparedContestEntry {
-                    input,
-                    environment: ContestEnvironment::new(Config::load_from(&config_path).unwrap()),
-                },
-                &app_context,
-                runs,
-            )
-            .unwrap()
+            PreparedContestEntry {
+                input: PreparedWatchInput::load(&destination, Some(id)).unwrap(),
+                environment: ContestEnvironment::new(Config::load_from(&config_path).unwrap()),
+            }
         };
+        // A display switch inside a contest view, which keeps the running mode.
+        let open = |runs: &WorkspaceRuns, id| {
+            ContestSession::start_entry(entry(id), &app_context, runs).unwrap()
+        };
+        // An entry from Workspace Home, which applies the current Config.
+        let open_from_home =
+            |runs: &mut WorkspaceRuns, id| start_home_entry(entry(id), &app_context, runs).unwrap();
         save_healthy_contest(&root.path().join("abc483"), "abc483");
         save_healthy_contest(&root.path().join("abc480"), "abc480");
         let disabled = open(&runs, "abc483");
@@ -6974,7 +7014,7 @@ mod tests {
         assert!(runs.workspace_watcher.borrow().is_none());
         runs.return_home(switched).unwrap();
 
-        let first = open(&runs, "abc483");
+        let first = open_from_home(&mut runs, "abc483");
         let scope = first.run_generation.scope().clone();
         let results = first.results.clone();
         assert!(first.workspace_watched && first.watcher_thread.is_none());
@@ -7001,13 +7041,16 @@ mod tests {
             .unwrap();
         assert_eq!(generation.scope(), &scope);
         runs.return_home(second).unwrap();
-        assert!(runs.workspace_watcher.borrow().is_none());
-        assert!(runs.worker.get().is_none());
+        // Home keeps both threads but ends the execution session.
+        assert!(runs.workspace_watcher.borrow().is_some());
+        let worker = Arc::downgrade(runs.worker.get().unwrap());
         assert!(results.attach(mpsc::channel().0).is_err());
-        let reopened = open(&runs, "abc483");
+        // The entry applies the Config saved while the contest was displayed.
+        let reopened = open_from_home(&mut runs, "abc483");
         assert_ne!(reopened.run_generation.scope(), &scope);
         assert!(reopened.watcher_thread.is_some());
         assert!(runs.workspace_watcher.borrow().is_none());
+        assert!(worker.upgrade().is_none(), "OFF rebuilds the run worker");
         runs.return_home(reopened).unwrap();
         runs.shutdown().unwrap();
     }
@@ -7862,5 +7905,154 @@ mod tests {
             error.to_string(),
             "terminal restoration failed: cursor restore failed; worker shutdown also failed: worker join failed"
         );
+    }
+
+    mod workspace_home_lifecycle {
+        use super::*;
+
+        struct Home {
+            root: tempfile::TempDir,
+            context: AppContext,
+            runs: WorkspaceRuns,
+            config: Config,
+        }
+
+        impl Home {
+            fn new() -> Self {
+                let root = tempfile::tempdir().unwrap();
+                write_empty_workspace(root.path());
+                save_healthy_contest(&root.path().join("abc483"), "abc483");
+                save_healthy_contest(&root.path().join("abc480"), "abc480");
+                Self {
+                    context: AppContext::from_launch_root(root.path()).unwrap(),
+                    root,
+                    runs: WorkspaceRuns::default(),
+                    config: Config::parse("[watch]\ncross_contest = true\n").unwrap(),
+                }
+            }
+
+            fn open(&mut self, id: &str) -> io::Result<ContestSession> {
+                let destination = self.root.path().join(id);
+                start_home_entry(
+                    PreparedContestEntry {
+                        input: PreparedWatchInput::load(&destination, Some(id)).unwrap(),
+                        environment: ContestEnvironment::new(self.config.clone()),
+                    },
+                    &self.context,
+                    &mut self.runs,
+                )
+            }
+
+            fn watcher<T>(&self, read: impl FnOnce(&WorkspaceWatcher) -> T) -> T {
+                read(self.runs.workspace_watcher.borrow().as_ref().unwrap())
+            }
+
+            fn thread(&self) -> std::thread::ThreadId {
+                self.watcher(WorkspaceWatcher::thread_id_for_test)
+            }
+
+            fn worker(&self) -> std::sync::Weak<RunWorker> {
+                Arc::downgrade(self.runs.worker.get().unwrap())
+            }
+
+            /// Saves `id`'s source and waits until the watcher has handled its delivery.
+            fn save(&self, id: &str, content: &str) -> u64 {
+                std::fs::write(self.root.path().join(id).join("A.py"), content).unwrap();
+                self.watcher(|watcher| {
+                    watcher.settle_native_for_test(self.root.path()).unwrap();
+                    watcher.saves().accepted_sequence()
+                })
+            }
+        }
+
+        #[test]
+        fn return_home_keeps_the_watcher_and_worker_and_reopen_starts_a_new_session() {
+            let mut home = Home::new();
+            let first = home.open("abc483").unwrap();
+            let (thread, worker) = (home.thread(), home.worker());
+            let (scope, results) = (first.run_generation.scope().clone(), first.results.clone());
+            let indexed = home.watcher(|watcher| watcher.status().indexed);
+            let before = home.save("abc480", "print(1)\n");
+            assert!(before >= 1);
+            home.runs.return_home(first).unwrap();
+            assert!(
+                !results.is_registered(),
+                "Home discards the session's results"
+            );
+            assert!(home.watcher(|watcher| watcher.saves().latest_after(0).0.is_none()));
+            assert_eq!(
+                home.save("abc480", "print(2)\n"),
+                before,
+                "Home runs nothing"
+            );
+
+            let reopened = home.open("abc483").unwrap();
+            assert_eq!(home.thread(), thread, "reopen does not initialize again");
+            assert!(std::sync::Weak::ptr_eq(&home.worker(), &worker));
+            assert_eq!(home.watcher(|watcher| watcher.status().indexed), indexed);
+            assert_ne!(reopened.run_generation.scope(), &scope);
+            assert!(reopened.workspace_watched);
+            assert_eq!(home.runs.saves_from.get(), before);
+            assert_eq!(home.save("abc480", "print(3)\n"), before + 1);
+            // A display switch inside the view keeps the session.
+            let switched = home.runs.retire_contest(reopened);
+            switched.unwrap();
+            home.runs.shutdown().unwrap();
+            assert!(home.runs.workspace_watcher.borrow().is_none());
+            assert!(worker.upgrade().is_none(), "quit joins the worker");
+        }
+
+        #[test]
+        fn home_entry_rebuilds_for_a_changed_runner_or_an_ended_watcher_or_worker() {
+            let mut home = Home::new();
+            let session = home.open("abc483").unwrap();
+            home.runs.return_home(session).unwrap();
+            let thread = home.thread();
+
+            home.config.runner.timeout_seconds += 1.0;
+            let session = home.open("abc483").unwrap();
+            assert_ne!(home.thread(), thread, "a changed Runner Config rebuilds");
+            home.runs.return_home(session).unwrap();
+
+            let thread = home.thread();
+            home.watcher(WorkspaceWatcher::request_stop);
+            while !home.watcher(WorkspaceWatcher::is_finished) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let session = home.open("abc483").unwrap();
+            assert_ne!(home.thread(), thread, "an ended watcher is not reused");
+            home.runs.return_home(session).unwrap();
+
+            let (thread, worker) = (home.thread(), home.worker());
+            worker.upgrade().unwrap().request_stop();
+            let session = home.open("abc483").unwrap();
+            assert_ne!(home.thread(), thread);
+            assert!(worker.upgrade().is_none(), "an ended worker is replaced");
+            home.runs.return_home(session).unwrap();
+            home.runs.shutdown().unwrap();
+        }
+
+        #[test]
+        fn a_failed_home_entry_leaves_the_watcher_suspended() {
+            let mut home = Home::new();
+            let session = home.open("abc483").unwrap();
+            home.runs.return_home(session).unwrap();
+            let thread = home.thread();
+            let before = home.save("abc480", "print(1)\n");
+            // Prepared, then deleted before the entry is started.
+            let destination = home.root.path().join("abc480");
+            let entry = PreparedContestEntry {
+                input: PreparedWatchInput::load(&destination, Some("abc480")).unwrap(),
+                environment: ContestEnvironment::new(home.config.clone()),
+            };
+            std::fs::remove_dir_all(&destination).unwrap();
+            assert!(start_home_entry(entry, &home.context, &mut home.runs).is_err());
+            assert_eq!(home.thread(), thread);
+            assert_eq!(home.save("abc483", "print(2)\n"), before, "still in Home");
+            let session = home.open("abc483").unwrap();
+            assert_eq!(home.save("abc483", "print(3)\n"), before + 1);
+            home.runs.return_home(session).unwrap();
+            home.runs.shutdown().unwrap();
+        }
     }
 }

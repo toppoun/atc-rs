@@ -3,13 +3,14 @@
 Developer tool for timing Cross-Contest Watch on a copy of a real Workspace. It drives
 the unmodified TUI through a Windows ConPTY and reads process counters. Results and
 procedures are recorded in
-[docs/internal/windows-cross-contest-performance-p0-p1.md](../../docs/internal/windows-cross-contest-performance-p0-p1.md)
-and [docs/internal/windows-cross-contest-performance-p2.md](../../docs/internal/windows-cross-contest-performance-p2.md).
+[docs/internal/windows-cross-contest-performance-p0-p1.md](../../docs/internal/windows-cross-contest-performance-p0-p1.md),
+[docs/internal/windows-cross-contest-performance-p2.md](../../docs/internal/windows-cross-contest-performance-p2.md),
+and [docs/internal/windows-cross-contest-performance-p3.md](../../docs/internal/windows-cross-contest-performance-p3.md).
 Requires Windows 10 1809 or later and Python 3 (standard library only).
 
 | File | Role |
 | --- | --- |
-| `bench.py` | `copy`, `open`, `runtime` and `summary` subcommands |
+| `bench.py` | `copy`, `open`, `runtime`, `cycles` and `summary` subcommands |
 | `console.py` | ConPTY console, screen model, process counters (handles, CPU, memory, threads) |
 | `instrument.py` | Writes an instrumented copy of a source tree for phase timings and file-open counts |
 | `probe.rs` | Measurement module injected by `instrument.py`; never part of the product |
@@ -42,6 +43,7 @@ python -I tools/cross-contest-perf/bench.py copy --source target/perf-p0p1/ws/te
 # Measurements append JSON lines.
 python -I tools/cross-contest-perf/bench.py open --binary target/release/atc.exe --root target/perf-p0p1/ws/warm --runs 5 --label after --out target/perf-p0p1/results.jsonl
 python -I tools/cross-contest-perf/bench.py runtime --binary target/release/p1_after_probe.exe --root target/perf-p0p1/ws/warm --runs 3 --modes on --label after-runtime --out target/perf-p0p1/results.jsonl
+python -I tools/cross-contest-perf/bench.py cycles --binary target/release/atc.exe --root target/perf-p0p1/ws/warm --runs 3 --modes on --cycles 5 --idle 10 --label after-cycles --out target/perf-p0p1/results.jsonl
 python -I tools/cross-contest-perf/bench.py summary target/perf-p0p1/results.jsonl
 ```
 
@@ -55,6 +57,11 @@ files), `diagnose_owner`, `deferred_sample_check` and `sample_utf8_validate`.
 `--hidden` contest, once more in the first one, and twice in the displayed contest. Only an
 instrumented binary reports save -> admission (`accepted`), save -> Sample Test start
 (`run-started`), samples loaded (`samples-loaded`) and the deferred sample check.
+
+`cycles` opens `--ids[0]`, idles `--idle` seconds in the contest, then repeats `--cycles`
+times: Workspace Home, idle in Home, re-Open. It ends with Home and `q`, and records the
+time from `q` to process exit (`quit_ms`). Each idle window reports CPU share, private
+memory, handles and threads.
 
 `instrument.py` anchors its edits to source text and asserts each match count. When a
 function it measures is renamed, update the table in the script instead of loosening it.

@@ -29,11 +29,13 @@ struct Preparation {
 }
 
 impl SavedViewSwitch {
-    pub(super) fn new(root: PathBuf, receipts: SaveReceipts) -> Self {
+    /// Saves accepted through `handled_through` are never offered: a reopened Workspace
+    /// view starts after the saves of the execution session that Home ended.
+    pub(super) fn new(root: PathBuf, receipts: SaveReceipts, handled_through: u64) -> Self {
         Self {
             receipts,
             root,
-            handled_through: 0,
+            handled_through,
             job: None,
             failure: None,
             next: None,
@@ -336,6 +338,7 @@ mod tests {
             SavedViewSwitch::new(
                 self.root.path().to_path_buf(),
                 self.watch(|watcher| Ok(watcher.saves())),
+                self.runs.saves_from.get(),
             )
         }
 
@@ -697,5 +700,60 @@ mod tests {
             assert!(switch.job.is_none());
             assert!(switch.take_next().is_none());
         }
+    }
+
+    #[test]
+    fn a_reopened_view_never_offers_saves_from_before_or_during_home() {
+        let fixture = Fixture::new();
+        let switch = fixture.coordinator();
+        fixture.save(&switch, "abc482");
+        drop(switch);
+        let Fixture {
+            session,
+            mut runs,
+            root,
+        } = fixture;
+        runs.return_home(session).unwrap();
+        // Saved in Home: absorbed into the baseline without a receipt.
+        let home = root.path().join("abc483/A.py");
+        fs::write(&home, "print('home')\n").unwrap();
+        let watcher = runs.workspace_watcher.borrow();
+        let receipts = watcher.as_ref().unwrap().saves();
+        watcher.as_ref().unwrap().notify_for_test(&home).unwrap();
+        assert_eq!(receipts.accepted_sequence(), 1);
+        drop(watcher);
+
+        let context = AppContext::from_launch_root(root.path()).unwrap();
+        let session = super::super::start_home_entry(
+            super::super::PreparedContestEntry {
+                input: super::super::PreparedWatchInput::load(
+                    &root.path().join("abc481"),
+                    Some("abc481"),
+                )
+                .unwrap(),
+                environment: ContestEnvironment::new(
+                    crate::config::Config::parse("[watch]\ncross_contest = true\n").unwrap(),
+                ),
+            },
+            &context,
+            &mut runs,
+        )
+        .unwrap();
+        assert_eq!(runs.saves_from.get(), 1);
+        let fixture = Fixture {
+            session,
+            runs,
+            root,
+        };
+        let mut switch = fixture.coordinator();
+        assert!(matches!(
+            fixture.poll(&mut switch, false),
+            SavedViewUpdate::Status(None)
+        ));
+        let save = fixture.save(&switch, "abc483");
+        assert_eq!(save.sequence, 2);
+        await_switch(&fixture, &mut switch);
+        let (session, _) = switch.take_next().unwrap();
+        assert_eq!(session.run_generation.scope().contest_id(), "abc483");
     }
 }

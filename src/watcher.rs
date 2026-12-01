@@ -169,7 +169,12 @@ impl WorkspaceInbox {
         if self.deadline? > now {
             return None;
         }
-        self.deadline = None;
+        self.take_received()
+    }
+
+    /// Every callback received so far, ignoring the fixed window.
+    fn take_received(&mut self) -> Option<WorkspaceBatch> {
+        self.deadline.take()?;
         let mut ordered: Vec<_> = self.paths.drain().collect();
         ordered.sort_unstable_by_key(|(_, (_, sequence))| *sequence);
         Some(WorkspaceBatch {
@@ -242,6 +247,65 @@ impl WorkspaceFileWatcher {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take_ready(now)
+    }
+
+    /// Takes every callback received so far, including those whose fixed window has not
+    /// ended. Callbacks recorded after this call form the next batch.
+    pub(crate) fn take_received(&self) -> Option<WorkspaceBatch> {
+        self.inbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_received()
+    }
+
+    /// Returns after the backend has closed the directory handles of every earlier
+    /// `unregister`. ReadDirectoryChangesW handles block renaming an ancestor directory,
+    /// and notify 8 neither acknowledges `unwatch` nor waits for `Drop`. Its server thread
+    /// applies requests in order, so the reply to a later request is the barrier.
+    #[cfg(windows)]
+    pub(crate) fn confirm_released(&mut self) -> io::Result<()> {
+        self.watcher
+            .configure(notify::Config::default())
+            .map(|_| ())
+            .map_err(io::Error::other)
+    }
+
+    /// inotify removes a watch synchronously and its watches do not block renames.
+    #[cfg(not(any(windows, target_os = "macos")))]
+    pub(crate) fn confirm_released(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Unregisters `directories`, confirms that their handles are closed and drops the
+    /// backend. The notify server waits for each cancelled read without a limit, so this
+    /// runs on its own thread and reports an error if it has not finished in `limit`. The
+    /// thread then still finishes or ends with the process, and nothing waits for it.
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn close(mut self, directories: Vec<PathBuf>, limit: Duration) -> io::Result<()> {
+        let (done, finished) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("atc-watch-release".into())
+            .spawn(move || {
+                let mut result = Ok(());
+                for directory in &directories {
+                    if let Err(error) = self.unregister(directory) {
+                        result = result.and(Err(error));
+                    }
+                }
+                let result = result.and_then(|()| self.confirm_released());
+                drop(self);
+                let _ = done.send(result);
+            })?;
+        match finished.recv_timeout(limit) {
+            Ok(result) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Workspace watch directory handles were not confirmed closed",
+            )),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::other(
+                "Workspace watch release thread ended without a result",
+            )),
+        }
     }
 
     pub(crate) fn has_pending_source(&self, path: &Path, epoch: u64) -> bool {
@@ -973,5 +1037,30 @@ mod tests {
         .unwrap();
 
         assert_eq!(batch, [a, b]);
+    }
+
+    /// Windows: `unregister` only queues the request in notify 8, and an open directory
+    /// handle blocks renaming its ancestors. After `confirm_released`, the ancestor of
+    /// every unregistered directory can be renamed at once.
+    #[cfg(windows)]
+    #[test]
+    fn confirmed_release_allows_renaming_the_ancestor_at_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("parent");
+        let moved = temp.path().join("moved");
+        let watched = parent.join("contest");
+        std::fs::create_dir_all(&watched).unwrap();
+        let mut watcher = WorkspaceFileWatcher::new().unwrap();
+        for _ in 0..200 {
+            watcher.register(&watched).unwrap();
+            assert!(
+                std::fs::rename(&parent, &moved).is_err(),
+                "a registered directory blocks renaming its ancestor"
+            );
+            watcher.unregister(&watched).unwrap();
+            watcher.confirm_released().unwrap();
+            std::fs::rename(&parent, &moved).unwrap();
+            std::fs::rename(&moved, &parent).unwrap();
+        }
     }
 }
