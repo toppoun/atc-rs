@@ -101,7 +101,12 @@ impl SavedViewSwitch {
         if collecting {
             return Self::preparing();
         }
-        SavedViewUpdate::Status(self.failure.clone())
+        SavedViewUpdate::Status(self.failure.clone().or_else(|| {
+            // The view is usable meanwhile. Other contests become watched one by one.
+            self.receipts
+                .initialization()
+                .map(|(ready, total)| format!("Initializing watches: {ready}/{total}").into())
+        }))
     }
 
     fn complete(
@@ -323,6 +328,14 @@ mod tests {
                 &runs,
             )
             .unwrap();
+            // The opened contest is ready. These tests also save to the other contests,
+            // which are indexed in the background.
+            runs.workspace_watcher
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .wait_initialized_for_test()
+                .unwrap();
             Self {
                 root,
                 runs,
@@ -755,5 +768,107 @@ mod tests {
         await_switch(&fixture, &mut switch);
         let (session, _) = switch.take_next().unwrap();
         assert_eq!(session.run_generation.scope().contest_id(), "abc483");
+    }
+
+    /// The status line reports the background initialization while the view is usable, and
+    /// clears when every contest is watched.
+    #[test]
+    fn the_status_line_shows_watch_initialization_until_every_contest_is_ready() {
+        use crate::commands::attempt_executor::RunContext;
+        use crate::commands::watch_worker::RunWorker;
+        use crate::commands::workspace_watch::StartupPoint as Point;
+
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join(".atc-workspace.toml"), "version = 1\n").unwrap();
+        let contests: Vec<_> = ["abc481", "abc482", "abc483"]
+            .into_iter()
+            .map(|id| {
+                let task_id = format!("{id}_a");
+                let contest = crate::model::Contest {
+                    contest_id: id.into(),
+                    problems: vec![crate::model::Problem {
+                        index: "A".into(),
+                        title: "Problem A".into(),
+                        url: format!("https://atcoder.jp/contests/{id}/tasks/{task_id}"),
+                        task_id,
+                        sample_count: 0,
+                    }],
+                };
+                workspace::save_metadata(&root.path().join(id), &contest).unwrap();
+                contest
+            })
+            .collect();
+        let (reached, reach) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        // Held once, at the first baseline of the last contest.
+        let mut hold = Some((reached, std::sync::Mutex::new(released)));
+        let worker = Arc::new(RunWorker::start_workspace().unwrap());
+        let watcher = WorkspaceWatcher::start_with_startup_hook_for_test(
+            root.path(),
+            crate::config::RunnerConfig::default(),
+            worker.clone(),
+            Box::new(move |point, _| {
+                if let Point::Baseline(path) = point
+                    && path.parent().unwrap().ends_with("abc483")
+                    && let Some((reached, released)) = hold.take()
+                {
+                    let _ = reached.send(());
+                    let _ = released
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(8));
+                }
+            }),
+        )
+        .unwrap();
+        // The background holds at the last contest's baselines.
+        reach.recv_timeout(Duration::from_secs(8)).unwrap();
+        // Any visible scope: only a save would be compared with it. A contest outside the
+        // Workspace, since the watcher registers the Workspace contests itself.
+        let outside = tempfile::tempdir().unwrap();
+        let mut visible_contest = contests[0].clone();
+        visible_contest.contest_id = "abc999".into();
+        visible_contest.problems[0].task_id = "abc999_a".into();
+        visible_contest.problems[0].url =
+            "https://atcoder.jp/contests/abc999/tasks/abc999_a".into();
+        let destination = outside.path().join("abc999");
+        workspace::save_metadata(&destination, &visible_contest).unwrap();
+        let (visible, _results) = worker
+            .register_retained(
+                RunContext::new(
+                    destination,
+                    &visible_contest,
+                    crate::config::RunnerConfig::default(),
+                    None,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let run_tx = worker.sender();
+        let mut switch = SavedViewSwitch::new(root.path().to_path_buf(), watcher.saves(), 0);
+        let mut poll = || {
+            switch.update(
+                SavedViewEvent::Poll { blocked: false },
+                visible.scope(),
+                &run_tx,
+            )
+        };
+        // Published per slice: the count may still be the one before the held slice.
+        let shown = match poll() {
+            SavedViewUpdate::Status(Some(status)) => status.to_string(),
+            _ => panic!("the status line shows no initialization"),
+        };
+        assert!(
+            ["0/3", "1/3", "2/3"]
+                .map(|count| format!("Initializing watches: {count}"))
+                .contains(&shown),
+            "{shown}"
+        );
+        release.send(()).unwrap();
+        watcher.wait_initialized_for_test().unwrap();
+        assert!(matches!(poll(), SavedViewUpdate::Status(None)));
+        drop(switch);
+        watcher.stop().unwrap();
+        Arc::into_inner(worker).unwrap().stop_and_join().unwrap();
     }
 }

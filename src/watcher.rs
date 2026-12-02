@@ -64,6 +64,9 @@ pub(crate) struct WatchInterests {
     pub(crate) paths: HashMap<PathBuf, Option<u64>>,
     pub(crate) parents: std::collections::HashSet<PathBuf>,
     pub(crate) contests: std::collections::HashSet<PathBuf>,
+    /// Registered contest directories whose sources are not indexed yet. A callback for any
+    /// other file there is held until the contest is indexed (`index_sources`).
+    pub(crate) pending: std::collections::HashSet<PathBuf>,
 }
 
 #[derive(Default)]
@@ -71,6 +74,8 @@ struct WorkspaceInbox {
     interests: WatchInterests,
     deadline: Option<Instant>,
     paths: HashMap<PathBuf, (u64, u64)>,
+    /// Callbacks in pending contest directories, with their arrival sequence.
+    early: HashMap<PathBuf, u64>,
     sequence: u64,
     reconcile: bool,
     rescan: bool,
@@ -122,6 +127,7 @@ impl WorkspaceInbox {
                         .then_some(None)
                     });
                     let Some(interest) = interest else {
+                        self.record_early(path, event.kind, now);
                         continue;
                     };
                     #[cfg(target_os = "macos")]
@@ -163,6 +169,30 @@ impl WorkspaceInbox {
                 self.deadline.get_or_insert(now + DEBOUNCE_DURATION);
             }
         }
+    }
+
+    /// A callback in a registered directory of a contest that is not indexed yet. It keeps
+    /// its place in the arrival order and becomes an ordinary notification once the contest
+    /// is indexed. Attribute-only changes are ignored like those of indexed sources.
+    fn record_early(&mut self, path: PathBuf, kind: EventKind, now: Instant) {
+        if !path
+            .parent()
+            .is_some_and(|parent| self.interests.pending.contains(parent))
+            || matches!(
+                kind,
+                EventKind::Modify(ModifyKind::Metadata(kind)) if kind != MetadataKind::WriteTime
+            )
+        {
+            return;
+        }
+        if self.early.len() == MAX_WORKSPACE_PATHS_PER_BATCH && !self.early.contains_key(&path) {
+            // Like an overflowing batch: a lost callback before the baseline is not recovered.
+            self.rescan = true;
+            self.deadline.get_or_insert(now + DEBOUNCE_DURATION);
+            return;
+        }
+        self.sequence += 1;
+        self.early.insert(path, self.sequence);
     }
 
     fn take_ready(&mut self, now: Instant) -> Option<WorkspaceBatch> {
@@ -216,10 +246,65 @@ impl WorkspaceFileWatcher {
     }
 
     pub(crate) fn set_interests(&self, interests: WatchInterests) {
-        self.inbox
+        let mut inbox = self
+            .inbox
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .interests = interests;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inbox.early.retain(|path, _| {
+            path.parent()
+                .is_some_and(|parent| interests.pending.contains(parent))
+        });
+        inbox.interests = interests;
+    }
+
+    /// Installs the indexed sources of a pending contest directory. Held callbacks for those
+    /// sources join the next batch with `epoch`, in their arrival order. Callbacks for other
+    /// files there are dropped. One lock, so no callback falls between the two interests.
+    pub(crate) fn index_sources(&self, directory: &Path, sources: &[(PathBuf, u64)]) {
+        let mut inbox = self
+            .inbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inbox.interests.pending.remove(directory);
+        for (path, epoch) in sources {
+            inbox.interests.paths.insert(path.clone(), Some(*epoch));
+        }
+        let held: Vec<_> = inbox
+            .early
+            .extract_if(|path, _| path.parent() == Some(directory))
+            .collect();
+        for (path, sequence) in held {
+            let Some((_, epoch)) = sources.iter().find(|(source, _)| *source == path) else {
+                continue;
+            };
+            if inbox.paths.len() == MAX_WORKSPACE_PATHS_PER_BATCH
+                && !inbox.paths.contains_key(&path)
+            {
+                inbox.rescan = true;
+            } else {
+                inbox.paths.entry(path).or_insert((*epoch, sequence));
+                inbox.peak_paths = inbox.peak_paths.max(inbox.paths.len());
+            }
+            inbox
+                .deadline
+                .get_or_insert(Instant::now() + DEBOUNCE_DURATION);
+        }
+    }
+
+    /// Pending contest directories with held callbacks.
+    pub(crate) fn notified_pending(&self) -> Vec<PathBuf> {
+        let inbox = self
+            .inbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut directories: Vec<_> = inbox
+            .early
+            .keys()
+            .filter_map(|path| path.parent().map(Path::to_path_buf))
+            .collect();
+        directories.sort_unstable();
+        directories.dedup();
+        directories
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -335,17 +420,18 @@ impl WorkspaceFileWatcher {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = WorkspaceInbox::default();
     }
 
-    /// Waits until a callback for `path` is held for the next batch.
+    /// Waits until a callback for `path` is held for the next batch, or until its contest
+    /// is indexed.
     #[cfg(all(test, not(target_os = "macos")))]
     pub(crate) fn wait_received_for_test(&self, path: &Path) {
         let deadline = Instant::now() + Duration::from_secs(8);
-        while !self
-            .inbox
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .paths
-            .contains_key(path)
-        {
+        while !{
+            let inbox = self
+                .inbox
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inbox.paths.contains_key(path) || inbox.early.contains_key(path)
+        } {
             assert!(
                 Instant::now() < deadline,
                 "no notification for {}",
@@ -379,6 +465,7 @@ impl WorkspaceFileWatcher {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         inbox.paths.clear();
+        inbox.early.clear();
         inbox.deadline = None;
         inbox.reconcile = false;
         inbox.rescan = false;

@@ -186,6 +186,20 @@ edit(WATCH, "            self.recovery_requested = true;\n            while self
      optional=True)
 # P2 and later read the baselines in one pass after the registrations.
 fn(WATCH, "take_baselines", "baseline_pass", 1, optional=True)
+# P4A and later: background initialization in slices on the watcher thread, the opened
+# contest first. The events give the slice durations and the end of the initialization.
+fn(WATCH, "index_pending", "index_pending", 1, optional=True)
+fn(WATCH, "take_baselines_of", "opened_contest_baselines", 1, optional=True)
+edit(WATCH, "        let deadline = Instant::now() + INIT_SLICE_TIME;",
+     '        crate::phase8b::runtime("init-slice-begin");\n'
+     "        let deadline = Instant::now() + INIT_SLICE_TIME;", optional=True)
+edit(WATCH, "        self.finish_initialization_if_done();\n        self.publish_progress();\n    }",
+     '        crate::phase8b::runtime("init-slice-end");\n'
+     "        self.finish_initialization_if_done();\n        self.publish_progress();\n    }",
+     optional=True)
+edit(WATCH, "        if std::mem::take(&mut self.initializing) {",
+     "        if std::mem::take(&mut self.initializing) {\n"
+     '            crate::phase8b::runtime("init-complete");', optional=True)
 before_p2 = "fn take_baselines" not in read(WATCH)
 for old, expression in [
     ("let stamp = context.source_stamp(&source.path).unwrap_or(None);", "context.source_stamp(&source.path)"),

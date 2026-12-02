@@ -5,12 +5,13 @@ the unmodified TUI through a Windows ConPTY and reads process counters. Results 
 procedures are recorded in
 [docs/internal/windows-cross-contest-performance-p0-p1.md](../../docs/internal/windows-cross-contest-performance-p0-p1.md),
 [docs/internal/windows-cross-contest-performance-p2.md](../../docs/internal/windows-cross-contest-performance-p2.md),
-and [docs/internal/windows-cross-contest-performance-p3.md](../../docs/internal/windows-cross-contest-performance-p3.md).
+[docs/internal/windows-cross-contest-performance-p3.md](../../docs/internal/windows-cross-contest-performance-p3.md),
+and [docs/internal/windows-cross-contest-performance-p4a.md](../../docs/internal/windows-cross-contest-performance-p4a.md).
 Requires Windows 10 1809 or later and Python 3 (standard library only).
 
 | File | Role |
 | --- | --- |
-| `bench.py` | `copy`, `open`, `runtime`, `cycles` and `summary` subcommands |
+| `bench.py` | `copy`, `open`, `runtime`, `cycles`, `init` and `summary` subcommands |
 | `console.py` | ConPTY console, screen model, process counters (handles, CPU, memory, threads) |
 | `instrument.py` | Writes an instrumented copy of a source tree for phase timings and file-open counts |
 | `probe.rs` | Measurement module injected by `instrument.py`; never part of the product |
@@ -52,6 +53,13 @@ Open, a manual switch, Workspace Home return and re-Open, alternating OFF/ON per
 With an instrumented binary it also stores span counters per confirmation
 (`first_trace`, ...), for example `regular_open_nofollow` (no-follow opens of regular
 files), `diagnose_owner`, `deferred_sample_check` and `sample_utf8_validate`.
+
+`init` opens `--ids[0]` and waits until the status line no longer shows
+`Initializing watches` (every contest watched, P4A and later). `--during` adds one action
+right after the draw: `save` (saves `A.py` of `--hidden[-1]`, reports save -> admission with
+an instrumented binary), `switch` (manual switch to `--ids[1]`) or `home` (Workspace Home,
+then Open `--ids[1]`). An instrumented binary also reports the background slices
+(`init_slices`, `init_slice_max_ms`) and the `init-complete` event.
 
 `runtime` opens `--ids[0]`, waits `--idle` seconds for idle CPU, then saves `A.py` in each
 `--hidden` contest, once more in the first one, and twice in the displayed contest. Only an

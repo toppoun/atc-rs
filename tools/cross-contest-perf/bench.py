@@ -7,6 +7,9 @@ Subcommands (run from the repository root with `python -I`):
   runtime  Open, idle window, then saves to hidden and displayed contests.
   cycles   Open, idle in the contest, then repeated Home (idle) -> re-Open, then quit from
            Home. Idle CPU, memory, handles and threads per state and per cycle.
+  init     P4A background initialization: Open -> drawn, then until the status line no longer
+           shows "Initializing watches", with one action right after the draw (--during): a
+           save to a contest that is not indexed yet, a manual switch, or Home -> re-Open.
   summary  Medians of a results file.
 
 Every run points APPDATA (Global Config, Cookie) and LOCALAPPDATA (Registry) at new
@@ -301,6 +304,86 @@ def run_cycles(args, enabled, index):
     return result
 
 
+INIT = "Initializing watches"
+
+
+def run_init(args, enabled, index):
+    tag = f"{args.label}-{int(enabled)}-{index}-{time.time_ns()}"
+    config = isolated(args.env, enabled, tag)
+    os.environ["ATC_PHASE8B_TRACE"] = str(args.trace / "init")
+    os.environ["ATC_PHASE8B_TAG"] = tag
+    log = args.trace / f"events-{tag}.csv"
+    log.write_text("", encoding="utf-8")
+    # Only an instrumented binary writes events: admissions and initialization slices.
+    os.environ["ATC_PHASE8B_RUNTIME"] = str(log)
+    first, second = args.ids
+    dirs = contest_dirs(args.root)
+    console = Console(args.binary, [], args.root, config)
+    result = dict(during=args.during)
+    finished = False
+    try:
+        home(console)
+        result["home"] = stats(console)
+        before = len(console.data)
+        console.send(b"c")
+        console.wait("Open Contest", before)
+        console.send(first.encode())
+        console.wait(f"> {first}", before)
+        start = time.perf_counter()
+        wall = time.time_ns()
+        console.send(b"\r")
+        result["first_ms"] = (contest(console, first, enabled) - start) * 1000
+        result["first"] = stats(console)
+        result["initializing_at_draw"] = INIT in console.screen.text()
+        if args.during == "save":
+            # The last contest by ID is indexed last unless its callback promotes it.
+            target = args.hidden[-1]
+            saved = time.time_ns()
+            save(dirs[target] / "A.py", f"print(input())\n# {tag}\n")
+            at = first_after(log, "accepted", saved, 15)
+            result["save_contest"] = target
+            result["save_accepted_ms"] = None if at is None else (at - saved) / 1e6
+        elif args.during == "switch":
+            result["initializing_at_action"] = INIT in console.screen.text()
+            result["action_ms"] = open_modal(console, second, "Switch Contest", enabled)
+        elif args.during == "home":
+            result["initializing_at_action"] = INIT in console.screen.text()
+            begin = time.perf_counter()
+            console.send(b":Back to Workspace Home\r")
+            result["return_ms"] = (home(console) - begin) * 1000
+            result["action_ms"] = open_modal(console, second, "Open Contest", enabled)
+        if enabled:
+            ready = wait(console, lambda screen: INIT not in screen
+                         and "Preparing saved source view" not in screen, timeout=120)
+            result["all_ready_ms"] = (ready - start) * 1000
+        complete = first_after(log, "init-complete", wall, 0)
+        result["init_complete_ms"] = None if complete is None else (complete - wall) / 1e6
+        rows = events(log)
+        slices, begin = [], None
+        for name, at in rows:
+            if name == "init-slice-begin":
+                begin = at
+            elif name == "init-slice-end" and begin is not None:
+                slices.append((at - begin) / 1e6)
+                begin = None
+        if slices:
+            result["init_slices"] = len(slices)
+            result["init_slice_max_ms"] = max(slices)
+            result["init_slice_total_ms"] = sum(slices)
+        result["ready"] = stats(console)
+        console.send(b":Back to Workspace Home\r")
+        home(console)
+        begin = time.perf_counter()
+        console.send(b"q")
+        console.end(True)
+        result["quit_ms"] = (time.perf_counter() - begin) * 1000
+        finished = True
+    finally:
+        if not finished:
+            console.end(False)
+    return result
+
+
 def summary(path):
     rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
     groups = {}
@@ -313,6 +396,21 @@ def summary(path):
 
     for (label, scenario, enabled), items in groups.items():
         print(f"== {label} {scenario} {'ON' if enabled else 'OFF'} (n={len(items)})")
+        if scenario == "init":
+            for key in ("first_ms", "action_ms", "return_ms", "save_accepted_ms", "all_ready_ms",
+                        "init_complete_ms", "init_slices", "init_slice_max_ms",
+                        "init_slice_total_ms", "quit_ms"):
+                values = [item.get(key) for item in items]
+                if any(value is not None for value in values):
+                    print(f"  {key}: median {med(values)} values "
+                          f"{[None if v is None else round(v, 1) for v in values]}")
+            for key in ("initializing_at_draw", "initializing_at_action"):
+                if any(key in item for item in items):
+                    print(f"  {key}: {[item.get(key) for item in items]}")
+            print(f"  ready: private MiB {med([i['ready']['private'] / 2**20 for i in items])} "
+                  f"handles {med([i['ready']['handles'] for i in items])} threads "
+                  f"{med([i['ready']['threads'] for i in items])}")
+            continue
         if scenario == "cycles":
             def counter(key, field):
                 return med([item[key][field] for item in items])
@@ -374,7 +472,7 @@ def main():
     copy = sub.add_parser("copy")
     copy.add_argument("--source", type=Path, required=True)
     copy.add_argument("--dest", type=Path, required=True)
-    for name in ("open", "runtime", "cycles"):
+    for name in ("open", "runtime", "cycles", "init"):
         item = sub.add_parser(name)
         item.add_argument("--binary", type=Path, required=True)
         item.add_argument("--root", type=Path, required=True)
@@ -386,8 +484,12 @@ def main():
         item.add_argument("--env", type=Path, default=Path("target/perf-p0p1/env"))
         item.add_argument("--trace", type=Path, default=Path("target/perf-p0p1/trace"))
         item.add_argument("--cache", default="warm", help="label only: warm or fresh")
-        if name == "runtime":
+        if name in ("runtime", "init"):
             item.add_argument("--hidden", nargs="+", default=["abc466", "abc467", "abc468"])
+        if name == "init":
+            item.add_argument("--during", choices=["none", "save", "switch", "home"],
+                              default="none")
+        if name == "runtime":
             item.add_argument("--idle", type=float, default=30)
             item.add_argument("--gap", type=float, default=2)
         if name == "cycles":
@@ -410,7 +512,8 @@ def main():
     args.trace = args.trace.resolve()
     args.trace.mkdir(parents=True, exist_ok=True)
     modes = [mode == "on" for mode in args.modes.split(",")]
-    scenario = dict(open=run_open, runtime=run_runtime, cycles=run_cycles)[args.command]
+    scenario = dict(open=run_open, runtime=run_runtime, cycles=run_cycles,
+                    init=run_init)[args.command]
     with args.out.open("a", encoding="utf-8") as output:
         for index in range(args.runs):
             # Alternate the order so neither mode always runs on a warmer cache.

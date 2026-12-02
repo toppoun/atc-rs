@@ -7971,6 +7971,8 @@ mod tests {
             let first = home.open("abc483").unwrap();
             let (thread, worker) = (home.thread(), home.worker());
             let (scope, results) = (first.run_generation.scope().clone(), first.results.clone());
+            home.watcher(WorkspaceWatcher::wait_initialized_for_test)
+                .unwrap();
             let indexed = home.watcher(|watcher| watcher.status().indexed);
             let before = home.save("abc480", "print(1)\n");
             assert!(before >= 1);
@@ -8030,6 +8032,42 @@ mod tests {
             assert!(worker.upgrade().is_none(), "an ended worker is replaced");
             home.runs.return_home(session).unwrap();
             home.runs.shutdown().unwrap();
+        }
+
+        /// Workspace Home, re-Open, a Config rebuild and quit while contests are still being
+        /// indexed in the background. Each Open waits only for its own contest.
+        #[test]
+        fn home_rebuild_and_quit_during_background_initialization() {
+            let mut home = Home::new();
+            for number in 100..160 {
+                let id = format!("abc{number}");
+                save_healthy_contest(&home.root.path().join(&id), &id);
+            }
+            let session = home.open("abc483").unwrap();
+            home.runs.return_home(session).unwrap();
+            let thread = home.thread();
+            // Possibly not indexed yet: the open indexes it first.
+            let session = home.open("abc159").unwrap();
+            assert_eq!(home.thread(), thread, "the initializing watcher is kept");
+            home.runs.return_home(session).unwrap();
+
+            home.config.runner.timeout_seconds += 1.0;
+            let session = home.open("abc480").unwrap();
+            assert_ne!(home.thread(), thread, "a changed Runner Config rebuilds");
+            let first = home.save("abc480", "print(1)\n");
+            assert_eq!(first, 1, "the new watcher admits the save");
+            home.runs.return_home(session).unwrap();
+
+            // Quit right after an Open that started a new initialization.
+            home.config.runner.timeout_seconds += 1.0;
+            let session = home.open("abc100").unwrap();
+            let worker = home.worker();
+            let quit = home.runs.shutdown();
+            let view = session.shutdown();
+            quit.unwrap();
+            view.unwrap();
+            assert!(home.runs.workspace_watcher.borrow().is_none());
+            assert!(worker.upgrade().is_none(), "quit joins the worker");
         }
 
         #[test]

@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::path::{Path, PathBuf};
@@ -32,6 +32,8 @@ const MANIFEST_POLL: Duration = Duration::from_secs(1);
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(15);
 const SOURCE_SLICE_TIME: Duration = Duration::from_millis(2);
 const SOURCE_SLICE_CANDIDATES: usize = 24;
+/// Background initialization work per turn: indexing one contest or reading baselines.
+const INIT_SLICE_TIME: Duration = Duration::from_millis(2);
 /// Upper bound on waiting for the notify backend to close the handles of a stopped watcher.
 #[cfg(not(target_os = "macos"))]
 const RELEASE_LIMIT: Duration = Duration::from_secs(5);
@@ -54,6 +56,8 @@ pub(super) struct WatchStatus {
     latest_notification: Option<SaveReceipt>,
     pending_notification: Option<SaveReceipt>,
     pub(super) warning: Option<String>,
+    /// Ready and known contests while the initial background initialization runs.
+    pub(super) initialization: Option<(usize, usize)>,
 }
 
 /// Save order is independent of attempt admission, cancellation and requeue.
@@ -108,6 +112,14 @@ impl SaveReceipts {
                 false,
             )
         }
+    }
+
+    /// `(ready, total)` contests until the first background initialization completes.
+    pub(super) fn initialization(&self) -> Option<(usize, usize)> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .initialization
     }
 
     pub(super) fn is_current(&self, sequence: u64) -> bool {
@@ -192,6 +204,8 @@ enum Command {
     Settled(mpsc::Sender<io::Result<bool>>),
     #[cfg(test)]
     Recover(mpsc::Sender<io::Result<()>>),
+    #[cfg(test)]
+    Initialized(mpsc::Sender<io::Result<bool>>),
 }
 
 impl WorkspaceWatcher {
@@ -245,11 +259,9 @@ impl WorkspaceWatcher {
                     thread_status,
                 );
                 configure(&mut index);
+                // Ready after discovery and the directory registrations. Contests are indexed
+                // in the background, the opened one first (`attach`).
                 let initial = index.initialize();
-                #[cfg(test)]
-                {
-                    index.startup_hook = None;
-                }
                 let _ = ready.send(
                     initial
                         .as_ref()
@@ -386,6 +398,20 @@ impl WorkspaceWatcher {
         Ok(())
     }
 
+    /// Waits until every known contest is indexed and has its baselines.
+    #[cfg(test)]
+    pub(super) fn wait_initialized_for_test(&self) -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !self.request(Command::Initialized)? {
+            assert!(
+                Instant::now() < deadline,
+                "Workspace watch initialization did not complete"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+
     fn request<T>(
         &self,
         command: impl FnOnce(mpsc::Sender<io::Result<T>>) -> Command,
@@ -447,7 +473,8 @@ struct WatchIndex {
     paused: HashSet<String>,
     /// Workspace Home: saves update the baselines and are never run or offered to a view.
     suspended: bool,
-    /// Diagnostics of the latest reconciliation, republished with sample warnings.
+    /// Diagnostics of the latest reconciliation and of later indexing, republished with
+    /// sample warnings.
     diagnostics: Diagnostics,
     /// Contests whose deferred sample check failed on their latest use.
     sample_warnings: BTreeMap<String, String>,
@@ -458,8 +485,15 @@ struct WatchIndex {
     // Rescan and backend gaps provide no affected paths. Coalesce them into one
     // follow-up pass over the live index without resetting the current cursor.
     recovery_requested: bool,
-    /// Sources indexed by the current reconciliation whose baseline is not taken yet.
-    unstamped: Vec<PathBuf>,
+    /// Routes found by the latest reconciliation whose contest is not indexed yet. Windows
+    /// and Linux register their directories before indexing, see `index_pending`.
+    pending: BTreeMap<String, PendingContest>,
+    /// Indexed sources whose baseline is not taken yet, in indexing order.
+    unstamped: VecDeque<PathBuf>,
+    /// The initial background initialization has not completed. Only this one is reported.
+    initializing: bool,
+    /// Contests were indexed since the status was last published.
+    indexed_unpublished: bool,
     #[cfg(test)]
     startup_hook: Option<Box<StartupHook>>,
     #[cfg(all(test, not(target_os = "macos")))]
@@ -482,6 +516,12 @@ pub(super) enum StartupPoint<'a> {
 
 #[cfg(test)]
 pub(super) type StartupHook = dyn FnMut(StartupPoint<'_>, &WorkspaceFileWatcher) + Send;
+
+struct PendingContest {
+    route: ExplicitContestRoute,
+    /// The backend spelling of the contest directory.
+    directory: PathBuf,
+}
 
 struct SourcePass {
     after: Option<PathBuf>,
@@ -526,6 +566,9 @@ struct SourceEntry {
     epoch: u64,
     stamp: Option<WatchedFileStamp>,
     require_new_write: bool,
+    /// Indexed and its baseline not taken yet. A notification admits a write like one between
+    /// registration and baseline. A fingerprint pass skips it: its baseline is the start state.
+    baseline_pending: bool,
 }
 
 impl WatchIndex {
@@ -559,7 +602,10 @@ impl WatchIndex {
             topology_dirty: false,
             recovery: None,
             recovery_requested: false,
-            unstamped: Vec::new(),
+            pending: BTreeMap::new(),
+            unstamped: VecDeque::new(),
+            initializing: false,
+            indexed_unpublished: false,
             #[cfg(test)]
             startup_hook: None,
             #[cfg(all(test, not(target_os = "macos")))]
@@ -567,8 +613,17 @@ impl WatchIndex {
         }
     }
 
+    /// Discovery, ownership and route checks for the whole Workspace and the directory
+    /// registrations. Contests are indexed later by `advance_initialization`, or first by an
+    /// open (`attach`).
     fn initialize(&mut self) -> io::Result<()> {
         self.reconcile(None)?;
+        self.initializing = self.has_init_work();
+        self.publish_progress();
+        #[cfg(test)]
+        if !self.initializing {
+            self.startup_hook = None;
+        }
         #[cfg(target_os = "macos")]
         if self.installed.is_empty() {
             let status = self
@@ -579,9 +634,9 @@ impl WatchIndex {
                 || "No FSEvents registration could be started".into(),
             )));
         }
-        // Each baseline was read after its directory registration returned, so a later write
-        // reaches the inbox and runs as an ordinary notification after Ready. A write before
-        // the baseline is part of the starting state, as before. A lost notification is
+        // Each baseline is read after its directory registration returned, so a later write
+        // reaches the inbox and runs as an ordinary notification. A write before the baseline
+        // is part of the starting state, as before. A lost notification after the baseline is
         // recovered by the periodic pass, the same as during normal operation.
         #[cfg(not(target_os = "macos"))]
         {
@@ -607,7 +662,11 @@ impl WatchIndex {
                 }
             }
             self.run_turn(command.take(), &mut periodic, &mut manifest_poll)?;
-            if !self.has_recovery_work() && !self.topology_dirty && !self.is_stopping() {
+            if !self.has_recovery_work()
+                && !self.has_init_work()
+                && !self.topology_dirty
+                && !self.is_stopping()
+            {
                 match inbox.recv_timeout(POLL) {
                     Ok(next) => command = Some(next),
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -635,6 +694,9 @@ impl WatchIndex {
         if self.is_stopping() {
             return Ok(());
         }
+        // Held callbacks keep their arrival order only if their contests are indexed before
+        // the batch that follows them is taken.
+        self.index_notified();
         if let Some(batch) = self.file_watcher.take_ready() {
             self.process(batch)?;
         }
@@ -659,6 +721,7 @@ impl WatchIndex {
             }
             *manifest_poll = Instant::now() + MANIFEST_POLL;
         }
+        self.advance_initialization();
         self.advance_recovery(SourceEvent::Recovery)
     }
 
@@ -685,6 +748,8 @@ impl WatchIndex {
             #[cfg(test)]
             Command::Reconcile { rescan, reply } => {
                 let result = self.reconcile(None);
+                // As the turns that follow would, index what the reconciliation found.
+                self.complete_initialization();
                 self.recovery_requested |= rescan && result.is_ok();
                 let _ = reply.send(result);
             }
@@ -728,7 +793,12 @@ impl WatchIndex {
             Command::Settled(reply) => {
                 let _ = reply.send(Ok(self.file_watcher.probe_drained_for_test()
                     && !self.has_recovery_work()
+                    && !self.has_init_work()
                     && !self.topology_dirty));
+            }
+            #[cfg(test)]
+            Command::Initialized(reply) => {
+                let _ = reply.send(Ok(!self.has_init_work()));
             }
         }
     }
@@ -737,14 +807,16 @@ impl WatchIndex {
         if self.suspended {
             // A callback received before this point is for a write made before the open,
             // whatever its fixed window, and is absorbed. A callback delivered later cannot
-            // be told apart from a save made after the open and is admitted.
+            // be told apart from a save made after the open and is admitted. Held callbacks
+            // of contests that are not indexed yet are included.
+            self.index_notified();
             if let Some(batch) = self.file_watcher.take_received() {
                 self.process(batch)?;
             }
         }
-        let registration = self.open(destination, contest).or_else(|_| {
+        let registration = self.prepare_and_open(destination, contest).or_else(|_| {
             self.reconcile(None)?;
-            self.open(destination, contest)
+            self.prepare_and_open(destination, contest)
         })?;
         let resumed_through = self.suspended.then(|| {
             self.status
@@ -801,6 +873,36 @@ impl WatchIndex {
         }
         self.publish_status();
         Ok(())
+    }
+
+    /// Indexes the contest and takes its remaining baselines before the view attaches, ahead
+    /// of the background initialization of the other contests.
+    fn prepare_and_open(
+        &mut self,
+        destination: &Path,
+        contest: &Contest,
+    ) -> io::Result<RunRegistration> {
+        let id = contest.contest_id.as_str();
+        let indexed = self.pending.contains_key(id);
+        if indexed {
+            self.index_pending(id);
+        }
+        if let Some(epoch) = self.contests.get(id).map(|contest| contest.epoch) {
+            self.take_baselines_of(epoch);
+            // FSEvents registers a contest after its baselines (`reconcile`).
+            #[cfg(target_os = "macos")]
+            if indexed {
+                self.reconcile(None)?;
+            }
+            if indexed && let Some(contest) = self.contests.get(id) {
+                let _ = contest
+                    .results
+                    .send(Message::WorkspaceWatchWarning(self.warning_summary()));
+            }
+        }
+        self.finish_initialization_if_done();
+        self.publish_progress();
+        self.open(destination, contest)
     }
 
     fn open(&self, destination: &Path, contest: &Contest) -> io::Result<RunRegistration> {
@@ -945,6 +1047,11 @@ impl WatchIndex {
         else {
             return Ok(());
         };
+        // A pass compares with the baseline. Before the baseline only a notification shows a
+        // write after registration; the baseline read later is the start state.
+        if !notified && source.baseline_pending {
+            return Ok(());
+        }
         #[cfg(target_os = "macos")]
         if notified
             && !path
@@ -991,6 +1098,7 @@ impl WatchIndex {
             // A later callback for this write, delivered after the next open, is then
             // deduplicated like a late notification of a recovered write.
             source.stamp = stamp;
+            source.baseline_pending = false;
             source.require_new_write = true;
             return Ok(());
         }
@@ -1035,6 +1143,7 @@ impl WatchIndex {
                 // Same outcome as an unhealthy contest before deferral: the write becomes
                 // the baseline and is never run, even after the samples are repaired.
                 source.stamp = stamp;
+                source.baseline_pending = false;
                 source.require_new_write = !notified;
                 self.sample_warnings.insert(id, warning);
                 self.publish_status();
@@ -1071,6 +1180,7 @@ impl WatchIndex {
         }
 
         source.stamp = stamp;
+        source.baseline_pending = false;
         source.require_new_write = !notified;
         let generation = &contest.context.generation;
         let gate = generation.source_gate(&source.target.task_id);
@@ -1193,8 +1303,6 @@ impl WatchIndex {
         }
         self.retry = false;
         self.topology_dirty = false;
-        #[cfg(not(target_os = "macos"))]
-        let previous_epoch = self.next_epoch;
         let mut diagnostics = Diagnostics::default();
         if let Some(error) = backend_error {
             diagnostics.report(error.to_owned());
@@ -1270,6 +1378,7 @@ impl WatchIndex {
         }
         self.retire_many(expired)?;
 
+        let mut pending = BTreeMap::new();
         for (id, route) in routes {
             if self.is_stopping() {
                 return Ok(());
@@ -1283,6 +1392,23 @@ impl WatchIndex {
                     continue;
                 }
             };
+            // Windows blocks rename of a directory with an open handle to a descendant,
+            // even with FILE_SHARE_DELETE. Poll metadata without watching .atc itself.
+            manifests
+                .entry(path.clone())
+                .or_insert_with(|| workspace::watch_manifest_stamp(&path));
+            let indexed = self.contests.contains_key(&id);
+            // FSEvents registers a contest with its epoch, after its baselines.
+            if cfg!(target_os = "macos") && !indexed {
+                pending.insert(
+                    id,
+                    PendingContest {
+                        route,
+                        directory: observed,
+                    },
+                );
+                continue;
+            }
             desired.insert(
                 observed.clone(),
                 WorkspaceRegistration::new(route.destination_identity().clone()),
@@ -1290,15 +1416,17 @@ impl WatchIndex {
             interests.paths.insert(observed.join(".atc"), None);
             interests.paths.insert(observed.join("tests"), None);
             interests.contests.insert(observed.clone());
-            // Windows blocks rename of a directory with an open handle to a descendant,
-            // even with FILE_SHARE_DELETE. Poll metadata without watching .atc itself.
-            manifests
-                .entry(path.clone())
-                .or_insert_with(|| workspace::watch_manifest_stamp(&path));
-            if !self.contests.contains_key(&id)
-                && let Err(error) = self.add_contest(&id, route, &observed)
-            {
-                diagnostics.report(format!("{}: {error}", path.display()));
+            if !indexed {
+                // Registered now and indexed later. Callbacks there are held meanwhile.
+                interests.pending.insert(observed.clone());
+                pending.insert(
+                    id,
+                    PendingContest {
+                        route,
+                        directory: observed,
+                    },
+                );
+                continue;
             }
             #[cfg(target_os = "macos")]
             if let Some(contest) = self.contests.get(&id) {
@@ -1308,8 +1436,9 @@ impl WatchIndex {
                     .epoch = Some(contest.epoch);
             }
         }
+        self.pending = pending;
         // FSEvents keeps the earlier order: baselines, then registrations whose deferred
-        // recovery runs after Ready.
+        // recovery follows.
         #[cfg(target_os = "macos")]
         self.take_baselines();
         for (path, source) in &self.sources {
@@ -1328,15 +1457,13 @@ impl WatchIndex {
         #[cfg(not(target_os = "macos"))]
         {
             // Interests are installed and each registration has issued its first read
-            // before any new baseline is taken, so no write after registration is missed.
+            // before any new baseline is taken (`advance_initialization`), so no write after
+            // registration is missed.
             let changed = self.update_registrations(desired, &mut diagnostics);
             #[cfg(test)]
             self.reach(StartupPoint::Registered);
-            self.take_baselines();
-            self.recovery_requested |= changed || previous_epoch != self.next_epoch;
+            self.recovery_requested |= changed;
         }
-        #[cfg(test)]
-        self.reach(StartupPoint::BaselineTaken);
 
         self.diagnostics = diagnostics;
         self.publish_status();
@@ -1415,12 +1542,14 @@ impl WatchIndex {
             .checked_add(1)
             .expect("Workspace watch epoch exhausted");
         let epoch = self.next_epoch;
+        let mut interests = Vec::new();
         for source in sources {
             let Some(name) = source.path.file_name() else {
                 continue;
             };
             let observed = observed.join(name);
-            self.unstamped.push(observed.clone());
+            self.unstamped.push_back(observed.clone());
+            interests.push((observed.clone(), epoch));
             self.sources.insert(
                 observed,
                 SourceEntry {
@@ -1434,9 +1563,11 @@ impl WatchIndex {
                     // A native event with the baseline's file stamp can be a delayed
                     // coalesced FSEvents notification from before this watch existed.
                     require_new_write: cfg!(target_os = "macos"),
+                    baseline_pending: true,
                 },
             );
         }
+        self.file_watcher.index_sources(observed, &interests);
         self.contests.insert(
             id.to_owned(),
             WatchedContest {
@@ -1449,28 +1580,186 @@ impl WatchIndex {
         Ok(())
     }
 
-    /// Reads the baseline of each source indexed by this reconciliation. Windows and Linux
-    /// call this after the registrations; see `initialize`.
-    fn take_baselines(&mut self) {
-        for path in std::mem::take(&mut self.unstamped) {
+    fn has_init_work(&self) -> bool {
+        !self.pending.is_empty() || !self.unstamped.is_empty()
+    }
+
+    /// Indexes a pending contest: diagnosis, run context, generation and source interests.
+    /// Its directory is already registered on Windows and Linux. A failure is reported like
+    /// one in a reconciliation, and the next reconciliation finds the route again.
+    fn index_pending(&mut self, id: &str) {
+        let Some(PendingContest { route, directory }) = self.pending.remove(id) else {
+            return;
+        };
+        let path = route.destination.clone();
+        self.indexed_unpublished = true;
+        let indexed = self.add_contest(id, route, &directory);
+        if !self.contests.contains_key(id) {
+            // Not watched, like an unhealthy contest before: discard its held callbacks
+            // until the next reconciliation finds the route again.
+            self.file_watcher.index_sources(&directory, &[]);
+        }
+        if let Err(error) = indexed {
+            self.diagnostics
+                .report(format!("{}: {error}", path.display()));
+            self.publish_status();
+        } else if !self.initializing && self.contests.contains_key(id) {
+            // Like a new registration after the initialization: a pass follows.
+            self.recovery_requested = true;
+        }
+    }
+
+    /// Indexes pending contests that already have held callbacks, so that those callbacks
+    /// join the batch they arrived in.
+    fn index_notified(&mut self) {
+        for directory in self.file_watcher.notified_pending() {
             if self.is_stopping() {
                 return;
             }
-            let Some((source, context)) = self.sources.get(&path).and_then(|source| {
+            let id = self
+                .pending
+                .iter()
+                .find(|(_, pending)| pending.directory == directory)
+                .map(|(id, _)| id.clone());
+            if let Some(id) = id {
+                self.index_pending(&id);
+            }
+        }
+    }
+
+    /// One slice of background initialization: the next baselines, or the next contest.
+    /// A contest is indexed as a whole; its baselines are read one source at a time.
+    fn advance_initialization(&mut self) {
+        if !self.has_init_work() {
+            return;
+        }
+        let deadline = Instant::now() + INIT_SLICE_TIME;
+        while !self.is_stopping() {
+            if let Some(path) = self.unstamped.pop_front() {
+                self.take_baseline(&path);
+            } else if let Some(id) = self.pending.keys().next().cloned() {
+                self.index_pending(&id);
+            } else {
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
+        self.finish_initialization_if_done();
+        self.publish_progress();
+    }
+
+    fn finish_initialization_if_done(&mut self) {
+        if self.has_init_work() || self.is_stopping() {
+            return;
+        }
+        if std::mem::take(&mut self.indexed_unpublished) {
+            // Contests indexed in the background have no warning yet.
+            self.publish_status();
+        }
+        if std::mem::take(&mut self.initializing) {
+            #[cfg(test)]
+            {
+                self.reach(StartupPoint::BaselineTaken);
+                self.startup_hook = None;
+            }
+        }
+        // FSEvents registers new contests with their epochs after the baselines.
+        #[cfg(target_os = "macos")]
+        if self.sources.keys().any(|path| {
+            !path
+                .parent()
+                .is_some_and(|parent| self.installed.contains_key(parent))
+        }) {
+            self.topology_dirty = true;
+        }
+    }
+
+    /// Reads every remaining baseline. FSEvents calls this before its registrations.
+    #[cfg(target_os = "macos")]
+    fn take_baselines(&mut self) {
+        while let Some(path) = self.unstamped.pop_front() {
+            if self.is_stopping() {
+                return;
+            }
+            self.take_baseline(&path);
+        }
+    }
+
+    /// Reads the remaining baselines of one contest generation.
+    fn take_baselines_of(&mut self, epoch: u64) {
+        let (own, rest): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut self.unstamped)
+            .into_iter()
+            .partition(|path| {
+                self.sources
+                    .get(path)
+                    .is_some_and(|source| source.epoch == epoch)
+            });
+        self.unstamped = rest;
+        for path in own {
+            if self.is_stopping() {
+                return;
+            }
+            self.take_baseline(&path);
+        }
+    }
+
+    /// Reads one baseline. Windows and Linux call this after the contest directory's
+    /// registration; see `initialize`.
+    fn take_baseline(&mut self, path: &Path) {
+        let Some((source, context)) = self
+            .sources
+            .get(path)
+            .filter(|source| source.baseline_pending)
+            .and_then(|source| {
                 let contest = self
                     .contests
                     .get(source.target.scope.contest_id())
                     .filter(|contest| contest.epoch == source.epoch)?;
                 Some((source.path.clone(), contest.context.clone()))
-            }) else {
-                continue;
-            };
-            #[cfg(test)]
-            self.reach(StartupPoint::Baseline(&path));
-            let stamp = context.source_stamp(&source).unwrap_or(None);
-            if let Some(entry) = self.sources.get_mut(&path) {
-                entry.stamp = stamp;
-            }
+            })
+        else {
+            return;
+        };
+        #[cfg(test)]
+        self.reach(StartupPoint::Baseline(path));
+        let stamp = context.source_stamp(&source).unwrap_or(None);
+        if let Some(entry) = self.sources.get_mut(path)
+            && entry.baseline_pending
+        {
+            entry.stamp = stamp;
+            entry.baseline_pending = false;
+        }
+    }
+
+    /// Initialization progress for the status line: indexed contests with every baseline,
+    /// and every contest found by discovery.
+    fn publish_progress(&self) {
+        let progress = self.initializing.then(|| {
+            let baselining: HashSet<_> = self
+                .unstamped
+                .iter()
+                .filter_map(|path| self.sources.get(path).map(|source| source.epoch))
+                .collect();
+            let ready = self
+                .contests
+                .values()
+                .filter(|contest| !baselining.contains(&contest.epoch))
+                .count();
+            (ready, self.contests.len() + self.pending.len())
+        });
+        self.status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .initialization = progress;
+    }
+
+    /// Runs the background initialization to its end on this thread.
+    #[cfg(test)]
+    fn complete_initialization(&mut self) {
+        while self.has_init_work() && !self.is_stopping() {
+            self.advance_initialization();
         }
     }
 
@@ -1481,12 +1770,16 @@ impl WatchIndex {
         }
     }
 
-    fn publish_status(&self) {
+    fn warning_summary(&self) -> Option<String> {
         let mut diagnostics = self.diagnostics.clone();
         for warning in self.sample_warnings.values() {
             diagnostics.report(warning.clone());
         }
-        let warning = diagnostics.summary();
+        diagnostics.summary()
+    }
+
+    fn publish_status(&self) {
+        let warning = self.warning_summary();
         {
             let mut status = self
                 .status
@@ -1571,6 +1864,7 @@ mod tests {
         contest
     }
 
+    #[track_caller]
     fn wait_for<T>(mut read: impl FnMut() -> Option<T>) -> T {
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
@@ -1588,6 +1882,7 @@ mod tests {
     fn start(root: &Path, config: RunnerConfig) -> (Arc<RunWorker>, WorkspaceWatcher) {
         let worker = Arc::new(RunWorker::start_workspace().unwrap());
         let watcher = WorkspaceWatcher::start(root, config, worker.clone()).unwrap();
+        watcher.wait_initialized_for_test().unwrap();
         (worker, watcher)
     }
 
@@ -1610,6 +1905,7 @@ mod tests {
             Arc::new(Mutex::new(WatchStatus::default())),
         );
         index.initialize().unwrap();
+        index.complete_initialization();
         index.file_watcher.drop_notifications();
         index
     }
@@ -1656,7 +1952,7 @@ mod tests {
         let python = destination.join("A.py");
         fs::write(&python, "print(42)\n").unwrap();
         let mut index = stepped_index(root);
-        let (generation, _) = index.open(&destination, &contest).unwrap();
+        let (generation, _) = index.prepare_and_open(&destination, &contest).unwrap();
         assert_eq!(index.sources.len(), 2);
         for (path, language, exists) in [
             (python, Language::Python, true),
@@ -1669,9 +1965,14 @@ mod tests {
             assert_eq!(item.stamp.is_some(), exists);
         }
         index.reconcile(None).unwrap();
+        index.complete_initialization();
         assert!(index.manifests[&destination] == workspace::watch_manifest_stamp(&destination));
         assert_eq!(
-            index.open(&destination, &contest).unwrap().0.scope(),
+            index
+                .prepare_and_open(&destination, &contest)
+                .unwrap()
+                .0
+                .scope(),
             generation.scope()
         );
     }
@@ -1690,8 +1991,12 @@ mod tests {
         fs::write(root.join("abc484/.atc/contest.toml"), "version = [invalid").unwrap();
         workspace::save_metadata(&root.join("abc485"), &wrong_owner).unwrap();
 
-        let index = stepped_index(root);
-        assert!(index.open(&root.join("abc483"), &healthy).is_ok());
+        let mut index = stepped_index(root);
+        assert!(
+            index
+                .prepare_and_open(&root.join("abc483"), &healthy)
+                .is_ok()
+        );
         assert_eq!(index.contests.len(), 1);
         assert_eq!(index.sources.len(), 2);
         assert!(index.status.lock().unwrap().warning.is_some());
@@ -1789,6 +2094,7 @@ mod tests {
         configure(&mut index);
         index.startup_hook = Some(Box::new(hook));
         index.initialize().unwrap();
+        index.complete_initialization();
         index.startup_hook = None;
         index
     }
@@ -2197,6 +2503,7 @@ mod tests {
         admit_received(&mut index, &[]);
         assert_eq!(accepted(&index), 0, "the old generation does not run");
         index.reconcile(None).unwrap();
+        index.complete_initialization();
         assert!(!old.is_registered(), "the old generation is retired");
         assert!(index.contests["abc483"].results.is_registered());
         periodic_pass(&mut index);
@@ -2239,6 +2546,7 @@ mod tests {
 
         index.refused_registrations.clear();
         index.reconcile(None).unwrap();
+        index.complete_initialization();
         assert!(index.installed.contains_key(&refused));
         assert!(
             index.recovery_requested,
@@ -2462,7 +2770,7 @@ mod tests {
         let destination = root.join(&refreshed.contest_id);
         let path = observed(&destination.join("A.py"));
         let old_epoch = index.sources[&path].epoch;
-        let (old, old_results) = index.open(&destination, &refreshed).unwrap();
+        let (old, old_results) = index.prepare_and_open(&destination, &refreshed).unwrap();
         index.recovery_requested = true;
         step(&mut index, None);
         let (reply, result) = mpsc::channel();
@@ -2485,8 +2793,9 @@ mod tests {
             reply,
         });
         result.try_recv().unwrap().unwrap();
+        let (new, _) = index.prepare_and_open(&destination, &refreshed).unwrap();
+        // The open installs the new sources' interests. Only the passes admit below.
         index.file_watcher.drop_notifications();
-        let (new, _) = index.open(&destination, &refreshed).unwrap();
         assert_ne!(old.scope(), new.scope());
         assert!(index.sources[&path].epoch > old_epoch);
         fs::write(&path, "pass\n").unwrap();
@@ -2501,7 +2810,12 @@ mod tests {
             })
             .unwrap();
         finish_pass(&mut index);
-        assert_eq!(saves.accepted_sequence(), 0);
+        assert_eq!(
+            saves.accepted_sequence(),
+            0,
+            "{}",
+            saves.describe_for_test()
+        );
         index.recovery_requested = true;
         step(&mut index, None);
         finish_pass(&mut index);
@@ -2519,7 +2833,7 @@ mod tests {
         let mut index = stepped_index(root);
         let saves = SaveReceipts(index.status.clone());
         let destination = root.join(&contest.contest_id);
-        let (_, results) = index.open(&destination, &contest).unwrap();
+        let (_, results) = index.prepare_and_open(&destination, &contest).unwrap();
         index.recovery_requested = true;
         step(&mut index, None);
         assert!(index.recovery.is_some());
@@ -2657,6 +2971,8 @@ mod tests {
                 peak_paths: 0,
             })
             .unwrap();
+        // The turns that follow index what the reconciliation found.
+        index.complete_initialization();
     }
 
     fn accepted(index: &WatchIndex) -> u64 {
@@ -2692,7 +3008,7 @@ mod tests {
         fs::rename(&tests, &moved).unwrap();
         link_to(&tests, &moved);
 
-        let index = stepped_index(root);
+        let mut index = stepped_index(root);
         // Sample files are not read at registration. A linked tests entry still blocks it.
         assert!(index.contests.contains_key("abc483"));
         assert!(index.contests.contains_key("abc480"));
@@ -2702,9 +3018,16 @@ mod tests {
         assert!(!verified(&index, "abc483") && !verified(&index, "abc480"));
 
         // Display attachment is a use of the contest: it applies the deferred check.
-        assert!(index.open(&root.join("abc483"), &healthy).is_ok());
+        assert!(
+            index
+                .prepare_and_open(&root.join("abc483"), &healthy)
+                .is_ok()
+        );
         assert!(verified(&index, "abc483"));
-        let error = index.open(&root.join("abc480"), &broken).err().unwrap();
+        let error = index
+            .prepare_and_open(&root.join("abc480"), &broken)
+            .err()
+            .unwrap();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("problem A has invalid samples"));
         assert!(!verified(&index, "abc480"));
@@ -2765,7 +3088,7 @@ mod tests {
         let destination = root.join("abc480");
         let source = destination.join("A.py");
         let mut index = stepped_index(root);
-        let (old, _) = index.open(&destination, &contest).unwrap();
+        let (old, _) = index.prepare_and_open(&destination, &contest).unwrap();
         assert!(verified(&index, "abc480"));
 
         // Replacing `tests` is a topology notification for the contest directory.
@@ -2786,15 +3109,20 @@ mod tests {
         contest.problems[0].sample_count = 2;
         workspace::save_metadata(&destination, &contest).unwrap();
         index.reconcile(None).unwrap();
+        index.complete_initialization();
         assert!(!warning(&index).contains("abc480"));
         assert!(!verified(&index, "abc480"));
-        let error = index.open(&destination, &contest).err().unwrap();
+        let error = index
+            .prepare_and_open(&destination, &contest)
+            .err()
+            .unwrap();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("expected 2"));
         contest.problems[0].sample_count = 1;
         workspace::save_metadata(&destination, &contest).unwrap();
         index.reconcile(None).unwrap();
-        let (new, _) = index.open(&destination, &contest).unwrap();
+        index.complete_initialization();
+        let (new, _) = index.prepare_and_open(&destination, &contest).unwrap();
         assert_ne!(new.scope(), old.scope());
         assert!(verified(&index, "abc480"));
     }
@@ -2807,7 +3135,7 @@ mod tests {
         let contest = fixture(root, "abc480", true);
         let destination = root.join("abc480");
         let mut index = stepped_index(root);
-        let (generation, results) = index.open(&destination, &contest).unwrap();
+        let (generation, results) = index.prepare_and_open(&destination, &contest).unwrap();
         let (mut app, _inbox) = display(&contest, generation, &results);
 
         // Sample files are not watched. The cached contest-level result admits the save,
@@ -2873,9 +3201,10 @@ mod tests {
             Arc::new(Mutex::new(WatchStatus::default())),
         );
         index.initialize().unwrap();
+        index.complete_initialization();
         index.file_watcher.drop_notifications();
         // Display attachment: every sample of every problem passes the contest-level check.
-        let (generation, results) = index.open(&destination, &contest).unwrap();
+        let (generation, results) = index.prepare_and_open(&destination, &contest).unwrap();
         let (tx, _inbox) = mpsc::channel();
         let mut app = WatchApp::new_with_run_generation(
             &contest,
@@ -2924,6 +3253,7 @@ mod tests {
 
         // Periodic reconciliation and recovery revalidate route and manifest only.
         index.reconcile(None).unwrap();
+        index.complete_initialization();
         index.recovery_requested = true;
         finish_pass(&mut index);
         save(&mut index, "A.py", "print(input())\n# again\n");
@@ -3547,7 +3877,7 @@ mod tests {
         save_at(&source, "print(0)\n", 1);
         let mut index = stepped_index(root);
         let before = scope_of(&index, "abc483");
-        let (_, old_results) = index.open(&root.join("abc483"), &a).unwrap();
+        let (_, old_results) = index.prepare_and_open(&root.join("abc483"), &a).unwrap();
         save_at(&source, "print(1)\n", 2);
         notify(&mut index, &source);
         assert_eq!(accepted(&index), 1);
@@ -3695,6 +4025,7 @@ mod tests {
         let mut index = stepped_index(root);
         // `stepped_index` cleared the inbox with its interests.
         index.reconcile(None).unwrap();
+        index.complete_initialization();
         drain_directory(&mut index, &root.join("abc480"));
         let accepted_before = accepted(&index);
 
@@ -3887,5 +4218,471 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         watcher.attach_view(&root.join("abc483"), &a).unwrap();
         stop(worker, watcher);
+    }
+
+    // P4A: contests are indexed in the background, the opened one first.
+
+    /// `initialize` only, as `WorkspaceWatcher::start` returns: discovery and the directory
+    /// registrations, no contest indexed. Native delivery stays on.
+    fn initialized_index(root: &Path) -> WatchIndex {
+        let mut index = WatchIndex::new(
+            std::path::absolute(root).unwrap(),
+            workspace::contest_directory_identity(root).unwrap(),
+            RunnerConfig::default(),
+            Arc::new(RunWorker::start_workspace().unwrap()),
+            WorkspaceFileWatcher::new().unwrap(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(WatchStatus::default())),
+        );
+        index.initialize().unwrap();
+        index
+    }
+
+    fn progress(index: &WatchIndex) -> Option<(usize, usize)> {
+        SaveReceipts(index.status.clone()).initialization()
+    }
+
+    fn contests(root: &Path, ids: impl IntoIterator<Item = String>) -> Vec<Contest> {
+        ids.into_iter()
+            .map(|id| {
+                let contest = fixture(root, &id, false);
+                fs::write(root.join(&id).join("A.py"), "print(0)\n").unwrap();
+                contest
+            })
+            .collect()
+    }
+
+    /// A contest with `problems` problems and a Python source for each, like the 90 and
+    /// 150 problem contests of the performance study.
+    fn large_fixture(root: &Path, id: &str, problems: usize) -> Contest {
+        let contest = Contest {
+            contest_id: id.into(),
+            problems: (1..=problems)
+                .map(|number| Problem {
+                    index: format!("{number:03}"),
+                    title: format!("Problem {number}"),
+                    task_id: format!("{id}_{number}"),
+                    url: format!("https://atcoder.jp/contests/{id}/tasks/{id}_{number}"),
+                    sample_count: 0,
+                })
+                .collect(),
+        };
+        let directory = root.join(id);
+        workspace::save_metadata(&directory, &contest).unwrap();
+        for problem in &contest.problems {
+            fs::write(
+                directory.join(format!("{}.py", problem.index)),
+                "print(0)\n",
+            )
+            .unwrap();
+        }
+        contest
+    }
+
+    fn baselined(index: &WatchIndex, id: &str) -> bool {
+        index
+            .sources
+            .values()
+            .filter(|source| source.target.scope.contest_id() == id)
+            .all(|source| !source.baseline_pending)
+    }
+
+    #[test]
+    fn the_opened_contest_is_indexed_and_baselined_before_the_others() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        let all = contests(root, (900..906).map(|n| format!("abc{n}")));
+        let mut index = initialized_index(root);
+        assert!(
+            index.contests.is_empty(),
+            "Ready does not wait for indexing"
+        );
+        assert_eq!(index.pending.len(), 6);
+        assert_eq!(progress(&index), Some((0, 6)));
+        #[cfg(not(target_os = "macos"))]
+        for contest in &all {
+            let directory = watcher::watch_directory(&root.join(&contest.contest_id)).unwrap();
+            assert!(
+                index.installed.contains_key(&directory),
+                "every contest directory is registered before Ready"
+            );
+        }
+
+        let target = &all[3];
+        let destination = root.join(&target.contest_id);
+        let (generation, _) = index.prepare_and_open(&destination, target).unwrap();
+        assert_eq!(generation.scope().contest_id(), "abc903");
+        assert_eq!(
+            index.contests.len(),
+            1,
+            "only the opened contest is indexed"
+        );
+        assert!(baselined(&index, "abc903"));
+        let python = &index.sources[&observed(&destination.join("A.py"))];
+        assert!(python.stamp.is_some());
+        assert_eq!(progress(&index), Some((1, 6)));
+        assert_eq!(accepted(&index), 0);
+
+        index.complete_initialization();
+        assert_eq!(index.contests.len(), 6);
+        assert!(
+            all.iter()
+                .all(|contest| baselined(&index, &contest.contest_id))
+        );
+        assert_eq!(
+            progress(&index),
+            None,
+            "the status line clears when every contest is ready"
+        );
+        assert_eq!(index.status.lock().unwrap().indexed, 6);
+        assert_eq!(accepted(&index), 0, "indexing runs nothing");
+        assert_eq!(
+            index
+                .prepare_and_open(&destination, target)
+                .unwrap()
+                .0
+                .scope(),
+            generation.scope(),
+            "the background keeps the opened generation"
+        );
+    }
+
+    #[test]
+    fn opening_a_partly_baselined_contest_takes_its_remaining_baselines_first() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        let large = large_fixture(root, "abc900", 90);
+        let small = contests(root, ["abc901".to_owned()]).remove(0);
+        let mut index = initialized_index(root);
+        index.index_pending("abc900");
+        let pending_baselines = index.unstamped.len();
+        assert_eq!(pending_baselines, 180);
+        // A few background baselines, then a switch to the other contest.
+        for _ in 0..3 {
+            let path = index.unstamped.pop_front().unwrap();
+            index.take_baseline(&path);
+        }
+        index
+            .prepare_and_open(&root.join("abc901"), &small)
+            .unwrap();
+        assert!(baselined(&index, "abc901"));
+        assert_eq!(
+            index.unstamped.len(),
+            pending_baselines - 3,
+            "the large contest waits"
+        );
+        // A switch back to the large contest completes it before attaching.
+        index
+            .prepare_and_open(&root.join("abc900"), &large)
+            .unwrap();
+        assert!(baselined(&index, "abc900"));
+        assert!(index.unstamped.is_empty());
+        assert_eq!(accepted(&index), 0);
+    }
+
+    /// A large contest is indexed as a whole, then its baselines are read in slices, so the
+    /// turns that read them still admit saves of a ready contest.
+    #[test]
+    fn a_large_contest_does_not_hold_admission_while_its_baselines_are_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        let small = contests(root, ["abc100".to_owned()]).remove(0);
+        large_fixture(root, "abc900", 150);
+        let mut index = initialized_index(root);
+        let destination = root.join("abc100");
+        index.prepare_and_open(&destination, &small).unwrap();
+        // Only the recorded callbacks below are admitted.
+        index.file_watcher.drop_notifications();
+        let ordinary = observed(&destination.join("A.py"));
+        let epoch = index.sources[&ordinary].epoch;
+        let mut turns = 0;
+        while index.has_init_work() {
+            turns += 1;
+            fs::write(&ordinary, format!("print({turns})\n")).unwrap();
+            index.file_watcher.record_source_for_test(
+                &ordinary,
+                epoch,
+                Instant::now() - Duration::from_secs(1),
+            );
+            step(&mut index, None);
+            assert_eq!(
+                accepted(&index),
+                turns,
+                "turn {turn} admitted its save",
+                turn = turns
+            );
+            assert!(turns < 1000, "initialization did not finish");
+        }
+        assert!(
+            turns > 2,
+            "indexing and 300 baselines span several turns, not one ({turns})"
+        );
+        assert!(baselined(&index, "abc900"));
+        let latest = index.status.lock().unwrap().latest_save.clone().unwrap();
+        assert_eq!(latest.target.scope.contest_id(), "abc100");
+    }
+
+    /// Windows and Linux register every contest directory before Ready. A save to a contest
+    /// that is not indexed yet is held and runs as a notification in its arrival order, so
+    /// the latest save is still the view candidate.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn saves_to_a_contest_not_indexed_yet_run_in_arrival_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        let all = contests(root, (900..906).map(|n| format!("abc{n}")));
+        let mut index = initialized_index(root);
+        let opened = root.join("abc900");
+        index.prepare_and_open(&opened, &all[0]).unwrap();
+        let unindexed = root.join("abc904/A.py");
+        fs::write(&unindexed, "print('first')\n").unwrap();
+        index
+            .file_watcher
+            .wait_received_for_test(&observed(&unindexed));
+        assert!(index.pending.contains_key("abc904"), "held, not indexed");
+        let ready = opened.join("A.py");
+        fs::write(&ready, "print('second')\n").unwrap();
+        index.file_watcher.wait_received_for_test(&observed(&ready));
+
+        let saves = SaveReceipts(index.status.clone());
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while accepted(&index) < 2 {
+            assert!(Instant::now() < deadline, "{}", saves.describe_for_test());
+            step(&mut index, None);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(accepted(&index), 2);
+        let candidate = saves.latest_after(0).0.unwrap();
+        assert_eq!(candidate.target.scope.contest_id(), "abc900");
+        assert_eq!(candidate.sequence, 2, "the later save stays the latest");
+        assert_eq!(candidate.origin, SaveOrigin::Notification);
+        // The held save ran once. Its baseline is the write it ran.
+        index.complete_initialization();
+        periodic_pass(&mut index);
+        assert_eq!(accepted(&index), 2);
+    }
+
+    /// A contest indexed in the background, between registration and baseline: a notified
+    /// write runs once, and a pass never reads a source before its baseline.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_save_while_a_contest_is_baselined_runs_once_and_passes_wait_for_the_baseline() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        contests(root, ["abc900".to_owned(), "abc901".to_owned()]);
+        let mut index = initialized_index(root);
+        index.index_pending("abc901");
+        assert!(!baselined(&index, "abc901"));
+        let path = root.join("abc901/A.py");
+        fs::write(&path, "print(1)\n").unwrap();
+        index.file_watcher.wait_received_for_test(&observed(&path));
+        periodic_pass(&mut index);
+        assert_eq!(
+            accepted(&index),
+            0,
+            "a pass does not read a source before its baseline"
+        );
+        admit_received(&mut index, &[&path]);
+        assert_eq!(accepted(&index), 1);
+        assert_eq!(latest(&index).origin, SaveOrigin::Notification);
+        index.complete_initialization();
+        periodic_pass(&mut index);
+        assert_eq!(
+            accepted(&index),
+            1,
+            "its baseline is not read again over the save"
+        );
+        fs::write(&path, "print(2)\n").unwrap();
+        admit_received(&mut index, &[&path]);
+        assert_eq!(accepted(&index), 2);
+    }
+
+    /// The unchanged boundary: a write before the baseline whose notification is lost is the
+    /// start state. In the background this can happen after Ready for the contests that are
+    /// not indexed yet.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_lost_notification_before_a_background_baseline_leaves_the_write_as_the_start_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        contests(root, ["abc900".to_owned(), "abc901".to_owned()]);
+        let mut index = initialized_index(root);
+        let path = root.join("abc901/A.py");
+        fs::write(&path, "print(1)\n").unwrap();
+        lose_directory_notifications(&index.file_watcher, &root.join("abc901"));
+        index.complete_initialization();
+        drain_directory(&mut index, &root.join("abc900"));
+        periodic_pass(&mut index);
+        assert_eq!(accepted(&index), 0);
+        fs::write(&path, "print(2)\n").unwrap();
+        admit_received(&mut index, &[&path]);
+        assert_eq!(accepted(&index), 1);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_contest_that_fails_to_index_is_reported_and_its_held_saves_are_discarded() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        contests(root, ["abc900".to_owned(), "abc901".to_owned()]);
+        let mut index = initialized_index(root);
+        // Changed after discovery: the contest no longer owns its directory.
+        let mut other = fixture(root, "abc901", false);
+        other.contest_id = "abc999".into();
+        other.problems[0].task_id = "abc999_a".into();
+        other.problems[0].url = "https://atcoder.jp/contests/abc999/tasks/abc999_a".into();
+        workspace::save_metadata(&root.join("abc901"), &other).unwrap();
+        let path = root.join("abc901/A.py");
+        fs::write(&path, "print(1)\n").unwrap();
+        index.file_watcher.wait_received_for_test(&observed(&path));
+        step(&mut index, None);
+        assert!(!index.contests.contains_key("abc901"));
+        assert!(index.file_watcher.notified_pending().is_empty());
+        index.complete_initialization();
+        assert_eq!(
+            progress(&index),
+            None,
+            "a failed contest does not hold initialization"
+        );
+        assert_eq!(index.contests.len(), 1);
+        drain_directory(&mut index, &root.join("abc901"));
+        assert_eq!(accepted(&index), 0);
+    }
+
+    #[test]
+    fn retired_and_paused_contests_leave_the_queue_and_resume_reindexes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        let all = contests(root, (900..904).map(|n| format!("abc{n}")));
+        let mut index = initialized_index(root);
+        index
+            .prepare_and_open(&root.join("abc900"), &all[0])
+            .unwrap();
+        // Deleted before it was indexed: a reconciliation drops it from the queue.
+        fs::remove_dir_all(root.join("abc901")).unwrap();
+        index.reconcile(None).unwrap();
+        assert!(!index.pending.contains_key("abc901"));
+        // Refresh of a contest that is not indexed yet.
+        let (reply, result) = mpsc::channel();
+        index.handle(Command::Pause {
+            id: "abc902".into(),
+            reply,
+        });
+        result.try_recv().unwrap().unwrap();
+        assert!(!index.pending.contains_key("abc902"));
+        #[cfg(not(target_os = "macos"))]
+        assert!(
+            !index
+                .installed
+                .contains_key(&watcher::watch_directory(&root.join("abc902")).unwrap())
+        );
+        let (reply, result) = mpsc::channel();
+        index.handle(Command::Resume {
+            id: "abc902".into(),
+            reply,
+        });
+        result.try_recv().unwrap().unwrap();
+        index
+            .prepare_and_open(&root.join("abc902"), &all[2])
+            .unwrap();
+        assert!(baselined(&index, "abc902"));
+        index.complete_initialization();
+        let mut indexed: Vec<_> = index.contests.keys().cloned().collect();
+        indexed.sort();
+        assert_eq!(indexed, ["abc900", "abc902", "abc903"]);
+    }
+
+    /// Workspace Home during initialization: the background continues and absorbs saves.
+    /// A reopen of a contest that is still waiting absorbs its held callbacks first.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn home_during_initialization_absorbs_saves_of_contests_indexed_later() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        let all = contests(root, (900..906).map(|n| format!("abc{n}")));
+        let mut index = initialized_index(root);
+        index
+            .prepare_and_open(&root.join("abc900"), &all[0])
+            .unwrap();
+        suspend(&mut index);
+        let later = root.join("abc902/A.py");
+        let reopened = root.join("abc904/A.py");
+        save_at(&later, "print('home')\n", 2);
+        save_at(&reopened, "print('home')\n", 2);
+        index.file_watcher.wait_received_for_test(&observed(&later));
+        index
+            .file_watcher
+            .wait_received_for_test(&observed(&reopened));
+        // One background slice indexes the contest with a held callback; its batch absorbs.
+        index.index_notified();
+        assert!(index.contests.contains_key("abc902"));
+        admit_received(&mut index, &[]);
+        assert_eq!(accepted(&index), 0, "Home runs nothing");
+
+        let attached = reopen(&mut index, root, &all[4]);
+        assert_eq!(attached.resumed_through, Some(0));
+        assert_eq!(accepted(&index), 0, "the reopen absorbed the held save");
+        // A late callback of the absorbed write is a duplicate; a new write runs.
+        notify(&mut index, &reopened);
+        assert_eq!(accepted(&index), 0);
+        save_at(&reopened, "print('after')\n", 4);
+        admit_received(&mut index, &[&reopened]);
+        assert_eq!(accepted(&index), 1);
+        index.complete_initialization();
+        assert_eq!(index.contests.len(), 6);
+    }
+
+    /// Stop while the background is reading baselines: the thread ends at the next source,
+    /// retires every generation and closes every handle, including those of contests that
+    /// were never indexed.
+    #[test]
+    fn stop_during_background_initialization_retires_and_releases_everything() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "[[paths]]\npattern = '^abc'\npath = 'group'\n");
+        let group = root.join("group");
+        fs::create_dir(&group).unwrap();
+        let all = contests(&group, (900..906).map(|n| format!("abc{n}")));
+        let (reached, reach) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let worker = Arc::new(RunWorker::start_workspace().unwrap());
+        let watcher = WorkspaceWatcher::start_with_startup_hook_for_test(
+            root,
+            RunnerConfig::default(),
+            worker.clone(),
+            Box::new(move |point, _| {
+                if let StartupPoint::Baseline(path) = point
+                    && path.parent().unwrap().ends_with("abc903")
+                {
+                    let _ = reached.send(());
+                    let _ = released
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(8));
+                }
+            }),
+        )
+        .unwrap();
+        let (_, results) = watcher
+            .attach_registration(&group.join("abc900"), &all[0])
+            .unwrap();
+        reach.recv_timeout(Duration::from_secs(8)).unwrap();
+        assert!(watcher.saves().initialization().is_some());
+        watcher.request_stop();
+        release.send(()).unwrap();
+        stop(worker, watcher);
+        assert!(!results.is_registered());
+        // Windows: no handle below the parent is left open.
+        fs::rename(&group, root.join("group moved")).unwrap();
     }
 }
