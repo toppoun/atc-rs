@@ -218,6 +218,9 @@ edit(WATCH, "            self.run_turn(command.take(), &mut periodic, &mut manif
 edit(WATCH, "        self.admissions.push_back(Admission {",
      '        crate::phase8b::runtime("save-reserved");\n'
      "        self.admissions.push_back(Admission {", optional=True)
+edit(WATCH, "        self.admissions.push_back(admission);",
+     '        crate::phase8b::runtime("save-reserved");\n'
+     "        self.admissions.push_back(admission);", optional=True)
 before_p2 = "fn take_baselines" not in read(WATCH)
 for old, expression in [
     ("let stamp = context.source_stamp(&source.path).unwrap_or(None);", "context.source_stamp(&source.path)"),

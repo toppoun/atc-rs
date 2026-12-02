@@ -96,7 +96,7 @@ impl WorkspaceFileWatcher {
     }
 
     fn reset_backend(&mut self) -> io::Result<()> {
-        self.watcher = Self::backend(self.inbox.clone())?;
+        self.watcher = Self::backend(self.inbox.clone(), self.lifetime(), None)?;
         Ok(())
     }
 

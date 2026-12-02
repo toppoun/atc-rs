@@ -4,13 +4,14 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
 };
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::attempt::AttemptOutcome;
+use crate::tui::message::WorkspaceSavePermit;
 use crate::tui::message::{
     Message, RunGeneration, RunId, RunKind, RunRequest, RunResults, RunScope, RunTarget,
     RunWorkerCommand,
@@ -24,6 +25,7 @@ use super::run_scheduler::{RequestArrival, RetiredActive, RunScheduler, StressCa
 
 const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const MAX_RUN_COMMANDS_PER_TICK: usize = 64;
+const MAX_QUEUED_WORKSPACE_SAVES: usize = 128;
 
 pub(super) struct RunWorker {
     command_tx: Sender<RunWorkerCommand>,
@@ -31,6 +33,7 @@ pub(super) struct RunWorker {
     control: Arc<WorkerControl>,
     handle: Option<JoinHandle<io::Result<()>>>,
     results: RunResultStore,
+    workspace_saves: Arc<AtomicUsize>,
 }
 
 struct RegisteredRun {
@@ -199,6 +202,7 @@ impl RunWorker {
             control,
             handle: Some(handle),
             results: RunResultStore::default(),
+            workspace_saves: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -215,6 +219,10 @@ impl RunWorker {
 
     pub fn sender(&self) -> Sender<RunWorkerCommand> {
         self.command_tx.clone()
+    }
+
+    pub(super) fn reserve_workspace_save(&self) -> Option<WorkspaceSavePermit> {
+        WorkspaceSavePermit::try_reserve(&self.workspace_saves, MAX_QUEUED_WORKSPACE_SAVES)
     }
 
     pub(super) fn register_retained(
@@ -522,10 +530,18 @@ fn process_command(
     active: Option<&ActiveAttempt>,
     command: RunWorkerCommand,
 ) -> io::Result<()> {
+    if let RunWorkerCommand::WorkspaceSave {
+        permit: _permit,
+        command,
+    } = command
+    {
+        return process_command(contexts, scheduler, active, *command);
+    }
     let Some(entry) = contexts.get(&command.target().scope) else {
         return Ok(());
     };
     match command {
+        RunWorkerCommand::WorkspaceSave { .. } => unreachable!("workspace save was unwrapped"),
         RunWorkerCommand::Run(request) => {
             let Some(sample_count) = entry.context.sample_count(&request.target.task_id) else {
                 return Ok(());

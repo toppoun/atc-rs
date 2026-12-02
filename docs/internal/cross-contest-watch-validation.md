@@ -76,3 +76,5 @@ mv abc1002/replacement.tmp abc1002/B.py
 - Windows の Private Bytes、Working Set、ピーク Working Set は別の値として報告する。OS をまたいで同じ種類のメモリ量として比較しない。
 - Windows では 初回の登録と Contest ごとの基準指紋の完了、定期照合による通知欠落からの回復を分けて確認する。NTFS で同じ内容の再保存、後着通知、Refresh と Contest 移動による世代失効を試す。稼働中の照合に手動切り替え、Home 復帰、終了を重ね、監視ディレクトリのハンドルが解放されることを確認する。
 - Windows で実際の利用に近い Workspace を使う性能計測は、[tools/cross-contest-perf](../../tools/cross-contest-perf/README.md) のハーネスで行う。複製の作り方、APPDATA と LOCALAPPDATA の隔離、ファイルを初めて開く状態とウォームの区別、計測版の作り方は [P0・P1 の記録](windows-cross-contest-performance-p0-p1.md#2-p0-計測基盤) を参照する。
+
+R2 の障害・過負荷回帰は `r2_` のテストを実行する。保留通知と検証依頼は個別に数え、停止期限の超過は補助スレッドと検証ワーカーを別々の同期点で保持して試す。プロセスの再構築を拒む期間と、Windows のハンドルが解放される期間を分けて記録する。合成負荷の前後比較と残る OS 別の検証は [R2 の記録](windows-cross-contest-performance-review-r2.md) を参照する。

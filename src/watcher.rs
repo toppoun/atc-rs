@@ -23,6 +23,11 @@ pub(crate) const PROBE_NAME_FOR_TEST: &str = ".atc-test-probe";
 pub(crate) struct WorkspaceFileWatcher {
     watcher: RecommendedWatcher,
     inbox: Arc<Mutex<WorkspaceInbox>>,
+    lifetime: Arc<()>,
+    #[cfg(not(target_os = "macos"))]
+    backend_ended: mpsc::Receiver<()>,
+    #[cfg(all(test, not(target_os = "macos")))]
+    release_hook: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(all(test, target_os = "macos"))]
     failed_start: bool,
     #[cfg(all(test, target_os = "macos"))]
@@ -93,6 +98,7 @@ struct WorkspaceInbox {
 pub(crate) struct HeldNotification {
     pub(crate) directory: crate::workspace::PhysicalDirectoryIdentity,
     sequence: u64,
+    received: Instant,
 }
 
 pub(crate) struct WorkspaceBatch {
@@ -213,12 +219,25 @@ impl WorkspaceInbox {
             HeldNotification {
                 directory: directory.clone(),
                 sequence: self.sequence,
+                received: now,
             },
         );
     }
 
     fn take_ready(&mut self, now: Instant) -> Option<WorkspaceBatch> {
-        if self.deadline? > now {
+        let deadline = self.deadline?;
+        if deadline > now {
+            return None;
+        }
+        // Finish the held callbacks in this window before publishing its last save.
+        // Also fence any older callback if indexed paths received after the deadline
+        // joined the batch before we took the lock.
+        let last = self.paths.values().map(|(_, sequence)| *sequence).max();
+        if self
+            .early
+            .values()
+            .any(|held| held.received <= deadline || last.is_some_and(|last| held.sequence < last))
+        {
             return None;
         }
         self.take_received()
@@ -246,12 +265,31 @@ impl WorkspaceInbox {
 }
 
 impl WorkspaceFileWatcher {
+    #[cfg(test)]
     pub(crate) fn new() -> io::Result<Self> {
+        Self::new_tracked(Arc::new(()))
+    }
+
+    pub(crate) fn new_tracked(lifetime: Arc<()>) -> io::Result<Self> {
         let inbox = Arc::new(Mutex::new(WorkspaceInbox::default()));
-        let watcher = Self::backend(inbox.clone())?;
+        #[cfg(not(target_os = "macos"))]
+        let (backend_alive, backend_ended) = mpsc::channel();
+        let watcher = Self::backend(
+            inbox.clone(),
+            lifetime.clone(),
+            #[cfg(not(target_os = "macos"))]
+            Some(backend_alive),
+            #[cfg(target_os = "macos")]
+            None,
+        )?;
         Ok(Self {
             watcher,
             inbox,
+            lifetime,
+            #[cfg(not(target_os = "macos"))]
+            backend_ended,
+            #[cfg(all(test, not(target_os = "macos")))]
+            release_hook: None,
             #[cfg(all(test, target_os = "macos"))]
             failed_start: false,
             #[cfg(all(test, target_os = "macos"))]
@@ -259,8 +297,19 @@ impl WorkspaceFileWatcher {
         })
     }
 
-    fn backend(inbox: Arc<Mutex<WorkspaceInbox>>) -> io::Result<RecommendedWatcher> {
+    pub(crate) fn lifetime(&self) -> Arc<()> {
+        self.lifetime.clone()
+    }
+
+    fn backend(
+        inbox: Arc<Mutex<WorkspaceInbox>>,
+        lifetime: Arc<()>,
+        alive: Option<mpsc::Sender<()>>,
+    ) -> io::Result<RecommendedWatcher> {
         notify::recommended_watcher(move |result| {
+            // Retained by the backend and outstanding callbacks, even past a timed-out
+            // release or a panic of the Workspace thread.
+            let _keep_alive = (&lifetime, &alive);
             let mut inbox = inbox
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -315,7 +364,10 @@ impl WorkspaceFileWatcher {
                 inbox.rescan = true;
                 inbox.sample_version += 1;
             } else {
-                inbox.paths.entry(path).or_insert((*epoch, held.sequence));
+                let ready = inbox.paths.entry(path).or_insert((*epoch, held.sequence));
+                if ready.1 < held.sequence {
+                    *ready = (*epoch, held.sequence);
+                }
                 inbox.peak_paths = inbox.peak_paths.max(inbox.paths.len());
             }
             inbox
@@ -326,18 +378,25 @@ impl WorkspaceFileWatcher {
 
     /// Pending contest directories with held callbacks.
     pub(crate) fn notified_pending(&self) -> Vec<PathBuf> {
-        let inbox = self
-            .inbox
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut directories: Vec<_> = inbox
-            .early
-            .keys()
-            .filter_map(|path| path.parent().map(Path::to_path_buf))
-            .collect();
-        directories.sort_unstable();
-        directories.dedup();
-        directories
+        let mut directories: Vec<_> = {
+            let inbox = self
+                .inbox
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut first = HashMap::<&Path, u64>::new();
+            for (path, held) in &inbox.early {
+                if let Some(parent) = path.parent() {
+                    let sequence = first.entry(parent).or_insert(held.sequence);
+                    *sequence = (*sequence).min(held.sequence);
+                }
+            }
+            first
+                .into_iter()
+                .map(|(path, sequence)| (path.to_path_buf(), sequence))
+                .collect()
+        };
+        directories.sort_unstable_by_key(|(_, sequence)| *sequence);
+        directories.into_iter().map(|(path, _)| path).collect()
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -448,13 +507,17 @@ impl WorkspaceFileWatcher {
     /// Unregisters `directories`, confirms that their handles are closed and drops the
     /// backend. The notify server waits for each cancelled read without a limit, so this
     /// runs on its own thread and reports an error if it has not finished in `limit`. The
-    /// thread then still finishes or ends with the process, and nothing waits for it.
+    /// helper and backend retain the Workspace slot until they relinquish ownership.
     #[cfg(not(target_os = "macos"))]
     pub(crate) fn close(mut self, directories: Vec<PathBuf>, limit: Duration) -> io::Result<()> {
         let (done, finished) = mpsc::channel();
-        std::thread::Builder::new()
+        let helper = std::thread::Builder::new()
             .name("atc-watch-release".into())
             .spawn(move || {
+                #[cfg(test)]
+                if let Some(hook) = self.release_hook.take() {
+                    hook();
+                }
                 let mut result = Ok(());
                 for directory in &directories {
                     if let Err(error) = self.unregister(directory) {
@@ -462,11 +525,19 @@ impl WorkspaceFileWatcher {
                     }
                 }
                 let result = result.and_then(|()| self.confirm_released());
-                drop(self);
+                drop(self.watcher);
+                // notify's Drop can request shutdown without joining its internal thread.
+                // Wait for it and outstanding callbacks to drop the handler.
+                let _ = self.backend_ended.recv();
                 let _ = done.send(result);
             })?;
         match finished.recv_timeout(limit) {
-            Ok(result) => result,
+            Ok(result) => {
+                helper
+                    .join()
+                    .map_err(|_| io::Error::other("Workspace watch release thread panicked"))?;
+                result
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "Workspace watch directory handles were not confirmed closed",
@@ -475,6 +546,11 @@ impl WorkspaceFileWatcher {
                 "Workspace watch release thread ended without a result",
             )),
         }
+    }
+
+    #[cfg(all(test, not(target_os = "macos")))]
+    pub(crate) fn hold_release_for_test(&mut self, hook: impl FnOnce() + Send + 'static) {
+        self.release_hook = Some(Box::new(hook));
     }
 
     pub(crate) fn has_pending_source(&self, path: &Path, epoch: u64) -> bool {

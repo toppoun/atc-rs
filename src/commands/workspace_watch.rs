@@ -2,6 +2,8 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::path::{Path, PathBuf};
+#[cfg(any(not(test), not(target_os = "macos")))]
+use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -11,6 +13,7 @@ use crate::config::RunnerConfig;
 use crate::language::Language;
 use crate::model::Contest;
 use crate::safe_file::WatchedFileStamp;
+use crate::tui::message::WorkspaceSavePermit;
 use crate::tui::message::{
     Message, RunGeneration, RunKind, RunRequest, RunResults, RunTarget, RunWorkerCommand,
 };
@@ -24,13 +27,14 @@ use crate::workspace::{self, ExplicitContestRoute, PhysicalDirectoryIdentity, Wa
 
 use super::attempt_executor::RunContext;
 use super::watch_source::build_watched_sources;
+use super::watch_tui::combine_primary_and_cleanup_results;
 use super::watch_worker::RunWorker;
 
 mod verifier;
 
 #[cfg(test)]
 use verifier::VerificationHook;
-use verifier::{Job, SampleVerifier, Taken, Verdict};
+use verifier::{Job, SampleVerifier, Submit, Taken, Verdict};
 
 const POLL: Duration = Duration::from_millis(20);
 const MANIFEST_POLL: Duration = Duration::from_secs(1);
@@ -39,12 +43,46 @@ const SOURCE_SLICE_TIME: Duration = Duration::from_millis(2);
 const SOURCE_SLICE_CANDIDATES: usize = 24;
 /// Background initialization work per turn: indexing one contest or reading baselines.
 const INIT_SLICE_TIME: Duration = Duration::from_millis(2);
+const INIT_SLICE_ITEMS: usize = 24;
+const PRIORITY_INDEX_SLICE_ITEMS: usize = 4;
+const MAX_WAITING_SAVES: usize = 1024;
+const MAX_WAITING_SAVE_BYTES: usize = 4 * 1024 * 1024;
+const ADMISSION_SLICE_ITEMS: usize = 24;
+const ADMISSION_SLICE_TIME: Duration = Duration::from_millis(2);
 /// Upper bound on waiting for the notify backend to close the handles of a stopped watcher.
 #[cfg(not(target_os = "macos"))]
 const RELEASE_LIMIT: Duration = Duration::from_secs(5);
 /// Upper bound on waiting for the sample verifier to end at stop. The current check is
 /// cancelled at its next problem boundary.
 const VERIFIER_STOP_LIMIT: Duration = Duration::from_secs(5);
+
+// Only one Workspace watch can run in this process. The notify handler, release helper
+// and verifier share this lifetime even when all UI owners have gone away.
+#[cfg(any(not(test), not(target_os = "macos")))]
+#[derive(Default)]
+struct WorkspaceWatchSlot(Mutex<Weak<()>>);
+
+#[cfg(any(not(test), not(target_os = "macos")))]
+impl WorkspaceWatchSlot {
+    fn reserve(&self) -> io::Result<Arc<()>> {
+        let mut lifetime = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if lifetime.upgrade().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Previous Workspace watch is still stopping; retry Open after it exits",
+            ));
+        }
+        let reserved = Arc::new(());
+        *lifetime = Arc::downgrade(&reserved);
+        Ok(reserved)
+    }
+}
+
+#[cfg(not(test))]
+static WORKSPACE_WATCH_SLOT: WorkspaceWatchSlot = WorkspaceWatchSlot(Mutex::new(Weak::new()));
 
 pub(super) struct WorkspaceWatcher {
     stop: Arc<AtomicBool>,
@@ -235,7 +273,17 @@ impl WorkspaceWatcher {
         config: RunnerConfig,
         worker: Arc<RunWorker>,
     ) -> io::Result<Self> {
-        Self::start_with(root, config, worker, |_| {})
+        #[cfg(not(test))]
+        let lifetime = WORKSPACE_WATCH_SLOT.reserve()?;
+        #[cfg(test)]
+        let lifetime = Arc::new(());
+        Self::start_with(root, config, worker, lifetime, |_| {})
+    }
+
+    pub(super) fn ensure_available() -> io::Result<()> {
+        #[cfg(not(test))]
+        drop(WORKSPACE_WATCH_SLOT.reserve()?);
+        Ok(())
     }
 
     /// `start` with a hook before each contest-level sample check on the verifier thread.
@@ -246,7 +294,7 @@ impl WorkspaceWatcher {
         worker: Arc<RunWorker>,
         hook: Arc<VerificationHook>,
     ) -> io::Result<Self> {
-        Self::start_with(root, config, worker, move |index| {
+        Self::start_with(root, config, worker, Arc::new(()), move |index| {
             index.verification_hook = Some(hook);
         })
     }
@@ -259,7 +307,7 @@ impl WorkspaceWatcher {
         worker: Arc<RunWorker>,
         hook: Box<StartupHook>,
     ) -> io::Result<Self> {
-        Self::start_with(root, config, worker, move |index| {
+        Self::start_with(root, config, worker, Arc::new(()), move |index| {
             index.startup_hook = Some(hook);
         })
     }
@@ -268,11 +316,12 @@ impl WorkspaceWatcher {
         root: &Path,
         config: RunnerConfig,
         worker: Arc<RunWorker>,
+        lifetime: Arc<()>,
         configure: impl FnOnce(&mut WatchIndex) + Send + 'static,
     ) -> io::Result<Self> {
         let root = std::path::absolute(root)?;
         let root_identity = workspace::contest_directory_identity(&root)?;
-        let file_watcher = WorkspaceFileWatcher::new()?;
+        let file_watcher = WorkspaceFileWatcher::new_tracked(lifetime)?;
         let watcher_config = config.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let status = Arc::new(Mutex::new(WatchStatus::default()));
@@ -308,7 +357,14 @@ impl WorkspaceWatcher {
                 let cleanup = index.retire_all();
                 let verifier = index.stop_verifier();
                 let released = index.release_registrations();
-                result.and(cleanup).and(verifier).and(released)
+                combine_primary_and_cleanup_results(
+                    result,
+                    [
+                        ("Execution scope retirement", cleanup),
+                        ("Sample verifier shutdown", verifier),
+                        ("Notify backend shutdown", released),
+                    ],
+                )
             })?;
         let mut watcher = Self {
             stop,
@@ -317,9 +373,12 @@ impl WorkspaceWatcher {
             status,
             config: watcher_config,
         };
-        if let Err(error) = started.recv().map_err(|_| closed())? {
-            let _ = watcher.join();
-            return Err(error);
+        if let Err(error) = started
+            .recv()
+            .map_err(|_| closed())
+            .and_then(|result| result)
+        {
+            return watcher.join().and(Err(error));
         }
         Ok(watcher)
     }
@@ -571,6 +630,16 @@ struct WatchIndex {
     /// wait themselves, in processing order. Each is admitted, rejected or dropped in this
     /// order; none is published before it is admitted.
     admissions: VecDeque<Admission>,
+    admission_bytes: usize,
+    admission_overflow: bool,
+    more_admissions: bool,
+    immediate_remaining: usize,
+    #[cfg(test)]
+    admission_limit: usize,
+    #[cfg(test)]
+    verifier_stop_limit: Duration,
+    #[cfg(all(test, not(target_os = "macos")))]
+    release_limit: Duration,
     next_admission: u64,
     next_token: u64,
     /// Started on the first sample check that a save waits for.
@@ -583,6 +652,8 @@ struct WatchIndex {
     waking: Arc<AtomicBool>,
     #[cfg(test)]
     verification_hook: Option<Arc<VerificationHook>>,
+    #[cfg(test)]
+    fail_verifier_spawn: bool,
     #[cfg(test)]
     before_admit: Option<Box<BeforeAdmitHook>>,
     #[cfg(test)]
@@ -678,6 +749,12 @@ struct Admission {
     sequence: Option<u64>,
 }
 
+impl Admission {
+    fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.path.capacity()
+    }
+}
+
 struct SourceEntry {
     path: PathBuf,
     target: RunTarget,
@@ -685,6 +762,9 @@ struct SourceEntry {
     epoch: u64,
     stamp: Option<WatchedFileStamp>,
     require_new_write: bool,
+    /// Last save refused at capacity, including a known removal (`Some(None)`).
+    /// A Home transition absorbs this already-observed write without reading the disk.
+    overflow_stamp: Option<Option<WatchedFileStamp>>,
     /// Indexed and its baseline not taken yet. A notification admits a write like one between
     /// registration and baseline. A fingerprint pass skips it: its baseline is the start state.
     baseline_pending: bool,
@@ -726,6 +806,16 @@ impl WatchIndex {
             initializing: false,
             indexed_unpublished: false,
             admissions: VecDeque::new(),
+            admission_bytes: 0,
+            admission_overflow: false,
+            more_admissions: false,
+            immediate_remaining: ADMISSION_SLICE_ITEMS,
+            #[cfg(test)]
+            admission_limit: MAX_WAITING_SAVES,
+            #[cfg(test)]
+            verifier_stop_limit: VERIFIER_STOP_LIMIT,
+            #[cfg(all(test, not(target_os = "macos")))]
+            release_limit: RELEASE_LIMIT,
             next_admission: 0,
             next_token: 0,
             verifier: None,
@@ -734,6 +824,8 @@ impl WatchIndex {
             waking: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             verification_hook: None,
+            #[cfg(test)]
+            fail_verifier_spawn: false,
             #[cfg(test)]
             before_admit: None,
             #[cfg(test)]
@@ -795,6 +887,7 @@ impl WatchIndex {
             if !self.has_recovery_work()
                 && !self.has_init_work()
                 && !self.topology_dirty
+                && !self.more_admissions
                 && !self.is_stopping()
             {
                 match inbox.recv_timeout(POLL) {
@@ -816,6 +909,8 @@ impl WatchIndex {
         if self.is_stopping() {
             return Ok(());
         }
+        self.immediate_remaining = ADMISSION_SLICE_ITEMS;
+        self.more_admissions = false;
         // One command per turn leaves time for ready notifications and for recovery
         // even with a continuously full command channel.
         if let Some(command) = command {
@@ -826,7 +921,7 @@ impl WatchIndex {
         }
         // Saves whose sample check has completed are admitted before later batches, which
         // queue behind any save still waiting.
-        self.advance_admissions()?;
+        self.more_admissions = self.advance_admissions()?;
         // Held callbacks keep their arrival order only if their contests are indexed before
         // the batch that follows them is taken.
         self.index_notified();
@@ -856,7 +951,8 @@ impl WatchIndex {
         }
         self.advance_initialization();
         self.advance_recovery(SourceEvent::Recovery)?;
-        self.advance_admissions()
+        self.more_admissions |= self.advance_admissions()?;
+        Ok(())
     }
 
     fn handle(&mut self, command: Command) {
@@ -1034,6 +1130,13 @@ impl WatchIndex {
             for contest in self.contests.values_mut() {
                 contest.invalidate_samples();
             }
+            self.discard_cancelled_checks();
+        }
+    }
+
+    fn discard_cancelled_checks(&self) {
+        if let Some(verifier) = &self.verifier {
+            verifier.discard_cancelled();
         }
     }
 
@@ -1062,6 +1165,11 @@ impl WatchIndex {
                 source.require_new_write = true;
             }
         }
+        self.admission_bytes = 0;
+        if std::mem::take(&mut self.admission_overflow) {
+            self.recovery_requested = true;
+            self.publish_status();
+        }
         // A Refresh pause belongs to its contest view.
         if !self.paused.is_empty() {
             self.paused.clear();
@@ -1084,7 +1192,13 @@ impl WatchIndex {
             contest.results = results;
             contest.invalidate_samples();
         }
+        self.discard_cancelled_checks();
         for source in self.sources.values_mut() {
+            if let Some(stamp) = source.overflow_stamp.take() {
+                source.stamp = stamp;
+                source.baseline_pending = false;
+                source.require_new_write = true;
+            }
             if let Some(scope) = renewed.get(&source.epoch) {
                 source.target = scope.target(&source.target.task_id);
             }
@@ -1190,6 +1304,7 @@ impl WatchIndex {
                 })
         })();
         // A synchronous check supersedes a waiting save's token, including on failure.
+        self.discard_cancelled_checks();
         self.restart_sample_checks();
         checked.map(|()| registration)
     }
@@ -1214,17 +1329,14 @@ impl WatchIndex {
             self.restart_sample_checks();
         }
         let mut verified = HashMap::new();
+        let previous_budget = self.immediate_remaining;
         for (path, epoch) in batch.paths {
             self.source_event(&path, epoch, SourceEvent::Notification, &mut verified)?;
         }
+        if self.immediate_remaining != previous_budget
+            && (self.immediate_remaining != 0 || self.admissions.is_empty())
         {
-            let mut status = self
-                .status
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(save) = status.pending_notification.take() {
-                status.latest_notification = Some(save);
-            }
+            self.publish_pending_notification();
         }
         // A new registration may have opened a fresh fixed window. Its recovery
         // marker will be delivered with that window's ordinary notifications.
@@ -1232,6 +1344,16 @@ impl WatchIndex {
             batch.recover || (reconcile && !self.file_watcher.recovery_pending());
         self.topology_dirty |= verified.values().any(|valid| !valid);
         Ok(())
+    }
+
+    fn publish_pending_notification(&self) {
+        let mut status = self
+            .status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(save) = status.pending_notification.take() {
+            status.latest_notification = Some(save);
+        }
     }
 
     fn has_recovery_work(&self) -> bool {
@@ -1359,6 +1481,7 @@ impl WatchIndex {
             // A later callback for this write, delivered after the next open, is then
             // deduplicated like a late notification of a recovered write.
             source.stamp = stamp;
+            source.overflow_stamp = None;
             source.baseline_pending = false;
             // A newer callback can be in the live inbox while an older Home-side
             // callback is being absorbed. Do not deduplicate that later notification.
@@ -1408,19 +1531,54 @@ impl WatchIndex {
         if unchanged {
             source.require_new_write = false;
             source.stamp = stamp;
+            source.overflow_stamp = None;
             return Ok(());
         }
 
-        // Consumed now, whether the save is admitted now, later or never: a write rejected by
-        // the sample check becomes the baseline and is never run, as before.
+        let exists = stamp.is_some();
+        let admitted = ready
+            && self.immediate_remaining > 0
+            && self.try_admit(path, epoch, notified, exists, None, false)?;
+        let waiting = if admitted {
+            self.immediate_remaining -= 1;
+            None
+        } else {
+            let admission = Admission {
+                serial: self.next_admission + 1,
+                path: path.to_path_buf(),
+                epoch,
+                notified,
+                sequence: None,
+            };
+            #[cfg(test)]
+            let limit = self.admission_limit;
+            #[cfg(not(test))]
+            let limit = MAX_WAITING_SAVES;
+            if self.admissions.len() >= limit
+                || self.admission_bytes + admission.estimated_bytes() > MAX_WAITING_SAVE_BYTES
+            {
+                // Preserve the old baseline for a final-state recovery. This callback
+                // never receives a reservation, source selection, or view candidate.
+                self.sources
+                    .get_mut(path)
+                    .expect("live source")
+                    .overflow_stamp = Some(stamp);
+                if !std::mem::replace(&mut self.admission_overflow, true) {
+                    self.publish_status();
+                }
+                return Ok(());
+            }
+            Some(admission)
+        };
+        let source = self.sources.get_mut(path).expect("live source");
         source.stamp = stamp;
+        source.overflow_stamp = None;
         source.baseline_pending = false;
         source.require_new_write = !notified;
-        let exists = source.stamp.is_some();
-        if ready && self.try_admit(path, epoch, notified, exists, None, false)? {
+        let Some(mut admission) = waiting else {
             return Ok(());
-        }
-        let sequence = exists.then(|| {
+        };
+        admission.sequence = exists.then(|| {
             let mut status = self
                 .status
                 .lock()
@@ -1428,14 +1586,9 @@ impl WatchIndex {
             status.reserved += 1;
             status.reserved
         });
-        self.next_admission += 1;
-        self.admissions.push_back(Admission {
-            serial: self.next_admission,
-            path: path.to_path_buf(),
-            epoch,
-            notified,
-            sequence,
-        });
+        self.next_admission = admission.serial;
+        self.admission_bytes += admission.estimated_bytes();
+        self.admissions.push_back(admission);
         self.request_sample_check(&id);
         Ok(())
     }
@@ -1481,10 +1634,13 @@ impl WatchIndex {
         }
         self.file_watcher
             .with_current_samples(self.sample_version, || {
-                self.admit(path, epoch, notified, exists, sequence)
+                let Some(permit) = self.worker.reserve_workspace_save() else {
+                    return Ok(false);
+                };
+                self.admit(path, epoch, notified, exists, sequence, permit)?;
+                Ok(true)
             })
-            .transpose()
-            .map(|committed| committed.is_some())
+            .unwrap_or(Ok(false))
     }
 
     /// Sends the run request of a save, or the removal of its source, with the sequence it
@@ -1497,6 +1653,7 @@ impl WatchIndex {
         notified: bool,
         exists: bool,
         sequence: Option<u64>,
+        permit: WorkspaceSavePermit,
     ) -> io::Result<()> {
         let Some(source) = self
             .sources
@@ -1534,7 +1691,10 @@ impl WatchIndex {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             sender
-                .send(RunWorkerCommand::Run(request))
+                .send(RunWorkerCommand::WorkspaceSave {
+                    permit,
+                    command: Box::new(RunWorkerCommand::Run(request)),
+                })
                 .map_err(|_| closed())?;
             status.accepted += 1;
             let sequence = sequence.unwrap_or_else(|| {
@@ -1570,9 +1730,12 @@ impl WatchIndex {
                 source: None,
             })?;
             sender
-                .send(RunWorkerCommand::RetireUserInputRuns {
-                    target: source.target.clone(),
-                    before_source_revision: revision,
+                .send(RunWorkerCommand::WorkspaceSave {
+                    permit,
+                    command: Box::new(RunWorkerCommand::RetireUserInputRuns {
+                        target: source.target.clone(),
+                        before_source_revision: revision,
+                    }),
                 })
                 .map_err(|_| closed())?;
         }
@@ -1606,14 +1769,18 @@ impl WatchIndex {
             context: contest.context.clone(),
             cancel: cancel.clone(),
         };
-        let job = match &self.verifier {
-            Some(verifier) => verifier.submit(job).err(),
-            None => Some(job),
+        let submitted = match &self.verifier {
+            Some(verifier) => verifier.submit(job),
+            None => Submit::Ended(job),
         };
-        let outcome = job.map_or(Ok(()), |job| {
-            self.resolve_ended_verifier();
-            self.start_sample_verifier(job)
-        });
+        let outcome = match submitted {
+            Submit::Queued => Ok(()),
+            Submit::Full => return,
+            Submit::Ended(job) => {
+                self.resolve_ended_verifier();
+                self.start_sample_verifier(job)
+            }
+        };
         // Only publish the new token after the old verifier's results and failures have
         // been accounted for. A failed start uses the same failure path as a lost verdict.
         self.contests.get_mut(id).expect("checking contest").samples = SampleCheck::Verifying {
@@ -1630,9 +1797,14 @@ impl WatchIndex {
     }
 
     fn start_sample_verifier(&mut self, job: Job) -> io::Result<()> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_verifier_spawn) {
+            return Err(io::Error::other("sample verifier spawn failed"));
+        }
         let wake = self.wake.clone();
         let waking = self.waking.clone();
         let verifier = SampleVerifier::spawn(
+            self.file_watcher.lifetime(),
             move || {
                 if let Some(wake) = &wake
                     && !waking.swap(true, Ordering::AcqRel)
@@ -1644,9 +1816,11 @@ impl WatchIndex {
             #[cfg(test)]
             self.verification_hook.clone(),
         )?;
-        verifier
-            .submit(job)
-            .map_err(|_| io::Error::other("contest-level sample check thread ended"))?;
+        if !matches!(verifier.submit(job), Submit::Queued) {
+            return Err(io::Error::other(
+                "contest-level sample check thread ended before its first job",
+            ));
+        }
         self.verifier = Some(verifier);
         Ok(())
     }
@@ -1677,44 +1851,57 @@ impl WatchIndex {
         self.synchronize_sample_checks();
     }
 
-    /// After an invalidation: starts the checks that waiting saves need again.
+    /// Refill from the oldest reservation after invalidation. Other jobs are submitted
+    /// as saves arrive or when they reach the head.
     fn restart_sample_checks(&mut self) {
-        let waiting: Vec<_> = self
-            .contests
-            .iter()
-            .filter(|(_, contest)| {
-                self.admissions
-                    .iter()
-                    .any(|admission| admission.epoch == contest.epoch)
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in waiting {
+        if let Some(id) = self
+            .admissions
+            .front()
+            .and_then(|admission| self.sources.get(&admission.path))
+            .map(|source| source.target.scope.contest_id().to_owned())
+        {
             self.request_sample_check(&id);
         }
     }
 
-    /// Applies verdicts, then admits waiting saves in order while their contests have
-    /// passed. A save of a retired generation is dropped; one whose check failed was removed
-    /// by its verdict. Waiting stops at the first save whose check is still in progress.
-    fn advance_admissions(&mut self) -> io::Result<()> {
+    fn pop_admission(&mut self) {
+        if let Some(admission) = self.admissions.pop_front() {
+            self.admission_bytes -= admission.estimated_bytes();
+        }
+    }
+
+    /// Leaves the next UI command a turn even when a burst becomes ready at once.
+    /// Returns true when the slice ended with possible immediate work still queued.
+    fn advance_admissions(&mut self) -> io::Result<bool> {
         self.synchronize_sample_checks();
-        loop {
+        let deadline = Instant::now() + ADMISSION_SLICE_TIME;
+        let mut processed = 0;
+        while processed < ADMISSION_SLICE_ITEMS {
             match self
                 .verifier
                 .as_ref()
                 .map_or(Taken::Empty, SampleVerifier::take)
             {
-                Taken::Verdict(verdict) => self.apply_verdict(verdict),
+                Taken::Verdict(verdict) => {
+                    self.apply_verdict(verdict);
+                    processed += 1;
+                }
                 Taken::Empty => break,
                 Taken::Ended => {
                     self.resolve_ended_verifier();
+                    processed += 1;
                     break;
                 }
             }
+            if Instant::now() >= deadline {
+                break;
+            }
         }
-        let mut admitted = false;
-        while let Some(admission) = self.admissions.front() {
+        let mut blocked = false;
+        while processed < ADMISSION_SLICE_ITEMS && (processed == 0 || Instant::now() < deadline) {
+            let Some(admission) = self.admissions.front() else {
+                break;
+            };
             if self.is_stopping()
                 || self.suspended
                 || self
@@ -1722,8 +1909,10 @@ impl WatchIndex {
                     .with_current_samples(self.sample_version, || ())
                     .is_none()
             {
+                blocked = true;
                 break;
             }
+            processed += 1;
             let contest = self
                 .sources
                 .get(&admission.path)
@@ -1731,7 +1920,7 @@ impl WatchIndex {
                 .and_then(|source| self.contests.get(source.target.scope.contest_id()))
                 .filter(|contest| contest.epoch == admission.epoch && !contest.context.is_stale());
             let Some(contest) = contest else {
-                self.admissions.pop_front();
+                self.pop_admission();
                 continue;
             };
             if !contest.samples_verified() {
@@ -1743,6 +1932,7 @@ impl WatchIndex {
                     .front()
                     .is_some_and(|front| front.serial == serial)
                 {
+                    blocked = true;
                     break;
                 }
                 continue;
@@ -1754,21 +1944,24 @@ impl WatchIndex {
             if !self.try_admit(&path, epoch, notified, sequence.is_some(), sequence, true)? {
                 self.synchronize_sample_checks();
                 self.restart_sample_checks();
+                blocked = true;
                 break;
             }
-            self.admissions.pop_front();
-            admitted |= notified;
+            self.pop_admission();
         }
-        if admitted {
-            let mut status = self
-                .status
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(save) = status.pending_notification.take() {
-                status.latest_notification = Some(save);
-            }
+        if self.admissions.is_empty() && std::mem::take(&mut self.admission_overflow) {
+            self.recovery_requested = true;
+            self.publish_status();
         }
-        Ok(())
+        let more = !blocked
+            && (processed == ADMISSION_SLICE_ITEMS
+                || (processed > 0 && Instant::now() >= deadline));
+        // Keep the preceding candidate fenced while immediately available work is only
+        // waiting for the next slice. Publish when drained or waiting on a dependency.
+        if !more || self.admissions.is_empty() {
+            self.publish_pending_notification();
+        }
+        Ok(more)
     }
 
     /// Only the active token of the current inbox version can change the sample state.
@@ -1828,8 +2021,13 @@ impl WatchIndex {
         if applied.is_some() {
             // Scanning the pending saves and publishing warnings can be expensive.
             // The state transition above fixes their order relative to the callback.
-            self.admissions
-                .retain(|admission| admission.epoch != epoch || admission.serial > through);
+            self.admissions.retain(|admission| {
+                let keep = admission.epoch != epoch || admission.serial > through;
+                if !keep {
+                    self.admission_bytes -= admission.estimated_bytes();
+                }
+                keep
+            });
             self.sample_warnings.insert(id.clone(), warning);
             self.retry |= retry;
             self.publish_status();
@@ -1839,9 +2037,14 @@ impl WatchIndex {
     /// Ends the verifier thread, cancelling a check in progress at its next problem boundary.
     fn stop_verifier(&mut self) -> io::Result<()> {
         self.admissions.clear();
+        self.admission_bytes = 0;
+        #[cfg(test)]
+        let limit = self.verifier_stop_limit;
+        #[cfg(not(test))]
+        let limit = VERIFIER_STOP_LIMIT;
         self.verifier
             .take()
-            .map_or(Ok(()), |verifier| verifier.stop(VERIFIER_STOP_LIMIT))
+            .map_or(Ok(()), |verifier| verifier.stop(limit))
     }
 
     /// Applies every verdict and admits every save that waits for one, on this thread.
@@ -1895,11 +2098,19 @@ impl WatchIndex {
         if scopes.is_empty() {
             return Ok(());
         }
+        self.discard_cancelled_checks();
         self.sources
             .retain(|_, source| !epochs.contains(&source.epoch));
+        self.unstamped
+            .retain(|path| self.sources.contains_key(path));
         // Saves of a retired generation are never admitted.
-        self.admissions
-            .retain(|admission| !epochs.contains(&admission.epoch));
+        self.admissions.retain(|admission| {
+            let keep = !epochs.contains(&admission.epoch);
+            if !keep {
+                self.admission_bytes -= admission.estimated_bytes();
+            }
+            keep
+        });
         if self.worker.is_stopping() {
             return Ok(());
         }
@@ -1920,7 +2131,11 @@ impl WatchIndex {
         #[cfg(not(target_os = "macos"))]
         {
             let directories = self.installed.into_keys().collect();
-            self.file_watcher.close(directories, RELEASE_LIMIT)
+            #[cfg(test)]
+            let limit = self.release_limit;
+            #[cfg(not(test))]
+            let limit = RELEASE_LIMIT;
+            self.file_watcher.close(directories, limit)
         }
         #[cfg(target_os = "macos")]
         Ok(())
@@ -2200,6 +2415,7 @@ impl WatchIndex {
                     // A native event with the baseline's file stamp can be a delayed
                     // coalesced FSEvents notification from before this watch existed.
                     require_new_write: cfg!(target_os = "macos"),
+                    overflow_stamp: None,
                     baseline_pending: true,
                 },
             );
@@ -2249,8 +2465,15 @@ impl WatchIndex {
     /// Indexes pending contests that already have held callbacks, so that those callbacks
     /// join the batch they arrived in.
     fn index_notified(&mut self) {
-        for directory in self.file_watcher.notified_pending() {
-            if self.is_stopping() {
+        let index_deadline = Instant::now() + INIT_SLICE_TIME;
+        for (position, directory) in self
+            .file_watcher
+            .notified_pending()
+            .into_iter()
+            .take(PRIORITY_INDEX_SLICE_ITEMS)
+            .enumerate()
+        {
+            if self.is_stopping() || (position != 0 && Instant::now() >= index_deadline) {
                 return;
             }
             let id = self
@@ -2271,7 +2494,10 @@ impl WatchIndex {
             return;
         }
         let deadline = Instant::now() + INIT_SLICE_TIME;
-        while !self.is_stopping() {
+        for _ in 0..INIT_SLICE_ITEMS {
+            if self.is_stopping() {
+                break;
+            }
             if let Some(path) = self.unstamped.pop_front() {
                 self.take_baseline(&path);
             } else if let Some(id) = self.pending.keys().next().cloned() {
@@ -2408,7 +2634,17 @@ impl WatchIndex {
     }
 
     fn warning_summary(&self) -> Option<String> {
-        let mut diagnostics = self.diagnostics.clone();
+        let mut diagnostics = Diagnostics::default();
+        if self.admission_overflow {
+            diagnostics.report(
+                "Workspace watch is overloaded; excess saves will be checked by reconciliation"
+                    .into(),
+            );
+        }
+        if let Some(first) = &self.diagnostics.first {
+            diagnostics.report(first.clone());
+            diagnostics.count += self.diagnostics.count - 1;
+        }
         for warning in self.sample_warnings.values() {
             diagnostics.report(warning.clone());
         }
@@ -6446,5 +6682,422 @@ mod tests {
         index.settle_admissions();
         assert_eq!(gate.calls("abc480"), 2);
         assert_eq!(accepted(&index), 1);
+    }
+
+    #[test]
+    fn r2_repeated_saves_have_a_bounded_reservation_queue() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        fixture(root, "abc480", true);
+        let other = fixture(root, "abc481", true);
+        let gate = Arc::new(CheckGate::default());
+        let mut index = gated_index(root, &gate);
+        index.admission_limit = 4;
+        let other_dir = root.join("abc481");
+        index.prepare_and_open(&other_dir, &other).unwrap();
+        let first = root.join("abc480/A.py");
+        fs::write(&first, "print(0)\n").unwrap();
+        gate.hold("abc480");
+        notify_unsettled(&mut index, &first);
+        gate.wait_calls("abc480", 1);
+        for number in 1..12 {
+            let path = other_dir.join("A.py");
+            fs::write(&path, format!("print({number})\n")).unwrap();
+            notify_unsettled(&mut index, &path);
+        }
+        assert!(
+            waiting(&index) <= 4,
+            "held reservations: {}",
+            waiting(&index)
+        );
+        assert_eq!(accepted(&index), 0);
+        assert_eq!(reserved(&index), 4);
+        assert!(warning(&index).contains("overloaded"));
+        let (reply, checked) = mpsc::channel();
+        let started = Instant::now();
+        step_unsettled(&mut index, Some(Command::Admissions(reply)));
+        assert_eq!(checked.try_recv().unwrap().unwrap().0, 4);
+        eprintln!(
+            "r2 saturated reservations: {} entries, {} estimated bytes, command turn {:?}",
+            waiting(&index),
+            index.admission_bytes,
+            started.elapsed()
+        );
+        gate.release("abc480");
+        index.settle_admissions();
+        assert_eq!(accepted(&index), 4);
+        step(&mut index, None);
+        finish_pass(&mut index);
+        assert_eq!(accepted(&index), 5, "recover the final changed fingerprint");
+        assert!(
+            SaveReceipts(index.status.clone())
+                .latest_after(4)
+                .0
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn r2_home_absorbs_overload_rejections_before_reopening() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        fixture(root, "abc480", true);
+        let other = fixture(root, "abc481", true);
+        let gate = Arc::new(CheckGate::default());
+        let mut index = gated_index(root, &gate);
+        index.admission_limit = 1;
+        let first = root.join("abc480/A.py");
+        let second_dir = root.join("abc481");
+        let second = second_dir.join("A.py");
+        gate.hold("abc480");
+        fs::write(&first, "print(1)\n").unwrap();
+        notify_unsettled(&mut index, &first);
+        gate.wait_calls("abc480", 1);
+        fs::write(&second, "print(1)\n").unwrap();
+        notify_unsettled(&mut index, &second);
+        let (reply, done) = mpsc::channel();
+        // Suspend and reopen with no recovery pass between them.
+        let started = Instant::now();
+        index.handle(Command::Suspend(reply));
+        done.try_recv().unwrap().unwrap();
+        eprintln!("r2 saturated Home suspension: {:?}", started.elapsed());
+        index.attach(&second_dir, &other).unwrap();
+        step(&mut index, None);
+        finish_pass(&mut index);
+        notify(&mut index, &second);
+        assert_eq!(accepted(&index), 0, "a received write was already absorbed");
+        fs::write(&second, "print(2)\n").unwrap();
+        notify(&mut index, &second);
+        assert_eq!(accepted(&index), 1);
+    }
+
+    #[test]
+    fn r2_retiring_before_baselines_removes_queued_fingerprints() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        fixture(root, "abc480", true);
+        let mut index = initialized_index(root);
+        for _ in 0..4 {
+            index.reconcile(None).unwrap();
+            index.index_pending("abc480");
+            assert_eq!(index.unstamped.len(), index.sources.len());
+            assert!(!index.unstamped.is_empty());
+            index.retire("abc480").unwrap();
+            assert!(index.unstamped.is_empty(), "retired baselines still queued");
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn r2_notified_indexing_is_bounded() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        for id in 480..488 {
+            fixture(root, &format!("abc{id}"), false);
+        }
+        let mut index = initialized_index(root);
+        index.file_watcher.isolate_callbacks_for_test();
+        for id in (480..488).rev() {
+            let source = root.join(format!("abc{id}/A.py"));
+            fs::write(&source, "print(0)\n").unwrap();
+            r1_callback(&index.file_watcher, &source, Instant::now());
+        }
+        index.index_notified();
+        assert!(
+            (1..=4).contains(&index.contests.len()),
+            "indexed {} contests",
+            index.contests.len()
+        );
+        assert!(
+            index.contests.contains_key("abc487"),
+            "first callback must be indexed first"
+        );
+        let source = root.join("abc487/A.py");
+        let after_window = Instant::now() + Duration::from_secs(1);
+        assert!(
+            index.file_watcher.take_ready_at(after_window).is_none(),
+            "a partial window cannot publish an earlier automatic view"
+        );
+        r1_callback(&index.file_watcher, &source, Instant::now());
+        assert!(
+            index.file_watcher.take_ready_at(after_window).is_none(),
+            "a later indexed callback cannot overtake held callbacks"
+        );
+        let (reply, status) = mpsc::channel();
+        step_unsettled(&mut index, Some(Command::Admissions(reply)));
+        assert_eq!(status.try_recv().unwrap().unwrap().0, 0);
+        while !index.pending.is_empty() {
+            index.index_notified();
+        }
+        let batch = index.file_watcher.take_ready_at(after_window).unwrap();
+        assert_eq!(batch.paths.last().unwrap().0, observed(&source));
+    }
+
+    #[test]
+    fn r2_ready_reservations_are_admitted_in_slices() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        let contest = fixture(root, "abc480", true);
+        let gate = Arc::new(CheckGate::default());
+        let mut index = gated_index(root, &gate);
+        let directory = root.join("abc480");
+        let source = directory.join("A.py");
+        gate.hold("abc480");
+        for number in 0..52 {
+            fs::write(&source, format!("print({number})\n")).unwrap();
+            notify_unsettled(&mut index, &source);
+        }
+        gate.wait_calls("abc480", 1);
+        index.prepare_and_open(&directory, &contest).unwrap();
+        index.advance_admissions().unwrap();
+        assert!(
+            (1..=24).contains(&accepted(&index)),
+            "admitted {} saves in a slice",
+            accepted(&index)
+        );
+        assert!(matches!(
+            SaveReceipts(index.status.clone()).latest_after(0),
+            (None, true)
+        ));
+        index.settle_admissions();
+        assert_eq!(accepted(&index), 52);
+        assert_eq!(
+            SaveReceipts(index.status.clone())
+                .latest_after(0)
+                .0
+                .unwrap()
+                .sequence,
+            52
+        );
+    }
+
+    #[test]
+    fn r2_cancelled_jobs_are_replaced_while_the_verifier_is_blocked() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        for id in ["abc480", "abc481"] {
+            fixture(root, id, true);
+            fs::write(root.join(id).join("A.py"), "print(0)\n").unwrap();
+        }
+        let mut index = stepped_index(root);
+        let (entered, checking) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let blocked = Mutex::new(blocked);
+        index.verification_hook = Some(Arc::new(move |id, _| {
+            if id == "abc480" && entered.send(()).is_ok() {
+                // Deliberately model a file operation that cannot check cancellation.
+                let _ = blocked.lock().unwrap().recv_timeout(Duration::from_secs(8));
+            }
+            Ok(())
+        }));
+        let first = root.join("abc480/A.py");
+        let second = root.join("abc481/A.py");
+        notify_unsettled(&mut index, &first);
+        checking.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(checking);
+        for _ in 0..12 {
+            topology_notification(&mut index);
+            notify_unsettled(&mut index, &second);
+            assert!(index.verifier.as_ref().unwrap().pending_jobs() <= 2);
+        }
+        let (reply, done) = mpsc::channel();
+        step_unsettled(&mut index, Some(Command::Suspend(reply)));
+        done.try_recv().unwrap().unwrap();
+        assert_eq!(waiting(&index), 0);
+        assert_eq!(index.admission_bytes, 0);
+        assert_eq!(index.verifier.as_ref().unwrap().pending_jobs(), 0);
+        release.send(()).unwrap();
+
+        let replacement = fixture(root, "abc481", true);
+        index.attach(&root.join("abc481"), &replacement).unwrap();
+        fs::write(&second, "print(2)\n").unwrap();
+        notify(&mut index, &second);
+        assert_eq!(accepted(&index), 1);
+    }
+
+    #[test]
+    fn r2_verifier_spawn_failure_does_not_consume_capacity() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        fixture(root, "abc480", true);
+        let mut index = stepped_index(root);
+        let source = root.join("abc480/A.py");
+        fs::write(&source, "print(1)\n").unwrap();
+        index.fail_verifier_spawn = true;
+        notify_unsettled(&mut index, &source);
+        assert!(warning(&index).contains("sample verifier spawn failed"));
+        assert_eq!(waiting(&index), 0);
+        assert_eq!(index.admission_bytes, 0);
+        assert_eq!(accepted(&index), 0);
+        fs::write(&source, "print(2)\n").unwrap();
+        notify(&mut index, &source);
+        assert_eq!(accepted(&index), 1);
+    }
+
+    #[test]
+    fn r2_full_verdict_queue_can_be_stopped_without_draining() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        fixture(root, "abc480", true);
+        let index = stepped_index(root);
+        let context = index.contests["abc480"].context.clone();
+        let (entered, checking) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let (wake, published) = mpsc::channel();
+        let blocked = Mutex::new(blocked);
+        let verifier = SampleVerifier::spawn(
+            Arc::new(()),
+            move || {
+                let _ = wake.send(());
+            },
+            Some(Arc::new(move |_, _| {
+                let _ = entered.send(());
+                let _ = blocked.lock().unwrap().recv_timeout(Duration::from_secs(8));
+                Ok(())
+            })),
+        )
+        .unwrap();
+        let submit = |token| {
+            verifier.submit(Job {
+                token,
+                context: context.clone(),
+                cancel: Arc::new(AtomicBool::new(false)),
+            })
+        };
+        assert!(matches!(submit(0), Submit::Queued));
+        checking.recv_timeout(Duration::from_secs(5)).unwrap();
+        for token in 1..=8 {
+            assert!(matches!(submit(token), Submit::Queued));
+        }
+        assert!(matches!(submit(9), Submit::Full));
+        assert_eq!(verifier.pending_jobs(), 8);
+        for _ in 0..8 {
+            release.send(()).unwrap();
+            published.recv_timeout(Duration::from_secs(5)).unwrap();
+            checking.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        // The ninth check can finish, but the worker cannot publish a verdict until
+        // one is consumed. Stop must unblock the sender without taking any verdict.
+        release.send(()).unwrap();
+        assert!(published.try_recv().is_err());
+        verifier.stop(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn r2_full_run_ingress_keeps_the_save_only_reserved() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        let contest = fixture(root, "abc480", true);
+        let mut index = stepped_index(root);
+        index.attach(&root.join("abc480"), &contest).unwrap();
+        let permits: Vec<_> =
+            std::iter::from_fn(|| index.worker.reserve_workspace_save()).collect();
+        assert_eq!(permits.len(), 128);
+        let source = root.join("abc480/A.py");
+        fs::write(&source, "print(1)\n").unwrap();
+        notify_unsettled(&mut index, &source);
+        assert_eq!(waiting(&index), 1);
+        assert_eq!(accepted(&index), 0);
+        assert!(
+            SaveReceipts(index.status.clone())
+                .latest_after(0)
+                .0
+                .is_none()
+        );
+        drop(permits);
+        step(&mut index, None);
+        assert_eq!(waiting(&index), 0);
+        assert_eq!(accepted(&index), 1);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn r2_stop_timeouts_share_a_slot_until_both_workers_exit() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        fixture(root, "abc480", true);
+        let source = root.join("abc480/A.py");
+        fs::write(&source, "print(0)\n").unwrap();
+
+        let slot = WorkspaceWatchSlot::default();
+        let worker = Arc::new(RunWorker::start_workspace().unwrap());
+        let (entered, checking) = mpsc::channel();
+        let (verify_release, verify_wait) = mpsc::channel();
+        let (release_entered, releasing) = mpsc::channel();
+        let (handle_release, handle_wait) = mpsc::channel();
+        let watch = WorkspaceWatcher::start_with(
+            root,
+            RunnerConfig::default(),
+            worker.clone(),
+            slot.reserve().unwrap(),
+            move |index| {
+                index.verifier_stop_limit = Duration::from_millis(25);
+                index.release_limit = Duration::from_millis(25);
+                let verify_wait = Mutex::new(verify_wait);
+                index.verification_hook = Some(Arc::new(move |_, _| {
+                    let _ = entered.send(());
+                    let _ = verify_wait
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(8));
+                    Ok(())
+                }));
+                index.file_watcher.hold_release_for_test(move || {
+                    let _ = release_entered.send(());
+                    let _ = handle_wait.recv_timeout(Duration::from_secs(8));
+                });
+            },
+        )
+        .unwrap();
+        watch.wait_initialized_for_test().unwrap();
+        fs::write(&source, "print(1)\n").unwrap();
+        watch.notify_unsettled_for_test(&source).unwrap();
+        checking.recv_timeout(Duration::from_secs(5)).unwrap();
+        let started = Instant::now();
+        let error = watch.stop().unwrap_err();
+        eprintln!(
+            "r2 simulated shutdown returned after {:?}",
+            started.elapsed()
+        );
+        assert!(error.to_string().contains("sample check did not stop"));
+        assert!(error.to_string().contains("were not confirmed closed"));
+        releasing.recv_timeout(Duration::from_secs(5)).unwrap();
+        for _ in 0..8 {
+            assert_eq!(
+                slot.reserve().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
+        verify_release.send(()).unwrap();
+        assert_eq!(
+            slot.reserve().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        handle_release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let lifetime = loop {
+            match slot.reserve() {
+                Ok(lifetime) => break lifetime,
+                Err(error) => {
+                    assert!(Instant::now() < deadline, "{error}");
+                    thread::yield_now();
+                }
+            }
+        };
+        WorkspaceWatcher::start_with(root, RunnerConfig::default(), worker, lifetime, |_| {})
+            .unwrap()
+            .stop()
+            .unwrap();
+        assert!(slot.reserve().is_ok());
     }
 }

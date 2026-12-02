@@ -5,10 +5,11 @@
 //! (same contest generation, no invalidation since the job was submitted) and admits or
 //! rejects the saves that waited for it in their reserved order.
 
+use std::collections::VecDeque;
 use std::io;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -33,9 +34,24 @@ pub(super) struct Verdict {
     pub(super) outcome: io::Result<WatchSamples>,
 }
 
+const MAX_QUEUED_CHECKS: usize = 8;
+const MAX_QUEUED_VERDICTS: usize = 8;
+
+#[derive(Default)]
+struct PendingChecks {
+    jobs: Mutex<VecDeque<Job>>,
+    ready: Condvar,
+}
+
+pub(super) enum Submit {
+    Queued,
+    Full,
+    Ended(Job),
+}
+
 pub(super) struct SampleVerifier {
-    jobs: Option<mpsc::Sender<Job>>,
-    verdicts: mpsc::Receiver<Verdict>,
+    jobs: Arc<PendingChecks>,
+    verdicts: Option<mpsc::Receiver<Verdict>>,
     /// Disconnected once the thread has ended, by stop or by a panic.
     ended: mpsc::Receiver<()>,
     shutdown: Arc<AtomicBool>,
@@ -51,19 +67,37 @@ pub(super) enum Taken {
 
 impl SampleVerifier {
     pub(super) fn spawn(
+        lifetime: Arc<()>,
         wake: impl Fn() + Send + 'static,
         #[cfg(test)] hook: Option<Arc<VerificationHook>>,
     ) -> io::Result<Self> {
-        let (jobs, inbox) = mpsc::channel::<Job>();
-        let (verdicts, outbox) = mpsc::channel();
+        let jobs = Arc::new(PendingChecks::default());
+        let inbox = jobs.clone();
+        let (verdicts, outbox) = mpsc::sync_channel(MAX_QUEUED_VERDICTS);
         let (alive, ended) = mpsc::channel::<()>();
         let shutdown = Arc::new(AtomicBool::new(false));
         let thread_shutdown = shutdown.clone();
         let handle = thread::Builder::new()
             .name("atc-sample-verify".into())
             .spawn(move || {
+                let _lifetime = lifetime;
                 let _alive = alive;
-                for job in inbox {
+                loop {
+                    let mut pending = inbox
+                        .jobs
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    while pending.is_empty() && !thread_shutdown.load(Ordering::Acquire) {
+                        pending = inbox
+                            .ready
+                            .wait(pending)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    if thread_shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let job = pending.pop_front().expect("pending check");
+                    drop(pending);
                     let cancelled = || {
                         thread_shutdown.load(Ordering::Acquire)
                             || job.cancel.load(Ordering::Acquire)
@@ -90,24 +124,52 @@ impl SampleVerifier {
                 }
             })?;
         Ok(Self {
-            jobs: Some(jobs),
-            verdicts: outbox,
+            jobs,
+            verdicts: Some(outbox),
             ended,
             shutdown,
             handle: Some(handle),
         })
     }
 
-    /// `Err` returns the job when the thread has ended.
-    pub(super) fn submit(&self, job: Job) -> Result<(), Job> {
-        match &self.jobs {
-            Some(jobs) => jobs.send(job).map_err(|error| error.0),
-            None => Err(job),
+    pub(super) fn submit(&self, job: Job) -> Submit {
+        let mut pending = self
+            .jobs
+            .jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.shutdown.load(Ordering::Acquire)
+            || matches!(self.ended.try_recv(), Err(mpsc::TryRecvError::Disconnected))
+        {
+            return Submit::Ended(job);
         }
+        pending.retain(|job| !job.cancel.load(Ordering::Acquire));
+        if pending.len() >= MAX_QUEUED_CHECKS {
+            return Submit::Full;
+        }
+        pending.push_back(job);
+        self.jobs.ready.notify_one();
+        Submit::Queued
+    }
+
+    pub(super) fn discard_cancelled(&self) {
+        self.jobs
+            .jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|job| !job.cancel.load(Ordering::Acquire));
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending_jobs(&self) -> usize {
+        self.jobs.jobs.lock().unwrap().len()
     }
 
     pub(super) fn take(&self) -> Taken {
-        match self.verdicts.try_recv() {
+        let Some(verdicts) = &self.verdicts else {
+            return Taken::Ended;
+        };
+        match verdicts.try_recv() {
             Ok(verdict) => Taken::Verdict(verdict),
             Err(mpsc::TryRecvError::Empty) => Taken::Empty,
             Err(mpsc::TryRecvError::Disconnected) => Taken::Ended,
@@ -116,7 +178,10 @@ impl SampleVerifier {
 
     #[cfg(test)]
     pub(super) fn take_within(&self, limit: Duration) -> Taken {
-        match self.verdicts.recv_timeout(limit) {
+        let Some(verdicts) = &self.verdicts else {
+            return Taken::Ended;
+        };
+        match verdicts.recv_timeout(limit) {
             Ok(verdict) => Taken::Verdict(verdict),
             Err(mpsc::RecvTimeoutError::Timeout) => Taken::Empty,
             Err(mpsc::RecvTimeoutError::Disconnected) => Taken::Ended,
@@ -133,10 +198,9 @@ impl SampleVerifier {
 
     /// Cancels the current check at its next problem boundary, ends the thread and waits up
     /// to `limit` for it. A single blocked file operation cannot be interrupted: after
-    /// `limit` the thread is left to end on its own and the stop reports `TimedOut`.
+    /// `limit` stop reports `TimedOut` and the thread retains its Workspace slot.
     pub(super) fn stop(mut self, limit: Duration) -> io::Result<()> {
-        self.shutdown.store(true, Ordering::Release);
-        self.jobs = None;
+        self.request_stop();
         match self.ended.recv_timeout(limit) {
             Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                 if let Some(handle) = self.handle.take() {
@@ -154,13 +218,26 @@ impl SampleVerifier {
             }
         }
     }
+    fn request_stop(&mut self) {
+        {
+            let mut pending = self
+                .jobs
+                .jobs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.shutdown.store(true, Ordering::Release);
+            pending.clear();
+            self.jobs.ready.notify_one();
+        }
+        // Unblock the worker if it is waiting to send a verdict into a full channel.
+        self.verdicts = None;
+    }
 }
 
 impl Drop for SampleVerifier {
     fn drop(&mut self) {
         // Detached: `stop` is the bounded wait.
-        self.shutdown.store(true, Ordering::Release);
-        self.jobs = None;
+        self.request_stop();
     }
 }
 

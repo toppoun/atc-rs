@@ -3,7 +3,7 @@ use std::hash::{Hash, Hasher};
 use std::io;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -183,6 +183,10 @@ pub enum RunWorkerCommand {
         target: RunTarget,
         before_source_revision: u64,
     },
+    WorkspaceSave {
+        permit: WorkspaceSavePermit,
+        command: Box<RunWorkerCommand>,
+    },
 }
 
 impl RunWorkerCommand {
@@ -190,7 +194,41 @@ impl RunWorkerCommand {
         match self {
             Self::Run(request) => &request.target,
             Self::CancelStress { target, .. } | Self::RetireUserInputRuns { target, .. } => target,
+            Self::WorkspaceSave { command, .. } => command.target(),
         }
+    }
+}
+
+/// A Workspace save's credit in the common run channel. Dropping a queued command,
+/// including on disconnect, returns its credit even when it was never processed.
+#[derive(Debug, Clone)]
+pub struct WorkspaceSavePermit(Arc<WorkspaceSaveCredit>);
+
+#[derive(Debug)]
+struct WorkspaceSaveCredit(Arc<AtomicUsize>);
+
+impl WorkspaceSavePermit {
+    pub(crate) fn try_reserve(queued: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+        queued
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < limit).then_some(count + 1)
+            })
+            .ok()?;
+        Some(Self(Arc::new(WorkspaceSaveCredit(queued.clone()))))
+    }
+}
+
+impl PartialEq for WorkspaceSavePermit {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for WorkspaceSavePermit {}
+
+impl Drop for WorkspaceSaveCredit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
     }
 }
 

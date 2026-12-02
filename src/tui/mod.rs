@@ -5807,6 +5807,9 @@ mod tests {
             RunWorkerCommand::RetireUserInputRuns { .. } => {
                 panic!("expected run command, got User Input retirement")
             }
+            RunWorkerCommand::WorkspaceSave { .. } => {
+                panic!("expected a direct UI run command")
+            }
         }
     }
 

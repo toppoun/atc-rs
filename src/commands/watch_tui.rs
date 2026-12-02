@@ -82,7 +82,7 @@ fn with_cleanup_errors(
     )
 }
 
-fn combine_primary_and_cleanup_results<const N: usize>(
+pub(super) fn combine_primary_and_cleanup_results<const N: usize>(
     primary: io::Result<()>,
     cleanup_results: [(&'static str, io::Result<()>); N],
 ) -> io::Result<()> {
@@ -589,6 +589,7 @@ impl WorkspaceRuns {
     ) -> io::Result<(RunGeneration, RunResults)> {
         let mut watcher = self.workspace_watcher.borrow_mut();
         if watcher.is_none() {
+            WorkspaceWatcher::ensure_available()?;
             *watcher = Some(WorkspaceWatcher::start(
                 root,
                 config.clone(),
@@ -610,26 +611,23 @@ impl WorkspaceRuns {
     /// the entry's Config. Turning Cross-Contest Watch off, a changed Runner Config, or a
     /// watcher or worker that has ended rebuilds both threads as a first entry does.
     fn prepare_home_entry(&mut self, config: &Config) -> io::Result<()> {
-        let (reusable, finished) = match self.workspace_watcher.borrow().as_ref() {
-            None => return Ok(()),
-            Some(watcher) => (
+        let reusable = match self.workspace_watcher.borrow().as_ref() {
+            None => return WorkspaceWatcher::ensure_available(),
+            Some(watcher) => {
                 config.watch.cross_contest
                     && !watcher.is_finished()
                     && watcher.config() == &config.runner
                     && self
                         .worker
                         .get()
-                        .is_some_and(|worker| !worker.is_stopping()),
-                watcher.is_finished(),
-            ),
+                        .is_some_and(|worker| !worker.is_stopping())
+            }
         };
         if reusable {
             return Ok(());
         }
-        let stopped = self.stop_workspace_runs();
-        // An ended watcher already ended its session. Its error is not this entry's: the new
-        // watcher checks the Workspace again.
-        if finished { Ok(()) } else { stopped }
+        self.stop_workspace_runs()?;
+        WorkspaceWatcher::ensure_available()
     }
 
     /// Workspace Home: suspends a Workspace watcher and ends its execution session. If the
