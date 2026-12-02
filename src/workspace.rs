@@ -1893,75 +1893,6 @@ pub fn load_verified_samples(destination: &Path, problem: &Problem) -> io::Resul
     verify_sample_count(load_samples(destination, &problem.index)?, problem)
 }
 
-/// Result of [`check_contest_samples`].
-#[derive(Debug)]
-pub(crate) enum ContestSamplesHealth {
-    /// Every problem has its manifest's number of valid sample pairs. The record is `None`
-    /// when the identities of the check could not be taken; nothing may then stand in for a
-    /// later contest-level check.
-    Healthy(Option<Box<CheckedContestSamples>>),
-    /// A missing directory or file, a count mismatch, an invalid layout or invalid UTF-8.
-    Broken,
-}
-
-/// A contest-level sample check made while preparing a contest view, with what it was made
-/// against.
-///
-/// It states that, as this check read them, the samples of `problems` passed the checks of
-/// the Workspace watch contest-level check ([`diagnosis::verify_watch_samples`]): no-follow
-/// managed directories, the pair layout, the count, regular files read without change, and
-/// UTF-8. It says nothing about the files afterwards. It is handed only to the view preparation
-/// that made it and to the attachment of that view, which applies it to a watch generation
-/// only through [`CheckedContestSamples::applies_to`]. Every run still reloads and checks its
-/// own problem's samples.
-#[derive(Debug)]
-pub(crate) struct CheckedContestSamples {
-    /// Taken before any sample was read, from the directory handle the samples were read
-    /// through: the contest directory, its recovery state and the manifest (bytes and file).
-    snapshot: ContestTaskSnapshot,
-    /// The `tests` directory the samples were read from, `None` if there was none.
-    tests: Option<PhysicalDirectoryIdentity>,
-    problems: Vec<Problem>,
-    /// Before `snapshot` was taken.
-    began: std::time::Instant,
-}
-
-impl CheckedContestSamples {
-    pub(crate) fn problems(&self) -> &[Problem] {
-        &self.problems
-    }
-
-    /// Whether this check can stand for the contest-level check of a Workspace watch
-    /// generation bound to `registered` with `problems`. It requires the same contest
-    /// directory, recovery state and manifest file as the generation, the same problems, a
-    /// check begun after `invalidated_at` (the watch's latest event that can mean unseen
-    /// sample changes), and the live `tests` directory to be the one that was read. Any
-    /// doubt, including an error, answers `false`: the caller then checks the samples again.
-    pub(crate) fn applies_to(
-        &self,
-        destination: &Path,
-        registered: &ContestTaskSnapshot,
-        problems: &[Problem],
-        invalidated_at: Option<std::time::Instant>,
-    ) -> bool {
-        self.snapshot == *registered
-            && self.problems == problems
-            && invalidated_at.is_none_or(|at| self.began > at)
-            && self.tests_unchanged(destination).unwrap_or(false)
-    }
-
-    fn tests_unchanged(&self, destination: &Path) -> io::Result<bool> {
-        let directory = open_contest_destination_nofollow(destination.components().as_path())?;
-        if opened_directory_identity(&directory, destination)? != self.snapshot.directory {
-            return Ok(false);
-        }
-        Ok(
-            open_tests_identity(destination, &directory)?.map(|(_, identity)| identity)
-                == self.tests,
-        )
-    }
-}
-
 fn open_tests_identity(
     destination: &Path,
     directory: &CapDir,
@@ -1977,61 +1908,24 @@ fn open_tests_identity(
 
 /// One contest-level read of every sample of `contest`, for preparing its view.
 ///
-/// It accepts exactly what [`diagnosis::verify_watch_samples`] accepts, and classifies like
-/// [`inspect_tests_health`]: [`ContestSamplesHealth::Broken`] for invalid data, `Err` for an
+/// It classifies like [`inspect_tests_health`]: [`TestsHealth::Broken`] for invalid data, `Err` for an
 /// unsafe entry, a sample file that changed while it was read, or another filesystem error.
 /// The contest directory and `tests` are opened once without following links.
 pub(crate) fn check_contest_samples(
     destination: &Path,
     contest: &Contest,
-) -> io::Result<ContestSamplesHealth> {
+) -> io::Result<TestsHealth> {
     validate_contest_paths(contest)?;
     let directory = open_contest_destination_nofollow(destination.components().as_path())?;
-    let began = std::time::Instant::now();
-    // Only the record depends on the snapshot. A contest without a readable one is still
-    // classified as before; its later contest-level check runs as before.
-    let snapshot = ContestTaskSnapshot::read(destination, &directory).ok();
-    let tests = open_tests_identity(destination, &directory)?;
     let tests_path = destination.join("tests");
-    for problem in &contest.problems {
-        let Some((tests, _)) = &tests else {
-            if problem.sample_count != 0 {
-                return Ok(ContestSamplesHealth::Broken);
-            }
-            continue;
-        };
-        let path = tests_path.join(&problem.index);
-        let Some(problem_dir) =
-            open_managed_directory(tests, &problem.index, &path, "problem tests directory")?
-        else {
-            if problem.sample_count != 0 {
-                return Ok(ContestSamplesHealth::Broken);
-            }
-            continue;
-        };
-        #[cfg(test)]
-        sample_reads::record(&path);
-        let found = visit_problem_sample_pairs(&path, &problem_dir, |input, output| {
-            safe_file::validate_regular_utf8_at(&problem_dir, input, &path.join(input))?;
-            safe_file::validate_regular_utf8_at(&problem_dir, output, &path.join(output))
-        });
-        match found {
-            Ok(found) if found == problem.sample_count => {}
-            Ok(_) => return Ok(ContestSamplesHealth::Broken),
-            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                return Ok(ContestSamplesHealth::Broken);
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(ContestSamplesHealth::Healthy(snapshot.map(|snapshot| {
-        Box::new(CheckedContestSamples {
-            snapshot,
-            tests: tests.map(|(_, identity)| identity),
-            problems: contest.problems.clone(),
-            began,
-        })
-    })))
+    let tests = open_managed_directory(&directory, "tests", &tests_path, "tests directory")?;
+    let repair = diagnosis::inspect_samples(&tests_path, tests.as_ref(), &contest.problems)
+        .map_err(diagnosis::blocked_io_error)?;
+    Ok(if repair.is_some() {
+        TestsHealth::Broken
+    } else {
+        TestsHealth::Healthy
+    })
 }
 
 /// Test-only count of problem sample directories whose files were read, by directory path,

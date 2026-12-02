@@ -56,8 +56,10 @@ With an instrumented binary it also stores span counters per confirmation
 (`first_trace`, ...), for example `regular_open_nofollow` (no-follow opens of regular
 files), `diagnose_owner`, `deferred_sample_check` and `sample_utf8_validate`. P4C and later
 also report `view_sample_check` (the one sample read of a view preparation step),
-`inspect_view_target` and `attach_reuse_check`. With `--template <workspace>`, each run copies
-the template under `--root` first, so the samples are read for the first time.
+`inspect_view_target` and `attach_validation`. `attach_reuse_check` is specific to the P4C
+attachment path. The R1 attachment checks an unverified generation on the watch thread.
+With `--template <workspace>`, each run copies the template under `--root` first, so the
+samples are read for the first time.
 
 `init` opens `--ids[0]` and waits until the status line no longer shows
 `Initializing watches` (every contest watched, P4A and later). `--during` adds one action

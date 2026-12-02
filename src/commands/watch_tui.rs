@@ -5,8 +5,8 @@ use crate::app_context::AppContext;
 use crate::auth::{AuthSnapshot, SessionAuth};
 use crate::config::{Config, RunnerConfig};
 use crate::error::AppError;
-use crate::model::Contest;
-use crate::workspace::{self, CheckedContestSamples, ContestSamplesHealth};
+use crate::model::{Contest, Problem};
+use crate::workspace::{self, TestsHealth};
 use crate::workspace_registry::store::{RegistryApply, RegistryLoad, RegistryStore};
 use crate::workspace_registry::{
     DirectoryIdentity, EntryRef, RegistryEntry, RegistryMutation, RegistryMutationResult,
@@ -585,7 +585,6 @@ impl WorkspaceRuns {
         root: &Path,
         destination: &Path,
         contest: &Contest,
-        checked_samples: Option<Box<CheckedContestSamples>>,
         config: &RunnerConfig,
     ) -> io::Result<(RunGeneration, RunResults)> {
         let mut watcher = self.workspace_watcher.borrow_mut();
@@ -597,11 +596,10 @@ impl WorkspaceRuns {
             )?);
             self.saves_from.set(0);
         }
-        let attached =
-            watcher
-                .as_ref()
-                .unwrap()
-                .attach_view(destination, contest, checked_samples)?;
+        let attached = watcher
+            .as_ref()
+            .unwrap()
+            .attach_view(destination, contest)?;
         if let Some(through) = attached.resumed_through {
             self.saves_from.set(through);
         }
@@ -1845,9 +1843,6 @@ struct PreparedWatchInput {
     stress_cases: Vec<Option<crate::model::Sample>>,
     stress_load_errors: Vec<Option<String>>,
     user_inputs: Vec<UserInputState>,
-    /// The contest-level sample check made by this preparation, for attaching its view to
-    /// the Workspace watch. Taken by that attachment; never kept beyond it.
-    samples: Option<Box<CheckedContestSamples>>,
 }
 
 enum SwitchTargetPreparation {
@@ -1873,9 +1868,9 @@ impl PreparedWatchInput {
     fn load_checked(
         destination: &Path,
         expected_contest_id: Option<&str>,
-        checked: Option<Box<CheckedContestSamples>>,
+        checked: Option<Vec<Problem>>,
     ) -> Result<Self, AppError> {
-        let ((contest, sample_counts, stress_cases, stress_load_errors, user_inputs), samples) =
+        let (contest, sample_counts, stress_cases, stress_load_errors, user_inputs) =
             load_watch_input_checked(destination, expected_contest_id, checked)?;
         Ok(Self {
             destination: destination.to_path_buf(),
@@ -1884,7 +1879,6 @@ impl PreparedWatchInput {
             stress_cases,
             stress_load_errors,
             user_inputs,
-            samples,
         })
     }
 
@@ -1957,7 +1951,7 @@ impl PreparedWatchInput {
             }
         }
 
-        let ((contest, sample_counts, stress_cases, stress_load_errors, user_inputs), samples) =
+        let (contest, sample_counts, stress_cases, stress_load_errors, user_inputs) =
             load_watch_input_checked(&destination, Some(contest_id), checked).map_err(|error| {
                 SwitchPreparationError {
                     destination: Some(destination.clone()),
@@ -1972,7 +1966,6 @@ impl PreparedWatchInput {
             stress_cases,
             stress_load_errors,
             user_inputs,
-            samples,
         }))
     }
 }
@@ -2115,7 +2108,7 @@ where
 fn verify_mutated_contest_target(
     destination: &Path,
     contest_id: &str,
-) -> io::Result<Option<Box<CheckedContestSamples>>> {
+) -> io::Result<Option<Vec<Problem>>> {
     let (health, checked) = inspect_contest_view_target(destination, contest_id)?;
     match health {
         ContestTargetHealth::Healthy => Ok(checked),
@@ -2401,12 +2394,7 @@ impl ContestSession {
         runs: &WorkspaceRuns,
         mut after_stage: impl FnMut(SessionStartStage) -> io::Result<()>,
     ) -> io::Result<Self> {
-        let PreparedContestEntry {
-            mut input,
-            environment,
-        } = entry;
-        // The preparation's sample check serves only this attachment.
-        let checked_samples = input.samples.take();
+        let PreparedContestEntry { input, environment } = entry;
         let workspace_root = app_context.workspace_root().filter(|_| {
             runs.cross_contest
                 .get()
@@ -2431,7 +2419,6 @@ impl ContestSession {
                     root,
                     &input.destination,
                     &input.contest,
-                    checked_samples,
                     &environment.config.runner,
                 )?),
             )
@@ -2729,14 +2716,14 @@ fn load_watch_input(
     destination: &Path,
     expected_contest_id: Option<&str>,
 ) -> io::Result<LoadedWatchInput> {
-    load_watch_input_checked(destination, expected_contest_id, None).map(|(input, _)| input)
+    load_watch_input_checked(destination, expected_contest_id, None)
 }
 
 fn load_watch_input_checked(
     destination: &Path,
     expected_contest_id: Option<&str>,
-    checked: Option<Box<CheckedContestSamples>>,
-) -> io::Result<(LoadedWatchInput, Option<Box<CheckedContestSamples>>)> {
+    checked: Option<Vec<Problem>>,
+) -> io::Result<LoadedWatchInput> {
     workspace::validate_workspace_marker(destination)?;
 
     let contest = workspace::load_metadata(destination)?;
@@ -2745,18 +2732,15 @@ fn load_watch_input_checked(
         workspace::validate_contest_identity(&contest, contest_id)?;
     }
 
-    let ((sample_counts, stress_cases, stress_load_errors, user_inputs), samples) =
+    let (sample_counts, stress_cases, stress_load_errors, user_inputs) =
         load_watch_data(destination, &contest, checked)?;
 
     Ok((
-        (
-            contest,
-            sample_counts,
-            stress_cases,
-            stress_load_errors,
-            user_inputs,
-        ),
-        samples,
+        contest,
+        sample_counts,
+        stress_cases,
+        stress_load_errors,
+        user_inputs,
     ))
 }
 
@@ -2765,8 +2749,8 @@ fn load_watch_input_checked(
 fn load_watch_sample_counts(
     destination: &Path,
     contest: &Contest,
-    checked: Option<Box<CheckedContestSamples>>,
-) -> io::Result<(Vec<usize>, Option<Box<CheckedContestSamples>>)> {
+    checked: Option<Vec<Problem>>,
+) -> io::Result<Vec<usize>> {
     let counts = || {
         contest
             .problems
@@ -2774,12 +2758,12 @@ fn load_watch_sample_counts(
             .map(|problem| problem.sample_count)
             .collect()
     };
-    if let Some(checked) = checked.filter(|checked| checked.problems() == contest.problems) {
-        return Ok((counts(), Some(checked)));
+    if checked.as_deref() == Some(contest.problems.as_slice()) {
+        return Ok(counts());
     }
     match workspace::check_contest_samples(destination, contest)? {
-        ContestSamplesHealth::Healthy(checked) => Ok((counts(), checked)),
-        ContestSamplesHealth::Broken => {
+        TestsHealth::Healthy => Ok(counts()),
+        TestsHealth::Broken => {
             // Report the first problem whose samples do not load, as before the shared check.
             for problem in &contest.problems {
                 workspace::load_verified_samples(destination, problem)?;
@@ -2795,9 +2779,9 @@ fn load_watch_sample_counts(
 fn load_watch_data(
     destination: &Path,
     contest: &Contest,
-    checked: Option<Box<CheckedContestSamples>>,
-) -> io::Result<(LoadedWatchData, Option<Box<CheckedContestSamples>>)> {
-    let (sample_counts, samples) = load_watch_sample_counts(destination, contest, checked)?;
+    checked: Option<Vec<Problem>>,
+) -> io::Result<LoadedWatchData> {
+    let sample_counts = load_watch_sample_counts(destination, contest, checked)?;
     let mut stress_cases = Vec::with_capacity(contest.problems.len());
     let mut stress_load_errors = Vec::with_capacity(contest.problems.len());
     for problem in &contest.problems {
@@ -2839,10 +2823,7 @@ fn load_watch_data(
         )
         .collect();
 
-    Ok((
-        (sample_counts, stress_cases, stress_load_errors, user_inputs),
-        samples,
-    ))
+    Ok((sample_counts, stress_cases, stress_load_errors, user_inputs))
 }
 
 #[cfg(test)]
@@ -5194,11 +5175,10 @@ mod tests {
     }
 
     /// P4C: preparing a Workspace contest view reads each problem's samples once per
-    /// preparation step (the Open modal's confirmation, then the entry), and attaching the
-    /// view to the Workspace watch reuses the entry's check: on the first open, a display
-    /// switch, and a reopen from Workspace Home.
+    /// preparation step. The watcher validates again when the attached generation has
+    /// no live pass, including a new session after Workspace Home.
     #[test]
-    fn a_watched_contest_view_reads_its_samples_once_per_preparation_and_not_on_attach() {
+    fn a_watched_contest_view_reads_its_samples_once_per_preparation_and_checks_new_scopes() {
         let root = tempfile::tempdir().unwrap();
         write_empty_workspace(root.path());
         for id in ["abc510", "abc511"] {
@@ -5258,24 +5238,20 @@ mod tests {
         assert_eq!(reads(), 4, "the entry reads each problem once");
         let session = start_home_entry(entry, &context, &mut runs).unwrap();
         assert!(session.workspace_watched);
-        assert_eq!(reads(), 4, "the first open attaches with the entry's check");
+        assert_eq!(reads(), 6, "the watcher checks the first attached scope");
 
         runs.retire_contest(session).unwrap();
         let switched = start_prepared_contest_entry(prepare("abc511"), &context, &runs).unwrap();
         assert_eq!(
             reads(),
-            6,
-            "a display switch attaches with the entry's check"
+            10,
+            "a display switch checks the new target once more"
         );
 
         runs.return_home(switched).unwrap();
         let reopened = start_home_entry(prepare("abc510"), &context, &mut runs).unwrap();
         assert!(reopened.workspace_watched);
-        assert_eq!(
-            reads(),
-            8,
-            "a reopen from Home attaches with the entry's check"
-        );
+        assert_eq!(reads(), 14, "a reopen from Home checks the new scope");
         runs.retire_contest(reopened).unwrap();
         runs.shutdown().unwrap();
     }

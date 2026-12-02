@@ -194,7 +194,7 @@ impl RunContext {
     pub(super) fn verify_watch_samples(
         &self,
         cancelled: &dyn Fn() -> bool,
-    ) -> io::Result<Option<workspace::diagnosis::RepairReason>> {
+    ) -> io::Result<workspace::diagnosis::WatchSamples> {
         workspace::diagnosis::verify_watch_samples(
             &self.destination,
             self.watched_directory_identity(),
@@ -203,26 +203,13 @@ impl RunContext {
         )
     }
 
-    /// Whether a view preparation's contest-level sample check stands for this generation's
-    /// check: it was made against the contest directory, recovery state and manifest file
-    /// bound at registration, of this generation's problems, after `invalidated_at`, and the
-    /// live `tests` directory is the one it read. Only a Workspace watch generation accepts one.
-    pub(super) fn accepts_checked_samples(
+    pub(super) fn watch_tests_identity(
         &self,
-        checked: &workspace::CheckedContestSamples,
-        invalidated_at: Option<std::time::Instant>,
-    ) -> bool {
-        self.binding
-            .as_ref()
-            .filter(|binding| binding.route.is_some())
-            .is_some_and(|binding| {
-                checked.applies_to(
-                    &self.destination,
-                    &binding.metadata,
-                    &self.problems,
-                    invalidated_at,
-                )
-            })
+    ) -> io::Result<Option<workspace::PhysicalDirectoryIdentity>> {
+        workspace::diagnosis::watch_tests_identity(
+            &self.destination,
+            self.watched_directory_identity(),
+        )
     }
 
     fn watched_directory_identity(&self) -> &workspace::PhysicalDirectoryIdentity {

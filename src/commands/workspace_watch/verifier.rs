@@ -12,7 +12,7 @@ use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::workspace::diagnosis::RepairReason;
+use crate::workspace::diagnosis::WatchSamples;
 
 use super::super::attempt_executor::RunContext;
 
@@ -30,7 +30,7 @@ pub(super) struct Job {
 
 pub(super) struct Verdict {
     pub(super) token: u64,
-    pub(super) outcome: io::Result<Option<RepairReason>>,
+    pub(super) outcome: io::Result<WatchSamples>,
 }
 
 pub(super) struct SampleVerifier {
@@ -121,6 +121,14 @@ impl SampleVerifier {
             Err(mpsc::RecvTimeoutError::Timeout) => Taken::Empty,
             Err(mpsc::RecvTimeoutError::Disconnected) => Taken::Ended,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait_for_exit(&self, limit: Duration) -> bool {
+        matches!(
+            self.ended.recv_timeout(limit),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        )
     }
 
     /// Cancels the current check at its next problem boundary, ends the thread and waits up

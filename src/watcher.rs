@@ -66,7 +66,7 @@ pub(crate) struct WatchInterests {
     pub(crate) contests: std::collections::HashSet<PathBuf>,
     /// Registered contest directories whose sources are not indexed yet. A callback for any
     /// other file there is held until the contest is indexed (`index_sources`).
-    pub(crate) pending: std::collections::HashSet<PathBuf>,
+    pub(crate) pending: HashMap<PathBuf, crate::workspace::PhysicalDirectoryIdentity>,
 }
 
 #[derive(Default)]
@@ -75,26 +75,32 @@ struct WorkspaceInbox {
     deadline: Option<Instant>,
     paths: HashMap<PathBuf, (u64, u64)>,
     /// Callbacks in pending contest directories, with their arrival sequence.
-    early: HashMap<PathBuf, u64>,
+    early: HashMap<PathBuf, HeldNotification>,
     sequence: u64,
     reconcile: bool,
     rescan: bool,
-    /// When the latest callback that set `reconcile` or `rescan` was received.
-    topology_at: Option<Instant>,
+    /// Advanced at receipt, independent of the fixed window.
+    sample_version: u64,
     recover: bool,
     error: Option<String>,
     peak_paths: usize,
     #[cfg(test)]
     probe_delivered: bool,
+    #[cfg(test)]
+    ignore_native: bool,
+}
+
+pub(crate) struct HeldNotification {
+    pub(crate) directory: crate::workspace::PhysicalDirectoryIdentity,
+    sequence: u64,
 }
 
 pub(crate) struct WorkspaceBatch {
     pub(crate) paths: Vec<(PathBuf, u64)>,
     pub(crate) reconcile: bool,
     pub(crate) rescan: bool,
-    /// When the latest callback behind `reconcile` or `rescan` was received, if known. The
-    /// change it reports happened no later than this.
-    pub(crate) topology_at: Option<Instant>,
+    #[cfg(test)]
+    pub(crate) synthetic: bool,
     pub(crate) recover: bool,
     pub(crate) error: Option<String>,
     pub(crate) peak_paths: usize,
@@ -113,7 +119,7 @@ impl WorkspaceInbox {
                 }
                 if event.need_rescan() {
                     self.rescan = true;
-                    self.topology_at = Some(now);
+                    self.sample_version += 1;
                     self.deadline.get_or_insert(now + DEBOUNCE_DURATION);
                 }
                 if !is_path_change(event.kind) {
@@ -159,7 +165,7 @@ impl WorkspaceInbox {
                             && !self.paths.contains_key(&path)
                         {
                             self.rescan = true;
-                            self.topology_at = Some(now);
+                            self.sample_version += 1;
                             continue;
                         }
                         self.sequence += 1;
@@ -167,13 +173,13 @@ impl WorkspaceInbox {
                         self.peak_paths = self.peak_paths.max(self.paths.len());
                     } else {
                         self.reconcile = true;
-                        self.topology_at = Some(now);
+                        self.sample_version += 1;
                     }
                 }
             }
             Err(error) => {
                 self.rescan = true;
-                self.topology_at = Some(now);
+                self.sample_version += 1;
                 self.error.get_or_insert_with(|| error.to_string());
                 self.deadline.get_or_insert(now + DEBOUNCE_DURATION);
             }
@@ -184,25 +190,31 @@ impl WorkspaceInbox {
     /// its place in the arrival order and becomes an ordinary notification once the contest
     /// is indexed. Attribute-only changes are ignored like those of indexed sources.
     fn record_early(&mut self, path: PathBuf, kind: EventKind, now: Instant) {
-        if !path
+        let Some(directory) = path
             .parent()
-            .is_some_and(|parent| self.interests.pending.contains(parent))
-            || matches!(
-                kind,
-                EventKind::Modify(ModifyKind::Metadata(kind)) if kind != MetadataKind::WriteTime
-            )
+            .and_then(|parent| self.interests.pending.get(parent))
+        else {
+            return;
+        };
+        if matches!(kind, EventKind::Modify(ModifyKind::Metadata(kind)) if kind != MetadataKind::WriteTime)
         {
             return;
         }
         if self.early.len() == MAX_WORKSPACE_PATHS_PER_BATCH && !self.early.contains_key(&path) {
             // Like an overflowing batch: a lost callback before the baseline is not recovered.
             self.rescan = true;
-            self.topology_at = Some(now);
+            self.sample_version += 1;
             self.deadline.get_or_insert(now + DEBOUNCE_DURATION);
             return;
         }
         self.sequence += 1;
-        self.early.insert(path, self.sequence);
+        self.early.insert(
+            path,
+            HeldNotification {
+                directory: directory.clone(),
+                sequence: self.sequence,
+            },
+        );
     }
 
     fn take_ready(&mut self, now: Instant) -> Option<WorkspaceBatch> {
@@ -224,7 +236,8 @@ impl WorkspaceInbox {
                 .collect(),
             reconcile: std::mem::take(&mut self.reconcile),
             rescan: std::mem::take(&mut self.rescan),
-            topology_at: self.topology_at.take(),
+            #[cfg(test)]
+            synthetic: false,
             recover: std::mem::take(&mut self.recover),
             error: self.error.take(),
             peak_paths: self.peak_paths,
@@ -248,10 +261,14 @@ impl WorkspaceFileWatcher {
 
     fn backend(inbox: Arc<Mutex<WorkspaceInbox>>) -> io::Result<RecommendedWatcher> {
         notify::recommended_watcher(move |result| {
-            inbox
+            let mut inbox = inbox
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .record(result, Instant::now());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            #[cfg(test)]
+            if inbox.ignore_native {
+                return;
+            }
+            inbox.record(result, Instant::now());
         })
         .map_err(io::Error::other)
     }
@@ -261,9 +278,10 @@ impl WorkspaceFileWatcher {
             .inbox
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        inbox.early.retain(|path, _| {
+        inbox.early.retain(|path, held| {
             path.parent()
-                .is_some_and(|parent| interests.pending.contains(parent))
+                .and_then(|parent| interests.pending.get(parent))
+                == Some(&held.directory)
         });
         inbox.interests = interests;
     }
@@ -276,7 +294,7 @@ impl WorkspaceFileWatcher {
             .inbox
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        inbox.interests.pending.remove(directory);
+        let registration = inbox.interests.pending.remove(directory);
         for (path, epoch) in sources {
             inbox.interests.paths.insert(path.clone(), Some(*epoch));
         }
@@ -284,7 +302,10 @@ impl WorkspaceFileWatcher {
             .early
             .extract_if(|path, _| path.parent() == Some(directory))
             .collect();
-        for (path, sequence) in held {
+        for (path, held) in held {
+            if registration.as_ref() != Some(&held.directory) {
+                continue;
+            }
             let Some((_, epoch)) = sources.iter().find(|(source, _)| *source == path) else {
                 continue;
             };
@@ -292,9 +313,9 @@ impl WorkspaceFileWatcher {
                 && !inbox.paths.contains_key(&path)
             {
                 inbox.rescan = true;
-                inbox.topology_at = Some(Instant::now());
+                inbox.sample_version += 1;
             } else {
-                inbox.paths.entry(path).or_insert((*epoch, sequence));
+                inbox.paths.entry(path).or_insert((*epoch, held.sequence));
                 inbox.peak_paths = inbox.peak_paths.max(inbox.paths.len());
             }
             inbox
@@ -348,11 +369,62 @@ impl WorkspaceFileWatcher {
 
     /// Takes every callback received so far, including those whose fixed window has not
     /// ended. Callbacks recorded after this call form the next batch.
+    #[cfg(test)]
     pub(crate) fn take_received(&self) -> Option<WorkspaceBatch> {
         self.inbox
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take_received()
+    }
+
+    /// Takes the entire Home side of the resume boundary under the callback lock.
+    pub(crate) fn take_before_resume(
+        &self,
+    ) -> (Option<WorkspaceBatch>, HashMap<PathBuf, HeldNotification>) {
+        let mut inbox = self
+            .inbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (inbox.take_received(), std::mem::take(&mut inbox.early))
+    }
+
+    pub(crate) fn sample_version(&self) -> u64 {
+        self.inbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sample_version
+    }
+
+    /// The closure may update memory and send on channels. It must not do filesystem I/O.
+    pub(crate) fn with_current_samples<T>(
+        &self,
+        version: u64,
+        commit: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let inbox = self
+            .inbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (inbox.sample_version == version && !inbox.reconcile && !inbox.rescan).then(commit)
+    }
+
+    /// Attach can verify the state after a recorded topology callback that still has
+    /// a fixed window. Saves wait for that window; attaching only checks the version.
+    pub(crate) fn with_sample_version<T>(
+        &self,
+        version: u64,
+        commit: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let inbox = self
+            .inbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (inbox.sample_version == version).then(commit)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn invalidate_samples_for_test(&self) {
+        self.inbox.lock().unwrap().sample_version += 1;
     }
 
     /// Returns after the backend has closed the directory handles of every earlier
@@ -425,11 +497,25 @@ impl WorkspaceFileWatcher {
     }
 
     #[cfg(test)]
+    pub(crate) fn isolate_callbacks_for_test(&self) {
+        self.inbox.lock().unwrap().ignore_native = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_callback_for_test(&self, event: Event, at: Instant) {
+        self.inbox.lock().unwrap().record(Ok(event), at);
+    }
+
+    #[cfg(test)]
     pub(crate) fn drop_notifications(&self) {
-        *self
+        let mut inbox = self
             .inbox
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = WorkspaceInbox::default();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *inbox = WorkspaceInbox {
+            sample_version: inbox.sample_version,
+            ..WorkspaceInbox::default()
+        };
     }
 
     /// Waits until a callback for `path` is held for the next batch, or until its contest
@@ -844,12 +930,14 @@ mod tests {
         assert_eq!(batch.paths.first(), Some(&(files[1].clone(), 7)));
         assert_eq!(batch.paths.last(), Some(&(files[0].clone(), 7)));
         assert!(batch.rescan);
-        // The overflow and the rescan flag arrived at `start`; the later write is a source.
-        assert_eq!(batch.topology_at, Some(start));
+        assert_eq!(
+            inbox.sample_version, 2,
+            "overflow and rescan invalidate samples"
+        );
     }
 
     #[test]
-    fn workspace_batches_carry_the_arrival_of_their_latest_topology_callback() {
+    fn workspace_callbacks_invalidate_samples_before_the_window_is_taken() {
         let start = Instant::now();
         let mut inbox = WorkspaceInbox::default();
         let source = Path::new("workspace/abc123/A.py");
@@ -858,7 +946,8 @@ mod tests {
         inbox.interests.paths.insert(marker.into(), None);
         let modify = EventKind::Modify(ModifyKind::Any);
         inbox.record(source_event(modify, source, 1), start);
-        assert!(inbox.take_received().unwrap().topology_at.is_none());
+        inbox.take_received().unwrap();
+        assert_eq!(inbox.sample_version, 0);
         inbox.record(source_event(modify, marker, 0), start);
         inbox.record(
             source_event(modify, marker, 0),
@@ -868,11 +957,11 @@ mod tests {
             source_event(modify, source, 1),
             start + Duration::from_millis(9),
         );
-        let batch = inbox.take_received().unwrap();
-        assert!(batch.reconcile);
-        assert_eq!(batch.topology_at, Some(start + Duration::from_millis(5)));
+        assert_eq!(inbox.sample_version, 2);
+        assert!(inbox.take_received().unwrap().reconcile);
         inbox.record(source_event(modify, source, 1), start);
-        assert!(inbox.take_received().unwrap().topology_at.is_none());
+        inbox.take_received().unwrap();
+        assert_eq!(inbox.sample_version, 2);
     }
 
     #[test]

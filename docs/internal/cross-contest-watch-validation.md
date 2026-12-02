@@ -63,7 +63,8 @@ mv abc1002/replacement.tmp abc1002/B.py
 2. 新しい正規 Contest を追加し、初回照合後にソースを保存する。削除、配置ルール変更、別経路への移動を行い、変更の前後で保存する。有効な世代でのみ実行・表示が行われ、他 Contest の監視が継続することを確認する。
 3. Atomic Save、ソース削除・再作成、マニフェストの置換を試す。大小文字を区別するボリュームと区別しないボリュームで、正規ファイル、別の表記、symlink を別々に検証する。正規ソースの実行と、安全に解決できない経路の拒否を確認する。
 4. 通知飽和を試す場合は、1 Contest の問題数または Contest 数を増やし、4,096 を超える正規パスを短時間で変更する。最終内容を回収しても、順序不明の回収では自動表示が起きないことを確認する。OS が Rescan を送った証拠があるときだけ、OS 側の飽和を再現できたと記録する。通知欠落を決定的に検証するには `rescan_recovers_only_changed_sources_when_notifications_were_lost` を使う。
-5. Workspace Home への復帰と再入場を繰り返し、監視登録とワーカーが解放されることを確認する。無効な設定で再入場し、他 Contest の保存による実行・表示が起きないことを確認する。Standalone と `watch --plain` を同じ設定で確認する。
+5. Workspace Home への復帰と再入場を繰り返し、監視を再利用しながら古い実行世代・結果を破棄すること、終了時には監視が解放されることを確認する。無効な設定で再入場し、他 Contest の保存による実行・表示が起きないことを確認する。Standalone と `watch --plain` を同じ設定で確認する。
+6. `commands::workspace_watch::tests::r1_` の回帰で、ワーカー切断直後の新規保存、旧未索引通知と同一パス置換、固定窓の内外の無効化、再 Open 中の受信、表示準備後のサンプル破損を確認する。受信後の順序をフックで制御する回帰と、実際の OS 配送での検証を区別する。
 
 ## 計測と OS 固有の確認
 
@@ -73,5 +74,5 @@ mv abc1002/replacement.tmp abc1002/B.py
 - macOS の一括登録は、初回、変更なし、500 ↔ 680 Contest の追加・解除、Home からの再 Open を分けて測る。登録時間は差分適用から開始結果の確認まで、ストリーム開始回数は `FSEventStreamStart` の呼出回数で記録する。更新区間中に完了した保存を、通常通知・再照合・未回収に集計する。比較対象と条件をそろえるため更新を複数回繰り返し、登録時間が短く全保存が区間内に収まらない場合は区間内外の件数も残す。開始失敗を模擬した場合は障害注入として記録する。同じボリューム内の追加・解除で物理ルートが変わらない場合は開始回数が増えないことを確認する。`RLIMIT_NOFILE` が小さい環境では同一ボリューム上での物理ルート集約と、上限超過時に警告を伴う部分登録も確認する。
 - Linux では `/proc/sys/fs/inotify/` の `max_user_watches`、`max_user_instances`、`max_queued_events` を記録する。必要なら隔離した環境で上限近くを試す。登録数の不足と通知バッファの飽和を区別し、部分失敗後の監視継続と Rescan からの最終状態回収を確認する。`/proc/PID/status` の `VmRSS`、`VmHWM`、`Threads` と `/proc/PID/fd` で資源推移を確認する。
 - Windows の Private Bytes、Working Set、ピーク Working Set は別の値として報告する。OS をまたいで同じ種類のメモリ量として比較しない。
-- Windows では Ready 前の初期指紋照合の完了と、Ready 後の定期照合・通知欠落からの回復を分けて確認する。NTFS で同じ内容の再保存、後着通知、Refresh と Contest 移動による世代失効を試す。稼働中の照合に手動切り替え、Home 復帰、終了を重ね、監視ディレクトリのハンドルが解放されることを確認する。
+- Windows では 初回の登録と Contest ごとの基準指紋の完了、定期照合による通知欠落からの回復を分けて確認する。NTFS で同じ内容の再保存、後着通知、Refresh と Contest 移動による世代失効を試す。稼働中の照合に手動切り替え、Home 復帰、終了を重ね、監視ディレクトリのハンドルが解放されることを確認する。
 - Windows で実際の利用に近い Workspace を使う性能計測は、[tools/cross-contest-perf](../../tools/cross-contest-perf/README.md) のハーネスで行う。複製の作り方、APPDATA と LOCALAPPDATA の隔離、ファイルを初めて開く状態とウォームの区別、計測版の作り方は [P0・P1 の記録](windows-cross-contest-performance-p0-p1.md#2-p0-計測基盤) を参照する。

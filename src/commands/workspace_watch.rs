@@ -18,12 +18,9 @@ use crate::watcher::{
     self, WatchInterests, WorkspaceBatch, WorkspaceFileWatcher, WorkspaceRegistration,
 };
 use crate::workspace::batch::BatchWorkspace;
-use crate::workspace::diagnosis::{RepairReason, diagnose_watch_contest};
+use crate::workspace::diagnosis::{WatchSamples, diagnose_watch_contest};
 use crate::workspace::update_cancellation::UpdateCancellation;
-use crate::workspace::{
-    self, CheckedContestSamples, ExplicitContestRoute, PhysicalDirectoryIdentity,
-    WatchManifestStamp,
-};
+use crate::workspace::{self, ExplicitContestRoute, PhysicalDirectoryIdentity, WatchManifestStamp};
 
 use super::attempt_executor::RunContext;
 use super::watch_source::build_watched_sources;
@@ -197,8 +194,6 @@ enum Command {
     Open {
         destination: PathBuf,
         contest: Contest,
-        /// The sample check made by the view's preparation, see `admit_samples_now`.
-        samples: Option<Box<CheckedContestSamples>>,
         reply: mpsc::Sender<io::Result<Attached>>,
     },
     Suspend(mpsc::Sender<io::Result<()>>),
@@ -335,19 +330,14 @@ impl WorkspaceWatcher {
 
     /// Registers a view of `contest`. If the watcher is suspended for Workspace Home, the
     /// open first absorbs every callback already received and then resumes admission.
-    /// `samples` is the contest-level sample check made by the view's preparation. It stands
-    /// for the check of this attachment only if it applies to the generation (see
-    /// `CheckedContestSamples::applies_to`); otherwise the samples are checked again.
     pub(super) fn attach_view(
         &self,
         destination: &Path,
         contest: &Contest,
-        samples: Option<Box<CheckedContestSamples>>,
     ) -> io::Result<Attached> {
         self.request(|reply| Command::Open {
             destination: destination.to_path_buf(),
             contest: contest.clone(),
-            samples,
             reply,
         })
     }
@@ -358,7 +348,7 @@ impl WorkspaceWatcher {
         destination: &Path,
         contest: &Contest,
     ) -> io::Result<RunRegistration> {
-        self.attach_view(destination, contest, None)
+        self.attach_view(destination, contest)
             .map(|attached| attached.registration)
     }
 
@@ -585,16 +575,16 @@ struct WatchIndex {
     next_token: u64,
     /// Started on the first sample check that a save waits for.
     verifier: Option<SampleVerifier>,
-    /// The latest event after which sample files may have changed unseen by this index:
-    /// a topology notification or rescan (which covers replacing `tests`) and Workspace Home.
-    /// A view preparation's sample check begun before it never stands for a check here.
-    samples_invalidated_at: Option<Instant>,
+    /// The most recent inbox invalidation incorporated into the current sample states.
+    sample_version: u64,
     /// Wakes `run` when a verdict is ready. `None` in tests that drive the index directly.
     wake: Option<mpsc::SyncSender<Command>>,
     /// A wake is in the command channel.
     waking: Arc<AtomicBool>,
     #[cfg(test)]
     verification_hook: Option<Arc<VerificationHook>>,
+    #[cfg(test)]
+    before_admit: Option<Box<BeforeAdmitHook>>,
     #[cfg(test)]
     startup_hook: Option<Box<StartupHook>>,
     #[cfg(all(test, not(target_os = "macos")))]
@@ -617,6 +607,9 @@ pub(super) enum StartupPoint<'a> {
 
 #[cfg(test)]
 pub(super) type StartupHook = dyn FnMut(StartupPoint<'_>, &WorkspaceFileWatcher) + Send;
+
+#[cfg(test)]
+type BeforeAdmitHook = dyn FnOnce(&WorkspaceFileWatcher) + Send;
 
 struct PendingContest {
     route: ExplicitContestRoute,
@@ -657,12 +650,12 @@ enum SampleCheck {
         cancel: Arc<AtomicBool>,
         through: u64,
     },
-    Verified,
+    Verified(Option<PhysicalDirectoryIdentity>),
 }
 
 impl WatchedContest {
     fn samples_verified(&self) -> bool {
-        matches!(self.samples, SampleCheck::Verified)
+        matches!(self.samples, SampleCheck::Verified(_))
     }
 
     /// Forgets a pass and makes the verdict of a check in progress inapplicable.
@@ -671,37 +664,6 @@ impl WatchedContest {
             cancel.store(true, Ordering::Release);
         }
         self.samples = SampleCheck::Unverified;
-    }
-
-    /// The check for attaching a view. `Ok(None)` admits the contest. `Ok(Some(_))` requires
-    /// repair and `Err` means the check could not complete; neither may run. A check in
-    /// progress for saves is superseded: they wait for this result.
-    ///
-    /// `prepared` is the check made by the view's preparation. When it applies to this
-    /// generation (same contest directory, recovery state, manifest file, problems and live
-    /// `tests` directory, begun after `invalidated_at`), it is this generation's check, as if
-    /// it had run at the time it read the samples. Otherwise the samples are checked here.
-    fn admit_samples_now(
-        &mut self,
-        prepared: Option<&CheckedContestSamples>,
-        invalidated_at: Option<Instant>,
-    ) -> io::Result<Option<RepairReason>> {
-        if self.samples_verified() {
-            return Ok(None);
-        }
-        self.invalidate_samples();
-        if prepared.is_some_and(|checked| {
-            self.context
-                .accepts_checked_samples(checked, invalidated_at)
-        }) {
-            self.samples = SampleCheck::Verified;
-            return Ok(None);
-        }
-        let rejection = self.context.verify_watch_samples(&|| false)?;
-        if rejection.is_none() {
-            self.samples = SampleCheck::Verified;
-        }
-        Ok(rejection)
     }
 }
 
@@ -767,11 +729,13 @@ impl WatchIndex {
             next_admission: 0,
             next_token: 0,
             verifier: None,
-            samples_invalidated_at: None,
+            sample_version: 0,
             wake: None,
             waking: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             verification_hook: None,
+            #[cfg(test)]
+            before_admit: None,
             #[cfg(test)]
             startup_hook: None,
             #[cfg(all(test, not(target_os = "macos")))]
@@ -900,10 +864,9 @@ impl WatchIndex {
             Command::Open {
                 destination,
                 contest,
-                samples,
                 reply,
             } => {
-                let _ = reply.send(self.attach(&destination, &contest, samples.as_deref()));
+                let _ = reply.send(self.attach(&destination, &contest));
             }
             Command::Suspend(reply) => {
                 let _ = reply.send(self.suspend());
@@ -943,7 +906,7 @@ impl WatchIndex {
                     paths,
                     reconcile: false,
                     rescan: false,
-                    topology_at: None,
+                    synthetic: true,
                     recover: false,
                     error: None,
                     peak_paths: 0,
@@ -986,34 +949,38 @@ impl WatchIndex {
         }
     }
 
-    fn attach(
-        &mut self,
-        destination: &Path,
-        contest: &Contest,
-        samples: Option<&CheckedContestSamples>,
-    ) -> io::Result<Attached> {
-        if self.suspended {
-            // A callback received before this point is for a write made before the open,
-            // whatever its fixed window, and is absorbed. A callback delivered later cannot
-            // be told apart from a save made after the open and is admitted. Held callbacks
-            // of contests that are not indexed yet are included.
-            self.index_notified();
-            if let Some(batch) = self.file_watcher.take_received() {
+    fn attach(&mut self, destination: &Path, contest: &Contest) -> io::Result<Attached> {
+        let registration = self.prepare_and_open(destination, contest).or_else(|_| {
+            self.reconcile(None)?;
+            self.prepare_and_open(destination, contest)
+        })?;
+        let resumed_through = if self.suspended {
+            // All callbacks recorded before this cut stay on the Home side. Indexing and
+            // filesystem reads for absorption happen after releasing the callback lock.
+            let (batch, held) = self.file_watcher.take_before_resume();
+            if let Some(batch) = batch {
                 self.process(batch)?;
             }
-        }
-        let registration = self
-            .prepare_and_open(destination, contest, samples)
-            .or_else(|_| {
-                self.reconcile(None)?;
-                self.prepare_and_open(destination, contest, samples)
-            })?;
-        let resumed_through = self.suspended.then(|| {
-            self.status
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .reserved
-        });
+            self.absorb_early(held)?;
+            if !self
+                .contests
+                .get(&contest.contest_id)
+                .is_some_and(|current| current.context.generation.scope() == registration.0.scope())
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "contest changed while resuming Workspace watch",
+                ));
+            }
+            Some(
+                self.status
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .reserved,
+            )
+        } else {
+            None
+        };
         self.suspended = false;
         Ok(Attached {
             registration,
@@ -1021,18 +988,59 @@ impl WatchIndex {
         })
     }
 
-    fn note_sample_invalidation(&mut self, at: Instant) {
-        self.samples_invalidated_at = Some(
-            self.samples_invalidated_at
-                .map_or(at, |latest| latest.max(at)),
-        );
+    fn absorb_early(
+        &mut self,
+        held: HashMap<PathBuf, crate::watcher::HeldNotification>,
+    ) -> io::Result<()> {
+        // A path captured while unindexed belongs only to that pending directory.
+        // Callbacks arriving during this indexing remain in the live inbox.
+        let mut directories = HashSet::new();
+        for (path, notification) in &held {
+            let Some(parent) = path.parent() else {
+                continue;
+            };
+            if directories.insert(parent)
+                && let Some((id, _)) = self.pending.iter().find(|(_, pending)| {
+                    pending.directory == parent
+                        && pending.route.destination_identity() == &notification.directory
+                })
+            {
+                let id = id.clone();
+                self.index_pending(&id);
+            }
+            let Some((epoch, contest)) = self.sources.get(path).and_then(|source| {
+                self.contests
+                    .get(source.target.scope.contest_id())
+                    .map(|contest| (source.epoch, contest))
+            }) else {
+                continue;
+            };
+            if self
+                .installed
+                .get(parent)
+                .is_some_and(|registration| registration.identity == notification.directory)
+                && contest.epoch == epoch
+            {
+                self.source_event(path, epoch, SourceEvent::Notification, &mut HashMap::new())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn synchronize_sample_checks(&mut self) {
+        let version = self.file_watcher.sample_version();
+        if self.sample_version != version {
+            self.sample_version = version;
+            for contest in self.contests.values_mut() {
+                contest.invalidate_samples();
+            }
+        }
     }
 
     fn suspend(&mut self) -> io::Result<()> {
         // Every later batch, pass and reconciliation runs on this thread after this
         // assignment, so nothing more is admitted. Admitted work is retired below.
         self.suspended = true;
-        self.note_sample_invalidation(Instant::now());
         {
             let mut status = self
                 .status
@@ -1091,7 +1099,6 @@ impl WatchIndex {
         &mut self,
         destination: &Path,
         contest: &Contest,
-        samples: Option<&CheckedContestSamples>,
     ) -> io::Result<RunRegistration> {
         let id = contest.contest_id.as_str();
         let indexed = self.pending.contains_key(id);
@@ -1113,15 +1120,11 @@ impl WatchIndex {
         }
         self.finish_initialization_if_done();
         self.publish_progress();
-        self.open(destination, contest, samples)
+        self.open(destination, contest)
     }
 
-    fn open(
-        &mut self,
-        destination: &Path,
-        contest: &Contest,
-        samples: Option<&CheckedContestSamples>,
-    ) -> io::Result<RunRegistration> {
+    fn open(&mut self, destination: &Path, contest: &Contest) -> io::Result<RunRegistration> {
+        self.synchronize_sample_checks();
         let watched = self.contests.get_mut(&contest.contest_id).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
@@ -1138,21 +1141,57 @@ impl WatchIndex {
                 "contest changed before attaching its Workspace view",
             ));
         }
-        let checked = watched.admit_samples_now(samples, self.samples_invalidated_at);
         let registration = (watched.context.generation.clone(), watched.results.clone());
-        // Saves that waited for a check this one superseded wait for a new one if it failed.
+        let checked = (|| {
+            if let SampleCheck::Verified(tests) = &watched.samples
+                && watched
+                    .context
+                    .watch_tests_identity()
+                    .is_ok_and(|live| live == *tests)
+                && self
+                    .file_watcher
+                    .with_sample_version(self.sample_version, || ())
+                    .is_some()
+            {
+                return Ok(());
+            }
+            watched.invalidate_samples();
+            let checked = watched
+                .context
+                .verify_watch_samples(&|| self.stop.load(Ordering::Acquire))?;
+            watched.context.revalidate()?;
+            if watched.context.watch_tests_identity()? != checked.tests {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "contest samples changed while attaching its Workspace view",
+                ));
+            }
+            self.file_watcher
+                .with_sample_version(self.sample_version, || {
+                    if let Some(reason) = checked.repair {
+                        Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "contest data requires repair: {}: {}",
+                                destination.display(),
+                                reason.description()
+                            ),
+                        ))
+                    } else {
+                        watched.samples = SampleCheck::Verified(checked.tests);
+                        Ok(())
+                    }
+                })
+                .unwrap_or_else(|| {
+                    Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "contest samples changed while attaching its Workspace view",
+                    ))
+                })
+        })();
+        // A synchronous check supersedes a waiting save's token, including on failure.
         self.restart_sample_checks();
-        if let Some(reason) = checked? {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "contest data requires repair: {}: {}",
-                    destination.display(),
-                    reason.description()
-                ),
-            ));
-        }
-        Ok(registration)
+        checked.map(|()| registration)
     }
 
     fn process(&mut self, batch: WorkspaceBatch) -> io::Result<()> {
@@ -1162,15 +1201,11 @@ impl WatchIndex {
             .peak_paths = batch.peak_paths;
         // Refresh topology before applying saved paths. Their captured epoch must still match.
         let reconcile = batch.reconcile || batch.rescan || self.retry;
-        if batch.reconcile || batch.rescan {
-            // Topology notifications include replacing or removing a contest's `tests`
-            // entry. Sample files inside it are not watched; check them again on next use.
-            // A view preparation's check begun after the callback arrived saw the change.
-            self.note_sample_invalidation(batch.topology_at.unwrap_or_else(Instant::now));
-            for contest in self.contests.values_mut() {
-                contest.invalidate_samples();
-            }
+        #[cfg(test)]
+        if batch.synthetic && (batch.reconcile || batch.rescan) {
+            self.file_watcher.invalidate_samples_for_test();
         }
+        self.synchronize_sample_checks();
         if reconcile {
             self.reconcile(batch.error.as_deref())?;
         }
@@ -1325,7 +1360,9 @@ impl WatchIndex {
             // deduplicated like a late notification of a recovered write.
             source.stamp = stamp;
             source.baseline_pending = false;
-            source.require_new_write = true;
+            // A newer callback can be in the live inbox while an older Home-side
+            // callback is being absorbed. Do not deduplicate that later notification.
+            source.require_new_write = !self.file_watcher.has_pending_source(path, epoch);
             return Ok(());
         }
         if let (Some(current), Some(previous)) = (&stamp, &source.stamp)
@@ -1380,8 +1417,8 @@ impl WatchIndex {
         source.baseline_pending = false;
         source.require_new_write = !notified;
         let exists = source.stamp.is_some();
-        if ready {
-            return self.admit(path, epoch, notified, exists, None);
+        if ready && self.try_admit(path, epoch, notified, exists, None, false)? {
+            return Ok(());
         }
         let sequence = exists.then(|| {
             let mut status = self
@@ -1401,6 +1438,53 @@ impl WatchIndex {
         });
         self.request_sample_check(&id);
         Ok(())
+    }
+
+    /// Check the live binding outside the callback lock. The final version gate covers
+    /// every public effect of admission, including source selection and preemption.
+    fn try_admit(
+        &mut self,
+        path: &Path,
+        epoch: u64,
+        notified: bool,
+        exists: bool,
+        sequence: Option<u64>,
+        revalidate: bool,
+    ) -> io::Result<bool> {
+        let Some(contest) = self
+            .sources
+            .get(path)
+            .filter(|source| source.epoch == epoch)
+            .and_then(|source| self.contests.get_mut(source.target.scope.contest_id()))
+            .filter(|contest| contest.epoch == epoch)
+        else {
+            return Ok(true);
+        };
+        if revalidate && contest.context.revalidate().is_err() {
+            self.topology_dirty = true;
+            return Ok(true);
+        }
+        let SampleCheck::Verified(tests) = &contest.samples else {
+            return Ok(false);
+        };
+        if !contest
+            .context
+            .watch_tests_identity()
+            .is_ok_and(|live| live == *tests)
+        {
+            contest.invalidate_samples();
+            return Ok(false);
+        }
+        #[cfg(test)]
+        if let Some(hook) = self.before_admit.take() {
+            hook(&self.file_watcher);
+        }
+        self.file_watcher
+            .with_current_samples(self.sample_version, || {
+                self.admit(path, epoch, notified, exists, sequence)
+            })
+            .transpose()
+            .map(|committed| committed.is_some())
     }
 
     /// Sends the run request of a save, or the removal of its source, with the sequence it
@@ -1497,14 +1581,20 @@ impl WatchIndex {
 
     /// Starts the sample check of `id` if a waiting save needs it and none is in progress.
     fn request_sample_check(&mut self, id: &str) {
+        self.synchronize_sample_checks();
         let Some(contest) = self.contests.get(id) else {
             return;
         };
-        if !matches!(contest.samples, SampleCheck::Unverified)
+        if self.suspended
+            || !matches!(contest.samples, SampleCheck::Unverified)
             || !self
                 .admissions
                 .iter()
                 .any(|admission| admission.epoch == contest.epoch)
+            || self
+                .file_watcher
+                .with_current_samples(self.sample_version, || ())
+                .is_none()
         {
             return;
         }
@@ -1516,30 +1606,34 @@ impl WatchIndex {
             context: contest.context.clone(),
             cancel: cancel.clone(),
         };
-        let through = self.next_admission;
-        if let Some(contest) = self.contests.get_mut(id) {
-            contest.samples = SampleCheck::Verifying {
+        let job = match &self.verifier {
+            Some(verifier) => verifier.submit(job).err(),
+            None => Some(job),
+        };
+        let outcome = job.map_or(Ok(()), |job| {
+            self.resolve_ended_verifier();
+            self.start_sample_verifier(job)
+        });
+        // Only publish the new token after the old verifier's results and failures have
+        // been accounted for. A failed start uses the same failure path as a lost verdict.
+        self.contests.get_mut(id).expect("checking contest").samples = SampleCheck::Verifying {
+            token,
+            cancel,
+            through: self.next_admission,
+        };
+        if let Err(error) = outcome {
+            self.apply_verdict(Verdict {
                 token,
-                cancel,
-                through,
-            };
+                outcome: Err(error),
+            });
         }
-        let submitted = match self.verifier.as_ref() {
-            Some(verifier) => verifier.submit(job),
-            None => Err(job),
-        };
-        let Err(job) = submitted else {
-            return;
-        };
-        // Not started yet, or ended (a panic). A new thread serves later checks; a failure
-        // to start one rejects the waiting saves like a check that could not complete.
-        self.verifier = None;
+    }
+
+    fn start_sample_verifier(&mut self, job: Job) -> io::Result<()> {
         let wake = self.wake.clone();
         let waking = self.waking.clone();
-        let started = SampleVerifier::spawn(
+        let verifier = SampleVerifier::spawn(
             move || {
-                // At most one wake in the command channel. Without one, the next turn (at
-                // most `POLL` later) still takes the verdict.
                 if let Some(wake) = &wake
                     && !waking.swap(true, Ordering::AcqRel)
                     && wake.try_send(Command::Wake).is_err()
@@ -1549,20 +1643,38 @@ impl WatchIndex {
             },
             #[cfg(test)]
             self.verification_hook.clone(),
-        );
-        let outcome = started.and_then(|verifier| {
-            let submitted = verifier
-                .submit(job)
-                .map_err(|_| io::Error::other("contest-level sample check thread ended"));
-            self.verifier = Some(verifier);
-            submitted
-        });
-        if let Err(error) = outcome {
+        )?;
+        verifier
+            .submit(job)
+            .map_err(|_| io::Error::other("contest-level sample check thread ended"))?;
+        self.verifier = Some(verifier);
+        Ok(())
+    }
+
+    /// Drain verdicts already sent by the old worker, then fail every unresolved token.
+    /// Retrying the same failed reservations would allow permanent failures to loop.
+    fn resolve_ended_verifier(&mut self) {
+        let Some(verifier) = self.verifier.take() else {
+            return;
+        };
+        while let Taken::Verdict(verdict) = verifier.take() {
+            self.apply_verdict(verdict);
+        }
+        let lost: Vec<_> = self
+            .contests
+            .values()
+            .filter_map(|contest| match contest.samples {
+                SampleCheck::Verifying { token, .. } => Some(token),
+                _ => None,
+            })
+            .collect();
+        for token in lost {
             self.apply_verdict(Verdict {
                 token,
-                outcome: Err(error),
+                outcome: Err(io::Error::other("contest-level sample check thread ended")),
             });
         }
+        self.synchronize_sample_checks();
     }
 
     /// After an invalidation: starts the checks that waiting saves need again.
@@ -1586,85 +1698,68 @@ impl WatchIndex {
     /// passed. A save of a retired generation is dropped; one whose check failed was removed
     /// by its verdict. Waiting stops at the first save whose check is still in progress.
     fn advance_admissions(&mut self) -> io::Result<()> {
+        self.synchronize_sample_checks();
         loop {
-            let taken = match self.verifier.as_ref() {
-                Some(verifier) => verifier.take(),
-                None => Taken::Empty,
-            };
-            match taken {
+            match self
+                .verifier
+                .as_ref()
+                .map_or(Taken::Empty, SampleVerifier::take)
+            {
                 Taken::Verdict(verdict) => self.apply_verdict(verdict),
                 Taken::Empty => break,
                 Taken::Ended => {
-                    self.verifier = None;
-                    let tokens: Vec<_> = self
-                        .contests
-                        .values()
-                        .filter_map(|contest| match contest.samples {
-                            SampleCheck::Verifying { token, .. } => Some(token),
-                            _ => None,
-                        })
-                        .collect();
-                    for token in tokens {
-                        self.apply_verdict(Verdict {
-                            token,
-                            outcome: Err(io::Error::other(
-                                "contest-level sample check thread ended",
-                            )),
-                        });
-                    }
+                    self.resolve_ended_verifier();
                     break;
                 }
             }
         }
-        if self.admissions.is_empty() || self.is_stopping() {
-            return Ok(());
-        }
         let mut admitted = false;
         while let Some(admission) = self.admissions.front() {
-            if self.is_stopping() {
-                return Ok(());
+            if self.is_stopping()
+                || self.suspended
+                || self
+                    .file_watcher
+                    .with_current_samples(self.sample_version, || ())
+                    .is_none()
+            {
+                break;
             }
             let contest = self
                 .sources
                 .get(&admission.path)
                 .filter(|source| source.epoch == admission.epoch)
                 .and_then(|source| self.contests.get(source.target.scope.contest_id()))
-                .filter(|contest| contest.epoch == admission.epoch)
-                .filter(|contest| !contest.context.is_stale());
+                .filter(|contest| contest.epoch == admission.epoch && !contest.context.is_stale());
             let Some(contest) = contest else {
                 self.admissions.pop_front();
                 continue;
             };
-            match contest.samples {
-                SampleCheck::Verified => {}
-                SampleCheck::Verifying { .. } => break,
-                SampleCheck::Unverified => {
-                    let id = contest.context.generation.scope().contest_id().to_owned();
-                    self.request_sample_check(&id);
-                    // A failure to start rejects the save at once; look at the next one.
-                    if self
-                        .contests
-                        .get(&id)
-                        .is_some_and(|contest| matches!(contest.samples, SampleCheck::Unverified))
-                    {
-                        continue;
-                    }
+            if !contest.samples_verified() {
+                let id = contest.context.generation.scope().contest_id().to_owned();
+                let serial = admission.serial;
+                self.request_sample_check(&id);
+                if self
+                    .admissions
+                    .front()
+                    .is_some_and(|front| front.serial == serial)
+                {
                     break;
                 }
+                continue;
             }
-            let admission = self.admissions.pop_front().expect("front admission");
-            let exists = admission.sequence.is_some();
-            self.admit(
-                &admission.path,
-                admission.epoch,
-                admission.notified,
-                exists,
-                admission.sequence,
-            )?;
-            admitted |= admission.notified;
+            let path = admission.path.clone();
+            let epoch = admission.epoch;
+            let notified = admission.notified;
+            let sequence = admission.sequence;
+            if !self.try_admit(&path, epoch, notified, sequence.is_some(), sequence, true)? {
+                self.synchronize_sample_checks();
+                self.restart_sample_checks();
+                break;
+            }
+            self.admissions.pop_front();
+            admitted |= notified;
         }
         if admitted {
-            // Like the end of a batch: the latest admitted notification is the view candidate.
             let mut status = self
                 .status
                 .lock()
@@ -1676,54 +1771,69 @@ impl WatchIndex {
         Ok(())
     }
 
-    /// A verdict applies only to the check that is still in progress with its token: the
-    /// same generation, with no invalidation (topology notification, Home, a view's own
-    /// check) since it was submitted.
+    /// Only the active token of the current inbox version can change the sample state.
     fn apply_verdict(&mut self, verdict: Verdict) {
-        let Some((id, through)) =
-            self.contests
-                .iter()
-                .find_map(|(id, contest)| match contest.samples {
-                    SampleCheck::Verifying { token, through, .. } if token == verdict.token => {
-                        Some((id.clone(), through))
-                    }
-                    _ => None,
-                })
-        else {
+        self.synchronize_sample_checks();
+        let Some((id, contest)) = self.contests.iter_mut().find(|(_, contest)| {
+            matches!(contest.samples, SampleCheck::Verifying { token, .. } if token == verdict.token)
+        }) else {
             return;
         };
-        let contest = self.contests.get_mut(&id).expect("verifying contest");
-        let destination = contest.context.destination().to_path_buf();
+        let SampleCheck::Verifying { through, .. } = contest.samples else {
+            unreachable!()
+        };
         let epoch = contest.epoch;
+        let destination = contest.context.destination().to_path_buf();
+        let retry = verdict.outcome.is_err();
         let warning = match verdict.outcome {
-            Ok(None) => {
-                contest.samples = SampleCheck::Verified;
-                if self.sample_warnings.remove(&id).is_some() {
-                    self.publish_status();
+            Ok(WatchSamples { tests, repair }) => {
+                if !contest
+                    .context
+                    .watch_tests_identity()
+                    .is_ok_and(|live| live == tests)
+                {
+                    self.file_watcher
+                        .with_sample_version(self.sample_version, || {
+                            contest.samples = SampleCheck::Unverified;
+                        });
+                    return;
                 }
-                return;
-            }
-            Ok(Some(reason)) => format!(
-                "{}: contest data requires repair ({}); saves are not run",
-                destination.display(),
-                reason.description()
-            ),
-            Err(error) => {
-                // A replaced directory is retired by the next reconciliation.
-                self.retry = true;
+                let Some(reason) = repair else {
+                    let applied =
+                        self.file_watcher
+                            .with_sample_version(self.sample_version, || {
+                                contest.samples = SampleCheck::Verified(tests);
+                            });
+                    if applied.is_some() && self.sample_warnings.remove(id).is_some() {
+                        self.publish_status();
+                    }
+                    return;
+                };
                 format!(
-                    "{}: cannot verify samples ({error}); saves are not run",
-                    destination.display()
+                    "{}: contest data requires repair ({}); saves are not run",
+                    destination.display(),
+                    reason.description()
                 )
             }
+            Err(error) => format!(
+                "{}: cannot verify samples ({error}); saves are not run",
+                destination.display()
+            ),
         };
-        // A failure is not kept. Saves reserved after the check started are checked again.
-        contest.samples = SampleCheck::Unverified;
-        self.admissions
-            .retain(|admission| admission.epoch != epoch || admission.serial > through);
-        self.sample_warnings.insert(id.clone(), warning);
-        self.publish_status();
-        self.request_sample_check(&id);
+        let applied = self
+            .file_watcher
+            .with_sample_version(self.sample_version, || {
+                contest.samples = SampleCheck::Unverified;
+            });
+        if applied.is_some() {
+            // Scanning the pending saves and publishing warnings can be expensive.
+            // The state transition above fixes their order relative to the callback.
+            self.admissions
+                .retain(|admission| admission.epoch != epoch || admission.serial > through);
+            self.sample_warnings.insert(id.clone(), warning);
+            self.retry |= retry;
+            self.publish_status();
+        }
     }
 
     /// Ends the verifier thread, cancelling a check in progress at its next problem boundary.
@@ -1744,11 +1854,23 @@ impl WatchIndex {
                 Instant::now() < deadline,
                 "saves still wait for their sample checks"
             );
+            if self
+                .file_watcher
+                .with_current_samples(self.sample_version, || ())
+                .is_none()
+                && let Some(batch) = self.file_watcher.take_ready()
+            {
+                self.process(batch).unwrap();
+                self.advance_admissions().unwrap();
+                continue;
+            }
             let taken = self.verifier.as_ref().map_or(Taken::Empty, |verifier| {
                 verifier.take_within(Duration::from_millis(50))
             });
             if let Taken::Verdict(verdict) = taken {
                 self.apply_verdict(verdict);
+            } else if self.verifier.is_none() {
+                thread::sleep(POLL);
             }
             self.advance_admissions().unwrap();
         }
@@ -1931,7 +2053,9 @@ impl WatchIndex {
             interests.contests.insert(observed.clone());
             if !indexed {
                 // Registered now and indexed later. Callbacks there are held meanwhile.
-                interests.pending.insert(observed.clone());
+                interests
+                    .pending
+                    .insert(observed.clone(), route.destination_identity().clone());
                 pending.insert(
                     id,
                     PendingContest {
@@ -2472,9 +2596,7 @@ mod tests {
         let python = destination.join("A.py");
         fs::write(&python, "print(42)\n").unwrap();
         let mut index = stepped_index(root);
-        let (generation, _) = index
-            .prepare_and_open(&destination, &contest, None)
-            .unwrap();
+        let (generation, _) = index.prepare_and_open(&destination, &contest).unwrap();
         assert_eq!(index.sources.len(), 2);
         for (path, language, exists) in [
             (python, Language::Python, true),
@@ -2491,7 +2613,7 @@ mod tests {
         assert!(index.manifests[&destination] == workspace::watch_manifest_stamp(&destination));
         assert_eq!(
             index
-                .prepare_and_open(&destination, &contest, None)
+                .prepare_and_open(&destination, &contest)
                 .unwrap()
                 .0
                 .scope(),
@@ -2516,7 +2638,7 @@ mod tests {
         let mut index = stepped_index(root);
         assert!(
             index
-                .prepare_and_open(&root.join("abc483"), &healthy, None)
+                .prepare_and_open(&root.join("abc483"), &healthy)
                 .is_ok()
         );
         assert_eq!(index.contests.len(), 1);
@@ -3180,7 +3302,6 @@ mod tests {
                 Some(Command::Open {
                     destination: destination.clone(),
                     contest: contest.clone(),
-                    samples: None,
                     reply,
                 }),
             );
@@ -3269,7 +3390,7 @@ mod tests {
                     paths: Vec::new(),
                     reconcile: false,
                     rescan: true,
-                    topology_at: None,
+                    synthetic: true,
                     recover: false,
                     error: None,
                     peak_paths: 0,
@@ -3298,9 +3419,7 @@ mod tests {
         let destination = root.join(&refreshed.contest_id);
         let path = observed(&destination.join("A.py"));
         let old_epoch = index.sources[&path].epoch;
-        let (old, old_results) = index
-            .prepare_and_open(&destination, &refreshed, None)
-            .unwrap();
+        let (old, old_results) = index.prepare_and_open(&destination, &refreshed).unwrap();
         index.recovery_requested = true;
         step(&mut index, None);
         let (reply, result) = mpsc::channel();
@@ -3323,9 +3442,7 @@ mod tests {
             reply,
         });
         result.try_recv().unwrap().unwrap();
-        let (new, _) = index
-            .prepare_and_open(&destination, &refreshed, None)
-            .unwrap();
+        let (new, _) = index.prepare_and_open(&destination, &refreshed).unwrap();
         // The open installs the new sources' interests. Only the passes admit below.
         index.file_watcher.drop_notifications();
         assert_ne!(old.scope(), new.scope());
@@ -3336,7 +3453,7 @@ mod tests {
                 paths: vec![(path, old_epoch)],
                 reconcile: false,
                 rescan: false,
-                topology_at: None,
+                synthetic: true,
                 recover: false,
                 error: None,
                 peak_paths: 0,
@@ -3366,9 +3483,7 @@ mod tests {
         let mut index = stepped_index(root);
         let saves = SaveReceipts(index.status.clone());
         let destination = root.join(&contest.contest_id);
-        let (_, results) = index
-            .prepare_and_open(&destination, &contest, None)
-            .unwrap();
+        let (_, results) = index.prepare_and_open(&destination, &contest).unwrap();
         index.recovery_requested = true;
         step(&mut index, None);
         assert!(index.recovery.is_some());
@@ -3380,7 +3495,6 @@ mod tests {
             Some(Command::Open {
                 destination,
                 contest,
-                samples: None,
                 reply,
             }),
         );
@@ -3495,7 +3609,7 @@ mod tests {
                 paths: vec![(observed, epoch)],
                 reconcile: false,
                 rescan: false,
-                topology_at: None,
+                synthetic: true,
                 recover: false,
                 error: None,
                 peak_paths: 0,
@@ -3509,7 +3623,7 @@ mod tests {
                 paths: Vec::new(),
                 reconcile: true,
                 rescan: false,
-                topology_at: None,
+                synthetic: true,
                 recover: false,
                 error: None,
                 peak_paths: 0,
@@ -3564,12 +3678,12 @@ mod tests {
         // Display attachment is a use of the contest: it applies the deferred check.
         assert!(
             index
-                .prepare_and_open(&root.join("abc483"), &healthy, None)
+                .prepare_and_open(&root.join("abc483"), &healthy)
                 .is_ok()
         );
         assert!(verified(&index, "abc483"));
         let error = index
-            .prepare_and_open(&root.join("abc480"), &broken, None)
+            .prepare_and_open(&root.join("abc480"), &broken)
             .err()
             .unwrap();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
@@ -3589,6 +3703,9 @@ mod tests {
             let broken = fixture(root, "abc480", true);
             break_samples(root, "abc480", kind);
             let mut index = stepped_index(root);
+            // This case injects every save explicitly; recovered backend interests must
+            // not add a second copy of that callback during the asynchronous check.
+            index.file_watcher.isolate_callbacks_for_test();
             let source = root.join("abc480/A.py");
 
             fs::write(&source, "print('broken')\n").unwrap();
@@ -3632,9 +3749,7 @@ mod tests {
         let destination = root.join("abc480");
         let source = destination.join("A.py");
         let mut index = stepped_index(root);
-        let (old, _) = index
-            .prepare_and_open(&destination, &contest, None)
-            .unwrap();
+        let (old, _) = index.prepare_and_open(&destination, &contest).unwrap();
         assert!(verified(&index, "abc480"));
 
         // Replacing `tests` is a topology notification for the contest directory.
@@ -3659,7 +3774,7 @@ mod tests {
         assert!(!warning(&index).contains("abc480"));
         assert!(!verified(&index, "abc480"));
         let error = index
-            .prepare_and_open(&destination, &contest, None)
+            .prepare_and_open(&destination, &contest)
             .err()
             .unwrap();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
@@ -3668,9 +3783,7 @@ mod tests {
         workspace::save_metadata(&destination, &contest).unwrap();
         index.reconcile(None).unwrap();
         index.complete_initialization();
-        let (new, _) = index
-            .prepare_and_open(&destination, &contest, None)
-            .unwrap();
+        let (new, _) = index.prepare_and_open(&destination, &contest).unwrap();
         assert_ne!(new.scope(), old.scope());
         assert!(verified(&index, "abc480"));
     }
@@ -3683,9 +3796,7 @@ mod tests {
         let contest = fixture(root, "abc480", true);
         let destination = root.join("abc480");
         let mut index = stepped_index(root);
-        let (generation, results) = index
-            .prepare_and_open(&destination, &contest, None)
-            .unwrap();
+        let (generation, results) = index.prepare_and_open(&destination, &contest).unwrap();
         let (mut app, _inbox) = display(&contest, generation, &results);
 
         // Sample files are not watched. The cached contest-level result admits the save,
@@ -3705,181 +3816,8 @@ mod tests {
         assert!(error.to_ascii_lowercase().contains("utf-8"), "{error}");
     }
 
-    /// The view preparation's sample check (P4C).
-    fn view_check(destination: &Path, contest: &Contest) -> workspace::CheckedContestSamples {
-        match workspace::check_contest_samples(destination, contest).unwrap() {
-            workspace::ContestSamplesHealth::Healthy(Some(checked)) => *checked,
-            other => panic!("expected a healthy record, found {other:?}"),
-        }
-    }
-
-    /// P4C: attaching a view with its preparation's check reads no sample on the watcher
-    /// thread. The check stands for the generation's contest-level check, and a sample
-    /// changed after it is still rejected by the run's own check.
     #[test]
-    fn a_view_preparation_check_stands_for_the_attach_check_of_its_generation() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        config(root, "");
-        let contest = fixture(root, "abc480", true);
-        let destination = root.join("abc480");
-        let mut index = stepped_index(root);
-        let checked = view_check(&destination, &contest);
-        let reads = workspace::sample_reads::under(root);
-        let (generation, results) = index
-            .prepare_and_open(&destination, &contest, Some(&checked))
-            .unwrap();
-        assert_eq!(workspace::sample_reads::under(root), reads);
-        assert!(verified(&index, "abc480"));
-        let (mut app, _inbox) = display(&contest, generation, &results);
-
-        // Changed after the check: not seen at attach, as after any contest-level check.
-        break_samples(root, "abc480", BrokenSample::InvalidUtf8);
-        let source = destination.join("A.py");
-        fs::write(&source, "print('expected-abc480')\n").unwrap();
-        notify(&mut index, &source);
-        assert_eq!(accepted(&index), 1);
-        let run = wait_for(|| {
-            app.apply_execution_updates();
-            let run = &app.current_problem().unwrap().run;
-            matches!(run.phase, RunPhase::Failed | RunPhase::Finished).then(|| run.clone())
-        });
-        assert_eq!(run.phase, RunPhase::Failed, "changed samples must not pass");
-    }
-
-    /// P4C: a preparation's check never stands for a later or different state. The watcher
-    /// checks the samples itself (and rejects broken ones) when the check began before Home
-    /// or a topology notification, when `tests` or the manifest file was replaced after it,
-    /// or when it checked other problems.
-    #[test]
-    fn a_view_preparation_check_does_not_stand_for_a_later_or_different_state() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        config(root, "");
-        let contest = fixture(root, "abc480", true);
-        let destination = root.join("abc480");
-        let mut index = stepped_index(root);
-        let reads = || workspace::sample_reads::under(root);
-        let open_with = |index: &mut WatchIndex,
-                         contest: &Contest,
-                         checked: &workspace::CheckedContestSamples| {
-            let before = reads();
-            let opened = index.attach(&destination, contest, Some(checked));
-            (opened.map(|_| ()), reads() - before)
-        };
-
-        // Begun before Workspace Home.
-        let checked = view_check(&destination, &contest);
-        suspend(&mut index);
-        let (opened, read) = open_with(&mut index, &contest, &checked);
-        opened.unwrap();
-        assert_eq!(read, 1, "a check from before Home is not reused");
-
-        // Begun before a topology notification.
-        let checked = view_check(&destination, &contest);
-        topology_notification(&mut index);
-        let (opened, read) = open_with(&mut index, &contest, &checked);
-        opened.unwrap();
-        assert_eq!(
-            read, 1,
-            "a check from before a topology notification is not reused"
-        );
-
-        // `tests` replaced after the check by one with a broken sample.
-        suspend(&mut index);
-        let checked = view_check(&destination, &contest);
-        fs::rename(destination.join("tests"), root.join("tests-checked")).unwrap();
-        fs::create_dir_all(destination.join("tests/A")).unwrap();
-        fs::write(destination.join("tests/A/sample-1.in"), [0xff, b'\n']).unwrap();
-        fs::write(destination.join("tests/A/sample-1.out"), "x\n").unwrap();
-        let (opened, read) = open_with(&mut index, &contest, &checked);
-        assert_eq!(
-            read, 2,
-            "the open and its retry after reconciliation both check"
-        );
-        let error = opened.unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
-        assert!(error.to_string().contains("requires repair"), "{error}");
-        fs::remove_dir_all(destination.join("tests")).unwrap();
-        fs::rename(root.join("tests-checked"), destination.join("tests")).unwrap();
-        let checked = view_check(&destination, &contest);
-        let (opened, read) = open_with(&mut index, &contest, &checked);
-        opened.unwrap();
-        assert_eq!(read, 0, "the check of the restored `tests` stands");
-
-        // The manifest file replaced with the same bytes after the check.
-        suspend(&mut index);
-        let checked = view_check(&destination, &contest);
-        let manifest = destination.join(".atc/contest.toml");
-        fs::copy(&manifest, root.join("contest.toml")).unwrap();
-        fs::rename(root.join("contest.toml"), &manifest).unwrap();
-        let (opened, read) = open_with(&mut index, &contest, &checked);
-        opened.unwrap();
-        assert_eq!(read, 1, "a check of another manifest file is not reused");
-
-        // Other problems: the manifest changed between the check and the open.
-        suspend(&mut index);
-        let checked = view_check(&destination, &contest);
-        let renamed = Contest {
-            problems: vec![Problem {
-                title: "Renamed".into(),
-                ..contest.problems[0].clone()
-            }],
-            ..contest.clone()
-        };
-        workspace::save_metadata(&destination, &renamed).unwrap();
-        let (opened, read) = open_with(&mut index, &renamed, &checked);
-        opened.unwrap();
-        assert_eq!(read, 1, "a check of other problems is not reused");
-    }
-
-    /// P4C: a topology callback received before a preparation's check began was seen by that
-    /// check, so the check still stands; one received after it began discards it.
-    #[test]
-    fn a_view_preparation_check_stands_after_topology_callbacks_received_before_it() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        config(root, "");
-        let contest = fixture(root, "abc480", true);
-        let destination = root.join("abc480");
-        let mut index = stepped_index(root);
-        let topology = |index: &mut WatchIndex, at: Instant| {
-            index
-                .process(WorkspaceBatch {
-                    paths: Vec::new(),
-                    reconcile: true,
-                    rescan: false,
-                    topology_at: Some(at),
-                    recover: false,
-                    error: None,
-                    peak_paths: 0,
-                })
-                .unwrap();
-            index.complete_initialization();
-        };
-        let received = Instant::now();
-        let checked = view_check(&destination, &contest);
-        topology(&mut index, received);
-        let reads = workspace::sample_reads::under(root);
-        index
-            .prepare_and_open(&destination, &contest, Some(&checked))
-            .unwrap();
-        assert_eq!(workspace::sample_reads::under(root), reads);
-
-        suspend(&mut index);
-        let checked = view_check(&destination, &contest);
-        topology(&mut index, Instant::now());
-        let reads = workspace::sample_reads::under(root);
-        index
-            .prepare_and_open(&destination, &contest, Some(&checked))
-            .unwrap();
-        assert_eq!(workspace::sample_reads::under(root), reads + 1);
-    }
-
-    /// P4C: a check that a view's attachment accepts also admits the saves that waited for
-    /// the generation's check on the verifier thread, in their reserved order.
-    #[test]
-    fn a_view_preparation_check_admits_saves_waiting_for_the_contest_level_check() {
+    fn attaching_once_checks_the_generation_and_supersedes_a_waiting_verdict() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         config(root, "");
@@ -3889,26 +3827,18 @@ mod tests {
         let mut index = gated_index(root, &gate);
         gate.hold("abc480");
         let source = destination.join("A.py");
-        fs::write(&source, "print('expected-abc480')\n").unwrap();
+        fs::write(&source, "print(1)\n").unwrap();
         notify_unsettled(&mut index, &source);
         gate.wait_calls("abc480", 1);
-        assert_eq!(
-            accepted(&index),
-            0,
-            "the save waits for the contest-level check"
-        );
-        let checked = view_check(&destination, &contest);
+        assert_eq!(accepted(&index), 0);
         let reads = workspace::sample_reads::under(root);
-        index
-            .prepare_and_open(&destination, &contest, Some(&checked))
-            .unwrap();
-        assert_eq!(workspace::sample_reads::under(root), reads);
-        // The superseded check on the verifier thread is cancelled; the save is admitted.
+        index.prepare_and_open(&destination, &contest).unwrap();
         gate.wait_cancelled(1);
+        assert_eq!(workspace::sample_reads::under(root), reads + 1);
+        index.prepare_and_open(&destination, &contest).unwrap();
+        assert_eq!(workspace::sample_reads::under(root), reads + 1);
         index.advance_admissions().unwrap();
         assert_eq!(accepted(&index), 1);
-        assert!(verified(&index, "abc480"));
-        gate.release("abc480");
     }
 
     /// Contest-level sample health is decided when a generation is first checked. Sample
@@ -3960,9 +3890,7 @@ mod tests {
         index.complete_initialization();
         index.file_watcher.drop_notifications();
         // Display attachment: every sample of every problem passes the contest-level check.
-        let (generation, results) = index
-            .prepare_and_open(&destination, &contest, None)
-            .unwrap();
+        let (generation, results) = index.prepare_and_open(&destination, &contest).unwrap();
         let (tx, _inbox) = mpsc::channel();
         let mut app = WatchApp::new_with_run_generation(
             &contest,
@@ -3986,7 +3914,7 @@ mod tests {
                     paths: vec![(observed, epoch)],
                     reconcile: false,
                     rescan: false,
-                    topology_at: None,
+                    synthetic: true,
                     recover: false,
                     error: None,
                     peak_paths: 0,
@@ -4598,7 +4526,7 @@ mod tests {
 
     fn reopen(index: &mut WatchIndex, root: &Path, contest: &Contest) -> Attached {
         index
-            .attach(&root.join(&contest.contest_id), contest, None)
+            .attach(&root.join(&contest.contest_id), contest)
             .unwrap()
     }
 
@@ -4631,9 +4559,7 @@ mod tests {
         save_at(&source, "print(0)\n", 1);
         let mut index = stepped_index(root);
         let before = scope_of(&index, "abc483");
-        let (_, old_results) = index
-            .prepare_and_open(&root.join("abc483"), &a, None)
-            .unwrap();
+        let (_, old_results) = index.prepare_and_open(&root.join("abc483"), &a).unwrap();
         save_at(&source, "print(1)\n", 2);
         notify(&mut index, &source);
         assert_eq!(accepted(&index), 1);
@@ -4829,7 +4755,7 @@ mod tests {
         fs::write(root.join("abc478/A.py"), "print(1)\n").unwrap();
         notify(&mut index, &root.join("abc478/A.py"));
         assert_eq!(accepted(&index), 0);
-        let error = match index.attach(&root.join("abc480"), &b, None) {
+        let error = match index.attach(&root.join("abc480"), &b) {
             Err(error) => error,
             Ok(_) => panic!("a deleted contest cannot be reopened"),
         };
@@ -4880,7 +4806,7 @@ mod tests {
         assert!(!a_results.is_registered() && !b_results.is_registered());
         assert!(watcher.saves().latest_after(0).0.is_none());
 
-        let attached = watcher.attach_view(&root.join("abc483"), &a, None).unwrap();
+        let attached = watcher.attach_view(&root.join("abc483"), &a).unwrap();
         let through = attached.resumed_through.unwrap();
         assert!(through >= 2);
         let (generation, results) = attached.registration;
@@ -4945,7 +4871,7 @@ mod tests {
         fixture(root, "abc480", true);
         let c = fixture(root, "abc478", true);
         let (worker, watcher) = start(root, RunnerConfig::default());
-        watcher.attach_view(&root.join("abc483"), &a, None).unwrap();
+        watcher.attach_view(&root.join("abc483"), &a).unwrap();
         watcher.suspend().unwrap();
 
         // Move a contest out of the Workspace and back, delete another, and replace the
@@ -4967,12 +4893,12 @@ mod tests {
         wait_for(|| (watcher.status().indexed == 2).then_some(()));
 
         // The replaced tests directory is checked again on the next use.
-        let error = match watcher.attach_view(&root.join("abc478"), &c, None) {
+        let error = match watcher.attach_view(&root.join("abc478"), &c) {
             Err(error) => error,
             Ok(_) => panic!("an empty tests directory requires repair"),
         };
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        watcher.attach_view(&root.join("abc483"), &a, None).unwrap();
+        watcher.attach_view(&root.join("abc483"), &a).unwrap();
         stop(worker, watcher);
     }
 
@@ -5067,7 +4993,7 @@ mod tests {
 
         let target = &all[3];
         let destination = root.join(&target.contest_id);
-        let (generation, _) = index.prepare_and_open(&destination, target, None).unwrap();
+        let (generation, _) = index.prepare_and_open(&destination, target).unwrap();
         assert_eq!(generation.scope().contest_id(), "abc903");
         assert_eq!(
             index.contests.len(),
@@ -5095,7 +5021,7 @@ mod tests {
         assert_eq!(accepted(&index), 0, "indexing runs nothing");
         assert_eq!(
             index
-                .prepare_and_open(&destination, target, None)
+                .prepare_and_open(&destination, target)
                 .unwrap()
                 .0
                 .scope(),
@@ -5121,7 +5047,7 @@ mod tests {
             index.take_baseline(&path);
         }
         index
-            .prepare_and_open(&root.join("abc901"), &small, None)
+            .prepare_and_open(&root.join("abc901"), &small)
             .unwrap();
         assert!(baselined(&index, "abc901"));
         assert_eq!(
@@ -5131,7 +5057,7 @@ mod tests {
         );
         // A switch back to the large contest completes it before attaching.
         index
-            .prepare_and_open(&root.join("abc900"), &large, None)
+            .prepare_and_open(&root.join("abc900"), &large)
             .unwrap();
         assert!(baselined(&index, "abc900"));
         assert!(index.unstamped.is_empty());
@@ -5149,7 +5075,7 @@ mod tests {
         large_fixture(root, "abc900", 150);
         let mut index = initialized_index(root);
         let destination = root.join("abc100");
-        index.prepare_and_open(&destination, &small, None).unwrap();
+        index.prepare_and_open(&destination, &small).unwrap();
         // Only the recorded callbacks below are admitted.
         index.file_watcher.drop_notifications();
         let ordinary = observed(&destination.join("A.py"));
@@ -5193,7 +5119,7 @@ mod tests {
         let all = contests(root, (900..906).map(|n| format!("abc{n}")));
         let mut index = initialized_index(root);
         let opened = root.join("abc900");
-        index.prepare_and_open(&opened, &all[0], None).unwrap();
+        index.prepare_and_open(&opened, &all[0]).unwrap();
         let unindexed = root.join("abc904/A.py");
         fs::write(&unindexed, "print('first')\n").unwrap();
         index
@@ -5320,7 +5246,7 @@ mod tests {
         let all = contests(root, (900..904).map(|n| format!("abc{n}")));
         let mut index = initialized_index(root);
         index
-            .prepare_and_open(&root.join("abc900"), &all[0], None)
+            .prepare_and_open(&root.join("abc900"), &all[0])
             .unwrap();
         // Deleted before it was indexed: a reconciliation drops it from the queue.
         fs::remove_dir_all(root.join("abc901")).unwrap();
@@ -5347,7 +5273,7 @@ mod tests {
         });
         result.try_recv().unwrap().unwrap();
         index
-            .prepare_and_open(&root.join("abc902"), &all[2], None)
+            .prepare_and_open(&root.join("abc902"), &all[2])
             .unwrap();
         assert!(baselined(&index, "abc902"));
         index.complete_initialization();
@@ -5367,7 +5293,7 @@ mod tests {
         let all = contests(root, (900..906).map(|n| format!("abc{n}")));
         let mut index = initialized_index(root);
         index
-            .prepare_and_open(&root.join("abc900"), &all[0], None)
+            .prepare_and_open(&root.join("abc900"), &all[0])
             .unwrap();
         suspend(&mut index);
         let later = root.join("abc902/A.py");
@@ -5705,7 +5631,7 @@ mod tests {
         let gate = Arc::new(CheckGate::default());
         let mut index = gated_index(root, &gate);
         index
-            .prepare_and_open(&root.join("abc483"), &opened, None)
+            .prepare_and_open(&root.join("abc483"), &opened)
             .unwrap();
         let (failing, held, last) = (
             root.join("abc481/A.py"),
@@ -5813,7 +5739,7 @@ mod tests {
                 paths: Vec::new(),
                 reconcile: true,
                 rescan: false,
-                topology_at: None,
+                synthetic: true,
                 recover: false,
                 error: None,
                 peak_paths: 0,
@@ -5899,7 +5825,7 @@ mod tests {
         notify_unsettled(&mut index, &hidden);
 
         // The manual switch: open, then commit with the fence read after the open returned.
-        index.prepare_and_open(&destination, &opened, None).unwrap();
+        index.prepare_and_open(&destination, &opened).unwrap();
         let fence = saves.accepted_sequence();
         assert_eq!(fence, 1);
         gate.release("abc480");
@@ -6042,7 +5968,7 @@ mod tests {
         let gate = Arc::new(CheckGate::default());
         let mut index = gated_index(root, &gate);
         index
-            .prepare_and_open(&root.join("abc483"), &opened, None)
+            .prepare_and_open(&root.join("abc483"), &opened)
             .unwrap();
         let (lost, after) = (root.join("abc480/A.py"), root.join("abc483/A.py"));
         gate.panic_next("abc480");
@@ -6083,7 +6009,7 @@ mod tests {
         index.verification_hook = Some(gate.hook());
         index.file_watcher.drop_notifications();
         index
-            .prepare_and_open(&root.join("abc900"), &all[0], None)
+            .prepare_and_open(&root.join("abc900"), &all[0])
             .unwrap();
         index.index_pending("abc901");
         index.take_baselines_of(index.contests["abc901"].epoch);
@@ -6114,5 +6040,411 @@ mod tests {
         index.settle_admissions();
         assert_eq!(accepted(&index), 2);
         assert_eq!(latest(&index).target.scope.contest_id(), "abc905");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn r1_callback(watcher: &WorkspaceFileWatcher, path: &Path, at: Instant) {
+        use notify::event::{CreateKind, Event, EventKind};
+        watcher.record_callback_for_test(
+            Event::new(EventKind::Create(CreateKind::File)).add_path(observed(path)),
+            at,
+        );
+    }
+
+    #[test]
+    fn r1_samples_broken_after_view_preparation_are_rejected_at_first_attach() {
+        for change in ["encoding", "missing directory", "missing pair", "link"] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            config(root, "");
+            let contest = fixture(root, "abc480", true);
+            let destination = root.join("abc480");
+            assert!(matches!(
+                workspace::check_contest_samples(&destination, &contest).unwrap(),
+                workspace::TestsHealth::Healthy
+            ));
+            match change {
+                "encoding" => break_samples(root, "abc480", BrokenSample::InvalidUtf8),
+                "missing directory" => fs::remove_dir_all(destination.join("tests/A")).unwrap(),
+                "missing pair" => break_samples(root, "abc480", BrokenSample::Missing),
+                "link" => break_samples(root, "abc480", BrokenSample::Link),
+                _ => unreachable!(),
+            }
+            let mut index = stepped_index(root);
+            let error = index.attach(&destination, &contest).err().expect(change);
+            if change != "link" {
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{change}");
+            }
+            assert!(!verified(&index, "abc480"));
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn r1_due_topology_invalidates_a_ready_verdict() {
+        r1_topology_before_verdict(true);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn r1_topology_inside_fixed_window_invalidates_a_ready_verdict() {
+        r1_topology_before_verdict(false);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn r1_topology_before_verdict(due: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        let contest = large_fixture_with_samples(root, "abc480", 2);
+        let destination = root.join("abc480");
+        let gate = Arc::new(CheckGate::default());
+        let mut index = gated_index(root, &gate);
+        index.reconcile(None).unwrap();
+        index.file_watcher.isolate_callbacks_for_test();
+        index.file_watcher.take_received();
+        let (wake, woke) = mpsc::sync_channel(1);
+        index.wake = Some(wake);
+        fs::write(destination.join("001.py"), "print(1)\n").unwrap();
+        notify_unsettled(&mut index, &destination.join("001.py"));
+        let wake = woke.recv_timeout(Duration::from_secs(5)).unwrap();
+        fs::rename(destination.join("tests"), root.join("tests-old")).unwrap();
+        fs::create_dir(destination.join("tests")).unwrap();
+        let at = Instant::now()
+            - if due {
+                Duration::from_secs(1)
+            } else {
+                Duration::ZERO
+            };
+        r1_callback(&index.file_watcher, &destination.join("tests"), at);
+        step_unsettled(&mut index, Some(wake));
+        assert_eq!(
+            accepted(&index),
+            0,
+            "stale verdict admitted a save, due={due}"
+        );
+        assert!(index.status.lock().unwrap().latest_notification.is_none());
+        // Keep the fixed window deterministic without sleeping or applying the verdict in
+        // a test-only order. A repaired save should be admitted after the normal batch.
+        let batch = index
+            .file_watcher
+            .take_ready_at(Instant::now() + Duration::from_secs(1));
+        if let Some(batch) = batch {
+            index.process(batch).unwrap();
+        }
+        index.settle_admissions();
+        assert_eq!(accepted(&index), 0);
+        for problem in &contest.problems {
+            workspace::save_samples(
+                &destination,
+                problem,
+                &[Sample {
+                    input: "1\n".into(),
+                    output: "1\n".into(),
+                }],
+            )
+            .unwrap();
+        }
+        fs::write(destination.join("001.py"), "print(2)\n").unwrap();
+        notify(&mut index, &destination.join("001.py"));
+        assert_eq!(accepted(&index), 1);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn r1_verifier_replacement_resolves_old_tokens() {
+        for retire in [false, true] {
+            r1_verifier_replacement(retire);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn r1_verifier_replacement(retire: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        fixture(root, "abc480", true);
+        fixture(root, "abc483", true);
+        let gate = Arc::new(CheckGate::default());
+        let mut index = gated_index(root, &gate);
+        gate.panic_next("abc480");
+        let a = root.join("abc480/A.py");
+        let b = root.join("abc483/A.py");
+        fs::write(&a, "print(1)\n").unwrap();
+        notify_unsettled(&mut index, &a);
+        assert!(matches!(
+            index
+                .verifier
+                .as_ref()
+                .unwrap()
+                .take_within(Duration::from_secs(5)),
+            verifier::Taken::Ended
+        ));
+        if retire {
+            index.retire("abc480").unwrap();
+        }
+        // A second path in a batch requests a check before WatchIndex polls the dead receiver.
+        fs::write(&b, "print(2)\n").unwrap();
+        notify_unsettled(&mut index, &b);
+        wait_checked(&mut index, "abc483");
+        assert!(verified(&index, "abc483"));
+        assert!(
+            !index
+                .contests
+                .get("abc480")
+                .is_some_and(|contest| matches!(contest.samples, SampleCheck::Verifying { .. }))
+        );
+        assert_eq!(waiting(&index), 0);
+        assert_eq!(accepted(&index), 1);
+        assert_eq!(latest(&index).target.scope.contest_id(), "abc483");
+    }
+
+    #[test]
+    fn r1_worker_replacement_applies_verdicts_sent_before_its_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        let gate = Arc::new(CheckGate::default());
+        for id in ["abc480", "abc481", "abc482"] {
+            fixture(root, id, true);
+        }
+        let mut index = gated_index(root, &gate);
+        gate.panic_next("abc481");
+        for id in ["abc480", "abc481"] {
+            let source = root.join(id).join("A.py");
+            fs::write(&source, "print(1)\n").unwrap();
+            notify_unsettled(&mut index, &source);
+        }
+        assert!(
+            index
+                .verifier
+                .as_ref()
+                .unwrap()
+                .wait_for_exit(Duration::from_secs(5))
+        );
+        let source = root.join("abc482/A.py");
+        fs::write(&source, "print(2)\n").unwrap();
+        notify_unsettled(&mut index, &source);
+        wait_checked(&mut index, "abc482");
+        assert!(verified(&index, "abc480"));
+        assert!(!verified(&index, "abc481"));
+        assert_eq!(accepted(&index), 2);
+        assert_eq!(latest(&index).sequence, 3);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn r1_held_old_directory_callback_cannot_run_its_replacement() {
+        for home in [false, true] {
+            r1_held_callback_after_replacement(home);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn r1_held_callback_after_replacement(home: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        let contest = fixture(root, "abc480", false);
+        let path = root.join("abc480/A.py");
+        fs::write(&path, "print(0)\n").unwrap();
+        let mut index = initialized_index(root);
+        if home {
+            index.suspend().unwrap();
+        }
+        index.file_watcher.isolate_callbacks_for_test();
+        index.file_watcher.take_received();
+        fs::write(&path, "print(1)\n").unwrap();
+        r1_callback(&index.file_watcher, &path, Instant::now());
+        let old = index.pending["abc480"].route.destination_identity().clone();
+        fs::rename(root.join("abc480"), root.join("previous")).unwrap();
+        workspace::save_metadata(&root.join("abc480"), &contest).unwrap();
+        fs::write(&path, "print(2)\n").unwrap();
+        index.reconcile(None).unwrap();
+        assert_ne!(index.pending["abc480"].route.destination_identity(), &old);
+        index.index_notified();
+        if let Some(batch) = index.file_watcher.take_received() {
+            index.process(batch).unwrap();
+        }
+        index.settle_admissions();
+        assert_eq!(accepted(&index), 0);
+        assert!(index.status.lock().unwrap().latest_notification.is_none());
+        if home {
+            index.attach(&root.join("abc480"), &contest).unwrap();
+        }
+        fs::write(&path, "print(3)\n").unwrap();
+        r1_callback(
+            &index.file_watcher,
+            &path,
+            Instant::now() - Duration::from_secs(1),
+        );
+        index.index_notified();
+        if let Some(batch) = index
+            .file_watcher
+            .take_ready_at(Instant::now() + Duration::from_secs(1))
+        {
+            index.process(batch).unwrap();
+        }
+        step(&mut index, None);
+        assert_eq!(accepted(&index), 1);
+        assert!(index.status.lock().unwrap().latest_notification.is_some());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn r1_reopen_absorbs_callbacks_received_during_attachment() {
+        for indexed in [false, true] {
+            r1_callback_during_reattach(indexed);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn r1_callback_during_reattach(indexed: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        let reopened = fixture(root, "abc480", false);
+        fixture(root, "abc483", false);
+        let saved = root.join("abc483/A.py");
+        fs::write(&saved, "print(0)\n").unwrap();
+        let mut index = initialized_index(root);
+        if indexed {
+            index.index_pending("abc483");
+            index.take_baselines_of(index.contests["abc483"].epoch);
+        }
+        index.suspend().unwrap();
+        index.file_watcher.isolate_callbacks_for_test();
+        index.file_watcher.take_received();
+        let saved_path = saved.clone();
+        let (reached, did_reach) = mpsc::channel();
+        index.startup_hook = Some(Box::new(once_at(
+            |point| matches!(point, StartupPoint::Baseline(_)),
+            move |watcher| {
+                fs::write(&saved_path, "print(9)\n").unwrap();
+                r1_callback(watcher, &saved_path, Instant::now());
+                reached.send(()).unwrap();
+            },
+        )));
+        let attached = index.attach(&root.join("abc480"), &reopened).unwrap();
+        did_reach.try_recv().expect("write during suspended attach");
+        assert_eq!(attached.resumed_through, Some(0));
+        step(&mut index, None);
+        assert_eq!(
+            accepted(&index),
+            0,
+            "the callback was already delivered while admission was suspended"
+        );
+        assert!(index.status.lock().unwrap().latest_notification.is_none());
+        fs::write(&saved, "print(10)\n").unwrap();
+        r1_callback(
+            &index.file_watcher,
+            &saved,
+            Instant::now() - Duration::from_secs(1),
+        );
+        step(&mut index, None);
+        assert_eq!(accepted(&index), 1);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn r1_invalidation_between_verdict_and_commit_fences_every_admission_effect() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        let contest = fixture(root, "abc480", true);
+        let destination = root.join("abc480");
+        let gate = Arc::new(CheckGate::default());
+        let mut index = gated_index(root, &gate);
+        index.reconcile(None).unwrap();
+        index.file_watcher.isolate_callbacks_for_test();
+        index.file_watcher.take_received();
+        let (wake, woke) = mpsc::sync_channel(1);
+        index.wake = Some(wake);
+        let source = destination.join("A.py");
+        fs::write(&source, "print(1)\n").unwrap();
+        notify_unsettled(&mut index, &source);
+        let wake = woke.recv_timeout(Duration::from_secs(5)).unwrap();
+        let tests = destination.join("tests");
+        index.before_admit = Some(Box::new(move |watcher| {
+            r1_callback(watcher, &tests, Instant::now());
+        }));
+        step_unsettled(&mut index, Some(wake));
+        assert!(index.before_admit.is_none());
+        assert_eq!(accepted(&index), 0);
+        assert_eq!(waiting(&index), 1);
+        assert!(index.status.lock().unwrap().pending_notification.is_none());
+        assert!(index.status.lock().unwrap().latest_notification.is_none());
+        assert_eq!(index.contests["abc480"].context.generation.next_run_id(), 1);
+        let batch = index
+            .file_watcher
+            .take_ready_at(Instant::now() + Duration::from_secs(1))
+            .unwrap();
+        index.process(batch).unwrap();
+        index.settle_admissions();
+        assert_eq!(gate.calls(&contest.contest_id), 2);
+        assert_eq!(accepted(&index), 1);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn r1_deferred_save_rechecks_replaced_manifest_and_recovery() {
+        for recovery in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            config(root, "");
+            let contest = fixture(root, "abc480", true);
+            let destination = root.join("abc480");
+            let mut index = stepped_index(root);
+            let (wake, woke) = mpsc::sync_channel(1);
+            index.wake = Some(wake);
+            let source = destination.join("A.py");
+            fs::write(&source, "print(1)\n").unwrap();
+            notify_unsettled(&mut index, &source);
+            let wake = woke.recv_timeout(Duration::from_secs(5)).unwrap();
+            if recovery {
+                let staging = destination.join(".atc-refresh-r1");
+                fs::create_dir_all(staging.join("previous-tests")).unwrap();
+            } else {
+                let manifest = destination.join(".atc/contest.toml");
+                fs::rename(&manifest, root.join("previous.toml")).unwrap();
+                workspace::save_metadata(&destination, &contest).unwrap();
+            }
+            // No notification or manifest poll has reported the external operation.
+            step_unsettled(&mut index, Some(wake));
+            assert_eq!(accepted(&index), 0);
+            assert!(index.status.lock().unwrap().latest_notification.is_none());
+        }
+    }
+
+    #[test]
+    fn r1_replaces_a_verdict_for_an_unreported_tests_directory_swap() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        let contest = fixture(root, "abc480", true);
+        let destination = root.join("abc480");
+        let gate = Arc::new(CheckGate::default());
+        let mut index = gated_index(root, &gate);
+        break_samples(root, "abc480", BrokenSample::Missing);
+        let (wake, woke) = mpsc::sync_channel(1);
+        index.wake = Some(wake);
+        let source = destination.join("A.py");
+        fs::write(&source, "print(1)\n").unwrap();
+        notify_unsettled(&mut index, &source);
+        let wake = woke.recv_timeout(Duration::from_secs(5)).unwrap();
+        fs::rename(destination.join("tests"), root.join("previous-tests")).unwrap();
+        workspace::save_samples(
+            &destination,
+            &contest.problems[0],
+            &[Sample {
+                input: "1\n".into(),
+                output: "1\n".into(),
+            }],
+        )
+        .unwrap();
+        step_unsettled(&mut index, Some(wake));
+        index.settle_admissions();
+        assert_eq!(gate.calls("abc480"), 2);
+        assert_eq!(accepted(&index), 1);
     }
 }

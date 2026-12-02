@@ -416,17 +416,20 @@ fn the_view_sample_check_accepts_exactly_what_the_contest_level_check_accepts() 
         destination,
         contest,
     ) {
-        Ok(super::ContestSamplesHealth::Healthy(checked)) => {
-            assert!(checked.is_some(), "a healthy contest has a record");
-            Verdict::Healthy
-        }
-        Ok(super::ContestSamplesHealth::Broken) => Verdict::Repair,
+        Ok(super::TestsHealth::Healthy) => Verdict::Healthy,
+        Ok(super::TestsHealth::Broken) => Verdict::Repair,
         Err(_) => Verdict::Error,
     };
-    let watch = |destination: &Path| match diagnose(destination) {
-        ContestDiagnosis::Healthy { .. } => Verdict::Healthy,
-        ContestDiagnosis::RepairRequired(_) => Verdict::Repair,
-        _ => Verdict::Error,
+    let watch = |destination: &Path, contest: &Contest| {
+        use crate::workspace::diagnosis::{WatchSamples, verify_watch_samples};
+        let identity = super::contest_directory_identity(destination).unwrap();
+        match verify_watch_samples(destination, &identity, &contest.problems, &|| false) {
+            Ok(WatchSamples { repair: None, .. }) => Verdict::Healthy,
+            Ok(WatchSamples {
+                repair: Some(_), ..
+            }) => Verdict::Repair,
+            Err(_) => Verdict::Error,
+        }
     };
     type Setup = fn(&Path) -> bool;
     let cases: [(&str, usize, Setup, Verdict); 10] = [
@@ -524,7 +527,11 @@ fn the_view_sample_check_accepts_exactly_what_the_contest_level_check_accepts() 
         if !setup(&destination) {
             continue;
         }
-        assert_eq!(watch(&destination), expected, "{name}: contest-level check");
+        assert_eq!(
+            watch(&destination, &contest),
+            expected,
+            "{name}: contest-level check"
+        );
         assert_eq!(view(&destination, &contest), expected, "{name}: view check");
     }
 
@@ -537,7 +544,7 @@ fn the_view_sample_check_accepts_exactly_what_the_contest_level_check_accepts() 
     fs::write(&target, "1\n").unwrap();
     fs::remove_file(destination.join("tests/A/sample-1.out")).unwrap();
     if create_file_symlink(&target, &destination.join("tests/A/sample-1.out")) {
-        assert_ne!(watch(&destination), Verdict::Healthy);
+        assert_ne!(watch(&destination, &contest), Verdict::Healthy);
         assert_ne!(view(&destination, &contest), Verdict::Healthy);
     }
 }

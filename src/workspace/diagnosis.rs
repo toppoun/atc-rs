@@ -3,8 +3,8 @@ use super::{
     MAX_CONTEST_METADATA_BYTES, PhysicalDirectoryIdentity, SampleLayoutError, UnownedTestEntry,
     contest_directory_exists, find_unowned_test_entry, inspect_contest_metadata_text,
     inspect_contest_recovery_state, metadata_contest_owner, open_contest_destination_nofollow,
-    open_managed_directory, opened_directory_identity, problem_indices, validate_path_component,
-    visit_problem_sample_pairs,
+    open_managed_directory, open_tests_identity, opened_directory_identity, problem_indices,
+    validate_path_component, visit_problem_sample_pairs,
 };
 use crate::model::{Contest, Problem};
 use crate::safe_file;
@@ -222,33 +222,25 @@ fn inspect(destination: &Path, contest_id: &str) -> Result<ContestDiagnosis, Blo
     inspect_opened(destination, &directory, health, true, true)
 }
 
-/// Contest-level sample check deferred from Workspace watch registration.
-///
-/// Reopens the registered destination without following links, requires the directory
-/// identity bound at registration, and applies the same structure and UTF-8 checks as
-/// [`diagnose_contest`] to every problem of the registered manifest. `Ok(Some(_))` means
-/// the contest requires repair and must not run; `Err` means the check could not be
-/// completed (unsafe entry, replaced directory, filesystem error, or `cancelled`).
-///
-/// `cancelled` is checked before each problem. A single file operation is not interrupted.
+pub(crate) struct WatchSamples {
+    pub(crate) tests: Option<PhysicalDirectoryIdentity>,
+    pub(crate) repair: Option<RepairReason>,
+}
+
+/// Contest-level check on the registered directory. The result identifies the `tests`
+/// directory actually read. Cancellation is observed between problems.
 pub(crate) fn verify_watch_samples(
     destination: &Path,
     identity: &PhysicalDirectoryIdentity,
     problems: &[Problem],
     cancelled: &dyn Fn() -> bool,
-) -> io::Result<Option<RepairReason>> {
-    let open_path = destination.components().as_path();
-    let directory = open_contest_destination_nofollow(open_path)
-        .map_err(|error| blocked_io_error(entry_error(destination, error)))?;
-    if opened_directory_identity(&directory, destination)? != *identity {
-        return Err(io::Error::new(
-            io::ErrorKind::Interrupted,
-            "contest directory changed after Workspace watch registration",
-        ));
-    }
+) -> io::Result<WatchSamples> {
+    let directory = open_watch_destination(destination, identity)?;
     let tests_path = destination.join("tests");
-    let tests = open_directory(&directory, "tests", &tests_path, "tests directory")
-        .map_err(blocked_io_error)?;
+    let (tests, tests_identity) = match open_tests_identity(destination, &directory)? {
+        Some((tests, identity)) => (Some(tests), Some(identity)),
+        None => (None, None),
+    };
     // One problem at a time: the same checks in the same order as one call for all of them.
     for problem in problems {
         if cancelled() {
@@ -261,10 +253,39 @@ pub(crate) fn verify_watch_samples(
             inspect_samples(&tests_path, tests.as_ref(), std::slice::from_ref(problem))
                 .map_err(blocked_io_error)?
         {
-            return Ok(Some(reason));
+            return Ok(WatchSamples {
+                tests: tests_identity,
+                repair: Some(reason),
+            });
         }
     }
-    Ok(None)
+    Ok(WatchSamples {
+        tests: tests_identity,
+        repair: None,
+    })
+}
+
+pub(crate) fn watch_tests_identity(
+    destination: &Path,
+    identity: &PhysicalDirectoryIdentity,
+) -> io::Result<Option<PhysicalDirectoryIdentity>> {
+    let directory = open_watch_destination(destination, identity)?;
+    Ok(open_tests_identity(destination, &directory)?.map(|(_, identity)| identity))
+}
+
+fn open_watch_destination(
+    destination: &Path,
+    identity: &PhysicalDirectoryIdentity,
+) -> io::Result<CapDir> {
+    let directory = open_contest_destination_nofollow(destination.components().as_path())
+        .map_err(|error| blocked_io_error(entry_error(destination, error)))?;
+    if opened_directory_identity(&directory, destination)? != *identity {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "contest directory changed after Workspace watch registration",
+        ));
+    }
+    Ok(directory)
 }
 
 fn inspect_opened(
@@ -379,7 +400,7 @@ fn inspect_manifest(content: &str, contest_id: &str) -> Result<ContestMetadataHe
     Ok(health)
 }
 
-fn inspect_samples(
+pub(super) fn inspect_samples(
     tests_path: &Path,
     tests: Option<&CapDir>,
     problems: &[Problem],
@@ -467,7 +488,7 @@ fn recovery_error(destination: &Path, error: ContestRecoveryError) -> BlockReaso
     }
 }
 
-fn blocked_io_error(reason: BlockReason) -> io::Error {
+pub(super) fn blocked_io_error(reason: BlockReason) -> io::Error {
     let (kind, message) = reason.error_details();
     io::Error::new(kind, message)
 }

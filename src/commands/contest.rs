@@ -4,13 +4,12 @@ use crate::atcoder;
 use crate::auth::{AuthSnapshot, SessionAuth};
 use crate::config::Config;
 use crate::error::AppError;
-use crate::model::{Contest, Sample};
+use crate::model::{Contest, Problem, Sample};
 use crate::safe_file::{self, FileSnapshot};
 use crate::template::resolve_source_template;
 use crate::ui::{Event, Reporter};
 use crate::workspace::{
-    self, CheckedContestSamples, ContestDataReplacement, ContestMetadataHealth,
-    ContestSamplesHealth, RepairableContestMetadata, TestsHealth,
+    self, ContestDataReplacement, ContestMetadataHealth, RepairableContestMetadata, TestsHealth,
 };
 use std::io::{self, BufRead, Write};
 use std::path::Path;
@@ -37,21 +36,15 @@ pub(super) fn inspect_contest_target(
     .map(|(health, _)| health)
 }
 
-/// [`inspect_contest_target`] for preparing a contest view. The samples are read once, by
-/// [`workspace::check_contest_samples`], which accepts what the Workspace watch contest-level
-/// check accepts; a healthy target comes with the record of that check. A sample file that
-/// changes while it is read is an error rather than a classification.
+/// Classifies the target and returns the list whose sample counts this preparation verified.
 pub(super) fn inspect_contest_view_target(
     destination: &Path,
     contest_id: &str,
-) -> io::Result<(ContestTargetHealth, Option<Box<CheckedContestSamples>>)> {
+) -> io::Result<(ContestTargetHealth, Option<Vec<Problem>>)> {
     inspect_target_with(destination, contest_id, |contest| {
-        Ok(
-            match workspace::check_contest_samples(destination, contest)? {
-                ContestSamplesHealth::Healthy(checked) => (TestsHealth::Healthy, checked),
-                ContestSamplesHealth::Broken => (TestsHealth::Broken, None),
-            },
-        )
+        let health = workspace::check_contest_samples(destination, contest)?;
+        let checked = matches!(health, TestsHealth::Healthy).then(|| contest.problems.clone());
+        Ok((health, checked))
     })
 }
 
