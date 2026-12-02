@@ -1396,22 +1396,72 @@ fn rollback_previous_generation(
     abort_stress_recovery(staging, identity, original)
 }
 
-pub(crate) fn load_saved_case_for_problem(
+/// Saved Stress cases of every problem of `contest`, for one view preparation step.
+///
+/// One snapshot binds the contest and all of its problems up front (two manifest reads and
+/// one parse, instead of a capture per problem). Each problem then keeps its own shared
+/// generation lock and its own revalidation after the read, exactly as
+/// `load_saved_case_for_task` does. A contest change therefore stops the remaining problems
+/// at the first problem that observes it, and no case is shown that was read outside the
+/// bound snapshot.
+///
+/// The outer `Err` is a contest-wide failure (as `is_unscoped_load_error`). The inner results
+/// are problem-local failures, one per problem in order.
+pub(crate) fn load_saved_cases_for_view(
     destination: &Path,
-    contest_id: &str,
-    problem: &crate::model::Problem,
-) -> io::Result<Option<Sample>> {
-    let snapshot = workspace::ContestTaskSnapshot::capture(
-        destination,
-        contest_id,
-        &problem.index,
-        &problem.task_id,
-    )
-    .map_err(|error| unscoped_staging_error(error.to_string()))?;
-    match load_saved_case_for_task(destination, contest_id, problem, &snapshot)? {
-        SavedCaseLoad::Replay(sample) => Ok(Some(sample)),
-        SavedCaseLoad::Absent | SavedCaseLoad::AmbiguousV1WithoutExpected { .. } => Ok(None),
+    contest: &crate::model::Contest,
+) -> io::Result<Vec<io::Result<Option<Sample>>>> {
+    load_saved_cases_for_view_with_hook(destination, contest, |_| {})
+}
+
+/// `load_saved_cases_for_view` with a hook at `Some(position)` before each problem's
+/// load, or at `None` after the absence of `.atc/stress` was observed.
+fn load_saved_cases_for_view_with_hook(
+    destination: &Path,
+    contest: &crate::model::Contest,
+    mut at: impl FnMut(Option<usize>),
+) -> io::Result<Vec<io::Result<Option<Sample>>>> {
+    if contest.problems.is_empty() {
+        return Ok(Vec::new());
     }
+    let unscoped = |error: io::Error| unscoped_staging_error(error.to_string());
+    let snapshot = workspace::ContestTaskSnapshot::capture_problems(
+        destination,
+        &contest.contest_id,
+        &contest.problems,
+    )
+    .map_err(unscoped)?;
+    if no_saved_stress_directory(destination, &contest.problems) {
+        at(None);
+        // Nothing to lock or read for any problem: the contest's ownership, recovery and
+        // manifest were bound before the absence was observed and are revalidated after it.
+        snapshot.revalidate(destination).map_err(unscoped)?;
+        return Ok(contest.problems.iter().map(|_| Ok(None)).collect());
+    }
+    let mut cases = Vec::with_capacity(contest.problems.len());
+    for (position, problem) in contest.problems.iter().enumerate() {
+        at(Some(position));
+        match load_saved_case_for_task(destination, &contest.contest_id, problem, &snapshot) {
+            Ok(SavedCaseLoad::Replay(sample)) => cases.push(Ok(Some(sample))),
+            Ok(SavedCaseLoad::Absent | SavedCaseLoad::AmbiguousV1WithoutExpected { .. }) => {
+                cases.push(Ok(None));
+            }
+            Err(error) if is_unscoped_load_error(&error) => return Err(error),
+            Err(error) => cases.push(Err(error)),
+        }
+    }
+    Ok(cases)
+}
+
+/// Whether `.atc/stress` cleanly does not exist, so no problem can have a saved case, staging
+/// or recovery record. An invalid problem index or any error opening the directory (for
+/// example a symlink or reparse point) takes the per-problem path, which reports it for each
+/// problem as before.
+fn no_saved_stress_directory(destination: &Path, problems: &[crate::model::Problem]) -> bool {
+    problems
+        .iter()
+        .all(|problem| workspace::validate_problem_index(&problem.index).is_ok())
+        && matches!(open_stress_directory(destination), Ok(None))
 }
 
 pub(crate) fn load_saved_case_for_task(
@@ -4084,5 +4134,452 @@ mod tests {
                 .input,
             "other\n"
         );
+    }
+
+    mod view_load {
+        //! P4D: one view preparation step binds the contest once and keeps each problem's
+        //! shared lock and revalidation.
+        use super::*;
+        use crate::model::{Contest, Problem};
+
+        const ID: &str = "abc123";
+
+        fn problem(index: &str) -> Problem {
+            let task_id = format!("{ID}_{}", index.to_ascii_lowercase());
+            Problem {
+                index: index.into(),
+                title: format!("Problem {index}"),
+                url: format!("https://atcoder.jp/contests/{ID}/tasks/{task_id}"),
+                task_id,
+                sample_count: 0,
+            }
+        }
+
+        fn contest(indices: &[&str]) -> Contest {
+            Contest {
+                contest_id: ID.into(),
+                problems: indices.iter().map(|index| problem(index)).collect(),
+            }
+        }
+
+        fn save_contest(destination: &Path, indices: &[&str]) -> Contest {
+            let contest = contest(indices);
+            workspace::save_metadata(destination, &contest).unwrap();
+            contest
+        }
+
+        /// Saves a current-format case through the production persistence path.
+        fn save_current_case(destination: &Path, index: &str, input: &str, expected: &str) {
+            let problem = problem(index);
+            let request = StressRequest {
+                problem_index: problem.index.clone(),
+                task_id: problem.task_id.clone(),
+                ..request(destination, 10)
+            };
+            let snapshot = workspace::ContestTaskSnapshot::capture(
+                destination,
+                ID,
+                &problem.index,
+                &problem.task_id,
+            )
+            .unwrap();
+            let failure = StressFailure {
+                kind: CandidateFailureKind::WrongAnswer,
+                case_number: 1,
+                base_seed: 10,
+                seed: 10,
+                input: input.into(),
+                expected: expected.into(),
+                actual: "actual\n".into(),
+                stderr: String::new(),
+                elapsed: Duration::ZERO,
+            };
+            persisted_path(persist_failure_for_task(
+                &request,
+                &snapshot,
+                &failure,
+                &|| false,
+            ));
+        }
+
+        fn case(input: &str, output: &str) -> Option<Sample> {
+            Some(Sample {
+                input: input.into(),
+                output: output.into(),
+            })
+        }
+
+        fn counted<T>(load: impl FnOnce() -> T) -> (T, (usize, usize)) {
+            let (reads, parses) = workspace::manifest_reads::counts();
+            let value = load();
+            let (after_reads, after_parses) = workspace::manifest_reads::counts();
+            (value, (after_reads - reads, after_parses - parses))
+        }
+
+        /// The pre-P4D cost: a capture per problem, then the bound load.
+        fn legacy_per_problem(destination: &Path, contest: &Contest) {
+            for problem in &contest.problems {
+                let snapshot = workspace::ContestTaskSnapshot::capture(
+                    destination,
+                    ID,
+                    &problem.index,
+                    &problem.task_id,
+                )
+                .unwrap();
+                load_saved_case_for_task(destination, ID, problem, &snapshot).unwrap();
+            }
+        }
+
+        fn ok_cases(loaded: Vec<io::Result<Option<Sample>>>) -> Vec<Option<Sample>> {
+            loaded.into_iter().map(Result::unwrap).collect()
+        }
+
+        #[test]
+        fn without_saved_stress_directory_reads_the_manifest_three_times_and_parses_once() {
+            let temp = tempfile::tempdir().unwrap();
+            let contest = save_contest(temp.path(), &["A", "B", "C", "D", "E"]);
+            assert!(!temp.path().join(".atc/stress").exists());
+
+            let (loaded, counts) = counted(|| load_saved_cases_for_view(temp.path(), &contest));
+            assert_eq!(ok_cases(loaded.unwrap()), vec![None; 5]);
+            assert_eq!(counts, (3, 1));
+            let ((), legacy) = counted(|| legacy_per_problem(temp.path(), &contest));
+            assert_eq!(legacy, (15, 5));
+            assert!(!temp.path().join(".atc/stress").exists());
+        }
+
+        #[test]
+        fn saved_cases_read_the_manifest_n_plus_two_times_and_parse_once() {
+            let temp = tempfile::tempdir().unwrap();
+            let contest = save_contest(temp.path(), &["A", "B", "C", "D", "E"]);
+            save_current_case(temp.path(), "A", "a in\n", "a out\n");
+            save_current_case(temp.path(), "D", "d in\n", "d out\n");
+            let stress = temp.path().join(".atc/stress");
+            write_v1_generation(
+                &stress.join("B"),
+                ID,
+                "B",
+                "wrong-answer",
+                "b in\n",
+                Some("b out\n"),
+            );
+            // A historical v1 runtime error without expected.out is never shown as a sample.
+            write_v1_generation(&stress.join("C"), ID, "C", "runtime-error", "c\n", None);
+
+            let (loaded, counts) = counted(|| load_saved_cases_for_view(temp.path(), &contest));
+            assert_eq!(
+                ok_cases(loaded.unwrap()),
+                [
+                    case("a in\n", "a out\n"),
+                    case("b in\n", "b out\n"),
+                    None,
+                    case("d in\n", "d out\n"),
+                    None,
+                ]
+            );
+            assert_eq!(counts, (5 + 2, 1));
+            let ((), legacy) = counted(|| legacy_per_problem(temp.path(), &contest));
+            assert_eq!(legacy, (15, 5));
+        }
+
+        #[test]
+        fn empty_problem_list_reads_nothing() {
+            let temp = tempfile::tempdir().unwrap();
+            save_contest(temp.path(), &["A"]);
+            let contest = contest(&[]);
+            let (loaded, counts) = counted(|| load_saved_cases_for_view(temp.path(), &contest));
+            assert!(loaded.unwrap().is_empty());
+            assert_eq!(counts, (0, 0));
+        }
+
+        #[test]
+        fn binding_rejects_a_changed_task_or_contest_before_any_problem() {
+            let temp = tempfile::tempdir().unwrap();
+            save_contest(temp.path(), &["A", "B"]);
+            save_current_case(temp.path(), "A", "a\n", "a\n");
+            let mut changed_task = contest(&["A", "B"]);
+            changed_task.problems[1].task_id = "abc123_other".into();
+            let mut other_contest = contest(&["A", "B"]);
+            other_contest.contest_id = "abc999".into();
+            let mut missing_problem = contest(&["A", "B"]);
+            missing_problem.problems.push(problem("C"));
+            for (expected, message) in [
+                (changed_task, "task for problem B changed"),
+                (other_contest, "contest ID mismatch"),
+                (missing_problem, "task for problem C changed"),
+            ] {
+                let mut visited = Vec::new();
+                let error = load_saved_cases_for_view_with_hook(temp.path(), &expected, |at| {
+                    visited.push(at)
+                })
+                .unwrap_err();
+                assert!(is_unscoped_load_error(&error), "{error}");
+                assert!(error.to_string().contains(message), "{error}");
+                assert!(
+                    visited.is_empty(),
+                    "no problem is read after a failed binding"
+                );
+            }
+        }
+
+        /// Applies `change` before problem B's load (or after the absence of `.atc/stress`
+        /// was observed) and expects the whole step to fail before reading the rest.
+        fn assert_change_rejects_the_rest(saved_cases: bool, change: impl Fn(&Path)) {
+            let temp = tempfile::tempdir().unwrap();
+            let contest = save_contest(temp.path(), &["A", "B", "C"]);
+            if saved_cases {
+                for index in ["A", "B", "C"] {
+                    save_current_case(temp.path(), index, "in\n", "out\n");
+                }
+            }
+            let trigger = if saved_cases { Some(1) } else { None };
+            let mut visited = Vec::new();
+            let error = load_saved_cases_for_view_with_hook(temp.path(), &contest, |at| {
+                visited.push(at);
+                if at == trigger {
+                    change(temp.path());
+                }
+            })
+            .unwrap_err();
+            assert!(is_unscoped_load_error(&error), "{error}");
+            if saved_cases {
+                assert_eq!(visited, [Some(0), Some(1)], "problem C must not be read");
+            } else {
+                assert_eq!(visited, [None]);
+            }
+        }
+
+        fn rewrite_manifest(destination: &Path, edit: impl Fn(String) -> String) {
+            let path = destination.join(".atc/contest.toml");
+            let next = destination.join(".atc/contest.toml.next");
+            fs::write(&next, edit(fs::read_to_string(&path).unwrap())).unwrap();
+            fs::rename(&next, &path).unwrap();
+        }
+
+        #[test]
+        fn manifest_content_change_during_the_step_stops_the_remaining_problems() {
+            for saved_cases in [true, false] {
+                assert_change_rejects_the_rest(saved_cases, |destination| {
+                    rewrite_manifest(destination, |text| text.replace("Problem C", "Renamed C"));
+                });
+            }
+        }
+
+        #[test]
+        fn same_content_manifest_replacement_during_the_step_is_rejected() {
+            for saved_cases in [true, false] {
+                assert_change_rejects_the_rest(saved_cases, |destination| {
+                    rewrite_manifest(destination, |text| text);
+                });
+            }
+        }
+
+        #[test]
+        fn task_list_change_during_the_step_is_rejected() {
+            for saved_cases in [true, false] {
+                assert_change_rejects_the_rest(saved_cases, |destination| {
+                    rewrite_manifest(destination, |text| text.replace("abc123_c", "abc123_x"));
+                });
+            }
+        }
+
+        #[test]
+        fn contest_recovery_transition_during_the_step_is_rejected() {
+            for saved_cases in [true, false] {
+                assert_change_rejects_the_rest(saved_cases, |destination| {
+                    fs::create_dir(destination.join(".atc-recovery-p4d")).unwrap();
+                });
+            }
+        }
+
+        #[test]
+        fn contest_directory_replacement_during_the_step_is_rejected() {
+            for saved_cases in [true, false] {
+                assert_change_rejects_the_rest(saved_cases, |destination| {
+                    let copy = destination.with_extension("copy");
+                    copy_tree(destination, &copy);
+                    let moved = destination.with_extension("moved");
+                    fs::rename(destination, &moved).unwrap();
+                    fs::rename(&copy, destination).unwrap();
+                });
+            }
+        }
+
+        fn copy_tree(from: &Path, to: &Path) {
+            fs::create_dir(to).unwrap();
+            for entry in fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let target = to.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy_tree(&entry.path(), &target);
+                } else {
+                    fs::copy(entry.path(), &target).unwrap();
+                }
+            }
+        }
+
+        #[test]
+        fn stress_save_and_delete_between_problems_show_each_problems_coherent_generation() {
+            let temp = tempfile::tempdir().unwrap();
+            let contest = save_contest(temp.path(), &["A", "B", "C"]);
+            save_current_case(temp.path(), "A", "a old\n", "a old out\n");
+            save_current_case(temp.path(), "B", "b old\n", "b old out\n");
+            save_current_case(temp.path(), "C", "c\n", "c out\n");
+            let loaded = load_saved_cases_for_view_with_hook(temp.path(), &contest, |at| {
+                if at == Some(1) {
+                    // A newer save of B and a deletion of C after A was read: each problem
+                    // shows one whole generation at the time of its own locked read.
+                    save_current_case(temp.path(), "B", "b new\n", "b new out\n");
+                    fs::remove_dir_all(temp.path().join(".atc/stress/C")).unwrap();
+                }
+            })
+            .unwrap();
+            assert_eq!(
+                ok_cases(loaded),
+                [
+                    case("a old\n", "a old out\n"),
+                    case("b new\n", "b new out\n"),
+                    None,
+                ]
+            );
+        }
+
+        #[test]
+        fn view_load_waits_for_a_locked_generation_replacement_and_reads_only_the_new_one() {
+            let temp = tempfile::tempdir().unwrap();
+            let contest = save_contest(temp.path(), &["A", "B"]);
+            let stress = temp.path().join(".atc/stress");
+            for index in ["A", "B"] {
+                write_v1_generation(
+                    &stress.join(index),
+                    ID,
+                    index,
+                    "wrong-answer",
+                    "old input\n",
+                    Some("old expected\n"),
+                );
+            }
+            let writer = std::cell::RefCell::new(None);
+            let loaded = load_saved_cases_for_view_with_hook(temp.path(), &contest, |at| {
+                if at != Some(1) {
+                    return;
+                }
+                let stress_directory = open_stress_directory(temp.path()).unwrap().unwrap();
+                let lock = open_stress_lock(&stress_directory, "B").unwrap();
+                lock.lock().unwrap();
+                let stress = stress.clone();
+                *writer.borrow_mut() = Some(std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(150));
+                    let target = stress.join("B");
+                    fs::rename(&target, stress.join("previous-B")).unwrap();
+                    write_v1_generation(
+                        &target,
+                        ID,
+                        "B",
+                        "wrong-answer",
+                        "new input\n",
+                        Some("new expected\n"),
+                    );
+                    drop(lock);
+                }));
+            })
+            .unwrap();
+            writer.into_inner().unwrap().join().unwrap();
+            assert_eq!(
+                ok_cases(loaded),
+                [
+                    case("old input\n", "old expected\n"),
+                    case("new input\n", "new expected\n"),
+                ]
+            );
+        }
+
+        #[test]
+        fn problem_local_errors_stay_local_and_unowned_staging_rejects_the_step() {
+            let temp = tempfile::tempdir().unwrap();
+            let contest = save_contest(temp.path(), &["A", "B", "C"]);
+            save_current_case(temp.path(), "A", "a\n", "a out\n");
+            let stress = temp.path().join(".atc/stress");
+            fs::create_dir_all(stress.join("B")).unwrap();
+            fs::write(stress.join("B/meta.toml"), "broken = [").unwrap();
+            fs::create_dir(stress.join(".stress-staging-1-C-interrupted")).unwrap();
+            let loaded = load_saved_cases_for_view(temp.path(), &contest).unwrap();
+            assert_eq!(loaded[0].as_ref().unwrap(), &case("a\n", "a out\n"));
+            for local in &loaded[1..] {
+                let error = local.as_ref().unwrap_err();
+                assert!(!is_unscoped_load_error(error), "{error}");
+            }
+
+            fs::create_dir(stress.join(".stress-staging-zunknown")).unwrap();
+            let error = load_saved_cases_for_view(temp.path(), &contest).unwrap_err();
+            assert!(is_unscoped_load_error(&error), "{error}");
+            assert!(error.to_string().contains(".stress-staging-zunknown"));
+        }
+
+        #[test]
+        fn unusable_stress_directory_is_reported_per_problem_as_before() {
+            let temp = tempfile::tempdir().unwrap();
+            let contest = save_contest(temp.path(), &["A", "B"]);
+            // Not a directory: the absence shortcut must not hide the error.
+            fs::write(temp.path().join(".atc/stress"), "not a directory").unwrap();
+            let loaded = load_saved_cases_for_view(temp.path(), &contest).unwrap();
+            assert_eq!(loaded.len(), 2);
+            for (problem, result) in contest.problems.iter().zip(&loaded) {
+                let legacy = load_saved_case_status(temp.path(), ID, &problem.index)
+                    .err()
+                    .unwrap();
+                let error = result.as_ref().unwrap_err();
+                assert!(!is_unscoped_load_error(error), "{error}");
+                assert_eq!(error.kind(), legacy.kind());
+            }
+            assert_eq!(
+                fs::read_to_string(temp.path().join(".atc/stress")).unwrap(),
+                "not a directory"
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn symlinked_stress_directory_is_not_followed_or_treated_as_absent() {
+            let temp = tempfile::tempdir().unwrap();
+            let contest = save_contest(temp.path(), &["A"]);
+            let elsewhere = tempfile::tempdir().unwrap();
+            write_v1_generation(
+                &elsewhere.path().join("A"),
+                ID,
+                "A",
+                "wrong-answer",
+                "outside\n",
+                Some("outside\n"),
+            );
+            std::os::unix::fs::symlink(elsewhere.path(), temp.path().join(".atc/stress")).unwrap();
+            let loaded = load_saved_cases_for_view(temp.path(), &contest).unwrap();
+            assert!(loaded[0].is_err());
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn junction_stress_directory_is_not_followed_or_treated_as_absent() {
+            let temp = tempfile::tempdir().unwrap();
+            let contest = save_contest(temp.path(), &["A"]);
+            let elsewhere = tempfile::tempdir().unwrap();
+            write_v1_generation(
+                &elsewhere.path().join("A"),
+                ID,
+                "A",
+                "wrong-answer",
+                "outside\n",
+                Some("outside\n"),
+            );
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(temp.path().join(".atc").join("stress"))
+                .arg(elsewhere.path())
+                .output()
+                .unwrap();
+            assert!(status.status.success(), "mklink /J failed");
+            let loaded = load_saved_cases_for_view(temp.path(), &contest).unwrap();
+            assert!(loaded[0].is_err());
+        }
     }
 }

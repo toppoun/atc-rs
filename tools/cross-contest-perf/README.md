@@ -8,7 +8,8 @@ procedures are recorded in
 [docs/internal/windows-cross-contest-performance-p3.md](../../docs/internal/windows-cross-contest-performance-p3.md),
 [docs/internal/windows-cross-contest-performance-p4a.md](../../docs/internal/windows-cross-contest-performance-p4a.md),
 [docs/internal/windows-cross-contest-performance-p4b.md](../../docs/internal/windows-cross-contest-performance-p4b.md),
-and [docs/internal/windows-cross-contest-performance-p4c.md](../../docs/internal/windows-cross-contest-performance-p4c.md).
+[docs/internal/windows-cross-contest-performance-p4c.md](../../docs/internal/windows-cross-contest-performance-p4c.md),
+and [docs/internal/contest-view-performance-p4d.md](../../docs/internal/contest-view-performance-p4d.md).
 Requires Windows 10 1809 or later and Python 3 (standard library only).
 
 | File | Role |
@@ -57,7 +58,8 @@ With an instrumented binary it also stores span counters per confirmation
 files), `diagnose_owner`, `deferred_sample_check` and `sample_utf8_validate`. P4C and later
 also report `view_sample_check` (the one sample read of a view preparation step),
 `inspect_view_target` and `attach_validation`. `attach_reuse_check` is specific to the P4C
-attachment path. The R1 attachment checks an unverified generation on the watch thread.
+attachment path. `load_display_stress` counts one call per problem before P4D and one call
+per preparation step from P4D; compare its total time. The R1 attachment checks an unverified generation on the watch thread.
 With `--template <workspace>`, each run copies the template under `--root` first, so the
 samples are read for the first time.
 

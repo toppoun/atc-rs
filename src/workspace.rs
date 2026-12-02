@@ -1965,6 +1965,32 @@ pub(crate) mod sample_reads {
     }
 }
 
+/// Test-only counts of contest manifest snapshot reads (`test_manifest_snapshot`) and
+/// snapshot parses (`ContestTaskSnapshot::contest`) made on the current thread, so tests can
+/// show how often one preparation step reads and parses the manifest.
+#[cfg(test)]
+pub(crate) mod manifest_reads {
+    use std::cell::Cell;
+
+    thread_local! {
+        static READS: Cell<usize> = const { Cell::new(0) };
+        static PARSES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn record_read() {
+        READS.with(|reads| reads.set(reads.get() + 1));
+    }
+
+    pub(super) fn record_parse() {
+        PARSES.with(|parses| parses.set(parses.get() + 1));
+    }
+
+    /// `(reads, parses)` on this thread so far.
+    pub(crate) fn counts() -> (usize, usize) {
+        (READS.with(Cell::get), PARSES.with(Cell::get))
+    }
+}
+
 fn verify_sample_count(samples: Vec<Sample>, problem: &Problem) -> io::Result<Vec<Sample>> {
     if samples.len() != problem.sample_count {
         return Err(io::Error::new(
@@ -2060,6 +2086,28 @@ impl ContestTaskSnapshot {
         Ok(snapshot)
     }
 
+    /// Binds every problem of `problems` to one snapshot, for one view preparation step.
+    /// The manifest is read and parsed once. As `capture` does for one problem, the contest ID
+    /// and each problem's index and task ID must be in it, and the binding is revalidated
+    /// before anything bound to it is read.
+    pub(crate) fn capture_problems(
+        destination: &Path,
+        contest_id: &str,
+        problems: &[Problem],
+    ) -> io::Result<Self> {
+        let snapshot = Self::read(
+            destination,
+            &open_contest_destination_nofollow(destination)?,
+        )?;
+        let contest = snapshot.contest()?;
+        validate_contest_identity(&contest, contest_id)?;
+        for problem in problems {
+            bound_problem(&contest, &problem.index, &problem.task_id)?;
+        }
+        snapshot.revalidate(destination)?;
+        Ok(snapshot)
+    }
+
     pub(crate) fn capture_contest(destination: &Path, expected: &Contest) -> io::Result<Self> {
         let directory = open_contest_destination_nofollow(destination)?;
         let snapshot = Self::read(destination, &directory)?;
@@ -2096,6 +2144,8 @@ impl ContestTaskSnapshot {
     }
 
     fn contest(&self) -> io::Result<Contest> {
+        #[cfg(test)]
+        manifest_reads::record_parse();
         parse_contest_metadata(
             std::str::from_utf8(&self.manifest.bytes)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
@@ -2105,23 +2155,29 @@ impl ContestTaskSnapshot {
     fn problem(&self, contest_id: &str, index: &str, task_id: &str) -> io::Result<Problem> {
         let contest = self.contest()?;
         validate_contest_identity(&contest, contest_id)?;
-        contest
-            .problems
-            .into_iter()
-            .find(|problem| problem.index == index && problem.task_id == task_id)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    format!("task for problem {index} changed; reopen the contest and retry"),
-                )
-            })
+        bound_problem(&contest, index, task_id).cloned()
     }
+}
+
+fn bound_problem<'a>(contest: &'a Contest, index: &str, task_id: &str) -> io::Result<&'a Problem> {
+    contest
+        .problems
+        .iter()
+        .find(|problem| problem.index == index && problem.task_id == task_id)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Interrupted,
+                format!("task for problem {index} changed; reopen the contest and retry"),
+            )
+        })
 }
 
 fn test_manifest_snapshot(
     destination: &Path,
     directory: &CapDir,
 ) -> io::Result<(safe_file::FileSnapshot, fs::Metadata)> {
+    #[cfg(test)]
+    manifest_reads::record_read();
     let marker_path = destination.join(".atc");
     let marker = open_managed_directory(directory, ".atc", &marker_path, "workspace marker")?
         .ok_or_else(|| {

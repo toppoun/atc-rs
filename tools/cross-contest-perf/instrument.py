@@ -172,10 +172,15 @@ edit("commands/test.rs",
 for name, expression in [
     ("load_display_samples", "workspace::load_verified_samples(destination, problem)"),
     ("load_display_user_input", "crate::user_input::load_user_inputs(destination, &problem.index)"),
-    ("load_display_stress", "crate::stress::load_saved_case_for_problem(destination, &contest.contest_id, problem)"),
     ("prepare_resolve_route", "workspace::resolve_active_workspace_contest_path(root, &request.contest_id)"),
 ]:
     expr(TUI, name, expression)
+# Saved Stress cases of a view preparation step: per problem before P4D, one batch from P4D.
+edit(TUI, "crate::stress::load_saved_case_for_problem(destination, &contest.contest_id, problem)",
+     measure("load_display_stress",
+             "crate::stress::load_saved_case_for_problem(destination, &contest.contest_id, problem)"),
+     optional=True)
+fn("stress.rs", "load_saved_cases_for_view", "load_display_stress", 1, optional=True)
 
 edit(WATCH, "fn reconcile(&mut self, backend_error: Option<&str>) -> io::Result<()> {",
      "fn reconcile(&mut self, backend_error: Option<&str>) -> io::Result<()> {\n        "

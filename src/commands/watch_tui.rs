@@ -2785,14 +2785,14 @@ fn load_watch_data(
     let sample_counts = load_watch_sample_counts(destination, contest, checked)?;
     let mut stress_cases = Vec::with_capacity(contest.problems.len());
     let mut stress_load_errors = Vec::with_capacity(contest.problems.len());
-    for problem in &contest.problems {
-        match crate::stress::load_saved_case_for_problem(destination, &contest.contest_id, problem)
-        {
+    // A contest-wide failure (`is_unscoped_load_error`) rejects the whole preparation.
+    let loaded = crate::stress::load_saved_cases_for_view(destination, contest)?;
+    for (problem, loaded) in contest.problems.iter().zip(loaded) {
+        match loaded {
             Ok(case) => {
                 stress_cases.push(case);
                 stress_load_errors.push(None);
             }
-            Err(error) if crate::stress::is_unscoped_load_error(&error) => return Err(error),
             Err(error) => {
                 stress_cases.push(None);
                 stress_load_errors.push(Some(format!(
@@ -5173,6 +5173,82 @@ mod tests {
         let reopened = start_prepared_contest_entry(reopened, &app_context, &runs).unwrap();
         assert_eq!(reopened.environment.config.defaults.language, Language::Cpp);
         runs.retire_contest(reopened).unwrap();
+    }
+
+    /// P4D: a manual Open (the UI confirmation and the preparation thread) binds the Stress
+    /// loads of each step to one contest snapshot. Per problem, a step reads the manifest once
+    /// more (its revalidation after the locked read) when `.atc/stress` exists and not at all
+    /// when it does not, and parses it no more often. Before P4D each problem cost three reads
+    /// and one parse per step.
+    #[test]
+    fn manual_open_manifest_reads_grow_by_one_per_problem_only_with_saved_stress() {
+        fn manual_open(problems: usize, stress: bool) -> (usize, usize) {
+            let root = tempfile::tempdir().unwrap();
+            write_empty_workspace(root.path());
+            let id = "abc520";
+            let indices = (0..problems).map(|n| format!("P{n}")).collect::<Vec<_>>();
+            let contest = Contest {
+                contest_id: id.into(),
+                problems: indices.iter().map(|index| problem_for(id, index)).collect(),
+            };
+            let destination = root.path().join(id);
+            workspace::save_metadata(&destination, &contest).unwrap();
+            if stress {
+                let saved = destination.join(".atc/stress/P0");
+                std::fs::create_dir_all(&saved).unwrap();
+                std::fs::write(saved.join("failed.in"), "1\n").unwrap();
+                std::fs::write(saved.join("actual.out"), "2\n").unwrap();
+                std::fs::write(saved.join("expected.out"), "3\n").unwrap();
+                std::fs::write(
+                    saved.join("meta.toml"),
+                    format!(
+                        "version = 1\ncontest = \"{id}\"\nproblem = \"P0\"\nkind = \"wrong-answer\"\ncase = 1\nbase_seed = 10\nseed = 10\n"
+                    ),
+                )
+                .unwrap();
+            }
+            let config = Config::parse("[watch]\ncross_contest = true\n").unwrap();
+            let (reads, parses) = workspace::manifest_reads::counts();
+            assert!(matches!(
+                PreparedWatchInput::resolve_for_switch(root.path(), id),
+                Ok(SwitchTargetPreparation::Existing(_))
+            ));
+            let request = crate::tui::ContestSwitchRequest {
+                mutation: crate::tui::ContestSwitchMutation::Open,
+                contest_id: id.to_string(),
+                destination: destination.clone(),
+            };
+            let entry = prepare_workspace_contest_entry_with(
+                root.path(),
+                &request,
+                &mut crate::ui::NullReporter,
+                || Ok(config.clone()),
+                configured_snapshot,
+                |_, _, _, _, _| panic!("the test contest already exists"),
+                |_, _, _, _| panic!("the test contest is healthy"),
+            )
+            .unwrap();
+            let (after_reads, after_parses) = workspace::manifest_reads::counts();
+            assert_eq!(entry.input.stress_load_errors, vec![None; problems]);
+            assert_eq!(entry.input.stress_cases[0].is_some(), stress);
+            assert!(entry.input.stress_cases[1..].iter().all(Option::is_none));
+            (after_reads - reads, after_parses - parses)
+        }
+
+        let (small, large) = (manual_open(10, false), manual_open(150, false));
+        eprintln!(
+            "manual Open without saved Stress: 10 problems {small:?}, 150 problems {large:?}"
+        );
+        assert_eq!(
+            large.0, small.0,
+            "no per-problem manifest read without .atc/stress"
+        );
+        assert_eq!(large.1, small.1, "no per-problem manifest parse");
+        let (small, large) = (manual_open(10, true), manual_open(150, true));
+        eprintln!("manual Open with saved Stress: 10 problems {small:?}, 150 problems {large:?}");
+        // Two preparation steps, each one revalidation per problem.
+        assert_eq!(large.0 - small.0, 2 * 140);
+        assert_eq!(large.1, small.1, "no per-problem manifest parse");
     }
 
     /// P4C: preparing a Workspace contest view reads each problem's samples once per
