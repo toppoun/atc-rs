@@ -167,14 +167,14 @@ pub(crate) fn diagnose_watch_contest(
     }
     let recovery = inspect_contest_recovery_state(destination, &directory)
         .map_err(|error| blocked_io_error(recovery_error(destination, error)))?;
-    let manifest = read_manifest(
-        destination,
-        &directory,
-        safe_file::read_bounded_regular_file_snapshot_at,
-    )
+    let manifest = read_manifest(destination, &directory, |marker, name, path, limit| {
+        let manifest = safe_file::read_bounded_regular_file_snapshot_at(marker, name, path, limit)?;
+        let identity = opened_directory_identity(marker, &destination.join(".atc"))?;
+        Ok((manifest, identity))
+    })
     .map_err(blocked_io_error)?;
     let health = match &manifest {
-        Some(manifest) => inspect_manifest(
+        Some((manifest, _)) => inspect_manifest(
             std::str::from_utf8(&manifest.bytes)
                 .map_err(|_| blocked_io_error(BlockReason::MetadataOwnershipUnknown))?,
             contest_id,
@@ -189,12 +189,14 @@ pub(crate) fn diagnose_watch_contest(
     else {
         return Ok(None);
     };
+    let (manifest, marker) = manifest.expect("healthy diagnosis has a manifest");
     Ok(Some((
         contest,
         ContestTaskSnapshot {
             directory: identity,
+            marker,
             recovery,
-            manifest: manifest.expect("healthy diagnosis has a manifest"),
+            manifest,
         },
     )))
 }

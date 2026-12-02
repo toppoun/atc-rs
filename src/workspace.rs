@@ -1106,6 +1106,10 @@ fn ensure_contest_recovery_state(destination: &Path) -> io::Result<()> {
 /// so concurrent processes always lock the same object, including during marker creation.
 pub(crate) fn lock_contest_update(destination: &Path, shared: bool) -> io::Result<fs::File> {
     let directory = open_contest_destination_nofollow(destination)?;
+    lock_contest_update_in(&directory, shared)
+}
+
+fn lock_contest_update_in(directory: &CapDir, shared: bool) -> io::Result<fs::File> {
     let mut options = CapOpenOptions::new();
     options
         .read(true)
@@ -2045,29 +2049,46 @@ fn load_test_samples_with_hook(
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ContestTaskSnapshot {
     directory: PhysicalDirectoryIdentity,
+    marker: PhysicalDirectoryIdentity,
     recovery: HashSet<String>,
     manifest: safe_file::FileSnapshot,
 }
 
+/// Open handles used for the successful ownership check. Managed children must be
+/// opened relative to these handles when that check authorizes filesystem operations.
+pub(crate) struct RevalidatedContest {
+    directory: CapDir,
+    pub(crate) marker: CapDir,
+}
+
+impl RevalidatedContest {
+    pub(crate) fn try_lock_update_shared(&self) -> io::Result<fs::File> {
+        lock_contest_update_in(&self.directory, true)
+    }
+}
+
 impl ContestTaskSnapshot {
     fn read(destination: &Path, directory: &CapDir) -> io::Result<Self> {
-        Self::read_with_manifest_metadata(destination, directory).map(|(snapshot, _)| snapshot)
+        Self::read_with_manifest_metadata(destination, directory).map(|(snapshot, _, _)| snapshot)
     }
 
     fn read_with_manifest_metadata(
         destination: &Path,
         directory: &CapDir,
-    ) -> io::Result<(Self, fs::Metadata)> {
+    ) -> io::Result<(Self, fs::Metadata, CapDir)> {
         let directory_identity = opened_directory_identity(directory, destination)?;
         let recovery = contest_recovery_state(destination, directory)?;
-        let (manifest, attributes) = test_manifest_snapshot(destination, directory)?;
+        let (manifest, attributes, marker) = test_manifest_snapshot(destination, directory)?;
+        let marker_identity = opened_directory_identity(&marker, &destination.join(".atc"))?;
         Ok((
             Self {
                 directory: directory_identity,
+                marker: marker_identity,
                 recovery,
                 manifest,
             },
             attributes,
+            marker,
         ))
     }
 
@@ -2094,7 +2115,7 @@ impl ContestTaskSnapshot {
         destination: &Path,
         contest_id: &str,
         problems: &[Problem],
-    ) -> io::Result<Self> {
+    ) -> io::Result<(Self, RevalidatedContest)> {
         let snapshot = Self::read(
             destination,
             &open_contest_destination_nofollow(destination)?,
@@ -2104,8 +2125,8 @@ impl ContestTaskSnapshot {
         for problem in problems {
             bound_problem(&contest, &problem.index, &problem.task_id)?;
         }
-        snapshot.revalidate(destination)?;
-        Ok(snapshot)
+        let directory = snapshot.open_revalidated(destination)?;
+        Ok((snapshot, directory))
     }
 
     pub(crate) fn capture_contest(destination: &Path, expected: &Contest) -> io::Result<Self> {
@@ -2122,20 +2143,28 @@ impl ContestTaskSnapshot {
     }
 
     pub(crate) fn revalidate(&self, destination: &Path) -> io::Result<()> {
-        self.revalidate_with_manifest_metadata(destination)
-            .map(|_| ())
+        self.open_revalidated(destination).map(|_| ())
     }
 
     pub(crate) fn revalidate_watch(&self, destination: &Path) -> io::Result<WatchManifestStamp> {
-        self.revalidate_with_manifest_metadata(destination)
-            .map(|metadata| WatchManifestStamp::from_metadata(&metadata))
+        self.open_revalidated_with_manifest_metadata(destination)
+            .map(|(_, metadata)| WatchManifestStamp::from_metadata(&metadata))
     }
 
-    fn revalidate_with_manifest_metadata(&self, destination: &Path) -> io::Result<fs::Metadata> {
-        let directory = open_contest_destination_nofollow(destination)?;
-        let (current, attributes) = Self::read_with_manifest_metadata(destination, &directory)?;
+    pub(crate) fn open_revalidated(&self, destination: &Path) -> io::Result<RevalidatedContest> {
+        self.open_revalidated_with_manifest_metadata(destination)
+            .map(|(directories, _)| directories)
+    }
+
+    fn open_revalidated_with_manifest_metadata(
+        &self,
+        destination: &Path,
+    ) -> io::Result<(RevalidatedContest, fs::Metadata)> {
+        let directory = open_contest_destination_nofollow(destination.components().as_path())?;
+        let (current, attributes, marker) =
+            Self::read_with_manifest_metadata(destination, &directory)?;
         if *self == current {
-            return Ok(attributes);
+            return Ok((RevalidatedContest { directory, marker }, attributes));
         }
         Err(io::Error::new(
             io::ErrorKind::Interrupted,
@@ -2175,7 +2204,7 @@ fn bound_problem<'a>(contest: &'a Contest, index: &str, task_id: &str) -> io::Re
 fn test_manifest_snapshot(
     destination: &Path,
     directory: &CapDir,
-) -> io::Result<(safe_file::FileSnapshot, fs::Metadata)> {
+) -> io::Result<(safe_file::FileSnapshot, fs::Metadata, CapDir)> {
     #[cfg(test)]
     manifest_reads::record_read();
     let marker_path = destination.join(".atc");
@@ -2186,12 +2215,13 @@ fn test_manifest_snapshot(
                 format!("workspace marker not found: {}", marker_path.display()),
             )
         })?;
-    safe_file::read_bounded_regular_file_snapshot_with_metadata_at(
+    let (snapshot, metadata) = safe_file::read_bounded_regular_file_snapshot_with_metadata_at(
         &marker,
         OsStr::new("contest.toml"),
         &marker_path.join("contest.toml"),
         MAX_CONTEST_METADATA_BYTES,
-    )
+    )?;
+    Ok((snapshot, metadata, marker))
 }
 
 pub fn inspect_tests_health(destination: &Path, contest: &Contest) -> io::Result<TestsHealth> {
@@ -2622,7 +2652,7 @@ fn open_contest_destination_nofollow(destination: &Path) -> io::Result<CapDir> {
 }
 
 #[cfg(unix)]
-fn opened_directory_identity(
+pub(crate) fn opened_directory_identity(
     directory: &CapDir,
     _destination: &Path,
 ) -> io::Result<PhysicalDirectoryIdentity> {
@@ -2636,7 +2666,7 @@ fn opened_directory_identity(
 }
 
 #[cfg(windows)]
-fn opened_directory_identity(
+pub(crate) fn opened_directory_identity(
     directory: &CapDir,
     _destination: &Path,
 ) -> io::Result<PhysicalDirectoryIdentity> {
@@ -2664,7 +2694,7 @@ fn opened_directory_identity(
 }
 
 #[cfg(not(any(unix, windows)))]
-fn opened_directory_identity(
+pub(crate) fn opened_directory_identity(
     _directory: &CapDir,
     destination: &Path,
 ) -> io::Result<PhysicalDirectoryIdentity> {
@@ -7534,7 +7564,7 @@ mod tests {
             file.set_len(size).unwrap();
             let snapshot = test_manifest_snapshot(&destination, &directory);
             if size <= MAX_CONTEST_METADATA_BYTES {
-                let (snapshot, metadata) = snapshot.unwrap();
+                let (snapshot, metadata, _) = snapshot.unwrap();
                 assert_eq!(snapshot.bytes.len() as u64, size);
                 assert_eq!(metadata.len(), size);
                 assert!(

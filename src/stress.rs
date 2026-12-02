@@ -1399,11 +1399,9 @@ fn rollback_previous_generation(
 /// Saved Stress cases of every problem of `contest`, for one view preparation step.
 ///
 /// One snapshot binds the contest and all of its problems up front (two manifest reads and
-/// one parse, instead of a capture per problem). Each problem then keeps its own shared
-/// generation lock and its own revalidation after the read, exactly as
-/// `load_saved_case_for_task` does. A contest change therefore stops the remaining problems
-/// at the first problem that observes it, and no case is shown that was read outside the
-/// bound snapshot.
+/// one parse, instead of a capture per problem). Each problem opens the Stress directory
+/// from revalidated Contest and marker handles. It keeps its own shared generation lock
+/// and revalidates the binding after the read.
 ///
 /// The outer `Err` is a contest-wide failure (as `is_unscoped_load_error`). The inner results
 /// are problem-local failures, one per problem in order.
@@ -1424,24 +1422,38 @@ fn load_saved_cases_for_view_with_hook(
     if contest.problems.is_empty() {
         return Ok(Vec::new());
     }
-    let unscoped = |error: io::Error| unscoped_staging_error(error.to_string());
-    let snapshot = workspace::ContestTaskSnapshot::capture_problems(
+    let (snapshot, directories) = workspace::ContestTaskSnapshot::capture_problems(
         destination,
         &contest.contest_id,
         &contest.problems,
     )
-    .map_err(unscoped)?;
-    if no_saved_stress_directory(destination, &contest.problems) {
-        at(None);
-        // Nothing to lock or read for any problem: the contest's ownership, recovery and
-        // manifest were bound before the absence was observed and are revalidated after it.
-        snapshot.revalidate(destination).map_err(unscoped)?;
-        return Ok(contest.problems.iter().map(|_| Ok(None)).collect());
-    }
+    .map_err(unscoped_binding_error)?;
+    let mut storage = match open_stress_at(&directories.marker, destination) {
+        Ok(None) => {
+            drop(directories);
+            at(None);
+            snapshot
+                .revalidate(destination)
+                .map_err(unscoped_binding_error)?;
+            return Ok(contest.problems.iter().map(|_| Ok(None)).collect());
+        }
+        Ok(Some((_, identity))) => Some(identity),
+        // Let each problem report an inaccessible or unsafe Stress entry.
+        Err(_) => None,
+    };
+    drop(directories);
     let mut cases = Vec::with_capacity(contest.problems.len());
     for (position, problem) in contest.problems.iter().enumerate() {
         at(Some(position));
-        match load_saved_case_for_task(destination, &contest.contest_id, problem, &snapshot) {
+        match load_bound_saved_case_in(
+            destination,
+            &contest.contest_id,
+            &problem.index,
+            &problem.task_id,
+            &snapshot,
+            &mut storage,
+            |_| {},
+        ) {
             Ok(SavedCaseLoad::Replay(sample)) => cases.push(Ok(Some(sample))),
             Ok(SavedCaseLoad::Absent | SavedCaseLoad::AmbiguousV1WithoutExpected { .. }) => {
                 cases.push(Ok(None));
@@ -1451,17 +1463,6 @@ fn load_saved_cases_for_view_with_hook(
         }
     }
     Ok(cases)
-}
-
-/// Whether `.atc/stress` cleanly does not exist, so no problem can have a saved case, staging
-/// or recovery record. An invalid problem index or any error opening the directory (for
-/// example a symlink or reparse point) takes the per-problem path, which reports it for each
-/// problem as before.
-fn no_saved_stress_directory(destination: &Path, problems: &[crate::model::Problem]) -> bool {
-    problems
-        .iter()
-        .all(|problem| workspace::validate_problem_index(&problem.index).is_ok())
-        && matches!(open_stress_directory(destination), Ok(None))
 }
 
 pub(crate) fn load_saved_case_for_task(
@@ -1486,17 +1487,97 @@ fn load_bound_saved_case(
     task_id: &str,
     contest: &workspace::ContestTaskSnapshot,
 ) -> io::Result<SavedCaseLoad> {
-    let result = load_saved_case_status_with_hook(
+    load_bound_saved_case_in(
         destination,
         contest_id,
         problem_index,
-        Some(task_id),
-        || {},
-    );
-    contest
-        .revalidate(destination)
-        .map_err(|error| unscoped_staging_error(error.to_string()))?;
+        task_id,
+        contest,
+        &mut None,
+        |_| {},
+    )
+}
+
+fn load_bound_saved_case_in(
+    destination: &Path,
+    contest_id: &str,
+    problem_index: &str,
+    task_id: &str,
+    contest: &workspace::ContestTaskSnapshot,
+    storage: &mut Option<workspace::PhysicalDirectoryIdentity>,
+    after_verify: impl FnOnce(&CapDir),
+) -> io::Result<SavedCaseLoad> {
+    let directories = contest
+        .open_revalidated(destination)
+        .map_err(unscoped_binding_error)?;
+    after_verify(&directories.marker);
+
+    let result = (|| {
+        workspace::validate_problem_index(problem_index)?;
+        let opened = open_stress_at(&directories.marker, destination)?;
+        require_stress_identity(storage.as_ref(), opened.as_ref().map(|(_, id)| id))?;
+        let Some((stress_directory, identity)) = opened else {
+            return Ok(SavedCaseLoad::Absent);
+        };
+        *storage = Some(identity.clone());
+
+        let open_lock = |index: &str| {
+            open_shared_stress_lock(&stress_directory, index, || {
+                // The updater lock can itself be created. Verify before opening it, and
+                // verify again with it held to fence Refresh/Migrate at file creation.
+                revalidate_stress_binding(destination, contest, Some(&identity))?;
+                let guard = directories
+                    .try_lock_update_shared()
+                    .map_err(unscoped_binding_error)?;
+                revalidate_stress_binding(destination, contest, Some(&identity))?;
+                Ok(guard)
+            })
+        };
+        load_saved_case_in(
+            &stress_directory,
+            contest_id,
+            problem_index,
+            Some(task_id),
+            open_lock,
+            || {},
+        )
+    })();
+
+    drop(directories);
+    revalidate_stress_binding(destination, contest, storage.as_ref())?;
     result
+}
+
+fn unscoped_binding_error(error: io::Error) -> io::Error {
+    unscoped_staging_error(error.to_string())
+}
+
+fn require_stress_identity(
+    expected: Option<&workspace::PhysicalDirectoryIdentity>,
+    actual: Option<&workspace::PhysicalDirectoryIdentity>,
+) -> io::Result<()> {
+    if expected.is_some() && expected != actual {
+        return Err(unscoped_staging_error(
+            "stress directory changed during the operation; reopen the contest and retry".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn revalidate_stress_binding(
+    destination: &Path,
+    contest: &workspace::ContestTaskSnapshot,
+    expected: Option<&workspace::PhysicalDirectoryIdentity>,
+) -> io::Result<()> {
+    let directories = contest
+        .open_revalidated(destination)
+        .map_err(unscoped_binding_error)?;
+    if expected.is_some() {
+        let current =
+            open_stress_at(&directories.marker, destination).map_err(unscoped_binding_error)?;
+        require_stress_identity(expected, current.as_ref().map(|(_, id)| id))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1542,6 +1623,7 @@ fn load_saved_case_with_hook(
     }
 }
 
+#[cfg(test)]
 fn load_saved_case_status_with_hook(
     destination: &Path,
     contest_id: &str,
@@ -1555,22 +1637,47 @@ fn load_saved_case_status_with_hook(
         return Ok(SavedCaseLoad::Absent);
     };
 
-    let problem_error = |error| problem_saved_case_error(problem_index, error);
-    let generation_lock =
-        open_shared_stress_lock(&stress_directory, problem_index).map_err(problem_error)?;
-    before_shared_lock();
-    generation_lock.lock_shared().map_err(problem_error)?;
-
-    ensure_no_interrupted_generation(
+    load_saved_case_in(
         &stress_directory,
         contest_id,
         problem_index,
+        task_id,
+        |index| open_shared_stress_lock(&stress_directory, index, || Ok(())),
+        before_shared_lock,
+    )
+}
+
+fn load_saved_case_in(
+    stress_directory: &CapDir,
+    contest_id: &str,
+    problem_index: &str,
+    task_id: Option<&str>,
+    open_lock: impl Fn(&str) -> io::Result<fs::File>,
+    before_shared_lock: impl FnOnce(),
+) -> io::Result<SavedCaseLoad> {
+    let problem_error = |error| problem_saved_case_error(problem_index, error);
+    let generation_lock = open_lock(problem_index).map_err(|error| {
+        if is_unscoped_load_error(&error) {
+            error
+        } else {
+            problem_error(error)
+        }
+    })?;
+    before_shared_lock();
+    generation_lock.lock_shared().map_err(problem_error)?;
+
+    ensure_no_interrupted_generation_with_hook(
+        stress_directory,
+        contest_id,
+        problem_index,
         &generation_lock,
+        open_lock,
+        |_| {},
     )?;
 
-    let name = saved_generation_name(&stress_directory, problem_index).map_err(problem_error)?;
+    let name = saved_generation_name(stress_directory, problem_index).map_err(problem_error)?;
     let Some(generation) =
-        open_optional_directory(&stress_directory, &name).map_err(problem_error)?
+        open_optional_directory(stress_directory, &name).map_err(problem_error)?
     else {
         return Ok(SavedCaseLoad::Absent);
     };
@@ -1622,6 +1729,7 @@ fn ensure_no_interrupted_generation(
         contest_id,
         problem_index,
         generation_lock,
+        |index| open_shared_stress_lock(stress_directory, index, || Ok(())),
         |_| {},
     )
 }
@@ -1631,6 +1739,7 @@ fn ensure_no_interrupted_generation_with_hook(
     contest_id: &str,
     problem_index: &str,
     generation_lock: &fs::File,
+    open_lock: impl Fn(&str) -> io::Result<fs::File>,
     mut after_staging_listed: impl FnMut(&str),
 ) -> io::Result<()> {
     let owned_prefix = format!("{}-{}-", problem_index.len(), problem_index);
@@ -1697,8 +1806,7 @@ fn ensure_no_interrupted_generation_with_hook(
                 let _other_lock = if own_stage {
                     None
                 } else {
-                    let lock =
-                        open_shared_stress_lock(stress_directory, owner).map_err(recovery_error)?;
+                    let lock = open_lock(owner).map_err(recovery_error)?;
                     // A native alias can open the same lock file under another spelling.
                     // Detect it before trying to take a shared lock against our own writer.
                     own_stage = safe_file::same_open_file(&lock, generation_lock)
@@ -2062,6 +2170,18 @@ fn open_stress_directory(destination: &Path) -> io::Result<Option<CapDir>> {
     open_optional_directory(&marker, "stress")
 }
 
+fn open_stress_at(
+    marker: &CapDir,
+    destination: &Path,
+) -> io::Result<Option<(CapDir, workspace::PhysicalDirectoryIdentity)>> {
+    let Some(directory) = open_optional_directory(marker, "stress")? else {
+        return Ok(None);
+    };
+    let identity =
+        workspace::opened_directory_identity(&directory, &destination.join(".atc/stress"))?;
+    Ok(Some((directory, identity)))
+}
+
 fn open_optional_directory(parent: &CapDir, name: &str) -> io::Result<Option<CapDir>> {
     match parent.open_dir_nofollow(name) {
         Ok(directory) => {
@@ -2104,11 +2224,16 @@ fn open_stress_lock(stress_directory: &CapDir, problem_index: &str) -> io::Resul
     open_writable_stress_lock(stress_directory, &name, false)
 }
 
-fn open_shared_stress_lock(stress_directory: &CapDir, problem_index: &str) -> io::Result<fs::File> {
+fn open_shared_stress_lock<Guard>(
+    stress_directory: &CapDir,
+    problem_index: &str,
+    before_create: impl FnOnce() -> io::Result<Guard>,
+) -> io::Result<fs::File> {
     let name = stress_lock_name(problem_index);
     if let Some(lock) = open_regular_file(stress_directory, &name)? {
         return Ok(lock);
     }
+    let _guard = before_create()?;
     match open_writable_stress_lock(stress_directory, &name, true) {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             open_regular_file(stress_directory, &name)?.ok_or_else(|| {
@@ -3558,13 +3683,21 @@ mod tests {
         let staging_path = staging.path().to_path_buf();
         let mut writer = Some((staging, b_lock));
         let mut archive = None;
-        ensure_no_interrupted_generation_with_hook(&directory, "abc123", "A", &a_lock, |name| {
-            if staging_path.file_name().unwrap() == name {
-                let (staging, lock) = writer.take().unwrap();
-                archive = Some(complete_stress_recovery(staging, &identity, "recovery").unwrap());
-                drop(lock);
-            }
-        })
+        ensure_no_interrupted_generation_with_hook(
+            &directory,
+            "abc123",
+            "A",
+            &a_lock,
+            |index| open_shared_stress_lock(&directory, index, || Ok(())),
+            |name| {
+                if staging_path.file_name().unwrap() == name {
+                    let (staging, lock) = writer.take().unwrap();
+                    archive =
+                        Some(complete_stress_recovery(staging, &identity, "recovery").unwrap());
+                    drop(lock);
+                }
+            },
+        )
         .unwrap();
 
         assert!(!staging_path.exists());
@@ -4216,7 +4349,7 @@ mod tests {
             (value, (after_reads - reads, after_parses - parses))
         }
 
-        /// The pre-P4D cost: a capture per problem, then the bound load.
+        /// The pre-P4D count: a capture, the old read path and a post-read check per problem.
         fn legacy_per_problem(destination: &Path, contest: &Contest) {
             for problem in &contest.problems {
                 let snapshot = workspace::ContestTaskSnapshot::capture(
@@ -4226,7 +4359,15 @@ mod tests {
                     &problem.task_id,
                 )
                 .unwrap();
-                load_saved_case_for_task(destination, ID, problem, &snapshot).unwrap();
+                load_saved_case_status_with_hook(
+                    destination,
+                    ID,
+                    &problem.index,
+                    Some(&problem.task_id),
+                    || {},
+                )
+                .unwrap();
+                snapshot.revalidate(destination).unwrap();
             }
         }
 
@@ -4249,7 +4390,7 @@ mod tests {
         }
 
         #[test]
-        fn saved_cases_read_the_manifest_n_plus_two_times_and_parse_once() {
+        fn saved_cases_read_twice_per_problem_and_parse_once() {
             let temp = tempfile::tempdir().unwrap();
             let contest = save_contest(temp.path(), &["A", "B", "C", "D", "E"]);
             save_current_case(temp.path(), "A", "a in\n", "a out\n");
@@ -4277,7 +4418,11 @@ mod tests {
                     None,
                 ]
             );
-            assert_eq!(counts, (5 + 2, 1));
+            // Three newly created locks (B, C, E) check before and under the update lock.
+            assert_eq!(counts, (2 + 2 * 5 + 2 * 3, 1));
+            let (loaded, warm) = counted(|| load_saved_cases_for_view(temp.path(), &contest));
+            assert!(loaded.is_ok());
+            assert_eq!(warm, (2 + 2 * 5, 1));
             let ((), legacy) = counted(|| legacy_per_problem(temp.path(), &contest));
             assert_eq!(legacy, (15, 5));
         }
@@ -4403,6 +4548,259 @@ mod tests {
                     fs::rename(&copy, destination).unwrap();
                 });
             }
+        }
+
+        /// Replays the review's A-to-B boundary with both later lock files absent.
+        fn assert_ownership_change_preserves_tree(change: impl FnOnce(&Path)) {
+            let temp = tempfile::tempdir().unwrap();
+            let dest = temp.path().join(ID);
+            let original = save_contest(&dest, &["A", "B", "C"]);
+            fs::create_dir(dest.join(".atc/stress")).unwrap();
+            let mut change = Some(change);
+            let mut expected = None;
+            let error = load_saved_cases_for_view_with_hook(&dest, &original, |point| {
+                if point != Some(1) {
+                    return;
+                }
+                assert!(dest.join(".atc/stress/.A.lock").is_file());
+                change.take().unwrap()(&dest);
+                let stress = dest.join(".atc/stress");
+                write_v1_generation(
+                    &stress.join("B"),
+                    ID,
+                    "B",
+                    "wrong-answer",
+                    "old input\n",
+                    Some("old expected\n"),
+                );
+                let staging = stress.join(".stress-staging-1-C-review");
+                fs::create_dir(&staging).unwrap();
+                fs::write(staging.join("preserved.txt"), "staging contents\n").unwrap();
+                assert!(!stress.join(".B.lock").exists());
+                assert!(!stress.join(".C.lock").exists());
+                expected = Some(safe_file::read_tree_snapshot(&dest).unwrap());
+            })
+            .unwrap_err();
+
+            assert!(is_unscoped_load_error(&error), "{error}");
+            assert_eq!(
+                (
+                    dest.join(".atc/stress/.B.lock").exists(),
+                    dest.join(".atc/stress/.C.lock").exists(),
+                ),
+                (false, false),
+                "{error}"
+            );
+            assert_eq!(
+                safe_file::read_tree_snapshot(&dest).unwrap(),
+                expected.unwrap()
+            );
+        }
+
+        fn replace_contest_directory(destination: &Path, owner: &str) {
+            let new = destination.with_extension("replacement");
+            let mut next = contest(&["A", "B", "C"]);
+            if owner != ID {
+                next.contest_id = owner.into();
+                for problem in &mut next.problems {
+                    problem.task_id = problem.task_id.replace(ID, owner);
+                    problem.url = problem.url.replace(ID, owner);
+                }
+            }
+            workspace::save_metadata(&new, &next).unwrap();
+            fs::create_dir(new.join(".atc/stress")).unwrap();
+            fs::rename(destination, destination.with_extension("retired")).unwrap();
+            fs::rename(new, destination).unwrap();
+        }
+
+        #[test]
+        fn ownership_rejects_foreign_contest_before_creating_locks() {
+            assert_ownership_change_preserves_tree(|dest| {
+                replace_contest_directory(dest, "abc999")
+            });
+        }
+
+        #[test]
+        fn ownership_rejects_identical_contest_at_new_directory_before_creating_locks() {
+            assert_ownership_change_preserves_tree(|dest| replace_contest_directory(dest, ID));
+        }
+
+        #[test]
+        fn ownership_rejects_changed_manifest_before_creating_locks() {
+            assert_ownership_change_preserves_tree(|dest| {
+                rewrite_manifest(dest, |text| text.replace("Problem B", "Renamed B"));
+            });
+        }
+
+        #[test]
+        fn ownership_rejects_same_bytes_at_new_manifest_before_creating_locks() {
+            assert_ownership_change_preserves_tree(|dest| rewrite_manifest(dest, |text| text));
+        }
+
+        #[test]
+        fn ownership_rejects_changed_task_before_creating_locks() {
+            assert_ownership_change_preserves_tree(|dest| {
+                rewrite_manifest(dest, |text| text.replace("abc123_b", "abc123_b_new"));
+            });
+        }
+
+        #[test]
+        fn ownership_rejects_recovery_before_creating_locks() {
+            assert_ownership_change_preserves_tree(|dest| {
+                fs::create_dir(dest.join(".atc-recovery-review")).unwrap();
+            });
+        }
+
+        #[test]
+        fn ownership_rejects_a_refreshed_manifest_before_creating_locks() {
+            assert_ownership_change_preserves_tree(|dest| {
+                let stage = tempfile::Builder::new()
+                    .prefix(".atc-refresh-")
+                    .tempdir_in(dest)
+                    .unwrap();
+                save_contest(stage.path(), &["A", "B", "C"]);
+                workspace::replace_refresh_data(dest, stage, false).unwrap();
+            });
+        }
+
+        #[test]
+        fn ownership_rejects_a_migrated_manifest_before_creating_locks() {
+            assert_ownership_change_preserves_tree(|dest| {
+                use workspace::migration::{MigrationInspection, inspect};
+
+                rewrite_manifest(dest, |text| text.replace("version = 1", "version = 999"));
+                let MigrationInspection::Ready(plan) =
+                    inspect(dest.to_path_buf(), ID.into()).unwrap()
+                else {
+                    panic!("fixture must be eligible for migration");
+                };
+                let stage = tempfile::Builder::new()
+                    .prefix(".atc-migrate-")
+                    .tempdir_in(dest)
+                    .unwrap();
+                save_contest(stage.path(), &["A", "B", "C"]);
+                plan.apply_checked(
+                    safe_file::PreservedTempDir::new(stage),
+                    |_| Ok(()),
+                    Default::default(),
+                )
+                .unwrap();
+            });
+        }
+
+        #[test]
+        fn ownership_rejects_marker_replacement_even_when_manifest_file_is_unchanged() {
+            assert_ownership_change_preserves_tree(|dest| {
+                let old = dest.join("old-marker");
+                let marker = dest.join(".atc");
+                fs::rename(&marker, &old).unwrap();
+                fs::create_dir_all(marker.join("stress")).unwrap();
+                fs::rename(old.join("contest.toml"), marker.join("contest.toml")).unwrap();
+            });
+        }
+
+        #[test]
+        fn ownership_rejects_stress_directory_replacement_before_creating_locks() {
+            assert_ownership_change_preserves_tree(|dest| {
+                let stress = dest.join(".atc/stress");
+                fs::rename(&stress, dest.join(".atc/old-stress")).unwrap();
+                fs::create_dir(stress).unwrap();
+            });
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn ownership_uses_the_verified_marker_after_ambient_destination_changes() {
+            for replace_directory in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                let dest = temp.path().join(ID);
+                let contest = save_contest(&dest, &["A", "B", "C"]);
+                let stress = dest.join(".atc/stress");
+                fs::create_dir(&stress).unwrap();
+                let expected_storage = workspace::contest_directory_identity(&stress).unwrap();
+                let problem = &contest.problems[1];
+                let snapshot = workspace::ContestTaskSnapshot::capture(
+                    &dest,
+                    ID,
+                    &problem.index,
+                    &problem.task_id,
+                )
+                .unwrap();
+                let mut resolved_storage = None;
+                let mut replacement = None;
+                let error = load_bound_saved_case_in(
+                    &dest,
+                    ID,
+                    &problem.index,
+                    &problem.task_id,
+                    &snapshot,
+                    &mut resolved_storage,
+                    |_| {
+                        if replace_directory {
+                            replace_contest_directory(&dest, "abc999");
+                        } else {
+                            fs::rename(dest.join(".atc"), dest.join("retired-marker")).unwrap();
+                            save_contest(&dest, &["A", "B", "C"]);
+                            fs::create_dir(&stress).unwrap();
+                        }
+                        fs::create_dir(stress.join(".stress-staging-1-C-review")).unwrap();
+                        replacement = Some(safe_file::read_tree_snapshot(&dest).unwrap());
+                    },
+                )
+                .err()
+                .unwrap();
+
+                assert!(is_unscoped_load_error(&error));
+                assert_eq!(resolved_storage, Some(expected_storage));
+                assert_eq!(
+                    safe_file::read_tree_snapshot(&dest).unwrap(),
+                    replacement.unwrap()
+                );
+            }
+        }
+
+        #[test]
+        fn ownership_fences_lock_creation_during_a_managed_contest_update() {
+            for existing_problem_lock in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                let dest = temp.path().join(ID);
+                let contest = save_contest(&dest, &["B", "C"]);
+                let stress = dest.join(".atc/stress");
+                fs::create_dir_all(stress.join(".stress-staging-1-C-review")).unwrap();
+                if existing_problem_lock {
+                    let directory = open_stress_directory(&dest).unwrap().unwrap();
+                    open_stress_lock(&directory, "B").unwrap();
+                }
+                let update = workspace::lock_contest_update(&dest, false).unwrap();
+                let before = safe_file::read_tree_snapshot(&stress).unwrap();
+                let error = load_saved_cases_for_view(&dest, &contest).unwrap_err();
+                assert!(error.to_string().contains("being updated"), "{error}");
+                assert_eq!(safe_file::read_tree_snapshot(&stress).unwrap(), before);
+                drop(update);
+
+                let cases = load_saved_cases_for_view(&dest, &contest).unwrap();
+                assert!(matches!(cases[0], Ok(None)));
+                assert!(cases[1].is_err());
+                assert!(stress.join(".B.lock").is_file() && stress.join(".C.lock").is_file());
+            }
+        }
+
+        #[test]
+        fn ownership_rejects_a_stale_sample_test_snapshot_before_creating_locks() {
+            let temp = tempfile::tempdir().unwrap();
+            let dest = temp.path().join(ID);
+            let contest = save_contest(&dest, &["A", "B", "C"]);
+            let selected = &contest.problems[1];
+            let (_, snapshot) = workspace::load_test_samples(&dest, ID, selected).unwrap();
+            replace_contest_directory(&dest, "abc999");
+            let stress = dest.join(".atc/stress");
+            fs::create_dir(stress.join(".stress-staging-1-C-review")).unwrap();
+            let before = safe_file::read_tree_snapshot(&dest).unwrap();
+            let error = load_saved_case_for_task(&dest, ID, selected, &snapshot)
+                .err()
+                .unwrap();
+            assert!(is_unscoped_load_error(&error));
+            assert_eq!(safe_file::read_tree_snapshot(&dest).unwrap(), before);
         }
 
         fn copy_tree(from: &Path, to: &Path) {

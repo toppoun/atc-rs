@@ -5176,12 +5176,11 @@ mod tests {
     }
 
     /// P4D: a manual Open (the UI confirmation and the preparation thread) binds the Stress
-    /// loads of each step to one contest snapshot. Per problem, a step reads the manifest once
-    /// more (its revalidation after the locked read) when `.atc/stress` exists and not at all
-    /// when it does not, and parses it no more often. Before P4D each problem cost three reads
-    /// and one parse per step.
+    /// loads of each step to one contest snapshot. With existing Stress locks, each additional
+    /// problem requires a manifest read before and after its locked read. Without a Stress
+    /// directory the cost is independent of the number of problems. Each step parses once.
     #[test]
-    fn manual_open_manifest_reads_grow_by_one_per_problem_only_with_saved_stress() {
+    fn manual_open_manifest_reads_grow_by_two_per_problem_only_with_saved_stress() {
         fn manual_open(problems: usize, stress: bool) -> (usize, usize) {
             let root = tempfile::tempdir().unwrap();
             write_empty_workspace(root.path());
@@ -5196,6 +5195,12 @@ mod tests {
             if stress {
                 let saved = destination.join(".atc/stress/P0");
                 std::fs::create_dir_all(&saved).unwrap();
+                for index in &indices {
+                    std::fs::File::create_new(
+                        destination.join(format!(".atc/stress/.{index}.lock")),
+                    )
+                    .unwrap();
+                }
                 std::fs::write(saved.join("failed.in"), "1\n").unwrap();
                 std::fs::write(saved.join("actual.out"), "2\n").unwrap();
                 std::fs::write(saved.join("expected.out"), "3\n").unwrap();
@@ -5246,8 +5251,8 @@ mod tests {
         assert_eq!(large.1, small.1, "no per-problem manifest parse");
         let (small, large) = (manual_open(10, true), manual_open(150, true));
         eprintln!("manual Open with saved Stress: 10 problems {small:?}, 150 problems {large:?}");
-        // Two preparation steps, each one revalidation per problem.
-        assert_eq!(large.0 - small.0, 2 * 140);
+        // Two preparation steps, each with a pre- and post-read revalidation per problem.
+        assert_eq!(large.0 - small.0, 2 * 2 * 140);
         assert_eq!(large.1, small.1, "no per-problem manifest parse");
     }
 
