@@ -8014,14 +8014,26 @@ mod tests {
             let watcher = crate::watcher::FileWatcher::new(temp.path()).unwrap();
             let ready = temp.path().join("ready.tmp");
             std::fs::write(&ready, "ready").unwrap();
-            let ready_paths = watcher
-                .next_batch_timeout_with_cancel(Duration::from_secs(3), &|| false)
-                .unwrap()
-                .expect("watcher readiness notification");
-            assert!(
-                ready_paths.contains(&ready),
-                "readiness event must be reported under the watched lexical root: {ready_paths:?}"
-            );
+            // FSEvents can report the directory and the original source before
+            // the probe. Wait for the probe itself under the watched lexical root.
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let mut seen = Vec::new();
+            loop {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "readiness event must be reported under the watched lexical root: {seen:?}"
+                );
+                if let Some(paths) = watcher
+                    .next_batch_timeout_with_cancel(remaining, &|| false)
+                    .unwrap()
+                {
+                    if paths.contains(&ready) {
+                        break;
+                    }
+                    seen.extend(paths);
+                }
+            }
             if rename {
                 std::fs::rename(&source, temp.path().join("away.py")).unwrap();
             } else {

@@ -6329,10 +6329,14 @@ mod tests {
         let gate = Arc::new(CheckGate::default());
         let mut index = initialized_index(root);
         index.verification_hook = Some(gate.hook());
+        // Use only the synthetic saves below. A native topology callback can make
+        // settle_admissions drain a native batch containing the same writes.
+        index.file_watcher.isolate_callbacks_for_test();
         index.file_watcher.drop_notifications();
         index
             .prepare_and_open(&root.join("abc900"), &all[0])
             .unwrap();
+        assert_eq!(progress(&index), Some((1, 6)));
         index.index_pending("abc901");
         index.take_baselines_of(index.contests["abc901"].epoch);
         #[cfg(target_os = "macos")]
@@ -6356,9 +6360,11 @@ mod tests {
             6,
             "initialized while the check was held"
         );
+        assert_eq!(progress(&index), None);
         let later = root.join("abc905/A.py");
         save_at(&later, "print(2)\n", 2);
         notify_unsettled(&mut index, &later);
+        assert_eq!(waiting(&index), 2, "both synthetic saves are queued");
         assert_eq!(accepted(&index), 0);
         gate.release("abc901");
         index.settle_admissions();
