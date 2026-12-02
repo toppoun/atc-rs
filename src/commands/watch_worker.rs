@@ -2197,20 +2197,250 @@ mod tests {
         let a = fake.spawned();
         fake.send(1, 2);
         wait_cancel_requested(&a.cancellation);
+        // Run 3 and Run 1's completion travel on different channels, so the worker
+        // may observe either first. Both orders are pinned by the stepped tests
+        // below; here only the order-independent contract is asserted: Run 1 never
+        // starts again, Run 3 replaces it, and Run 1 publishes no outcome.
         fake.send(0, 3);
         a.finish(Finish::Cancelled);
 
         let latest_a = fake.spawned();
         assert_eq!(latest_a.request, request(0, 3));
-        assert_no_logical_message(&fake.message_rx, 1);
         latest_a.finish(Finish::Completed);
         let b = fake.spawned();
         assert_eq!(b.request, request(1, 2));
         b.finish(Finish::Completed);
-        messages_until(&fake.message_rx, |message| {
+        let messages = messages_until(&fake.message_rx, |message| {
             matches!(message, Message::RunCompleted { run_id: 2, .. })
         });
+        assert!(fake.spawned_rx.try_recv().is_err(), "Run 1 started again");
         fake.stop();
+        assert_eq!(count_started(&messages, 1), 1);
+        assert!(count_requeued(&messages, 1) <= 1);
+        assert_no_outcome(&messages, 1);
+        assert!(
+            messages
+                .iter()
+                .any(|message| matches!(message, Message::RunCompleted { run_id: 3, .. }))
+        );
+    }
+
+    fn count_started(messages: &[Message], run_id: u64) -> usize {
+        messages
+            .iter()
+            .filter(|message| {
+                matches!(message, Message::RunStarted { run_id: id, .. } if *id == run_id)
+            })
+            .count()
+    }
+
+    fn count_requeued(messages: &[Message], run_id: u64) -> usize {
+        messages
+            .iter()
+            .filter(|message| {
+                matches!(message, Message::RunRequeued { run_id: id, .. } if *id == run_id)
+            })
+            .count()
+    }
+
+    fn assert_no_outcome(messages: &[Message], run_id: u64) {
+        for message in messages {
+            match message {
+                Message::RunCompleted { run_id: id, .. }
+                | Message::RunFailed { run_id: id, .. }
+                    if *id == run_id =>
+                {
+                    panic!("unexpected outcome for run {run_id}")
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Drives the production scheduler steps (`drain_commands`,
+    /// `process_ready_completion`, `RunScheduler::start_next`, `spawn_with`) in an
+    /// explicit order, pinning cross-channel orders the threaded worker leaves open.
+    struct SteppedWorker {
+        control: WorkerControl,
+        scheduler: RunScheduler,
+        command_tx: Sender<RunWorkerCommand>,
+        command_rx: Receiver<RunWorkerCommand>,
+        completion_tx: Sender<AttemptCompletion>,
+        completion_rx: Receiver<AttemptCompletion>,
+        active: Option<ActiveAttempt>,
+        message_rx: Receiver<Message>,
+        started: Vec<u64>,
+    }
+
+    impl SteppedWorker {
+        fn new() -> Self {
+            let (message_tx, message_rx) = mpsc::channel();
+            let (command_tx, command_rx) = mpsc::channel();
+            let (completion_tx, completion_rx) = mpsc::channel();
+            Self {
+                control: WorkerControl::new(RunWorker::fixture_contexts(
+                    RunScope::fixture(),
+                    message_tx,
+                )),
+                scheduler: RunScheduler::default(),
+                command_tx,
+                command_rx,
+                completion_tx,
+                completion_rx,
+                active: None,
+                message_rx,
+                started: Vec::new(),
+            }
+        }
+
+        fn send(&self, problem: usize, run_id: u64) {
+            send_run(&self.command_tx, request(problem, run_id));
+        }
+
+        fn drain(&mut self) {
+            assert_eq!(
+                drain_commands(
+                    &self.command_rx,
+                    &mut self.scheduler,
+                    self.active.as_ref(),
+                    &self.control,
+                )
+                .unwrap(),
+                RequestDrain::Open
+            );
+        }
+
+        /// Physically starts the next request, or returns `None` when idle. The
+        /// attempt ends only after the returned sender is released.
+        fn start_gated(&mut self) -> Option<Sender<()>> {
+            assert!(self.active.is_none());
+            let next = self.scheduler.start_next()?;
+            self.started.push(next.run_id);
+            let (gate_tx, gate_rx) = mpsc::channel::<()>();
+            self.active = Some(
+                spawn_with(next, self.completion_tx.clone(), move |cancellation| {
+                    gate_rx.recv().unwrap();
+                    run_attempt(&cancellation, |is_cancelled| {
+                        if is_cancelled() {
+                            Err(AppError::from(clean_cancellation_io_error()))
+                        } else {
+                            Ok(())
+                        }
+                    })
+                })
+                .unwrap(),
+            );
+            Some(gate_tx)
+        }
+
+        fn wait_completion(&mut self) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !process_ready_completion(
+                &self.completion_rx,
+                &mut self.scheduler,
+                &mut self.active,
+                &self.control,
+            )
+            .unwrap()
+            {
+                assert!(Instant::now() < deadline, "completion did not arrive");
+                thread::yield_now();
+            }
+            assert!(self.active.is_none());
+        }
+
+        /// Runs every remaining request to completion in scheduler order.
+        fn run_rest(&mut self) {
+            loop {
+                self.drain();
+                let Some(release) = self.start_gated() else {
+                    return;
+                };
+                release.send(()).unwrap();
+                self.wait_completion();
+            }
+        }
+
+        fn messages(&self) -> Vec<Message> {
+            self.message_rx.try_iter().collect()
+        }
+    }
+
+    fn has_completed(messages: &[Message], run_id: u64) -> bool {
+        messages.iter().any(
+            |message| matches!(message, Message::RunCompleted { run_id: id, .. } if *id == run_id),
+        )
+    }
+
+    #[test]
+    fn stepped_completion_before_same_problem_arrival_requeues_once_and_never_restarts() {
+        let mut worker = SteppedWorker::new();
+        worker.send(0, 1);
+        worker.drain();
+        let release_a = worker.start_gated().unwrap();
+        worker.send(1, 2);
+        worker.drain();
+        // Run 3 is already on the request channel, but the loop-top completion is
+        // processed first: Run 1 was still the latest when its interruption was seen.
+        worker.send(0, 3);
+        release_a.send(()).unwrap();
+        worker.wait_completion();
+        let after_completion = worker.messages();
+        assert_eq!(count_requeued(&after_completion, 1), 1);
+        assert_no_outcome(&after_completion, 1);
+
+        worker.run_rest();
+        assert_eq!(worker.started, [1, 3, 2], "Run 1 must never start again");
+        let rest = worker.messages();
+        assert_eq!(count_requeued(&rest, 1), 0);
+        assert_no_outcome(&rest, 1);
+        assert!(has_completed(&rest, 3));
+        assert!(has_completed(&rest, 2));
+    }
+
+    #[test]
+    fn stepped_same_problem_arrival_before_completion_discards_old_run_without_requeue() {
+        let mut worker = SteppedWorker::new();
+        worker.send(0, 1);
+        worker.drain();
+        let release_a = worker.start_gated().unwrap();
+        worker.send(1, 2);
+        worker.drain();
+        worker.send(0, 3);
+        worker.drain(); // Run 3 is adopted while Run 1 is still cancelling.
+        release_a.send(()).unwrap();
+        worker.wait_completion();
+        let after_completion = worker.messages();
+        assert_eq!(count_requeued(&after_completion, 1), 0);
+        assert_no_outcome(&after_completion, 1);
+
+        worker.run_rest();
+        assert_eq!(worker.started, [1, 3, 2], "Run 1 must never start again");
+        let rest = worker.messages();
+        assert_eq!(count_requeued(&rest, 1), 0);
+        assert_no_outcome(&rest, 1);
+        assert!(has_completed(&rest, 3));
+        assert!(has_completed(&rest, 2));
+    }
+
+    #[test]
+    fn stepped_interrupted_samples_run_is_still_requeued_without_replacement() {
+        // The legitimate requeue stays allowed: without a same-problem arrival the
+        // interrupted valid Samples run is requeued once under the same RunId.
+        let mut worker = SteppedWorker::new();
+        worker.send(0, 1);
+        worker.drain();
+        let release_a = worker.start_gated().unwrap();
+        worker.send(1, 2);
+        worker.drain();
+        release_a.send(()).unwrap();
+        worker.wait_completion();
+        assert_eq!(count_requeued(&worker.messages(), 1), 1);
+        worker.run_rest();
+        assert_eq!(worker.started, [1, 2, 1]);
+        let rest = worker.messages();
+        assert!(has_completed(&rest, 2));
+        assert!(has_completed(&rest, 1));
     }
 
     #[test]

@@ -60,10 +60,10 @@ const VERIFIER_STOP_LIMIT: Duration = Duration::from_secs(5);
 // Only one Workspace watch can run in this process. The notify handler, release helper
 // and verifier share this lifetime even when all UI owners have gone away.
 #[derive(Default)]
-struct WorkspaceWatchSlot(Mutex<Weak<()>>);
+pub(super) struct WorkspaceWatchSlot(Mutex<Weak<()>>);
 
 impl WorkspaceWatchSlot {
-    fn reserve(&self) -> io::Result<Arc<()>> {
+    pub(super) fn reserve(&self) -> io::Result<Arc<()>> {
         let mut lifetime = self
             .0
             .lock()
@@ -82,6 +82,29 @@ impl WorkspaceWatchSlot {
 
 #[cfg(not(test))]
 static WORKSPACE_WATCH_SLOT: WorkspaceWatchSlot = WorkspaceWatchSlot(Mutex::new(Weak::new()));
+
+/// The slot a Workspace runtime reserves from. Production always uses the single
+/// process-wide slot. Test builds give each runtime its own slot, as if each test ran in
+/// its own process, while the reservation and lifetime sharing stay the production code.
+#[derive(Clone, Copy)]
+pub(super) struct WatchSlotRef(&'static WorkspaceWatchSlot);
+
+impl Default for WatchSlotRef {
+    fn default() -> Self {
+        #[cfg(not(test))]
+        return Self(&WORKSPACE_WATCH_SLOT);
+        #[cfg(test)]
+        return Self(Box::leak(Box::default()));
+    }
+}
+
+impl std::ops::Deref for WatchSlotRef {
+    type Target = WorkspaceWatchSlot;
+
+    fn deref(&self) -> &WorkspaceWatchSlot {
+        self.0
+    }
+}
 
 pub(super) struct WorkspaceWatcher {
     stop: Arc<AtomicBool>,
@@ -273,18 +296,32 @@ impl WorkspaceWatcher {
         root: &Path,
         config: RunnerConfig,
         worker: Arc<RunWorker>,
+        slot: &WorkspaceWatchSlot,
     ) -> io::Result<Self> {
-        #[cfg(not(test))]
-        let lifetime = WORKSPACE_WATCH_SLOT.reserve()?;
-        #[cfg(test)]
-        let lifetime = Arc::new(());
+        let lifetime = slot.reserve()?;
         Self::start_with(root, config, worker, lifetime, |_| {})
     }
 
-    pub(super) fn ensure_available() -> io::Result<()> {
-        #[cfg(not(test))]
-        drop(WORKSPACE_WATCH_SLOT.reserve()?);
+    pub(super) fn ensure_available(slot: &WorkspaceWatchSlot) -> io::Result<()> {
+        drop(slot.reserve()?);
         Ok(())
+    }
+
+    /// `start` from `slot` with a shortened verifier stop limit and a hook before each
+    /// contest-level sample check, to drive a stop past its deadline.
+    #[cfg(test)]
+    pub(super) fn start_in_slot_with_verifier_for_test(
+        root: &Path,
+        config: RunnerConfig,
+        worker: Arc<RunWorker>,
+        slot: &WorkspaceWatchSlot,
+        verifier_stop_limit: Duration,
+        hook: impl Fn(&str, &dyn Fn() -> bool) -> io::Result<()> + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        Self::start_with(root, config, worker, slot.reserve()?, move |index| {
+            index.verifier_stop_limit = verifier_stop_limit;
+            index.verification_hook = Some(Arc::new(hook));
+        })
     }
 
     /// `start` with a hook before each contest-level sample check on the verifier thread.
@@ -2800,7 +2837,9 @@ mod tests {
 
     fn start(root: &Path, config: RunnerConfig) -> (Arc<RunWorker>, WorkspaceWatcher) {
         let worker = Arc::new(RunWorker::start_workspace().unwrap());
-        let watcher = WorkspaceWatcher::start(root, config, worker.clone()).unwrap();
+        let watcher =
+            WorkspaceWatcher::start(root, config, worker.clone(), &WorkspaceWatchSlot::default())
+                .unwrap();
         watcher.wait_initialized_for_test().unwrap();
         (worker, watcher)
     }

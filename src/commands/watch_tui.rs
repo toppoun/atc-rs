@@ -29,7 +29,7 @@ use super::attempt_executor::RunContext;
 use super::contest::{ContestTargetHealth, inspect_contest_view_target};
 use super::refresh::PreparedRefresh;
 use super::watch_worker::RunWorker;
-use super::workspace_watch::WorkspaceWatcher;
+use super::workspace_watch::{WatchSlotRef, WorkspaceWatcher};
 use crate::tui::app::{PersistedUserInputState, UserInputState};
 use crate::tui::detail_analysis::DetailAnalysisWorker;
 use crate::tui::message::{Message, RunGeneration, RunResults};
@@ -557,6 +557,8 @@ struct WorkspaceRuns {
     /// Saves accepted through this sequence belong to an execution session that Workspace
     /// Home ended, so a saved source view never offers them.
     saves_from: Cell<u64>,
+    /// The process-wide Workspace watch slot (one per runtime in test builds).
+    slot: WatchSlotRef,
 }
 
 impl WorkspaceRuns {
@@ -589,11 +591,12 @@ impl WorkspaceRuns {
     ) -> io::Result<(RunGeneration, RunResults)> {
         let mut watcher = self.workspace_watcher.borrow_mut();
         if watcher.is_none() {
-            WorkspaceWatcher::ensure_available()?;
+            WorkspaceWatcher::ensure_available(&self.slot)?;
             *watcher = Some(WorkspaceWatcher::start(
                 root,
                 config.clone(),
                 self.worker()?.clone(),
+                &self.slot,
             )?);
             self.saves_from.set(0);
         }
@@ -612,7 +615,7 @@ impl WorkspaceRuns {
     /// watcher or worker that has ended rebuilds both threads as a first entry does.
     fn prepare_home_entry(&mut self, config: &Config) -> io::Result<()> {
         let reusable = match self.workspace_watcher.borrow().as_ref() {
-            None => return WorkspaceWatcher::ensure_available(),
+            None => return WorkspaceWatcher::ensure_available(&self.slot),
             Some(watcher) => {
                 config.watch.cross_contest
                     && !watcher.is_finished()
@@ -627,7 +630,7 @@ impl WorkspaceRuns {
             return Ok(());
         }
         self.stop_workspace_runs()?;
-        WorkspaceWatcher::ensure_available()
+        WorkspaceWatcher::ensure_available(&self.slot)
     }
 
     /// Workspace Home: suspends a Workspace watcher and ends its execution session. If the
@@ -7108,6 +7111,118 @@ mod tests {
 
         runs.shutdown().unwrap();
         assert!(matches!(runs.worker(), Err(error) if error.kind() == io::ErrorKind::BrokenPipe));
+    }
+
+    /// N2: after a Workspace watch stop passes its deadline, the surviving verifier keeps
+    /// the runtime's watch slot. Entries through `WorkspaceRuns` must then fail with
+    /// `WouldBlock` without building a run worker or a watcher, and succeed once it exits.
+    fn expired_stop_blocks_workspace_runs_rebuild(first_entry: impl FnOnce(&mut Config)) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(root.join(".atc-workspace.toml"), "version = 1\n").unwrap();
+        let destination = root.join("abc480");
+        let contest = Contest {
+            contest_id: "abc480".into(),
+            problems: vec![Problem {
+                sample_count: 1,
+                ..problem_for("abc480", "A")
+            }],
+        };
+        workspace::save_metadata(&destination, &contest).unwrap();
+        workspace::save_samples(
+            &destination,
+            &contest.problems[0],
+            &[crate::model::Sample {
+                input: "1\n".into(),
+                output: "1\n".into(),
+            }],
+        )
+        .unwrap();
+        let source = destination.join("A.py");
+        std::fs::write(&source, "print(0)\n").unwrap();
+
+        let mut runs = WorkspaceRuns::default();
+        let (entered, checking) = mpsc::channel();
+        let (release, blocked) = mpsc::channel::<()>();
+        let blocked = Mutex::new(blocked);
+        let watcher = WorkspaceWatcher::start_in_slot_with_verifier_for_test(
+            root,
+            RunnerConfig::default(),
+            runs.worker().unwrap().clone(),
+            &runs.slot,
+            Duration::from_millis(25),
+            move |_, _| {
+                let _ = entered.send(());
+                let _ = blocked.lock().unwrap().recv_timeout(Duration::from_secs(8));
+                Ok(())
+            },
+        )
+        .unwrap();
+        watcher.wait_initialized_for_test().unwrap();
+        std::fs::write(&source, "print(1)\n").unwrap();
+        watcher.notify_unsettled_for_test(&source).unwrap();
+        checking.recv_timeout(Duration::from_secs(5)).unwrap();
+        *runs.workspace_watcher.borrow_mut() = Some(watcher);
+
+        // The entry from Home that cannot reuse the watcher stops it past the deadline.
+        let mut config = Config::default();
+        config.watch.cross_contest = true;
+        first_entry(&mut config);
+        assert!(runs.prepare_home_entry(&config).is_err());
+        assert!(runs.workspace_watcher.borrow().is_none());
+        assert!(runs.worker.get().is_none());
+
+        let mut reopened = Config::default();
+        reopened.watch.cross_contest = true;
+        let mut changed = reopened.clone();
+        changed.runner.timeout_seconds += 1.0;
+        for entry in [&reopened, &changed, &config] {
+            for _ in 0..4 {
+                assert_eq!(
+                    runs.prepare_home_entry(entry).unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+                assert!(matches!(
+                    runs.open_workspace_registration(root, &destination, &contest, &entry.runner),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock
+                ));
+                assert!(runs.workspace_watcher.borrow().is_none());
+                assert!(runs.worker.get().is_none(), "no run worker was rebuilt");
+            }
+        }
+
+        release.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while let Err(error) = runs.prepare_home_entry(&reopened) {
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+            assert!(std::time::Instant::now() < deadline, "{error}");
+            thread::yield_now();
+        }
+        runs.open_workspace_registration(root, &destination, &contest, &reopened.runner)
+            .unwrap();
+        assert!(runs.workspace_watcher.borrow().is_some());
+        assert_eq!(
+            WorkspaceWatcher::ensure_available(&runs.slot)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        runs.shutdown().unwrap();
+        WorkspaceWatcher::ensure_available(&runs.slot).unwrap();
+    }
+
+    #[test]
+    fn n2_expired_stop_on_config_change_blocks_reopen_without_rebuilding() {
+        expired_stop_blocks_workspace_runs_rebuild(|config| {
+            config.runner.timeout_seconds += 2.0;
+        });
+    }
+
+    #[test]
+    fn n2_expired_stop_on_cross_contest_off_blocks_reopen_without_rebuilding() {
+        expired_stop_blocks_workspace_runs_rebuild(|config| {
+            config.watch.cross_contest = false;
+        });
     }
 
     #[test]

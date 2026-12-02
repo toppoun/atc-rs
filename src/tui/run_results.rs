@@ -1173,4 +1173,67 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn late_messages_of_a_requeued_run_do_not_overwrite_the_same_problem_replacement() {
+        // Worker order of N1: Run 1 started, was interrupted and requeued, then Run 3
+        // for the same problem was admitted. Anything still in flight for Run 1, and
+        // a stale re-admission of Run 1, must leave Run 3's state untouched.
+        let store = RunResultStore::default();
+        let scope = RunScope::new("abc480");
+        let results = store.register(&scope, RunResultRetention::Workspace);
+        let run1 = sample(&scope, "a", 1);
+        let run3 = sample(&scope, "a", 3);
+        results.admitted(&run1, 1);
+        start(&results, &run1);
+        results
+            .send(Message::RunRequeued {
+                target: run1.target.clone(),
+                run_id: 1,
+            })
+            .unwrap();
+        {
+            let state = store.0.lock().unwrap();
+            let task = &state.scopes[&scope].tasks["a"];
+            assert_eq!((task.run_id, task.requeued), (1, 1));
+            assert_eq!(task.execution.run.phase, RunPhase::Queued);
+        }
+        results.admitted(&run3, 1);
+        for message in [
+            Message::RunRequeued {
+                target: run1.target.clone(),
+                run_id: 1,
+            },
+            Message::RunStarted {
+                target: run1.target.clone(),
+                run_id: 1,
+            },
+            Message::RunCancelled {
+                target: run1.target.clone(),
+                run_id: 1,
+            },
+            Message::RunCompleted {
+                target: run1.target.clone(),
+                run_id: 1,
+            },
+        ] {
+            results.send(message).unwrap();
+        }
+        results.admitted(&run1, 1);
+        {
+            let state = store.0.lock().unwrap();
+            let task = &state.scopes[&scope].tasks["a"];
+            assert_eq!(task.run_id, 3);
+            assert_eq!(task.requeued, 0);
+            assert!(task.in_flight);
+            assert_eq!(task.execution.run.id, Some(3));
+            assert_eq!(task.execution.run.phase, RunPhase::Queued);
+        }
+        start(&results, &run3);
+        complete(&results, &run3);
+        let state = store.0.lock().unwrap();
+        let task = &state.scopes[&scope].tasks["a"];
+        assert_eq!(task.execution.run.id, Some(3));
+        assert!(!task.in_flight);
+    }
 }
