@@ -6,12 +6,13 @@ procedures are recorded in
 [docs/internal/windows-cross-contest-performance-p0-p1.md](../../docs/internal/windows-cross-contest-performance-p0-p1.md),
 [docs/internal/windows-cross-contest-performance-p2.md](../../docs/internal/windows-cross-contest-performance-p2.md),
 [docs/internal/windows-cross-contest-performance-p3.md](../../docs/internal/windows-cross-contest-performance-p3.md),
-and [docs/internal/windows-cross-contest-performance-p4a.md](../../docs/internal/windows-cross-contest-performance-p4a.md).
+[docs/internal/windows-cross-contest-performance-p4a.md](../../docs/internal/windows-cross-contest-performance-p4a.md),
+and [docs/internal/windows-cross-contest-performance-p4b.md](../../docs/internal/windows-cross-contest-performance-p4b.md).
 Requires Windows 10 1809 or later and Python 3 (standard library only).
 
 | File | Role |
 | --- | --- |
-| `bench.py` | `copy`, `open`, `runtime`, `cycles`, `init` and `summary` subcommands |
+| `bench.py` | `copy`, `open`, `runtime`, `cycles`, `init`, `verify` and `summary` subcommands |
 | `console.py` | ConPTY console, screen model, process counters (handles, CPU, memory, threads) |
 | `instrument.py` | Writes an instrumented copy of a source tree for phase timings and file-open counts |
 | `probe.rs` | Measurement module injected by `instrument.py`; never part of the product |
@@ -60,6 +61,16 @@ right after the draw: `save` (saves `A.py` of `--hidden[-1]`, reports save -> ad
 an instrumented binary), `switch` (manual switch to `--ids[1]`) or `home` (Workspace Home,
 then Open `--ids[1]`). An instrumented binary also reports the background slices
 (`init_slices`, `init_slice_max_ms`) and the `init-complete` event.
+
+`verify` (instrumented builds only) opens `--ids[0]`, waits until every contest is watched,
+then saves `--file` (default `A.py`) in the hidden `--large` contest. At that save's
+contest-level sample check (`sample-check-begin`) it runs `--during`: `save` (saves `A.py` of
+`--ids[0]`), `switch` (Enter on a Switch Contest modal for `--ids[1]` prepared before the save)
+or `home` (Workspace Home, then Open `--ids[0]`). It reports the check time (`check_ms`), the
+watch thread's turns of 5 ms or more during the check (`max_turn_ms`), the action's response,
+and save -> reserved (`save-reserved`, P4B and later) -> accepted -> Sample Test start. With
+`--template <workspace>`, each run copies the template under `--root` first, so the samples
+are read for the first time.
 
 `runtime` opens `--ids[0]`, waits `--idle` seconds for idle CPU, then saves `A.py` in each
 `--hidden` contest, once more in the first one, and twice in the displayed contest. Only an

@@ -7,6 +7,8 @@ Subcommands (run from the repository root with `python -I`):
   runtime  Open, idle window, then saves to hidden and displayed contests.
   cycles   Open, idle in the contest, then repeated Home (idle) -> re-Open, then quit from
            Home. Idle CPU, memory, handles and threads per state and per cycle.
+  verify   P4B: an action (save, manual switch, Home -> re-Open) while the first save to a
+           hidden large contest is in its contest-level sample check.
   init     P4A background initialization: Open -> drawn, then until the status line no longer
            shows "Initializing watches", with one action right after the draw (--during): a
            save to a contest that is not indexed yet, a manual switch, or Home -> re-Open.
@@ -384,6 +386,117 @@ def run_init(args, enabled, index):
     return result
 
 
+def run_verify(args, enabled, index):
+    """P4B: the first save to a hidden large contest starts its contest-level sample check.
+    At the check's begin event, one action (--during): a save in the displayed contest, a
+    manual switch (Enter on a prepared modal), or Workspace Home then re-Open. Reports the
+    check time, the watch thread's long turns during it, the action's response, and for both
+    saves: save -> reserved (P4B) -> accepted -> Sample Test start. Instrumented builds only.
+    With --template, each run uses a new copy (files never opened before)."""
+    tag = f"{args.label}-{int(enabled)}-{index}-{time.time_ns()}"
+    root = args.root
+    if args.template is not None:
+        root = args.root / tag
+        copy_workspace(args.template.resolve(), root)
+    config = isolated(args.env, enabled, tag)
+    os.environ["ATC_PHASE8B_TRACE"] = str(args.trace / "verify")
+    os.environ["ATC_PHASE8B_TAG"] = tag
+    log = args.trace / f"events-{tag}.csv"
+    log.write_text("", encoding="utf-8")
+    os.environ["ATC_PHASE8B_RUNTIME"] = str(log)
+    shown, other = args.ids
+    dirs = contest_dirs(root)
+    console = Console(args.binary, [], root, config)
+    result = dict(during=args.during, large=args.large)
+    finished = False
+    try:
+        home(console)
+        result["first_ms"] = open_modal(console, shown, "Open Contest", enabled)
+        wait(console, lambda screen: INIT not in screen, timeout=120)
+        time.sleep(args.idle)
+        result["before"] = stats(console)
+        if args.during == "switch":
+            before = len(console.data)
+            console.send(b"c")
+            console.wait("Switch Contest", before)
+            console.send(other.encode())
+            console.wait(f"> {other}", before)
+        wall = time.time_ns()
+        large = dirs[args.large] / args.file
+        save(large, f"int main() {{}}\n// {tag} large\n" if large.suffix == ".cpp"
+             else f"print(input())\n# {tag} large\n")
+        begin = first_after(log, "sample-check-begin", wall, 15)
+        assert begin is not None, "the large contest's sample check did not start"
+        acted = time.time_ns()
+        if args.during == "save":
+            save(dirs[shown] / "A.py", f"print(input())\n# {tag} shown\n")
+        elif args.during == "switch":
+            start = time.perf_counter()
+            console.send(b"\r")
+            result["action_ms"] = (contest(console, other, enabled) - start) * 1000
+        elif args.during == "home":
+            start = time.perf_counter()
+            console.send(b":Back to Workspace Home\r")
+            result["return_ms"] = (home(console) - start) * 1000
+            result["action_ms"] = open_modal(console, shown, "Open Contest", enabled)
+        expected = 2 if args.during == "save" else 1
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            rows = events(log)
+            if args.during == "home" or sum(name == "accepted" and at >= wall
+                                            for name, at in rows) >= expected:
+                break
+            time.sleep(.01)
+        time.sleep(.5)
+        rows = [(name, at) for name, at in events(log) if at >= wall]
+        accepted = [at for name, at in rows if name == "accepted"]
+        reserved = [at for name, at in rows if name == "save-reserved"]
+        started = [at for name, at in rows if name == "run-started"]
+        ends = [at for name, at in rows if name == "sample-check-end"
+                and (not accepted or at <= accepted[0])]
+        result["action_after_check_begin_ms"] = (acted - begin) / 1e6
+        if ends and args.during != "home":
+            result["check_ms"] = (ends[-1] - begin) / 1e6
+        window_end = accepted[0] if accepted else (ends[-1] if ends else None)
+        turns = [int(name.split("-")[2]) / 1000 for name, at in rows
+                 if name.startswith("turn-us-") and window_end is not None
+                 and begin <= at <= window_end + 50_000_000]
+        result["long_turns"] = len(turns)
+        result["max_turn_ms"] = max(turns) if turns else 0.0
+        if accepted:
+            result["large_accepted_ms"] = (accepted[0] - wall) / 1e6
+        if reserved:
+            result["large_reserved_ms"] = (reserved[0] - wall) / 1e6
+            if accepted:
+                result["large_reserved_to_accepted_ms"] = (accepted[0] - reserved[0]) / 1e6
+        if accepted and started:
+            after = [at for at in started if at >= accepted[0]]
+            if after:
+                result["large_accepted_to_run_ms"] = (after[0] - accepted[0]) / 1e6
+        if args.during == "save":
+            # P4A processes the displayed save after the check, admitting it at once; P4B
+            # reserves it at once and admits it after the earlier save.
+            processed = reserved[1] if len(reserved) > 1 else (
+                accepted[1] if len(accepted) > 1 else None)
+            result["shown_processed_ms"] = None if processed is None else (processed - acted) / 1e6
+            result["shown_accepted_ms"] = (accepted[1] - acted) / 1e6 if len(accepted) > 1 else None
+        result["after"] = stats(console)
+        if args.during != "home":
+            console.send(b":Back to Workspace Home\r")
+            home(console)
+        begin_quit = time.perf_counter()
+        console.send(b"q")
+        console.end(True)
+        result["quit_ms"] = (time.perf_counter() - begin_quit) * 1000
+        finished = True
+    finally:
+        if not finished:
+            console.end(False)
+        if args.template is not None:
+            shutil.rmtree(root, ignore_errors=True)
+    return result
+
+
 def summary(path):
     rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
     groups = {}
@@ -396,6 +509,19 @@ def summary(path):
 
     for (label, scenario, enabled), items in groups.items():
         print(f"== {label} {scenario} {'ON' if enabled else 'OFF'} (n={len(items)})")
+        if scenario == "verify":
+            for key in ("check_ms", "max_turn_ms", "long_turns", "action_ms", "return_ms",
+                        "shown_processed_ms", "shown_accepted_ms", "large_reserved_ms",
+                        "large_reserved_to_accepted_ms", "large_accepted_ms",
+                        "large_accepted_to_run_ms", "quit_ms"):
+                values = [item.get(key) for item in items]
+                if any(value is not None for value in values):
+                    print(f"  {key}: median {med(values)} values "
+                          f"{[None if v is None else round(v, 1) for v in values]}")
+            print(f"  after: private MiB {med([i['after']['private'] / 2**20 for i in items])} "
+                  f"handles {med([i['after']['handles'] for i in items])} threads "
+                  f"{med([i['after']['threads'] for i in items])}")
+            continue
         if scenario == "init":
             for key in ("first_ms", "action_ms", "return_ms", "save_accepted_ms", "all_ready_ms",
                         "init_complete_ms", "init_slices", "init_slice_max_ms",
@@ -472,7 +598,7 @@ def main():
     copy = sub.add_parser("copy")
     copy.add_argument("--source", type=Path, required=True)
     copy.add_argument("--dest", type=Path, required=True)
-    for name in ("open", "runtime", "cycles", "init"):
+    for name in ("open", "runtime", "cycles", "init", "verify"):
         item = sub.add_parser(name)
         item.add_argument("--binary", type=Path, required=True)
         item.add_argument("--root", type=Path, required=True)
@@ -489,6 +615,14 @@ def main():
         if name == "init":
             item.add_argument("--during", choices=["none", "save", "switch", "home"],
                               default="none")
+        if name == "verify":
+            item.add_argument("--during", choices=["none", "save", "switch", "home"],
+                              default="none")
+            item.add_argument("--large", default="tessoku-book")
+            item.add_argument("--file", default="A.py", help="source saved in --large")
+            item.add_argument("--idle", type=float, default=1)
+            item.add_argument("--template", type=Path,
+                              help="copy this Workspace under --root for each run")
         if name == "runtime":
             item.add_argument("--idle", type=float, default=30)
             item.add_argument("--gap", type=float, default=2)
@@ -513,7 +647,7 @@ def main():
     args.trace.mkdir(parents=True, exist_ok=True)
     modes = [mode == "on" for mode in args.modes.split(",")]
     scenario = dict(open=run_open, runtime=run_runtime, cycles=run_cycles,
-                    init=run_init)[args.command]
+                    init=run_init, verify=run_verify)[args.command]
     with args.out.open("a", encoding="utf-8") as output:
         for index in range(args.runs):
             # Alternate the order so neither mode always runs on a warmer cache.

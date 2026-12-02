@@ -1,4 +1,3 @@
-use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::ops::Bound::{Excluded, Included, Unbounded};
@@ -27,6 +26,12 @@ use super::attempt_executor::RunContext;
 use super::watch_source::build_watched_sources;
 use super::watch_worker::RunWorker;
 
+mod verifier;
+
+#[cfg(test)]
+use verifier::VerificationHook;
+use verifier::{Job, SampleVerifier, Taken, Verdict};
+
 const POLL: Duration = Duration::from_millis(20);
 const MANIFEST_POLL: Duration = Duration::from_secs(1);
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(15);
@@ -37,6 +42,9 @@ const INIT_SLICE_TIME: Duration = Duration::from_millis(2);
 /// Upper bound on waiting for the notify backend to close the handles of a stopped watcher.
 #[cfg(not(target_os = "macos"))]
 const RELEASE_LIMIT: Duration = Duration::from_secs(5);
+/// Upper bound on waiting for the sample verifier to end at stop. The current check is
+/// cancelled at its next problem boundary.
+const VERIFIER_STOP_LIMIT: Duration = Duration::from_secs(5);
 
 pub(super) struct WorkspaceWatcher {
     stop: Arc<AtomicBool>,
@@ -51,7 +59,12 @@ pub(super) struct WatchStatus {
     pub(super) indexed: usize,
     pub(super) registered: usize,
     pub(super) peak_paths: usize,
+    /// Saves admitted to the run worker.
     pub(super) accepted: u64,
+    /// The last save sequence handed out. A save reserves its sequence in processing order
+    /// before its contest's sample check, and is admitted later with it, or never (a failed
+    /// check). This is the fence for a manual switch and for a resumed session.
+    pub(super) reserved: u64,
     pub(super) latest_save: Option<SaveReceipt>,
     latest_notification: Option<SaveReceipt>,
     pending_notification: Option<SaveReceipt>,
@@ -82,11 +95,13 @@ pub(super) enum SaveOrigin {
 pub(super) struct SaveReceipts(Arc<Mutex<WatchStatus>>);
 
 impl SaveReceipts {
+    /// Every save processed so far has a sequence at or below this, whether it is admitted
+    /// already or still waits for its contest's sample check.
     pub(super) fn accepted_sequence(&self) -> u64 {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .accepted
+            .reserved
     }
 
     // The pending notification also makes an earlier prepared view ineligible while a batch
@@ -155,8 +170,9 @@ impl SaveReceipts {
             )
         };
         format!(
-            "accepted={}, latest save={}, latest notification={}, pending notification={}, warning={:?}",
+            "accepted={}, reserved={}, latest save={}, latest notification={}, pending notification={}, warning={:?}",
             status.accepted,
+            status.reserved,
             describe(&status.latest_save),
             describe(&status.latest_notification),
             describe(&status.pending_notification),
@@ -189,6 +205,8 @@ enum Command {
         id: String,
         reply: mpsc::Sender<io::Result<()>>,
     },
+    /// A sample verdict is ready. Only wakes the thread; verdicts have their own channel.
+    Wake,
     #[cfg(test)]
     Reconcile {
         rescan: bool,
@@ -206,6 +224,9 @@ enum Command {
     Recover(mpsc::Sender<io::Result<()>>),
     #[cfg(test)]
     Initialized(mpsc::Sender<io::Result<bool>>),
+    /// `(waiting saves, checks in progress)`.
+    #[cfg(test)]
+    Admissions(mpsc::Sender<io::Result<(usize, usize)>>),
 }
 
 impl WorkspaceWatcher {
@@ -215,6 +236,19 @@ impl WorkspaceWatcher {
         worker: Arc<RunWorker>,
     ) -> io::Result<Self> {
         Self::start_with(root, config, worker, |_| {})
+    }
+
+    /// `start` with a hook before each contest-level sample check on the verifier thread.
+    #[cfg(test)]
+    pub(super) fn start_with_verification_hook_for_test(
+        root: &Path,
+        config: RunnerConfig,
+        worker: Arc<RunWorker>,
+        hook: Arc<VerificationHook>,
+    ) -> io::Result<Self> {
+        Self::start_with(root, config, worker, move |index| {
+            index.verification_hook = Some(hook);
+        })
     }
 
     /// `start` with a hook at each startup point of the initial reconciliation.
@@ -243,6 +277,7 @@ impl WorkspaceWatcher {
         let stop = Arc::new(AtomicBool::new(false));
         let status = Arc::new(Mutex::new(WatchStatus::default()));
         let (commands, inbox) = mpsc::sync_channel(8);
+        let wake = commands.clone();
         let (ready, started) = mpsc::channel();
         let thread_stop = stop.clone();
         let thread_status = status.clone();
@@ -258,6 +293,7 @@ impl WorkspaceWatcher {
                     thread_stop,
                     thread_status,
                 );
+                index.wake = Some(wake);
                 configure(&mut index);
                 // Ready after discovery and the directory registrations. Contests are indexed
                 // in the background, the opened one first (`attach`).
@@ -270,8 +306,9 @@ impl WorkspaceWatcher {
                 );
                 let result = initial.and_then(|()| index.run(&inbox));
                 let cleanup = index.retire_all();
+                let verifier = index.stop_verifier();
                 let released = index.release_registrations();
-                result.and(cleanup).and(released)
+                result.and(cleanup).and(verifier).and(released)
             })?;
         let mut watcher = Self {
             stop,
@@ -373,12 +410,48 @@ impl WorkspaceWatcher {
     }
 
     /// Runs one existing source through the production notification batch, and returns
-    /// after its admission.
+    /// after its admission, including the sample checks it waited for.
     #[cfg(test)]
     pub(super) fn notify_for_test(&self, source: &Path) -> io::Result<()> {
+        self.notify_unsettled_for_test(source)?;
+        self.settle_admissions_for_test()
+    }
+
+    /// One production batch of observed paths, then the sample checks its saves wait for.
+    #[cfg(test)]
+    fn source_batch_for_test(&self, paths: Vec<PathBuf>) -> io::Result<()> {
+        self.request(|reply| Command::SourceBatch(paths, reply))?;
+        self.settle_admissions_for_test()
+    }
+
+    /// Waits until no save waits for a sample check.
+    #[cfg(test)]
+    pub(super) fn settle_admissions_for_test(&self) -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while self.admissions_for_test()?.0 != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "saves still wait for their sample checks: {}",
+                self.saves().describe_for_test()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+
+    /// `notify_for_test` without waiting for sample checks: returns after the save is
+    /// admitted or has reserved its place.
+    #[cfg(test)]
+    pub(super) fn notify_unsettled_for_test(&self, source: &Path) -> io::Result<()> {
         let directory = watcher::watch_directory(source.parent().expect("source has a parent"))?;
         let observed = directory.join(source.file_name().expect("source has a name"));
         self.request(|reply| Command::SourceBatch(vec![observed], reply))
+    }
+
+    /// `(saves waiting for a sample check, checks in progress)`.
+    #[cfg(test)]
+    pub(super) fn admissions_for_test(&self) -> io::Result<(usize, usize)> {
+        self.request(Command::Admissions)
     }
 
     /// Waits until the native stream delivers and no registration or fingerprint work
@@ -494,6 +567,20 @@ struct WatchIndex {
     initializing: bool,
     /// Contests were indexed since the status was last published.
     indexed_unpublished: bool,
+    /// Saves processed while an earlier save waits for its contest's sample check, or that
+    /// wait themselves, in processing order. Each is admitted, rejected or dropped in this
+    /// order; none is published before it is admitted.
+    admissions: VecDeque<Admission>,
+    next_admission: u64,
+    next_token: u64,
+    /// Started on the first sample check that a save waits for.
+    verifier: Option<SampleVerifier>,
+    /// Wakes `run` when a verdict is ready. `None` in tests that drive the index directly.
+    wake: Option<mpsc::SyncSender<Command>>,
+    /// A wake is in the command channel.
+    waking: Arc<AtomicBool>,
+    #[cfg(test)]
+    verification_hook: Option<Arc<VerificationHook>>,
     #[cfg(test)]
     startup_hook: Option<Box<StartupHook>>,
     #[cfg(all(test, not(target_os = "macos")))]
@@ -543,20 +630,60 @@ struct WatchedContest {
     /// first use of this generation and only a pass is cached. A new generation (Refresh,
     /// Migrate, manifest or route change) starts unverified, and so does every contest
     /// after a topology notification, which covers replacing or removing `tests`.
-    samples_verified: Cell<bool>,
+    samples: SampleCheck,
+}
+
+/// The contest-level sample check of one generation.
+enum SampleCheck {
+    Unverified,
+    /// On the verifier thread. Only a verdict with this token applies; invalidation replaces
+    /// the state and cancels the job. Saves reserved through `through` wait for it.
+    Verifying {
+        token: u64,
+        cancel: Arc<AtomicBool>,
+        through: u64,
+    },
+    Verified,
 }
 
 impl WatchedContest {
-    /// `Ok(None)` admits the contest. `Ok(Some(_))` requires repair and `Err` means the
-    /// check could not complete; neither may run.
-    fn admit_samples(&self) -> io::Result<Option<RepairReason>> {
-        if self.samples_verified.get() {
+    fn samples_verified(&self) -> bool {
+        matches!(self.samples, SampleCheck::Verified)
+    }
+
+    /// Forgets a pass and makes the verdict of a check in progress inapplicable.
+    fn invalidate_samples(&mut self) {
+        if let SampleCheck::Verifying { cancel, .. } = &self.samples {
+            cancel.store(true, Ordering::Release);
+        }
+        self.samples = SampleCheck::Unverified;
+    }
+
+    /// The check on this thread, for attaching a view. `Ok(None)` admits the contest.
+    /// `Ok(Some(_))` requires repair and `Err` means the check could not complete; neither
+    /// may run. A check in progress for saves is superseded: they wait for this result.
+    fn admit_samples_now(&mut self) -> io::Result<Option<RepairReason>> {
+        if self.samples_verified() {
             return Ok(None);
         }
-        let rejection = self.context.verify_watch_samples()?;
-        self.samples_verified.set(rejection.is_none());
+        self.invalidate_samples();
+        let rejection = self.context.verify_watch_samples(&|| false)?;
+        if rejection.is_none() {
+            self.samples = SampleCheck::Verified;
+        }
         Ok(rejection)
     }
+}
+
+/// A save that waits for its turn. Its fingerprint is already consumed, like that of an
+/// admitted save, so a late callback for the same write is deduplicated as before.
+struct Admission {
+    serial: u64,
+    path: PathBuf,
+    epoch: u64,
+    notified: bool,
+    /// Reserved for an existing source. A removal takes no sequence, as before.
+    sequence: Option<u64>,
 }
 
 struct SourceEntry {
@@ -606,6 +733,14 @@ impl WatchIndex {
             unstamped: VecDeque::new(),
             initializing: false,
             indexed_unpublished: false,
+            admissions: VecDeque::new(),
+            next_admission: 0,
+            next_token: 0,
+            verifier: None,
+            wake: None,
+            waking: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            verification_hook: None,
             #[cfg(test)]
             startup_hook: None,
             #[cfg(all(test, not(target_os = "macos")))]
@@ -694,6 +829,9 @@ impl WatchIndex {
         if self.is_stopping() {
             return Ok(());
         }
+        // Saves whose sample check has completed are admitted before later batches, which
+        // queue behind any save still waiting.
+        self.advance_admissions()?;
         // Held callbacks keep their arrival order only if their contests are indexed before
         // the batch that follows them is taken.
         self.index_notified();
@@ -722,7 +860,8 @@ impl WatchIndex {
             *manifest_poll = Instant::now() + MANIFEST_POLL;
         }
         self.advance_initialization();
-        self.advance_recovery(SourceEvent::Recovery)
+        self.advance_recovery(SourceEvent::Recovery)?;
+        self.advance_admissions()
     }
 
     fn handle(&mut self, command: Command) {
@@ -745,6 +884,7 @@ impl WatchIndex {
                 self.paused.remove(&id);
                 let _ = reply.send(self.reconcile(None));
             }
+            Command::Wake => self.waking.store(false, Ordering::Release),
             #[cfg(test)]
             Command::Reconcile { rescan, reply } => {
                 let result = self.reconcile(None);
@@ -794,11 +934,21 @@ impl WatchIndex {
                 let _ = reply.send(Ok(self.file_watcher.probe_drained_for_test()
                     && !self.has_recovery_work()
                     && !self.has_init_work()
-                    && !self.topology_dirty));
+                    && !self.topology_dirty
+                    && self.admissions.is_empty()));
             }
             #[cfg(test)]
             Command::Initialized(reply) => {
                 let _ = reply.send(Ok(!self.has_init_work()));
+            }
+            #[cfg(test)]
+            Command::Admissions(reply) => {
+                let checking = self
+                    .contests
+                    .values()
+                    .filter(|contest| matches!(contest.samples, SampleCheck::Verifying { .. }))
+                    .count();
+                let _ = reply.send(Ok((self.admissions.len(), checking)));
             }
         }
     }
@@ -822,7 +972,7 @@ impl WatchIndex {
             self.status
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .accepted
+                .reserved
         });
         self.suspended = false;
         Ok(Attached {
@@ -844,6 +994,18 @@ impl WatchIndex {
             status.latest_notification = None;
             status.pending_notification = None;
         }
+        // Saves still waiting for a sample check belong to the ending session, like queued
+        // runs: they are absorbed. Their fingerprints are consumed; a late callback for the
+        // same write after the next open is deduplicated.
+        for admission in std::mem::take(&mut self.admissions) {
+            if let Some(source) = self
+                .sources
+                .get_mut(&admission.path)
+                .filter(|source| source.epoch == admission.epoch)
+            {
+                source.require_new_write = true;
+            }
+        }
         // A Refresh pause belongs to its contest view.
         if !self.paused.is_empty() {
             self.paused.clear();
@@ -864,7 +1026,7 @@ impl WatchIndex {
             renewed.insert(contest.epoch, generation.scope().clone());
             contest.context = context;
             contest.results = results;
-            contest.samples_verified.set(false);
+            contest.invalidate_samples();
         }
         for source in self.sources.values_mut() {
             if let Some(scope) = renewed.get(&source.epoch) {
@@ -905,8 +1067,8 @@ impl WatchIndex {
         self.open(destination, contest)
     }
 
-    fn open(&self, destination: &Path, contest: &Contest) -> io::Result<RunRegistration> {
-        let watched = self.contests.get(&contest.contest_id).ok_or_else(|| {
+    fn open(&mut self, destination: &Path, contest: &Contest) -> io::Result<RunRegistration> {
+        let watched = self.contests.get_mut(&contest.contest_id).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 format!(
@@ -922,7 +1084,11 @@ impl WatchIndex {
                 "contest changed before attaching its Workspace view",
             ));
         }
-        if let Some(reason) = watched.admit_samples()? {
+        let checked = watched.admit_samples_now();
+        let registration = (watched.context.generation.clone(), watched.results.clone());
+        // Saves that waited for a check this one superseded wait for a new one if it failed.
+        self.restart_sample_checks();
+        if let Some(reason) = checked? {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -932,7 +1098,7 @@ impl WatchIndex {
                 ),
             ));
         }
-        Ok((watched.context.generation.clone(), watched.results.clone()))
+        Ok(registration)
     }
 
     fn process(&mut self, batch: WorkspaceBatch) -> io::Result<()> {
@@ -945,12 +1111,16 @@ impl WatchIndex {
         if batch.reconcile || batch.rescan {
             // Topology notifications include replacing or removing a contest's `tests`
             // entry. Sample files inside it are not watched; check them again on next use.
-            for contest in self.contests.values() {
-                contest.samples_verified.set(false);
+            for contest in self.contests.values_mut() {
+                contest.invalidate_samples();
             }
         }
         if reconcile {
             self.reconcile(batch.error.as_deref())?;
+        }
+        if batch.reconcile || batch.rescan {
+            // Saves that waited for an invalidated check, of generations still live.
+            self.restart_sample_checks();
         }
         let mut verified = HashMap::new();
         for (path, epoch) in batch.paths {
@@ -1121,49 +1291,18 @@ impl WatchIndex {
         {
             return Ok(());
         }
-        if !unchanged {
-            let rejection = match contest.admit_samples() {
-                Ok(None) => None,
-                Ok(Some(reason)) => Some(format!(
-                    "{}: contest data requires repair ({}); saves are not run",
-                    contest.context.destination().display(),
-                    reason.description()
-                )),
-                Err(error) => {
-                    // A replaced directory is retired by the next reconciliation.
-                    self.retry = true;
-                    Some(format!(
-                        "{}: cannot verify samples ({error}); saves are not run",
-                        contest.context.destination().display()
-                    ))
-                }
-            };
-            let id = source.target.scope.contest_id().to_owned();
-            if let Some(warning) = rejection {
-                // Same outcome as an unhealthy contest before deferral: the write becomes
-                // the baseline and is never run, even after the samples are repaired.
-                source.stamp = stamp;
-                source.baseline_pending = false;
-                source.require_new_write = !notified;
-                self.sample_warnings.insert(id, warning);
-                self.publish_status();
-                return Ok(());
-            }
-            if self.sample_warnings.remove(&id).is_some() {
-                self.publish_status();
-            }
+        // A save is admitted here only when its contest's sample check has passed and no
+        // earlier save is waiting. Otherwise it reserves its place: the check runs on the
+        // verifier thread and this thread goes on with commands and notifications.
+        let id = source.target.scope.contest_id().to_owned();
+        let ready = !unchanged && contest.samples_verified() && self.admissions.is_empty();
+        if ready && self.sample_warnings.remove(&id).is_some() {
+            self.publish_status();
         }
         let Some(source) = self
             .sources
             .get_mut(path)
             .filter(|source| source.epoch == epoch)
-        else {
-            return Ok(());
-        };
-        let Some(contest) = self
-            .contests
-            .get(source.target.scope.contest_id())
-            .filter(|contest| contest.epoch == epoch)
         else {
             return Ok(());
         };
@@ -1179,13 +1318,64 @@ impl WatchIndex {
             return Ok(());
         }
 
+        // Consumed now, whether the save is admitted now, later or never: a write rejected by
+        // the sample check becomes the baseline and is never run, as before.
         source.stamp = stamp;
         source.baseline_pending = false;
         source.require_new_write = !notified;
+        let exists = source.stamp.is_some();
+        if ready {
+            return self.admit(path, epoch, notified, exists, None);
+        }
+        let sequence = exists.then(|| {
+            let mut status = self
+                .status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            status.reserved += 1;
+            status.reserved
+        });
+        self.next_admission += 1;
+        self.admissions.push_back(Admission {
+            serial: self.next_admission,
+            path: path.to_path_buf(),
+            epoch,
+            notified,
+            sequence,
+        });
+        self.request_sample_check(&id);
+        Ok(())
+    }
+
+    /// Sends the run request of a save, or the removal of its source, with the sequence it
+    /// reserved or a new one. The send and the sequence share the status lock, the boundary
+    /// at which a manual switch fences saves.
+    fn admit(
+        &self,
+        path: &Path,
+        epoch: u64,
+        notified: bool,
+        exists: bool,
+        sequence: Option<u64>,
+    ) -> io::Result<()> {
+        let Some(source) = self
+            .sources
+            .get(path)
+            .filter(|source| source.epoch == epoch)
+        else {
+            return Ok(());
+        };
+        let Some(contest) = self
+            .contests
+            .get(source.target.scope.contest_id())
+            .filter(|contest| contest.epoch == epoch)
+        else {
+            return Ok(());
+        };
         let generation = &contest.context.generation;
         let gate = generation.source_gate(&source.target.task_id);
         let sender = self.worker.sender();
-        if source.stamp.is_some() {
+        if exists {
             let revision = gate.select_source(source.language);
             let request = RunRequest {
                 run_id: generation.next_run_id(),
@@ -1207,13 +1397,17 @@ impl WatchIndex {
                 .send(RunWorkerCommand::Run(request))
                 .map_err(|_| closed())?;
             status.accepted += 1;
+            let sequence = sequence.unwrap_or_else(|| {
+                status.reserved += 1;
+                status.reserved
+            });
             let origin = if notified {
                 SaveOrigin::Notification
             } else {
                 SaveOrigin::Reconciliation
             };
             let save = SaveReceipt {
-                sequence: status.accepted,
+                sequence,
                 target: source.target.clone(),
                 language: source.language,
                 path: source.path.clone(),
@@ -1245,6 +1439,265 @@ impl WatchIndex {
         Ok(())
     }
 
+    /// Starts the sample check of `id` if a waiting save needs it and none is in progress.
+    fn request_sample_check(&mut self, id: &str) {
+        let Some(contest) = self.contests.get(id) else {
+            return;
+        };
+        if !matches!(contest.samples, SampleCheck::Unverified)
+            || !self
+                .admissions
+                .iter()
+                .any(|admission| admission.epoch == contest.epoch)
+        {
+            return;
+        }
+        self.next_token += 1;
+        let token = self.next_token;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let job = Job {
+            token,
+            context: contest.context.clone(),
+            cancel: cancel.clone(),
+        };
+        let through = self.next_admission;
+        if let Some(contest) = self.contests.get_mut(id) {
+            contest.samples = SampleCheck::Verifying {
+                token,
+                cancel,
+                through,
+            };
+        }
+        let submitted = match self.verifier.as_ref() {
+            Some(verifier) => verifier.submit(job),
+            None => Err(job),
+        };
+        let Err(job) = submitted else {
+            return;
+        };
+        // Not started yet, or ended (a panic). A new thread serves later checks; a failure
+        // to start one rejects the waiting saves like a check that could not complete.
+        self.verifier = None;
+        let wake = self.wake.clone();
+        let waking = self.waking.clone();
+        let started = SampleVerifier::spawn(
+            move || {
+                // At most one wake in the command channel. Without one, the next turn (at
+                // most `POLL` later) still takes the verdict.
+                if let Some(wake) = &wake
+                    && !waking.swap(true, Ordering::AcqRel)
+                    && wake.try_send(Command::Wake).is_err()
+                {
+                    waking.store(false, Ordering::Release);
+                }
+            },
+            #[cfg(test)]
+            self.verification_hook.clone(),
+        );
+        let outcome = started.and_then(|verifier| {
+            let submitted = verifier
+                .submit(job)
+                .map_err(|_| io::Error::other("contest-level sample check thread ended"));
+            self.verifier = Some(verifier);
+            submitted
+        });
+        if let Err(error) = outcome {
+            self.apply_verdict(Verdict {
+                token,
+                outcome: Err(error),
+            });
+        }
+    }
+
+    /// After an invalidation: starts the checks that waiting saves need again.
+    fn restart_sample_checks(&mut self) {
+        let waiting: Vec<_> = self
+            .contests
+            .iter()
+            .filter(|(_, contest)| {
+                self.admissions
+                    .iter()
+                    .any(|admission| admission.epoch == contest.epoch)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in waiting {
+            self.request_sample_check(&id);
+        }
+    }
+
+    /// Applies verdicts, then admits waiting saves in order while their contests have
+    /// passed. A save of a retired generation is dropped; one whose check failed was removed
+    /// by its verdict. Waiting stops at the first save whose check is still in progress.
+    fn advance_admissions(&mut self) -> io::Result<()> {
+        loop {
+            let taken = match self.verifier.as_ref() {
+                Some(verifier) => verifier.take(),
+                None => Taken::Empty,
+            };
+            match taken {
+                Taken::Verdict(verdict) => self.apply_verdict(verdict),
+                Taken::Empty => break,
+                Taken::Ended => {
+                    self.verifier = None;
+                    let tokens: Vec<_> = self
+                        .contests
+                        .values()
+                        .filter_map(|contest| match contest.samples {
+                            SampleCheck::Verifying { token, .. } => Some(token),
+                            _ => None,
+                        })
+                        .collect();
+                    for token in tokens {
+                        self.apply_verdict(Verdict {
+                            token,
+                            outcome: Err(io::Error::other(
+                                "contest-level sample check thread ended",
+                            )),
+                        });
+                    }
+                    break;
+                }
+            }
+        }
+        if self.admissions.is_empty() || self.is_stopping() {
+            return Ok(());
+        }
+        let mut admitted = false;
+        while let Some(admission) = self.admissions.front() {
+            if self.is_stopping() {
+                return Ok(());
+            }
+            let contest = self
+                .sources
+                .get(&admission.path)
+                .filter(|source| source.epoch == admission.epoch)
+                .and_then(|source| self.contests.get(source.target.scope.contest_id()))
+                .filter(|contest| contest.epoch == admission.epoch)
+                .filter(|contest| !contest.context.is_stale());
+            let Some(contest) = contest else {
+                self.admissions.pop_front();
+                continue;
+            };
+            match contest.samples {
+                SampleCheck::Verified => {}
+                SampleCheck::Verifying { .. } => break,
+                SampleCheck::Unverified => {
+                    let id = contest.context.generation.scope().contest_id().to_owned();
+                    self.request_sample_check(&id);
+                    // A failure to start rejects the save at once; look at the next one.
+                    if self
+                        .contests
+                        .get(&id)
+                        .is_some_and(|contest| matches!(contest.samples, SampleCheck::Unverified))
+                    {
+                        continue;
+                    }
+                    break;
+                }
+            }
+            let admission = self.admissions.pop_front().expect("front admission");
+            let exists = admission.sequence.is_some();
+            self.admit(
+                &admission.path,
+                admission.epoch,
+                admission.notified,
+                exists,
+                admission.sequence,
+            )?;
+            admitted |= admission.notified;
+        }
+        if admitted {
+            // Like the end of a batch: the latest admitted notification is the view candidate.
+            let mut status = self
+                .status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(save) = status.pending_notification.take() {
+                status.latest_notification = Some(save);
+            }
+        }
+        Ok(())
+    }
+
+    /// A verdict applies only to the check that is still in progress with its token: the
+    /// same generation, with no invalidation (topology notification, Home, a view's own
+    /// check) since it was submitted.
+    fn apply_verdict(&mut self, verdict: Verdict) {
+        let Some((id, through)) =
+            self.contests
+                .iter()
+                .find_map(|(id, contest)| match contest.samples {
+                    SampleCheck::Verifying { token, through, .. } if token == verdict.token => {
+                        Some((id.clone(), through))
+                    }
+                    _ => None,
+                })
+        else {
+            return;
+        };
+        let contest = self.contests.get_mut(&id).expect("verifying contest");
+        let destination = contest.context.destination().to_path_buf();
+        let epoch = contest.epoch;
+        let warning = match verdict.outcome {
+            Ok(None) => {
+                contest.samples = SampleCheck::Verified;
+                if self.sample_warnings.remove(&id).is_some() {
+                    self.publish_status();
+                }
+                return;
+            }
+            Ok(Some(reason)) => format!(
+                "{}: contest data requires repair ({}); saves are not run",
+                destination.display(),
+                reason.description()
+            ),
+            Err(error) => {
+                // A replaced directory is retired by the next reconciliation.
+                self.retry = true;
+                format!(
+                    "{}: cannot verify samples ({error}); saves are not run",
+                    destination.display()
+                )
+            }
+        };
+        // A failure is not kept. Saves reserved after the check started are checked again.
+        contest.samples = SampleCheck::Unverified;
+        self.admissions
+            .retain(|admission| admission.epoch != epoch || admission.serial > through);
+        self.sample_warnings.insert(id.clone(), warning);
+        self.publish_status();
+        self.request_sample_check(&id);
+    }
+
+    /// Ends the verifier thread, cancelling a check in progress at its next problem boundary.
+    fn stop_verifier(&mut self) -> io::Result<()> {
+        self.admissions.clear();
+        self.verifier
+            .take()
+            .map_or(Ok(()), |verifier| verifier.stop(VERIFIER_STOP_LIMIT))
+    }
+
+    /// Applies every verdict and admits every save that waits for one, on this thread.
+    #[cfg(test)]
+    fn settle_admissions(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        self.advance_admissions().unwrap();
+        while !self.admissions.is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "saves still wait for their sample checks"
+            );
+            let taken = self.verifier.as_ref().map_or(Taken::Empty, |verifier| {
+                verifier.take_within(Duration::from_millis(50))
+            });
+            if let Taken::Verdict(verdict) = taken {
+                self.apply_verdict(verdict);
+            }
+            self.advance_admissions().unwrap();
+        }
+    }
+
     fn retire(&mut self, id: &str) -> io::Result<()> {
         self.retire_many(std::iter::once(id.to_owned()))
     }
@@ -1254,7 +1707,8 @@ impl WatchIndex {
         let mut scopes = HashSet::new();
         for id in ids {
             self.sample_warnings.remove(&id);
-            if let Some(contest) = self.contests.remove(&id) {
+            if let Some(mut contest) = self.contests.remove(&id) {
+                contest.invalidate_samples();
                 let _ = contest.results.send(Message::WorkspaceWatchInvalidated);
                 epochs.insert(contest.epoch);
                 scopes.insert(contest.context.generation.scope().clone());
@@ -1265,6 +1719,9 @@ impl WatchIndex {
         }
         self.sources
             .retain(|_, source| !epochs.contains(&source.epoch));
+        // Saves of a retired generation are never admitted.
+        self.admissions
+            .retain(|admission| !epochs.contains(&admission.epoch));
         if self.worker.is_stopping() {
             return Ok(());
         }
@@ -1574,7 +2031,7 @@ impl WatchIndex {
                 context,
                 results,
                 epoch,
-                samples_verified: Cell::new(false),
+                samples: SampleCheck::Unverified,
             },
         );
         Ok(())
@@ -1910,7 +2367,14 @@ mod tests {
         index
     }
 
+    /// One turn, then the sample checks that its saves wait for.
     fn step(index: &mut WatchIndex, command: Option<Command>) {
+        step_unsettled(index, command);
+        index.settle_admissions();
+    }
+
+    /// One turn. Saves that wait for a sample check stay waiting.
+    fn step_unsettled(index: &mut WatchIndex, command: Option<Command>) {
         let mut periodic = Instant::now() + RECONCILE_INTERVAL;
         let mut manifest_poll = Instant::now() + MANIFEST_POLL;
         index
@@ -2136,6 +2600,7 @@ mod tests {
             .take_ready_at(Instant::now() + Duration::from_secs(1))
             .unwrap();
         index.process(batch).unwrap();
+        index.settle_admissions();
     }
 
     /// Waits for a probe written after every earlier change in `directory`. One directory's
@@ -2151,6 +2616,7 @@ mod tests {
                 .take_ready_at(Instant::now() + Duration::from_secs(1))
             {
                 index.process(batch).unwrap();
+                index.settle_admissions();
             }
             if index.file_watcher.probe_drained_for_test() {
                 return;
@@ -2176,6 +2642,7 @@ mod tests {
         while index.has_recovery_work() {
             index.advance_recovery(SourceEvent::Recovery).unwrap();
         }
+        index.settle_admissions();
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -2713,6 +3180,7 @@ mod tests {
             .take_ready_at(stamp + Duration::from_millis(150))
             .unwrap();
         index.process(ready).unwrap();
+        index.settle_admissions();
         assert_eq!(
             saves.latest_after(0).0.unwrap().origin,
             SaveOrigin::Notification
@@ -2945,7 +3413,13 @@ mod tests {
         .unwrap();
     }
 
+    /// One notification batch for `path`, then the sample check that the save waits for.
     fn notify(index: &mut WatchIndex, path: &Path) {
+        notify_unsettled(index, path);
+        index.settle_admissions();
+    }
+
+    fn notify_unsettled(index: &mut WatchIndex, path: &Path) {
         let observed = observed(path);
         let epoch = index.sources[&observed].epoch;
         index
@@ -2990,7 +3464,7 @@ mod tests {
     }
 
     fn verified(index: &WatchIndex, id: &str) -> bool {
-        index.contests[id].samples_verified.get()
+        index.contests[id].samples_verified()
     }
 
     #[cfg(any(unix, windows))]
@@ -3233,6 +3707,7 @@ mod tests {
                     peak_paths: 0,
                 })
                 .unwrap();
+            index.settle_admissions();
         };
         let finished = |app: &mut WatchApp, problem: usize, after: u64| {
             app.select_problem(problem);
@@ -3688,9 +4163,7 @@ mod tests {
         watcher.request(Command::DropNotifications).unwrap();
         #[cfg(target_os = "macos")]
         {
-            watcher
-                .request(|reply| Command::SourceBatch(vec![path.clone()], reply))
-                .unwrap();
+            watcher.source_batch_for_test(vec![path.clone()]).unwrap();
             assert_eq!(watcher.status().accepted, 0);
         }
         fs::write(&path, "print(1)\n").unwrap();
@@ -3699,9 +4172,7 @@ mod tests {
             wait_for(|| watcher.status().latest_save).origin,
             SaveOrigin::Reconciliation
         );
-        watcher
-            .request(|reply| Command::SourceBatch(vec![path.clone()], reply))
-            .unwrap();
+        watcher.source_batch_for_test(vec![path.clone()]).unwrap();
         assert_eq!(watcher.status().accepted, 1);
         assert!(watcher.saves().latest_after(0).0.is_none());
 
@@ -3714,9 +4185,7 @@ mod tests {
             .set_modified(before + Duration::from_secs(2))
             .unwrap();
         assert_ne!(before, fs::metadata(&path).unwrap().modified().unwrap());
-        watcher
-            .request(|reply| Command::SourceBatch(vec![path], reply))
-            .unwrap();
+        watcher.source_batch_for_test(vec![path]).unwrap();
         assert_eq!(watcher.status().accepted, 2);
         assert_eq!(
             watcher.saves().latest_after(0).0.unwrap().origin,
@@ -3745,7 +4214,7 @@ mod tests {
                 .join(path.file_name().unwrap())
         };
         watcher
-            .request(|reply| Command::SourceBatch(vec![observed(&first), observed(&last)], reply))
+            .source_batch_for_test(vec![observed(&first), observed(&last)])
             .unwrap();
         assert_eq!(watcher.status().accepted, 2);
         let saves = watcher.saves();
@@ -3922,7 +4391,7 @@ mod tests {
             index
                 .contests
                 .values()
-                .all(|contest| !contest.samples_verified.get())
+                .all(|contest| !contest.samples_verified())
         );
 
         let attached = reopen(&mut index, root, &a);
@@ -4684,5 +5153,678 @@ mod tests {
         assert!(!results.is_registered());
         // Windows: no handle below the parent is left open.
         fs::rename(&group, root.join("group moved")).unwrap();
+    }
+
+    // P4B: contest-level sample checks on the verifier thread, saves admitted in the order
+    // they were processed.
+
+    /// Holds the sample checks of chosen contests on the verifier thread and counts them.
+    #[derive(Default)]
+    struct CheckGate {
+        state: Mutex<GateState>,
+        changed: std::sync::Condvar,
+    }
+
+    #[derive(Default)]
+    struct GateState {
+        held: HashSet<String>,
+        calls: HashMap<String, usize>,
+        cancelled: usize,
+        panic_next: HashSet<String>,
+    }
+
+    impl CheckGate {
+        fn hook(self: &Arc<Self>) -> Arc<VerificationHook> {
+            let gate = self.clone();
+            Arc::new(move |id: &str, cancelled: &dyn Fn() -> bool| {
+                let mut state = gate.state.lock().unwrap();
+                *state.calls.entry(id.to_owned()).or_default() += 1;
+                gate.changed.notify_all();
+                if state.panic_next.remove(id) {
+                    drop(state);
+                    panic!("sample check thread panicked for test");
+                }
+                while state.held.contains(id) {
+                    if cancelled() {
+                        state.cancelled += 1;
+                        gate.changed.notify_all();
+                        return Err(verifier::cancelled_error());
+                    }
+                    state = gate
+                        .changed
+                        .wait_timeout(state, Duration::from_millis(5))
+                        .unwrap()
+                        .0;
+                }
+                Ok(())
+            })
+        }
+
+        fn hold(&self, id: &str) {
+            self.state.lock().unwrap().held.insert(id.to_owned());
+        }
+
+        fn release(&self, id: &str) {
+            self.state.lock().unwrap().held.remove(id);
+            self.changed.notify_all();
+        }
+
+        fn panic_next(&self, id: &str) {
+            self.state.lock().unwrap().panic_next.insert(id.to_owned());
+        }
+
+        fn calls(&self, id: &str) -> usize {
+            self.state
+                .lock()
+                .unwrap()
+                .calls
+                .get(id)
+                .copied()
+                .unwrap_or(0)
+        }
+
+        /// Waits until `id` has been checked (or is being checked) `count` times.
+        #[track_caller]
+        fn wait_calls(&self, id: &str, count: usize) {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut state = self.state.lock().unwrap();
+            while state.calls.get(id).copied().unwrap_or(0) < count {
+                assert!(
+                    Instant::now() < deadline,
+                    "{id} was not checked {count} times"
+                );
+                state = self
+                    .changed
+                    .wait_timeout(state, Duration::from_millis(20))
+                    .unwrap()
+                    .0;
+            }
+        }
+
+        #[track_caller]
+        fn wait_cancelled(&self, count: usize) {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut state = self.state.lock().unwrap();
+            while state.cancelled < count {
+                assert!(Instant::now() < deadline, "a held check was not cancelled");
+                state = self
+                    .changed
+                    .wait_timeout(state, Duration::from_millis(20))
+                    .unwrap()
+                    .0;
+            }
+        }
+    }
+
+    /// `large_fixture` with one sample per problem, so the check reads 2 files per problem.
+    fn large_fixture_with_samples(root: &Path, id: &str, problems: usize) -> Contest {
+        let mut contest = large_fixture(root, id, problems);
+        let directory = root.join(id);
+        for problem in &mut contest.problems {
+            problem.sample_count = 1;
+            workspace::save_samples(
+                &directory,
+                problem,
+                &[Sample {
+                    input: "1\n".into(),
+                    output: "1\n".into(),
+                }],
+            )
+            .unwrap();
+        }
+        workspace::save_metadata(&directory, &contest).unwrap();
+        contest
+    }
+
+    fn gated_index(root: &Path, gate: &Arc<CheckGate>) -> WatchIndex {
+        let mut index = stepped_index(root);
+        index.verification_hook = Some(gate.hook());
+        index
+    }
+
+    fn waiting(index: &WatchIndex) -> usize {
+        index.admissions.len()
+    }
+
+    fn reserved(index: &WatchIndex) -> u64 {
+        index.status.lock().unwrap().reserved
+    }
+
+    /// Takes verdicts until `id`'s check is no longer in progress, without admitting more
+    /// than a turn would.
+    #[track_caller]
+    fn wait_checked(index: &mut WatchIndex, id: &str) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while index
+            .contests
+            .get(id)
+            .is_some_and(|contest| matches!(contest.samples, SampleCheck::Verifying { .. }))
+        {
+            assert!(Instant::now() < deadline, "{id} check did not finish");
+            thread::sleep(Duration::from_millis(2));
+            index.advance_admissions().unwrap();
+        }
+    }
+
+    /// With the real watcher thread: a held check of a 150-problem contest leaves the thread
+    /// free for an open, a Refresh pause and resume, status reads and another save. The later
+    /// save of a verified contest waits for the earlier one and both run in their order.
+    #[test]
+    fn a_held_sample_check_leaves_the_watch_thread_free_for_commands_and_saves() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        let small = contests(root, ["abc100".to_owned(), "abc101".to_owned()]);
+        large_fixture_with_samples(root, "abc900", 150);
+        let gate = Arc::new(CheckGate::default());
+        let worker = Arc::new(RunWorker::start_workspace().unwrap());
+        let watcher = Arc::new(
+            WorkspaceWatcher::start_with_verification_hook_for_test(
+                root,
+                RunnerConfig::default(),
+                worker.clone(),
+                gate.hook(),
+            )
+            .unwrap(),
+        );
+        watcher.wait_initialized_for_test().unwrap();
+        watcher.isolate_from_backend().unwrap();
+        watcher
+            .attach_registration(&root.join("abc100"), &small[0])
+            .unwrap();
+        gate.hold("abc900");
+        let large = root.join("abc900/001.py");
+        fs::write(&large, "print(1)\n").unwrap();
+        watcher.notify_unsettled_for_test(&large).unwrap();
+        gate.wait_calls("abc900", 1);
+        assert_eq!(watcher.admissions_for_test().unwrap(), (1, 1));
+        assert_eq!(
+            watcher.status().accepted,
+            0,
+            "not admitted before its check"
+        );
+        assert_eq!(watcher.status().reserved, 1, "its place is reserved");
+        assert!(
+            watcher.saves().latest_after(0).0.is_none(),
+            "nothing is published"
+        );
+
+        // UI requests are answered while the check is held.
+        let (done, answered) = mpsc::channel();
+        let requests = watcher.clone();
+        let other = small[1].clone();
+        let destination = root.join("abc101");
+        thread::spawn(move || {
+            let attached = requests.attach_registration(&destination, &other).is_ok();
+            let paused = requests.pause("abc101").is_ok() && requests.resume("abc101").is_ok();
+            let reopened = requests.attach_registration(&destination, &other).is_ok();
+            let _ = done.send(attached && paused && reopened);
+        });
+        assert!(
+            answered.recv_timeout(Duration::from_secs(8)).unwrap(),
+            "open, pause and resume succeed while a check is held"
+        );
+        // The reconciliations attached the backend again; only test batches are admitted.
+        watcher.isolate_from_backend().unwrap();
+
+        // A later save of a verified contest waits behind the held one.
+        let ordinary = root.join("abc101/A.py");
+        fs::write(&ordinary, "print(2)\n").unwrap();
+        watcher.notify_unsettled_for_test(&ordinary).unwrap();
+        assert_eq!(watcher.admissions_for_test().unwrap(), (2, 1));
+        assert_eq!(watcher.status().accepted, 0);
+        assert_eq!(watcher.status().reserved, 2);
+
+        gate.release("abc900");
+        watcher.settle_admissions_for_test().unwrap();
+        let status = watcher.status();
+        assert_eq!(status.accepted, 2);
+        let latest = status.latest_save.unwrap();
+        assert_eq!(latest.target.scope.contest_id(), "abc101");
+        assert_eq!(latest.sequence, 2);
+        let candidate = watcher.saves().latest_after(0).0.unwrap();
+        assert_eq!(
+            candidate.sequence, 2,
+            "the latest save is the view candidate"
+        );
+        assert!(!watcher.saves().is_current(1));
+        assert_eq!(gate.calls("abc900"), 1);
+        assert_eq!(
+            gate.calls("abc101"),
+            0,
+            "an opened contest is checked on its view"
+        );
+        drop(candidate);
+        drop(latest);
+        let watcher = Arc::into_inner(watcher).unwrap();
+        stop(worker, watcher);
+    }
+
+    /// A later save never overtakes an earlier one whose check is still in progress, even
+    /// when its own contest needs no check; a failed check removes only its own saves; and a
+    /// later save of that contest is checked again (P1: no failure is kept). One verifier
+    /// thread completes checks in submission order, so "a later check ends first" is a
+    /// contest that is already verified (e.g. by its view).
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn saves_run_in_reserved_order_and_a_failed_check_does_not_hold_later_saves() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        fixture(root, "abc480", true);
+        let broken = fixture(root, "abc481", true);
+        let opened = fixture(root, "abc483", true);
+        break_samples(root, "abc481", BrokenSample::InvalidUtf8);
+        let gate = Arc::new(CheckGate::default());
+        let mut index = gated_index(root, &gate);
+        index
+            .prepare_and_open(&root.join("abc483"), &opened)
+            .unwrap();
+        let (failing, held, last) = (
+            root.join("abc481/A.py"),
+            root.join("abc480/A.py"),
+            root.join("abc483/A.py"),
+        );
+
+        gate.hold("abc480");
+        for path in [&failing, &held, &last] {
+            fs::write(path, "print(1)\n").unwrap();
+            notify_unsettled(&mut index, path);
+        }
+        assert_eq!(waiting(&index), 3);
+        assert_eq!(reserved(&index), 3);
+        gate.wait_calls("abc480", 1);
+        wait_checked(&mut index, "abc481");
+        assert_eq!(waiting(&index), 2, "the failed save left the queue");
+        assert!(warning(&index).contains("abc481"));
+        assert!(verified(&index, "abc483"));
+        assert_eq!(
+            accepted(&index),
+            0,
+            "a verified contest does not overtake a held save"
+        );
+
+        gate.release("abc480");
+        index.settle_admissions();
+        assert_eq!(accepted(&index), 2);
+        assert_eq!(
+            reserved(&index),
+            3,
+            "the rejected save keeps its number unused"
+        );
+        let latest = latest(&index);
+        assert_eq!(latest.target.scope.contest_id(), "abc483");
+        assert_eq!(latest.sequence, 3);
+        let saves = SaveReceipts(index.status.clone());
+        assert_eq!(saves.latest_after(0).0.unwrap().sequence, 3);
+        assert_eq!(saves.latest_after(2).0.unwrap().sequence, 3);
+
+        // Not kept: the next save of the repaired contest is checked again and runs.
+        repair_samples(root, &broken);
+        fs::write(&failing, "print(2)\n").unwrap();
+        notify(&mut index, &failing);
+        assert_eq!(accepted(&index), 3);
+        assert_eq!(gate.calls("abc481"), 2);
+        assert!(!warning(&index).contains("abc481"));
+    }
+
+    /// Saves of one contest, to the same or another problem, share the check in progress; a
+    /// resave while it is held keeps both requests in order, as two admitted saves would.
+    #[test]
+    fn saves_of_one_contest_share_its_check_in_progress() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        large_fixture_with_samples(root, "abc900", 90);
+        let gate = Arc::new(CheckGate::default());
+        let mut index = gated_index(root, &gate);
+        let (one, two) = (root.join("abc900/001.py"), root.join("abc900/002.py"));
+        gate.hold("abc900");
+        save_at(&one, "print(1)\n", 1);
+        notify_unsettled(&mut index, &one);
+        save_at(&two, "print(2)\n", 1);
+        notify_unsettled(&mut index, &two);
+        save_at(&one, "print(3)\n", 2);
+        notify_unsettled(&mut index, &one);
+        // A resave while the check is held is a new write: both saves of 001 wait, as two
+        // admitted saves would be queued (the scheduler keeps a problem's latest request).
+        assert_eq!(waiting(&index), 3);
+        gate.release("abc900");
+        index.settle_admissions();
+        assert_eq!(gate.calls("abc900"), 1, "one check for every waiting save");
+        assert_eq!(accepted(&index), 3);
+        assert_eq!(latest(&index).path, one);
+        assert_eq!(latest(&index).sequence, 3);
+        // Verified: the next save is admitted at once, without a check.
+        save_at(&two, "print(4)\n", 3);
+        notify_unsettled(&mut index, &two);
+        assert_eq!(accepted(&index), 4);
+        assert_eq!(waiting(&index), 0);
+        assert_eq!(gate.calls("abc900"), 1);
+    }
+
+    /// A verdict applies only to the generation and invalidation state it was started for.
+    #[test]
+    fn a_verdict_for_an_invalidated_or_retired_check_is_not_applied() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        let mut contest = fixture(root, "abc480", true);
+        fixture(root, "abc483", true);
+        let gate = Arc::new(CheckGate::default());
+        let mut index = gated_index(root, &gate);
+        let source = root.join("abc480/A.py");
+
+        // A topology notification (e.g. `tests` replaced) during the check: the held verdict
+        // is stale and the save waits for a new check.
+        gate.hold("abc480");
+        fs::write(&source, "print(1)\n").unwrap();
+        notify_unsettled(&mut index, &source);
+        gate.wait_calls("abc480", 1);
+        index
+            .process(WorkspaceBatch {
+                paths: Vec::new(),
+                reconcile: true,
+                rescan: false,
+                recover: false,
+                error: None,
+                peak_paths: 0,
+            })
+            .unwrap();
+        gate.wait_cancelled(1);
+        gate.wait_calls("abc480", 2);
+        assert_eq!(accepted(&index), 0);
+        gate.release("abc480");
+        index.settle_admissions();
+        assert_eq!(accepted(&index), 1);
+
+        // A Refresh pause retires the generation: its waiting save never runs.
+        let verified_before = gate.calls("abc480");
+        topology_notification(&mut index);
+        gate.hold("abc480");
+        fs::write(&source, "print(2)\n").unwrap();
+        notify_unsettled(&mut index, &source);
+        gate.wait_calls("abc480", verified_before + 1);
+        let (reply, result) = mpsc::channel();
+        step_unsettled(
+            &mut index,
+            Some(Command::Pause {
+                id: "abc480".into(),
+                reply,
+            }),
+        );
+        result.recv().unwrap().unwrap();
+        assert_eq!(
+            waiting(&index),
+            0,
+            "the retired generation's save left the queue"
+        );
+        gate.wait_cancelled(2);
+        gate.release("abc480");
+        index.settle_admissions();
+        assert_eq!(accepted(&index), 1);
+        let (reply, result) = mpsc::channel();
+        step(
+            &mut index,
+            Some(Command::Resume {
+                id: "abc480".into(),
+                reply,
+            }),
+        );
+        result.recv().unwrap().unwrap();
+        index.complete_initialization();
+
+        // Migrate changes the manifest: the reconciliation retires the generation, whose
+        // held save never runs, and the new generation starts unverified.
+        gate.hold("abc480");
+        fs::write(&source, "print(3)\n").unwrap();
+        notify_unsettled(&mut index, &source);
+        assert_eq!(waiting(&index), 1);
+        contest.problems[0].title = "Migrated".into();
+        workspace::save_metadata(&root.join("abc480"), &contest).unwrap();
+        index.reconcile(None).unwrap();
+        index.complete_initialization();
+        assert_eq!(waiting(&index), 0);
+        assert!(!verified(&index, "abc480"));
+        gate.release("abc480");
+        index.settle_admissions();
+        assert_eq!(accepted(&index), 1);
+    }
+
+    /// The manual switch fence (`accepted_sequence` at commit) covers saves reserved before
+    /// it, so a check that ends after a manual switch never moves the view back. A save
+    /// reserved after the switch is a candidate as before.
+    #[test]
+    fn a_manual_switch_fences_saves_reserved_before_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        fixture(root, "abc480", true);
+        let destination = root.join("abc483");
+        let opened = fixture(root, "abc483", true);
+        let gate = Arc::new(CheckGate::default());
+        let mut index = gated_index(root, &gate);
+        let saves = SaveReceipts(index.status.clone());
+        let hidden = root.join("abc480/A.py");
+        gate.hold("abc480");
+        fs::write(&hidden, "print(1)\n").unwrap();
+        notify_unsettled(&mut index, &hidden);
+
+        // The manual switch: open, then commit with the fence read after the open returned.
+        index.prepare_and_open(&destination, &opened).unwrap();
+        let fence = saves.accepted_sequence();
+        assert_eq!(fence, 1);
+        gate.release("abc480");
+        index.settle_admissions();
+        assert_eq!(accepted(&index), 1);
+        assert!(
+            saves.latest_after(fence).0.is_none(),
+            "a save processed before the switch is not offered after it"
+        );
+
+        fs::write(&hidden, "print(2)\n").unwrap();
+        notify(&mut index, &hidden);
+        assert_eq!(saves.latest_after(fence).0.unwrap().sequence, 2);
+    }
+
+    /// A recovered write waits in order like a notification and never becomes the view
+    /// candidate; the notification admitted before it stays the candidate.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn recovered_saves_wait_in_order_and_do_not_switch_the_view() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        fixture(root, "abc480", true);
+        fixture(root, "abc483", true);
+        let gate = Arc::new(CheckGate::default());
+        let mut index = gated_index(root, &gate);
+        let (notified, recovered) = (root.join("abc480/A.py"), root.join("abc483/A.py"));
+        gate.hold("abc480");
+        fs::write(&notified, "print(1)\n").unwrap();
+        notify_unsettled(&mut index, &notified);
+        // A lost notification: the pass recovers the write behind the waiting save.
+        fs::write(&recovered, "print(2)\n").unwrap();
+        lose_directory_notifications(&index.file_watcher, &root.join("abc483"));
+        index.recovery_requested = true;
+        while index.has_recovery_work() {
+            index.advance_recovery(SourceEvent::Recovery).unwrap();
+        }
+        assert_eq!(waiting(&index), 2);
+        gate.release("abc480");
+        index.settle_admissions();
+        assert_eq!(accepted(&index), 2);
+        assert_eq!(latest(&index).origin, SaveOrigin::Reconciliation);
+        let candidate = SaveReceipts(index.status.clone())
+            .latest_after(0)
+            .0
+            .unwrap();
+        assert_eq!(candidate.target.scope.contest_id(), "abc480");
+        assert_eq!(candidate.origin, SaveOrigin::Notification);
+        // A later pass does not admit the recovered write again.
+        periodic_pass(&mut index);
+        assert_eq!(accepted(&index), 2);
+    }
+
+    /// Home ends the session with the saves still waiting: they are absorbed, their late
+    /// verdict admits nothing, the reopen does not run them, and a late callback of the same
+    /// write is deduplicated. A new save after the reopen runs.
+    #[test]
+    fn home_discards_saves_waiting_for_a_check_and_the_reopen_never_runs_them() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        fixture(root, "abc480", true);
+        let opened = fixture(root, "abc483", true);
+        let gate = Arc::new(CheckGate::default());
+        let mut index = gated_index(root, &gate);
+        let source = root.join("abc480/A.py");
+        gate.hold("abc480");
+        save_at(&source, "print(1)\n", 1);
+        notify_unsettled(&mut index, &source);
+        gate.wait_calls("abc480", 1);
+        suspend(&mut index);
+        assert_eq!(waiting(&index), 0);
+        gate.wait_cancelled(1);
+        gate.release("abc480");
+        index.settle_admissions();
+        let attached = reopen(&mut index, root, &opened);
+        assert_eq!(
+            attached.resumed_through,
+            Some(1),
+            "the absorbed save is fenced"
+        );
+        index.settle_admissions();
+        assert_eq!(accepted(&index), 0);
+        notify(&mut index, &source);
+        assert_eq!(accepted(&index), 0, "a late callback of the absorbed write");
+        save_at(&source, "print(2)\n", 2);
+        notify(&mut index, &source);
+        assert_eq!(accepted(&index), 1);
+        assert_eq!(gate.calls("abc480"), 2, "the new session checks again");
+        let saves = SaveReceipts(index.status.clone());
+        assert_eq!(saves.latest_after(1).0.unwrap().sequence, 2);
+    }
+
+    /// With the real watcher thread and `WorkspaceRuns`-like ownership: stop while a check
+    /// is held returns without waiting for the hold, cancels the check and ends the thread.
+    #[test]
+    fn stop_while_a_check_is_held_cancels_it_and_returns() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        fixture(root, "abc480", true);
+        let gate = Arc::new(CheckGate::default());
+        let worker = Arc::new(RunWorker::start_workspace().unwrap());
+        let watcher = WorkspaceWatcher::start_with_verification_hook_for_test(
+            root,
+            RunnerConfig::default(),
+            worker.clone(),
+            gate.hook(),
+        )
+        .unwrap();
+        watcher.wait_initialized_for_test().unwrap();
+        watcher.isolate_from_backend().unwrap();
+        gate.hold("abc480");
+        let source = root.join("abc480/A.py");
+        fs::write(&source, "print(1)\n").unwrap();
+        watcher.notify_unsettled_for_test(&source).unwrap();
+        gate.wait_calls("abc480", 1);
+        let started = Instant::now();
+        stop(worker, watcher);
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(gate.state.lock().unwrap().cancelled, 1);
+        // Windows: neither thread keeps a handle below the contest.
+        fs::rename(root.join("abc480"), root.join("abc480-moved")).unwrap();
+    }
+
+    /// A verifier thread that ends without a verdict (a panic) rejects the saves waiting for
+    /// it, like a check that could not complete, and a new thread serves the next save.
+    #[test]
+    fn a_verifier_that_ends_unexpectedly_rejects_its_saves_and_is_replaced() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        fixture(root, "abc480", true);
+        let opened = fixture(root, "abc483", true);
+        let gate = Arc::new(CheckGate::default());
+        let mut index = gated_index(root, &gate);
+        index
+            .prepare_and_open(&root.join("abc483"), &opened)
+            .unwrap();
+        let (lost, after) = (root.join("abc480/A.py"), root.join("abc483/A.py"));
+        gate.panic_next("abc480");
+        fs::write(&lost, "print(1)\n").unwrap();
+        notify_unsettled(&mut index, &lost);
+        fs::write(&after, "print(2)\n").unwrap();
+        notify_unsettled(&mut index, &after);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while waiting(&index) == 2 {
+            assert!(
+                Instant::now() < deadline,
+                "the lost verdict was not detected"
+            );
+            thread::sleep(Duration::from_millis(5));
+            index.advance_admissions().unwrap();
+        }
+        index.settle_admissions();
+        assert!(warning(&index).contains("cannot verify samples"));
+        assert_eq!(accepted(&index), 1, "the later save is not held forever");
+        assert_eq!(latest(&index).target.scope.contest_id(), "abc483");
+        fs::write(&lost, "print(3)\n").unwrap();
+        notify(&mut index, &lost);
+        assert_eq!(accepted(&index), 2);
+        assert_eq!(gate.calls("abc480"), 2);
+        assert!(!warning(&index).contains("abc480"));
+    }
+
+    /// P4A: background initialization continues while a check is held, and a save of a
+    /// contest indexed meanwhile waits behind the earlier one.
+    #[test]
+    fn background_initialization_continues_while_a_check_is_held() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        let all = contests(root, (900..906).map(|n| format!("abc{n}")));
+        let gate = Arc::new(CheckGate::default());
+        let mut index = initialized_index(root);
+        index.verification_hook = Some(gate.hook());
+        index.file_watcher.drop_notifications();
+        index
+            .prepare_and_open(&root.join("abc900"), &all[0])
+            .unwrap();
+        index.index_pending("abc901");
+        index.take_baselines_of(index.contests["abc901"].epoch);
+        gate.hold("abc901");
+        let held = root.join("abc901/A.py");
+        save_at(&held, "print(1)\n", 1);
+        notify_unsettled(&mut index, &held);
+        gate.wait_calls("abc901", 1);
+        // The background slices of the watch thread, without native batches.
+        let mut slices = 0;
+        while index.has_init_work() {
+            index.advance_initialization();
+            index.advance_admissions().unwrap();
+            slices += 1;
+            assert!(slices < 1000, "initialization did not finish");
+        }
+        assert_eq!(waiting(&index), 1);
+        assert_eq!(
+            index.contests.len(),
+            6,
+            "initialized while the check was held"
+        );
+        let later = root.join("abc905/A.py");
+        save_at(&later, "print(2)\n", 2);
+        notify_unsettled(&mut index, &later);
+        assert_eq!(accepted(&index), 0);
+        gate.release("abc901");
+        index.settle_admissions();
+        assert_eq!(accepted(&index), 2);
+        assert_eq!(latest(&index).target.scope.contest_id(), "abc905");
     }
 }

@@ -228,11 +228,14 @@ fn inspect(destination: &Path, contest_id: &str) -> Result<ContestDiagnosis, Blo
 /// identity bound at registration, and applies the same structure and UTF-8 checks as
 /// [`diagnose_contest`] to every problem of the registered manifest. `Ok(Some(_))` means
 /// the contest requires repair and must not run; `Err` means the check could not be
-/// completed (unsafe entry, replaced directory, or filesystem error).
+/// completed (unsafe entry, replaced directory, filesystem error, or `cancelled`).
+///
+/// `cancelled` is checked before each problem. A single file operation is not interrupted.
 pub(crate) fn verify_watch_samples(
     destination: &Path,
     identity: &PhysicalDirectoryIdentity,
     problems: &[Problem],
+    cancelled: &dyn Fn() -> bool,
 ) -> io::Result<Option<RepairReason>> {
     let open_path = destination.components().as_path();
     let directory = open_contest_destination_nofollow(open_path)
@@ -246,7 +249,22 @@ pub(crate) fn verify_watch_samples(
     let tests_path = destination.join("tests");
     let tests = open_directory(&directory, "tests", &tests_path, "tests directory")
         .map_err(blocked_io_error)?;
-    inspect_samples(&tests_path, tests.as_ref(), problems).map_err(blocked_io_error)
+    // One problem at a time: the same checks in the same order as one call for all of them.
+    for problem in problems {
+        if cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "contest-level sample check cancelled",
+            ));
+        }
+        if let Some(reason) =
+            inspect_samples(&tests_path, tests.as_ref(), std::slice::from_ref(problem))
+                .map_err(blocked_io_error)?
+        {
+            return Ok(Some(reason));
+        }
+    }
+    Ok(None)
 }
 
 fn inspect_opened(

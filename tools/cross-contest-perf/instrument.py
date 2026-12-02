@@ -200,6 +200,18 @@ edit(WATCH, "        self.finish_initialization_if_done();\n        self.publish
 edit(WATCH, "        if std::mem::take(&mut self.initializing) {",
      "        if std::mem::take(&mut self.initializing) {\n"
      '            crate::phase8b::runtime("init-complete");', optional=True)
+# P4B: watch thread turns of 5 ms or more (occupancy), and saves that reserve their order
+# before a sample check on the verifier thread (absent before P4B).
+edit(WATCH, "            self.run_turn(command.take(), &mut periodic, &mut manifest_poll)?;",
+     "            let turn_begin = Instant::now();\n"
+     "            self.run_turn(command.take(), &mut periodic, &mut manifest_poll)?;\n"
+     "            let turn = turn_begin.elapsed();\n"
+     "            if turn >= Duration::from_millis(5) {\n"
+     '                crate::phase8b::runtime(&format!("turn-us-{}", turn.as_micros()));\n'
+     "            }")
+edit(WATCH, "        self.admissions.push_back(Admission {",
+     '        crate::phase8b::runtime("save-reserved");\n'
+     "        self.admissions.push_back(Admission {", optional=True)
 before_p2 = "fn take_baselines" not in read(WATCH)
 for old, expression in [
     ("let stamp = context.source_stamp(&source.path).unwrap_or(None);", "context.source_stamp(&source.path)"),

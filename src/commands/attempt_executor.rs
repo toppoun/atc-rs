@@ -190,13 +190,16 @@ impl RunContext {
     /// Contest-level sample check deferred from Workspace watch registration. It uses the
     /// problems of this generation's manifest and the directory identity bound at
     /// registration. Each run still reloads and checks its own problem's samples.
+    /// `cancelled` is checked between problems (`Err` with `Interrupted`).
     pub(super) fn verify_watch_samples(
         &self,
+        cancelled: &dyn Fn() -> bool,
     ) -> io::Result<Option<workspace::diagnosis::RepairReason>> {
         workspace::diagnosis::verify_watch_samples(
             &self.destination,
             self.watched_directory_identity(),
             &self.problems,
+            cancelled,
         )
     }
 
