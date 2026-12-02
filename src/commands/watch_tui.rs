@@ -6,7 +6,7 @@ use crate::auth::{AuthSnapshot, SessionAuth};
 use crate::config::{Config, RunnerConfig};
 use crate::error::AppError;
 use crate::model::Contest;
-use crate::workspace;
+use crate::workspace::{self, CheckedContestSamples, ContestSamplesHealth};
 use crate::workspace_registry::store::{RegistryApply, RegistryLoad, RegistryStore};
 use crate::workspace_registry::{
     DirectoryIdentity, EntryRef, RegistryEntry, RegistryMutation, RegistryMutationResult,
@@ -26,7 +26,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use super::attempt_executor::RunContext;
-use super::contest::{ContestTargetHealth, inspect_contest_target};
+use super::contest::{ContestTargetHealth, inspect_contest_view_target};
 use super::refresh::PreparedRefresh;
 use super::watch_worker::RunWorker;
 use super::workspace_watch::WorkspaceWatcher;
@@ -585,6 +585,7 @@ impl WorkspaceRuns {
         root: &Path,
         destination: &Path,
         contest: &Contest,
+        checked_samples: Option<Box<CheckedContestSamples>>,
         config: &RunnerConfig,
     ) -> io::Result<(RunGeneration, RunResults)> {
         let mut watcher = self.workspace_watcher.borrow_mut();
@@ -596,10 +597,11 @@ impl WorkspaceRuns {
             )?);
             self.saves_from.set(0);
         }
-        let attached = watcher
-            .as_ref()
-            .unwrap()
-            .attach_view(destination, contest)?;
+        let attached =
+            watcher
+                .as_ref()
+                .unwrap()
+                .attach_view(destination, contest, checked_samples)?;
         if let Some(through) = attached.resumed_through {
             self.saves_from.set(through);
         }
@@ -1843,6 +1845,9 @@ struct PreparedWatchInput {
     stress_cases: Vec<Option<crate::model::Sample>>,
     stress_load_errors: Vec<Option<String>>,
     user_inputs: Vec<UserInputState>,
+    /// The contest-level sample check made by this preparation, for attaching its view to
+    /// the Workspace watch. Taken by that attachment; never kept beyond it.
+    samples: Option<Box<CheckedContestSamples>>,
 }
 
 enum SwitchTargetPreparation {
@@ -1859,8 +1864,19 @@ struct SwitchPreparationError {
 
 impl PreparedWatchInput {
     fn load(destination: &Path, expected_contest_id: Option<&str>) -> Result<Self, AppError> {
-        let (contest, sample_counts, stress_cases, stress_load_errors, user_inputs) =
-            load_watch_input(destination, expected_contest_id)?;
+        Self::load_checked(destination, expected_contest_id, None)
+    }
+
+    /// Loads the view input. `checked` is the sample check that this preparation has just
+    /// made of `destination`; it stands for the sample read only if the manifest loaded here
+    /// has the problems it checked. Otherwise the samples are checked here.
+    fn load_checked(
+        destination: &Path,
+        expected_contest_id: Option<&str>,
+        checked: Option<Box<CheckedContestSamples>>,
+    ) -> Result<Self, AppError> {
+        let ((contest, sample_counts, stress_cases, stress_load_errors, user_inputs), samples) =
+            load_watch_input_checked(destination, expected_contest_id, checked)?;
         Ok(Self {
             destination: destination.to_path_buf(),
             contest,
@@ -1868,6 +1884,7 @@ impl PreparedWatchInput {
             stress_cases,
             stress_load_errors,
             user_inputs,
+            samples,
         })
     }
 
@@ -1914,12 +1931,13 @@ impl PreparedWatchInput {
             });
         }
 
-        let target = inspect_contest_target(&destination, contest_id).map_err(|error| {
-            SwitchPreparationError {
-                destination: Some(destination.clone()),
-                error,
-            }
-        })?;
+        let (target, checked) =
+            inspect_contest_view_target(&destination, contest_id).map_err(|error| {
+                SwitchPreparationError {
+                    destination: Some(destination.clone()),
+                    error,
+                }
+            })?;
         match target {
             ContestTargetHealth::Healthy => after_healthy_inspection(),
             ContestTargetHealth::MissingDirectory => {
@@ -1939,8 +1957,8 @@ impl PreparedWatchInput {
             }
         }
 
-        let (contest, sample_counts, stress_cases, stress_load_errors, user_inputs) =
-            load_watch_input(&destination, Some(contest_id)).map_err(|error| {
+        let ((contest, sample_counts, stress_cases, stress_load_errors, user_inputs), samples) =
+            load_watch_input_checked(&destination, Some(contest_id), checked).map_err(|error| {
                 SwitchPreparationError {
                     destination: Some(destination.clone()),
                     error,
@@ -1954,6 +1972,7 @@ impl PreparedWatchInput {
             stress_cases,
             stress_load_errors,
             user_inputs,
+            samples,
         }))
     }
 }
@@ -2055,7 +2074,7 @@ where
     })?;
     let auth_snapshot = load_auth();
     let auth = SessionAuth::from_snapshot(&auth_snapshot);
-    let health = inspect_contest_target(&destination, &request.contest_id)?;
+    let (health, mut checked) = inspect_contest_view_target(&destination, &request.contest_id)?;
     match (request.mutation, health) {
         (crate::tui::ContestSwitchMutation::Open, ContestTargetHealth::Healthy) => {}
         (crate::tui::ContestSwitchMutation::Create, ContestTargetHealth::MissingDirectory) => {
@@ -2084,18 +2103,22 @@ where
     }
 
     if !matches!(request.mutation, crate::tui::ContestSwitchMutation::Open) {
-        verify_mutated_contest_target(&destination, &request.contest_id)?;
+        checked = verify_mutated_contest_target(&destination, &request.contest_id)?;
     }
 
     Ok(PreparedContestEntry {
-        input: PreparedWatchInput::load(&destination, Some(&request.contest_id))?,
+        input: PreparedWatchInput::load_checked(&destination, Some(&request.contest_id), checked)?,
         environment: ContestEnvironment::from_snapshots(config, auth),
     })
 }
 
-fn verify_mutated_contest_target(destination: &Path, contest_id: &str) -> io::Result<()> {
-    match inspect_contest_target(destination, contest_id)? {
-        ContestTargetHealth::Healthy => Ok(()),
+fn verify_mutated_contest_target(
+    destination: &Path,
+    contest_id: &str,
+) -> io::Result<Option<Box<CheckedContestSamples>>> {
+    let (health, checked) = inspect_contest_view_target(destination, contest_id)?;
+    match health {
+        ContestTargetHealth::Healthy => Ok(checked),
         ContestTargetHealth::MissingDirectory => Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!(
@@ -2378,7 +2401,12 @@ impl ContestSession {
         runs: &WorkspaceRuns,
         mut after_stage: impl FnMut(SessionStartStage) -> io::Result<()>,
     ) -> io::Result<Self> {
-        let PreparedContestEntry { input, environment } = entry;
+        let PreparedContestEntry {
+            mut input,
+            environment,
+        } = entry;
+        // The preparation's sample check serves only this attachment.
+        let checked_samples = input.samples.take();
         let workspace_root = app_context.workspace_root().filter(|_| {
             runs.cross_contest
                 .get()
@@ -2403,6 +2431,7 @@ impl ContestSession {
                     root,
                     &input.destination,
                     &input.contest,
+                    checked_samples,
                     &environment.config.runner,
                 )?),
             )
@@ -2695,10 +2724,19 @@ type LoadedWatchData = (
     Vec<UserInputState>,
 );
 
+#[cfg(test)]
 fn load_watch_input(
     destination: &Path,
     expected_contest_id: Option<&str>,
 ) -> io::Result<LoadedWatchInput> {
+    load_watch_input_checked(destination, expected_contest_id, None).map(|(input, _)| input)
+}
+
+fn load_watch_input_checked(
+    destination: &Path,
+    expected_contest_id: Option<&str>,
+    checked: Option<Box<CheckedContestSamples>>,
+) -> io::Result<(LoadedWatchInput, Option<Box<CheckedContestSamples>>)> {
     workspace::validate_workspace_marker(destination)?;
 
     let contest = workspace::load_metadata(destination)?;
@@ -2707,26 +2745,59 @@ fn load_watch_input(
         workspace::validate_contest_identity(&contest, contest_id)?;
     }
 
-    let (sample_counts, stress_cases, stress_load_errors, user_inputs) =
-        load_watch_data(destination, &contest)?;
+    let ((sample_counts, stress_cases, stress_load_errors, user_inputs), samples) =
+        load_watch_data(destination, &contest, checked)?;
 
     Ok((
-        contest,
-        sample_counts,
-        stress_cases,
-        stress_load_errors,
-        user_inputs,
+        (
+            contest,
+            sample_counts,
+            stress_cases,
+            stress_load_errors,
+            user_inputs,
+        ),
+        samples,
     ))
 }
 
-fn load_watch_data(destination: &Path, contest: &Contest) -> io::Result<LoadedWatchData> {
-    let sample_counts = contest
-        .problems
-        .iter()
-        .map(|problem| {
-            workspace::load_verified_samples(destination, problem).map(|samples| samples.len())
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+/// The sample counts of a view, from one contest-level sample check. A check that this
+/// preparation made just before, of the same problems, is not repeated.
+fn load_watch_sample_counts(
+    destination: &Path,
+    contest: &Contest,
+    checked: Option<Box<CheckedContestSamples>>,
+) -> io::Result<(Vec<usize>, Option<Box<CheckedContestSamples>>)> {
+    let counts = || {
+        contest
+            .problems
+            .iter()
+            .map(|problem| problem.sample_count)
+            .collect()
+    };
+    if let Some(checked) = checked.filter(|checked| checked.problems() == contest.problems) {
+        return Ok((counts(), Some(checked)));
+    }
+    match workspace::check_contest_samples(destination, contest)? {
+        ContestSamplesHealth::Healthy(checked) => Ok((counts(), checked)),
+        ContestSamplesHealth::Broken => {
+            // Report the first problem whose samples do not load, as before the shared check.
+            for problem in &contest.problems {
+                workspace::load_verified_samples(destination, problem)?;
+            }
+            Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "contest samples changed while loading the contest; reopen it",
+            ))
+        }
+    }
+}
+
+fn load_watch_data(
+    destination: &Path,
+    contest: &Contest,
+    checked: Option<Box<CheckedContestSamples>>,
+) -> io::Result<(LoadedWatchData, Option<Box<CheckedContestSamples>>)> {
+    let (sample_counts, samples) = load_watch_sample_counts(destination, contest, checked)?;
     let mut stress_cases = Vec::with_capacity(contest.problems.len());
     let mut stress_load_errors = Vec::with_capacity(contest.problems.len());
     for problem in &contest.problems {
@@ -2768,7 +2839,10 @@ fn load_watch_data(destination: &Path, contest: &Contest) -> io::Result<LoadedWa
         )
         .collect();
 
-    Ok((sample_counts, stress_cases, stress_load_errors, user_inputs))
+    Ok((
+        (sample_counts, stress_cases, stress_load_errors, user_inputs),
+        samples,
+    ))
 }
 
 #[cfg(test)]
@@ -5117,6 +5191,93 @@ mod tests {
         let reopened = start_prepared_contest_entry(reopened, &app_context, &runs).unwrap();
         assert_eq!(reopened.environment.config.defaults.language, Language::Cpp);
         runs.retire_contest(reopened).unwrap();
+    }
+
+    /// P4C: preparing a Workspace contest view reads each problem's samples once per
+    /// preparation step (the Open modal's confirmation, then the entry), and attaching the
+    /// view to the Workspace watch reuses the entry's check: on the first open, a display
+    /// switch, and a reopen from Workspace Home.
+    #[test]
+    fn a_watched_contest_view_reads_its_samples_once_per_preparation_and_not_on_attach() {
+        let root = tempfile::tempdir().unwrap();
+        write_empty_workspace(root.path());
+        for id in ["abc510", "abc511"] {
+            let contest = Contest {
+                contest_id: id.into(),
+                problems: vec![
+                    Problem {
+                        sample_count: 2,
+                        ..problem_for(id, "A")
+                    },
+                    Problem {
+                        sample_count: 1,
+                        ..problem_for(id, "B")
+                    },
+                ],
+            };
+            let destination = root.path().join(id);
+            workspace::save_metadata(&destination, &contest).unwrap();
+            for problem in &contest.problems {
+                let sample = Sample {
+                    input: "1\n".into(),
+                    output: "1\n".into(),
+                };
+                workspace::save_samples(&destination, problem, &vec![sample; problem.sample_count])
+                    .unwrap();
+            }
+        }
+        let context = AppContext::from_launch_root(root.path()).unwrap();
+        let mut runs = WorkspaceRuns::default();
+        let config = Config::parse("[watch]\ncross_contest = true\n").unwrap();
+        let reads = || workspace::sample_reads::under(root.path());
+        let prepare = |id: &str| {
+            let request = crate::tui::ContestSwitchRequest {
+                mutation: crate::tui::ContestSwitchMutation::Open,
+                contest_id: id.to_string(),
+                destination: root.path().join(id),
+            };
+            prepare_workspace_contest_entry_with(
+                root.path(),
+                &request,
+                &mut crate::ui::NullReporter,
+                || Ok(config.clone()),
+                configured_snapshot,
+                |_, _, _, _, _| panic!("the test contest already exists"),
+                |_, _, _, _| panic!("the test contest is healthy"),
+            )
+            .unwrap()
+        };
+
+        assert!(matches!(
+            PreparedWatchInput::resolve_for_switch(root.path(), "abc510"),
+            Ok(SwitchTargetPreparation::Existing(_))
+        ));
+        assert_eq!(reads(), 2, "the confirmation reads each problem once");
+        let entry = prepare("abc510");
+        assert_eq!(entry.input.sample_counts, [2, 1]);
+        assert_eq!(reads(), 4, "the entry reads each problem once");
+        let session = start_home_entry(entry, &context, &mut runs).unwrap();
+        assert!(session.workspace_watched);
+        assert_eq!(reads(), 4, "the first open attaches with the entry's check");
+
+        runs.retire_contest(session).unwrap();
+        let switched = start_prepared_contest_entry(prepare("abc511"), &context, &runs).unwrap();
+        assert_eq!(
+            reads(),
+            6,
+            "a display switch attaches with the entry's check"
+        );
+
+        runs.return_home(switched).unwrap();
+        let reopened = start_home_entry(prepare("abc510"), &context, &mut runs).unwrap();
+        assert!(reopened.workspace_watched);
+        assert_eq!(
+            reads(),
+            8,
+            "a reopen from Home attaches with the entry's check"
+        );
+        runs.retire_contest(reopened).unwrap();
+        runs.shutdown().unwrap();
     }
 
     #[test]

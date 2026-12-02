@@ -9,7 +9,8 @@ use crate::safe_file::{self, FileSnapshot};
 use crate::template::resolve_source_template;
 use crate::ui::{Event, Reporter};
 use crate::workspace::{
-    self, ContestDataReplacement, ContestMetadataHealth, RepairableContestMetadata, TestsHealth,
+    self, CheckedContestSamples, ContestDataReplacement, ContestMetadataHealth,
+    ContestSamplesHealth, RepairableContestMetadata, TestsHealth,
 };
 use std::io::{self, BufRead, Write};
 use std::path::Path;
@@ -27,29 +28,61 @@ pub(super) fn inspect_contest_target(
     destination: &Path,
     contest_id: &str,
 ) -> io::Result<ContestTargetHealth> {
+    inspect_target_with(destination, contest_id, |contest| {
+        Ok((
+            workspace::inspect_tests_health(destination, contest)?,
+            None::<()>,
+        ))
+    })
+    .map(|(health, _)| health)
+}
+
+/// [`inspect_contest_target`] for preparing a contest view. The samples are read once, by
+/// [`workspace::check_contest_samples`], which accepts what the Workspace watch contest-level
+/// check accepts; a healthy target comes with the record of that check. A sample file that
+/// changes while it is read is an error rather than a classification.
+pub(super) fn inspect_contest_view_target(
+    destination: &Path,
+    contest_id: &str,
+) -> io::Result<(ContestTargetHealth, Option<Box<CheckedContestSamples>>)> {
+    inspect_target_with(destination, contest_id, |contest| {
+        Ok(
+            match workspace::check_contest_samples(destination, contest)? {
+                ContestSamplesHealth::Healthy(checked) => (TestsHealth::Healthy, checked),
+                ContestSamplesHealth::Broken => (TestsHealth::Broken, None),
+            },
+        )
+    })
+}
+
+fn inspect_target_with<T>(
+    destination: &Path,
+    contest_id: &str,
+    inspect_tests: impl FnOnce(&Contest) -> io::Result<(TestsHealth, Option<T>)>,
+) -> io::Result<(ContestTargetHealth, Option<T>)> {
     if !workspace::contest_directory_exists(destination)? {
-        return Ok(ContestTargetHealth::MissingDirectory);
+        return Ok((ContestTargetHealth::MissingDirectory, None));
     }
 
     let metadata_health = workspace::inspect_contest_metadata(destination)?;
     match metadata_health {
         ContestMetadataHealth::Healthy(contest) => {
             workspace::validate_contest_identity(&contest, contest_id)?;
-            match workspace::inspect_tests_health(destination, &contest)? {
-                TestsHealth::Healthy => Ok(ContestTargetHealth::Healthy),
-                TestsHealth::Broken => Ok(ContestTargetHealth::RepairRequired),
+            match inspect_tests(&contest)? {
+                (TestsHealth::Healthy, checked) => Ok((ContestTargetHealth::Healthy, checked)),
+                (TestsHealth::Broken, _) => Ok((ContestTargetHealth::RepairRequired, None)),
             }
         }
         ContestMetadataHealth::Repairable(manifest) => {
             workspace::validate_contest_identity(&manifest.contest, contest_id)?;
-            Ok(ContestTargetHealth::RepairRequired)
+            Ok((ContestTargetHealth::RepairRequired, None))
         }
         ContestMetadataHealth::Missing | ContestMetadataHealth::Invalid => {
             workspace::validate_existing_contest_identity(destination, contest_id)?;
-            Ok(ContestTargetHealth::RepairRequired)
+            Ok((ContestTargetHealth::RepairRequired, None))
         }
         ContestMetadataHealth::UnsupportedVersion(version) => {
-            Ok(ContestTargetHealth::UnsupportedVersion(version))
+            Ok((ContestTargetHealth::UnsupportedVersion(version), None))
         }
     }
 }

@@ -7,12 +7,13 @@ procedures are recorded in
 [docs/internal/windows-cross-contest-performance-p2.md](../../docs/internal/windows-cross-contest-performance-p2.md),
 [docs/internal/windows-cross-contest-performance-p3.md](../../docs/internal/windows-cross-contest-performance-p3.md),
 [docs/internal/windows-cross-contest-performance-p4a.md](../../docs/internal/windows-cross-contest-performance-p4a.md),
-and [docs/internal/windows-cross-contest-performance-p4b.md](../../docs/internal/windows-cross-contest-performance-p4b.md).
+[docs/internal/windows-cross-contest-performance-p4b.md](../../docs/internal/windows-cross-contest-performance-p4b.md),
+and [docs/internal/windows-cross-contest-performance-p4c.md](../../docs/internal/windows-cross-contest-performance-p4c.md).
 Requires Windows 10 1809 or later and Python 3 (standard library only).
 
 | File | Role |
 | --- | --- |
-| `bench.py` | `copy`, `open`, `runtime`, `cycles`, `init`, `verify` and `summary` subcommands |
+| `bench.py` | `copy`, `open`, `runtime`, `cycles`, `init`, `verify`, `prepare` and `summary` subcommands |
 | `console.py` | ConPTY console, screen model, process counters (handles, CPU, memory, threads) |
 | `instrument.py` | Writes an instrumented copy of a source tree for phase timings and file-open counts |
 | `probe.rs` | Measurement module injected by `instrument.py`; never part of the product |
@@ -53,7 +54,10 @@ python -I tools/cross-contest-perf/bench.py summary target/perf-p0p1/results.jso
 Open, a manual switch, Workspace Home return and re-Open, alternating OFF/ON per run.
 With an instrumented binary it also stores span counters per confirmation
 (`first_trace`, ...), for example `regular_open_nofollow` (no-follow opens of regular
-files), `diagnose_owner`, `deferred_sample_check` and `sample_utf8_validate`.
+files), `diagnose_owner`, `deferred_sample_check` and `sample_utf8_validate`. P4C and later
+also report `view_sample_check` (the one sample read of a view preparation step),
+`inspect_view_target` and `attach_reuse_check`. With `--template <workspace>`, each run copies
+the template under `--root` first, so the samples are read for the first time.
 
 `init` opens `--ids[0]` and waits until the status line no longer shows
 `Initializing watches` (every contest watched, P4A and later). `--during` adds one action
@@ -71,6 +75,15 @@ watch thread's turns of 5 ms or more during the check (`max_turn_ms`), the actio
 and save -> reserved (`save-reserved`, P4B and later) -> accepted -> Sample Test start. With
 `--template <workspace>`, each run copies the template under `--root` first, so the samples
 are read for the first time.
+
+`prepare` (instrumented builds for the watch thread and admission figures) opens `--ids[0]`,
+waits until every contest is watched, then prepares the view of the large contest `--large`:
+Enter on a Switch Contest modal for it (`--during save` also saves `A.py` of `--ids[1]`
+right after Enter), or with `--auto` a save of `--file` in the hidden `--large` contest and
+the automatic switch to it. It reports the time to the drawn large contest (`shown_ms`), the
+watch thread's turns of 5 ms or more until then (`max_turn_ms`), the other save's save ->
+accepted (`other_accepted_ms`) or the large save's (`large_accepted_ms`), and the span counters
+of the last confirmation (`prepare_trace`). `--template` works as for `verify`.
 
 `runtime` opens `--ids[0]`, waits `--idle` seconds for idle CPU, then saves `A.py` in each
 `--hidden` contest, once more in the first one, and twice in the displayed contest. Only an

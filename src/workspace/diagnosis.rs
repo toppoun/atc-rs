@@ -402,6 +402,8 @@ fn inspect_samples(
             }
             continue;
         };
+        #[cfg(test)]
+        super::sample_reads::record(&path);
         let count = visit_problem_sample_pairs(&path, &directory, |input, output| {
             safe_file::validate_regular_utf8_at(&directory, input, &path.join(input))?;
             safe_file::validate_regular_utf8_at(&directory, output, &path.join(output))

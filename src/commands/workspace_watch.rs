@@ -20,7 +20,10 @@ use crate::watcher::{
 use crate::workspace::batch::BatchWorkspace;
 use crate::workspace::diagnosis::{RepairReason, diagnose_watch_contest};
 use crate::workspace::update_cancellation::UpdateCancellation;
-use crate::workspace::{self, ExplicitContestRoute, PhysicalDirectoryIdentity, WatchManifestStamp};
+use crate::workspace::{
+    self, CheckedContestSamples, ExplicitContestRoute, PhysicalDirectoryIdentity,
+    WatchManifestStamp,
+};
 
 use super::attempt_executor::RunContext;
 use super::watch_source::build_watched_sources;
@@ -194,6 +197,8 @@ enum Command {
     Open {
         destination: PathBuf,
         contest: Contest,
+        /// The sample check made by the view's preparation, see `admit_samples_now`.
+        samples: Option<Box<CheckedContestSamples>>,
         reply: mpsc::Sender<io::Result<Attached>>,
     },
     Suspend(mpsc::Sender<io::Result<()>>),
@@ -330,14 +335,19 @@ impl WorkspaceWatcher {
 
     /// Registers a view of `contest`. If the watcher is suspended for Workspace Home, the
     /// open first absorbs every callback already received and then resumes admission.
+    /// `samples` is the contest-level sample check made by the view's preparation. It stands
+    /// for the check of this attachment only if it applies to the generation (see
+    /// `CheckedContestSamples::applies_to`); otherwise the samples are checked again.
     pub(super) fn attach_view(
         &self,
         destination: &Path,
         contest: &Contest,
+        samples: Option<Box<CheckedContestSamples>>,
     ) -> io::Result<Attached> {
         self.request(|reply| Command::Open {
             destination: destination.to_path_buf(),
             contest: contest.clone(),
+            samples,
             reply,
         })
     }
@@ -348,7 +358,7 @@ impl WorkspaceWatcher {
         destination: &Path,
         contest: &Contest,
     ) -> io::Result<RunRegistration> {
-        self.attach_view(destination, contest)
+        self.attach_view(destination, contest, None)
             .map(|attached| attached.registration)
     }
 
@@ -575,6 +585,10 @@ struct WatchIndex {
     next_token: u64,
     /// Started on the first sample check that a save waits for.
     verifier: Option<SampleVerifier>,
+    /// The latest event after which sample files may have changed unseen by this index:
+    /// a topology notification or rescan (which covers replacing `tests`) and Workspace Home.
+    /// A view preparation's sample check begun before it never stands for a check here.
+    samples_invalidated_at: Option<Instant>,
     /// Wakes `run` when a verdict is ready. `None` in tests that drive the index directly.
     wake: Option<mpsc::SyncSender<Command>>,
     /// A wake is in the command channel.
@@ -659,14 +673,30 @@ impl WatchedContest {
         self.samples = SampleCheck::Unverified;
     }
 
-    /// The check on this thread, for attaching a view. `Ok(None)` admits the contest.
-    /// `Ok(Some(_))` requires repair and `Err` means the check could not complete; neither
-    /// may run. A check in progress for saves is superseded: they wait for this result.
-    fn admit_samples_now(&mut self) -> io::Result<Option<RepairReason>> {
+    /// The check for attaching a view. `Ok(None)` admits the contest. `Ok(Some(_))` requires
+    /// repair and `Err` means the check could not complete; neither may run. A check in
+    /// progress for saves is superseded: they wait for this result.
+    ///
+    /// `prepared` is the check made by the view's preparation. When it applies to this
+    /// generation (same contest directory, recovery state, manifest file, problems and live
+    /// `tests` directory, begun after `invalidated_at`), it is this generation's check, as if
+    /// it had run at the time it read the samples. Otherwise the samples are checked here.
+    fn admit_samples_now(
+        &mut self,
+        prepared: Option<&CheckedContestSamples>,
+        invalidated_at: Option<Instant>,
+    ) -> io::Result<Option<RepairReason>> {
         if self.samples_verified() {
             return Ok(None);
         }
         self.invalidate_samples();
+        if prepared.is_some_and(|checked| {
+            self.context
+                .accepts_checked_samples(checked, invalidated_at)
+        }) {
+            self.samples = SampleCheck::Verified;
+            return Ok(None);
+        }
         let rejection = self.context.verify_watch_samples(&|| false)?;
         if rejection.is_none() {
             self.samples = SampleCheck::Verified;
@@ -737,6 +767,7 @@ impl WatchIndex {
             next_admission: 0,
             next_token: 0,
             verifier: None,
+            samples_invalidated_at: None,
             wake: None,
             waking: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
@@ -869,9 +900,10 @@ impl WatchIndex {
             Command::Open {
                 destination,
                 contest,
+                samples,
                 reply,
             } => {
-                let _ = reply.send(self.attach(&destination, &contest));
+                let _ = reply.send(self.attach(&destination, &contest, samples.as_deref()));
             }
             Command::Suspend(reply) => {
                 let _ = reply.send(self.suspend());
@@ -911,6 +943,7 @@ impl WatchIndex {
                     paths,
                     reconcile: false,
                     rescan: false,
+                    topology_at: None,
                     recover: false,
                     error: None,
                     peak_paths: 0,
@@ -953,7 +986,12 @@ impl WatchIndex {
         }
     }
 
-    fn attach(&mut self, destination: &Path, contest: &Contest) -> io::Result<Attached> {
+    fn attach(
+        &mut self,
+        destination: &Path,
+        contest: &Contest,
+        samples: Option<&CheckedContestSamples>,
+    ) -> io::Result<Attached> {
         if self.suspended {
             // A callback received before this point is for a write made before the open,
             // whatever its fixed window, and is absorbed. A callback delivered later cannot
@@ -964,10 +1002,12 @@ impl WatchIndex {
                 self.process(batch)?;
             }
         }
-        let registration = self.prepare_and_open(destination, contest).or_else(|_| {
-            self.reconcile(None)?;
-            self.prepare_and_open(destination, contest)
-        })?;
+        let registration = self
+            .prepare_and_open(destination, contest, samples)
+            .or_else(|_| {
+                self.reconcile(None)?;
+                self.prepare_and_open(destination, contest, samples)
+            })?;
         let resumed_through = self.suspended.then(|| {
             self.status
                 .lock()
@@ -981,10 +1021,18 @@ impl WatchIndex {
         })
     }
 
+    fn note_sample_invalidation(&mut self, at: Instant) {
+        self.samples_invalidated_at = Some(
+            self.samples_invalidated_at
+                .map_or(at, |latest| latest.max(at)),
+        );
+    }
+
     fn suspend(&mut self) -> io::Result<()> {
         // Every later batch, pass and reconciliation runs on this thread after this
         // assignment, so nothing more is admitted. Admitted work is retired below.
         self.suspended = true;
+        self.note_sample_invalidation(Instant::now());
         {
             let mut status = self
                 .status
@@ -1043,6 +1091,7 @@ impl WatchIndex {
         &mut self,
         destination: &Path,
         contest: &Contest,
+        samples: Option<&CheckedContestSamples>,
     ) -> io::Result<RunRegistration> {
         let id = contest.contest_id.as_str();
         let indexed = self.pending.contains_key(id);
@@ -1064,10 +1113,15 @@ impl WatchIndex {
         }
         self.finish_initialization_if_done();
         self.publish_progress();
-        self.open(destination, contest)
+        self.open(destination, contest, samples)
     }
 
-    fn open(&mut self, destination: &Path, contest: &Contest) -> io::Result<RunRegistration> {
+    fn open(
+        &mut self,
+        destination: &Path,
+        contest: &Contest,
+        samples: Option<&CheckedContestSamples>,
+    ) -> io::Result<RunRegistration> {
         let watched = self.contests.get_mut(&contest.contest_id).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
@@ -1084,7 +1138,7 @@ impl WatchIndex {
                 "contest changed before attaching its Workspace view",
             ));
         }
-        let checked = watched.admit_samples_now();
+        let checked = watched.admit_samples_now(samples, self.samples_invalidated_at);
         let registration = (watched.context.generation.clone(), watched.results.clone());
         // Saves that waited for a check this one superseded wait for a new one if it failed.
         self.restart_sample_checks();
@@ -1111,6 +1165,8 @@ impl WatchIndex {
         if batch.reconcile || batch.rescan {
             // Topology notifications include replacing or removing a contest's `tests`
             // entry. Sample files inside it are not watched; check them again on next use.
+            // A view preparation's check begun after the callback arrived saw the change.
+            self.note_sample_invalidation(batch.topology_at.unwrap_or_else(Instant::now));
             for contest in self.contests.values_mut() {
                 contest.invalidate_samples();
             }
@@ -2416,7 +2472,9 @@ mod tests {
         let python = destination.join("A.py");
         fs::write(&python, "print(42)\n").unwrap();
         let mut index = stepped_index(root);
-        let (generation, _) = index.prepare_and_open(&destination, &contest).unwrap();
+        let (generation, _) = index
+            .prepare_and_open(&destination, &contest, None)
+            .unwrap();
         assert_eq!(index.sources.len(), 2);
         for (path, language, exists) in [
             (python, Language::Python, true),
@@ -2433,7 +2491,7 @@ mod tests {
         assert!(index.manifests[&destination] == workspace::watch_manifest_stamp(&destination));
         assert_eq!(
             index
-                .prepare_and_open(&destination, &contest)
+                .prepare_and_open(&destination, &contest, None)
                 .unwrap()
                 .0
                 .scope(),
@@ -2458,7 +2516,7 @@ mod tests {
         let mut index = stepped_index(root);
         assert!(
             index
-                .prepare_and_open(&root.join("abc483"), &healthy)
+                .prepare_and_open(&root.join("abc483"), &healthy, None)
                 .is_ok()
         );
         assert_eq!(index.contests.len(), 1);
@@ -3122,6 +3180,7 @@ mod tests {
                 Some(Command::Open {
                     destination: destination.clone(),
                     contest: contest.clone(),
+                    samples: None,
                     reply,
                 }),
             );
@@ -3210,6 +3269,7 @@ mod tests {
                     paths: Vec::new(),
                     reconcile: false,
                     rescan: true,
+                    topology_at: None,
                     recover: false,
                     error: None,
                     peak_paths: 0,
@@ -3238,7 +3298,9 @@ mod tests {
         let destination = root.join(&refreshed.contest_id);
         let path = observed(&destination.join("A.py"));
         let old_epoch = index.sources[&path].epoch;
-        let (old, old_results) = index.prepare_and_open(&destination, &refreshed).unwrap();
+        let (old, old_results) = index
+            .prepare_and_open(&destination, &refreshed, None)
+            .unwrap();
         index.recovery_requested = true;
         step(&mut index, None);
         let (reply, result) = mpsc::channel();
@@ -3261,7 +3323,9 @@ mod tests {
             reply,
         });
         result.try_recv().unwrap().unwrap();
-        let (new, _) = index.prepare_and_open(&destination, &refreshed).unwrap();
+        let (new, _) = index
+            .prepare_and_open(&destination, &refreshed, None)
+            .unwrap();
         // The open installs the new sources' interests. Only the passes admit below.
         index.file_watcher.drop_notifications();
         assert_ne!(old.scope(), new.scope());
@@ -3272,6 +3336,7 @@ mod tests {
                 paths: vec![(path, old_epoch)],
                 reconcile: false,
                 rescan: false,
+                topology_at: None,
                 recover: false,
                 error: None,
                 peak_paths: 0,
@@ -3301,7 +3366,9 @@ mod tests {
         let mut index = stepped_index(root);
         let saves = SaveReceipts(index.status.clone());
         let destination = root.join(&contest.contest_id);
-        let (_, results) = index.prepare_and_open(&destination, &contest).unwrap();
+        let (_, results) = index
+            .prepare_and_open(&destination, &contest, None)
+            .unwrap();
         index.recovery_requested = true;
         step(&mut index, None);
         assert!(index.recovery.is_some());
@@ -3313,6 +3380,7 @@ mod tests {
             Some(Command::Open {
                 destination,
                 contest,
+                samples: None,
                 reply,
             }),
         );
@@ -3427,6 +3495,7 @@ mod tests {
                 paths: vec![(observed, epoch)],
                 reconcile: false,
                 rescan: false,
+                topology_at: None,
                 recover: false,
                 error: None,
                 peak_paths: 0,
@@ -3440,6 +3509,7 @@ mod tests {
                 paths: Vec::new(),
                 reconcile: true,
                 rescan: false,
+                topology_at: None,
                 recover: false,
                 error: None,
                 peak_paths: 0,
@@ -3494,12 +3564,12 @@ mod tests {
         // Display attachment is a use of the contest: it applies the deferred check.
         assert!(
             index
-                .prepare_and_open(&root.join("abc483"), &healthy)
+                .prepare_and_open(&root.join("abc483"), &healthy, None)
                 .is_ok()
         );
         assert!(verified(&index, "abc483"));
         let error = index
-            .prepare_and_open(&root.join("abc480"), &broken)
+            .prepare_and_open(&root.join("abc480"), &broken, None)
             .err()
             .unwrap();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
@@ -3562,7 +3632,9 @@ mod tests {
         let destination = root.join("abc480");
         let source = destination.join("A.py");
         let mut index = stepped_index(root);
-        let (old, _) = index.prepare_and_open(&destination, &contest).unwrap();
+        let (old, _) = index
+            .prepare_and_open(&destination, &contest, None)
+            .unwrap();
         assert!(verified(&index, "abc480"));
 
         // Replacing `tests` is a topology notification for the contest directory.
@@ -3587,7 +3659,7 @@ mod tests {
         assert!(!warning(&index).contains("abc480"));
         assert!(!verified(&index, "abc480"));
         let error = index
-            .prepare_and_open(&destination, &contest)
+            .prepare_and_open(&destination, &contest, None)
             .err()
             .unwrap();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
@@ -3596,7 +3668,9 @@ mod tests {
         workspace::save_metadata(&destination, &contest).unwrap();
         index.reconcile(None).unwrap();
         index.complete_initialization();
-        let (new, _) = index.prepare_and_open(&destination, &contest).unwrap();
+        let (new, _) = index
+            .prepare_and_open(&destination, &contest, None)
+            .unwrap();
         assert_ne!(new.scope(), old.scope());
         assert!(verified(&index, "abc480"));
     }
@@ -3609,7 +3683,9 @@ mod tests {
         let contest = fixture(root, "abc480", true);
         let destination = root.join("abc480");
         let mut index = stepped_index(root);
-        let (generation, results) = index.prepare_and_open(&destination, &contest).unwrap();
+        let (generation, results) = index
+            .prepare_and_open(&destination, &contest, None)
+            .unwrap();
         let (mut app, _inbox) = display(&contest, generation, &results);
 
         // Sample files are not watched. The cached contest-level result admits the save,
@@ -3627,6 +3703,212 @@ mod tests {
         assert_eq!(run.phase, RunPhase::Failed, "changed samples must not pass");
         let error = run.error.as_deref().unwrap();
         assert!(error.to_ascii_lowercase().contains("utf-8"), "{error}");
+    }
+
+    /// The view preparation's sample check (P4C).
+    fn view_check(destination: &Path, contest: &Contest) -> workspace::CheckedContestSamples {
+        match workspace::check_contest_samples(destination, contest).unwrap() {
+            workspace::ContestSamplesHealth::Healthy(Some(checked)) => *checked,
+            other => panic!("expected a healthy record, found {other:?}"),
+        }
+    }
+
+    /// P4C: attaching a view with its preparation's check reads no sample on the watcher
+    /// thread. The check stands for the generation's contest-level check, and a sample
+    /// changed after it is still rejected by the run's own check.
+    #[test]
+    fn a_view_preparation_check_stands_for_the_attach_check_of_its_generation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        let contest = fixture(root, "abc480", true);
+        let destination = root.join("abc480");
+        let mut index = stepped_index(root);
+        let checked = view_check(&destination, &contest);
+        let reads = workspace::sample_reads::under(root);
+        let (generation, results) = index
+            .prepare_and_open(&destination, &contest, Some(&checked))
+            .unwrap();
+        assert_eq!(workspace::sample_reads::under(root), reads);
+        assert!(verified(&index, "abc480"));
+        let (mut app, _inbox) = display(&contest, generation, &results);
+
+        // Changed after the check: not seen at attach, as after any contest-level check.
+        break_samples(root, "abc480", BrokenSample::InvalidUtf8);
+        let source = destination.join("A.py");
+        fs::write(&source, "print('expected-abc480')\n").unwrap();
+        notify(&mut index, &source);
+        assert_eq!(accepted(&index), 1);
+        let run = wait_for(|| {
+            app.apply_execution_updates();
+            let run = &app.current_problem().unwrap().run;
+            matches!(run.phase, RunPhase::Failed | RunPhase::Finished).then(|| run.clone())
+        });
+        assert_eq!(run.phase, RunPhase::Failed, "changed samples must not pass");
+    }
+
+    /// P4C: a preparation's check never stands for a later or different state. The watcher
+    /// checks the samples itself (and rejects broken ones) when the check began before Home
+    /// or a topology notification, when `tests` or the manifest file was replaced after it,
+    /// or when it checked other problems.
+    #[test]
+    fn a_view_preparation_check_does_not_stand_for_a_later_or_different_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        let contest = fixture(root, "abc480", true);
+        let destination = root.join("abc480");
+        let mut index = stepped_index(root);
+        let reads = || workspace::sample_reads::under(root);
+        let open_with = |index: &mut WatchIndex,
+                         contest: &Contest,
+                         checked: &workspace::CheckedContestSamples| {
+            let before = reads();
+            let opened = index.attach(&destination, contest, Some(checked));
+            (opened.map(|_| ()), reads() - before)
+        };
+
+        // Begun before Workspace Home.
+        let checked = view_check(&destination, &contest);
+        suspend(&mut index);
+        let (opened, read) = open_with(&mut index, &contest, &checked);
+        opened.unwrap();
+        assert_eq!(read, 1, "a check from before Home is not reused");
+
+        // Begun before a topology notification.
+        let checked = view_check(&destination, &contest);
+        topology_notification(&mut index);
+        let (opened, read) = open_with(&mut index, &contest, &checked);
+        opened.unwrap();
+        assert_eq!(
+            read, 1,
+            "a check from before a topology notification is not reused"
+        );
+
+        // `tests` replaced after the check by one with a broken sample.
+        suspend(&mut index);
+        let checked = view_check(&destination, &contest);
+        fs::rename(destination.join("tests"), root.join("tests-checked")).unwrap();
+        fs::create_dir_all(destination.join("tests/A")).unwrap();
+        fs::write(destination.join("tests/A/sample-1.in"), [0xff, b'\n']).unwrap();
+        fs::write(destination.join("tests/A/sample-1.out"), "x\n").unwrap();
+        let (opened, read) = open_with(&mut index, &contest, &checked);
+        assert_eq!(
+            read, 2,
+            "the open and its retry after reconciliation both check"
+        );
+        let error = opened.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+        assert!(error.to_string().contains("requires repair"), "{error}");
+        fs::remove_dir_all(destination.join("tests")).unwrap();
+        fs::rename(root.join("tests-checked"), destination.join("tests")).unwrap();
+        let checked = view_check(&destination, &contest);
+        let (opened, read) = open_with(&mut index, &contest, &checked);
+        opened.unwrap();
+        assert_eq!(read, 0, "the check of the restored `tests` stands");
+
+        // The manifest file replaced with the same bytes after the check.
+        suspend(&mut index);
+        let checked = view_check(&destination, &contest);
+        let manifest = destination.join(".atc/contest.toml");
+        fs::copy(&manifest, root.join("contest.toml")).unwrap();
+        fs::rename(root.join("contest.toml"), &manifest).unwrap();
+        let (opened, read) = open_with(&mut index, &contest, &checked);
+        opened.unwrap();
+        assert_eq!(read, 1, "a check of another manifest file is not reused");
+
+        // Other problems: the manifest changed between the check and the open.
+        suspend(&mut index);
+        let checked = view_check(&destination, &contest);
+        let renamed = Contest {
+            problems: vec![Problem {
+                title: "Renamed".into(),
+                ..contest.problems[0].clone()
+            }],
+            ..contest.clone()
+        };
+        workspace::save_metadata(&destination, &renamed).unwrap();
+        let (opened, read) = open_with(&mut index, &renamed, &checked);
+        opened.unwrap();
+        assert_eq!(read, 1, "a check of other problems is not reused");
+    }
+
+    /// P4C: a topology callback received before a preparation's check began was seen by that
+    /// check, so the check still stands; one received after it began discards it.
+    #[test]
+    fn a_view_preparation_check_stands_after_topology_callbacks_received_before_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        let contest = fixture(root, "abc480", true);
+        let destination = root.join("abc480");
+        let mut index = stepped_index(root);
+        let topology = |index: &mut WatchIndex, at: Instant| {
+            index
+                .process(WorkspaceBatch {
+                    paths: Vec::new(),
+                    reconcile: true,
+                    rescan: false,
+                    topology_at: Some(at),
+                    recover: false,
+                    error: None,
+                    peak_paths: 0,
+                })
+                .unwrap();
+            index.complete_initialization();
+        };
+        let received = Instant::now();
+        let checked = view_check(&destination, &contest);
+        topology(&mut index, received);
+        let reads = workspace::sample_reads::under(root);
+        index
+            .prepare_and_open(&destination, &contest, Some(&checked))
+            .unwrap();
+        assert_eq!(workspace::sample_reads::under(root), reads);
+
+        suspend(&mut index);
+        let checked = view_check(&destination, &contest);
+        topology(&mut index, Instant::now());
+        let reads = workspace::sample_reads::under(root);
+        index
+            .prepare_and_open(&destination, &contest, Some(&checked))
+            .unwrap();
+        assert_eq!(workspace::sample_reads::under(root), reads + 1);
+    }
+
+    /// P4C: a check that a view's attachment accepts also admits the saves that waited for
+    /// the generation's check on the verifier thread, in their reserved order.
+    #[test]
+    fn a_view_preparation_check_admits_saves_waiting_for_the_contest_level_check() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        let contest = fixture(root, "abc480", true);
+        let destination = root.join("abc480");
+        let gate = Arc::new(CheckGate::default());
+        let mut index = gated_index(root, &gate);
+        gate.hold("abc480");
+        let source = destination.join("A.py");
+        fs::write(&source, "print('expected-abc480')\n").unwrap();
+        notify_unsettled(&mut index, &source);
+        gate.wait_calls("abc480", 1);
+        assert_eq!(
+            accepted(&index),
+            0,
+            "the save waits for the contest-level check"
+        );
+        let checked = view_check(&destination, &contest);
+        let reads = workspace::sample_reads::under(root);
+        index
+            .prepare_and_open(&destination, &contest, Some(&checked))
+            .unwrap();
+        assert_eq!(workspace::sample_reads::under(root), reads);
+        // The superseded check on the verifier thread is cancelled; the save is admitted.
+        gate.wait_cancelled(1);
+        index.advance_admissions().unwrap();
+        assert_eq!(accepted(&index), 1);
+        assert!(verified(&index, "abc480"));
+        gate.release("abc480");
     }
 
     /// Contest-level sample health is decided when a generation is first checked. Sample
@@ -3678,7 +3960,9 @@ mod tests {
         index.complete_initialization();
         index.file_watcher.drop_notifications();
         // Display attachment: every sample of every problem passes the contest-level check.
-        let (generation, results) = index.prepare_and_open(&destination, &contest).unwrap();
+        let (generation, results) = index
+            .prepare_and_open(&destination, &contest, None)
+            .unwrap();
         let (tx, _inbox) = mpsc::channel();
         let mut app = WatchApp::new_with_run_generation(
             &contest,
@@ -3702,6 +3986,7 @@ mod tests {
                     paths: vec![(observed, epoch)],
                     reconcile: false,
                     rescan: false,
+                    topology_at: None,
                     recover: false,
                     error: None,
                     peak_paths: 0,
@@ -4313,7 +4598,7 @@ mod tests {
 
     fn reopen(index: &mut WatchIndex, root: &Path, contest: &Contest) -> Attached {
         index
-            .attach(&root.join(&contest.contest_id), contest)
+            .attach(&root.join(&contest.contest_id), contest, None)
             .unwrap()
     }
 
@@ -4346,7 +4631,9 @@ mod tests {
         save_at(&source, "print(0)\n", 1);
         let mut index = stepped_index(root);
         let before = scope_of(&index, "abc483");
-        let (_, old_results) = index.prepare_and_open(&root.join("abc483"), &a).unwrap();
+        let (_, old_results) = index
+            .prepare_and_open(&root.join("abc483"), &a, None)
+            .unwrap();
         save_at(&source, "print(1)\n", 2);
         notify(&mut index, &source);
         assert_eq!(accepted(&index), 1);
@@ -4542,7 +4829,7 @@ mod tests {
         fs::write(root.join("abc478/A.py"), "print(1)\n").unwrap();
         notify(&mut index, &root.join("abc478/A.py"));
         assert_eq!(accepted(&index), 0);
-        let error = match index.attach(&root.join("abc480"), &b) {
+        let error = match index.attach(&root.join("abc480"), &b, None) {
             Err(error) => error,
             Ok(_) => panic!("a deleted contest cannot be reopened"),
         };
@@ -4593,7 +4880,7 @@ mod tests {
         assert!(!a_results.is_registered() && !b_results.is_registered());
         assert!(watcher.saves().latest_after(0).0.is_none());
 
-        let attached = watcher.attach_view(&root.join("abc483"), &a).unwrap();
+        let attached = watcher.attach_view(&root.join("abc483"), &a, None).unwrap();
         let through = attached.resumed_through.unwrap();
         assert!(through >= 2);
         let (generation, results) = attached.registration;
@@ -4658,7 +4945,7 @@ mod tests {
         fixture(root, "abc480", true);
         let c = fixture(root, "abc478", true);
         let (worker, watcher) = start(root, RunnerConfig::default());
-        watcher.attach_view(&root.join("abc483"), &a).unwrap();
+        watcher.attach_view(&root.join("abc483"), &a, None).unwrap();
         watcher.suspend().unwrap();
 
         // Move a contest out of the Workspace and back, delete another, and replace the
@@ -4680,12 +4967,12 @@ mod tests {
         wait_for(|| (watcher.status().indexed == 2).then_some(()));
 
         // The replaced tests directory is checked again on the next use.
-        let error = match watcher.attach_view(&root.join("abc478"), &c) {
+        let error = match watcher.attach_view(&root.join("abc478"), &c, None) {
             Err(error) => error,
             Ok(_) => panic!("an empty tests directory requires repair"),
         };
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        watcher.attach_view(&root.join("abc483"), &a).unwrap();
+        watcher.attach_view(&root.join("abc483"), &a, None).unwrap();
         stop(worker, watcher);
     }
 
@@ -4780,7 +5067,7 @@ mod tests {
 
         let target = &all[3];
         let destination = root.join(&target.contest_id);
-        let (generation, _) = index.prepare_and_open(&destination, target).unwrap();
+        let (generation, _) = index.prepare_and_open(&destination, target, None).unwrap();
         assert_eq!(generation.scope().contest_id(), "abc903");
         assert_eq!(
             index.contests.len(),
@@ -4808,7 +5095,7 @@ mod tests {
         assert_eq!(accepted(&index), 0, "indexing runs nothing");
         assert_eq!(
             index
-                .prepare_and_open(&destination, target)
+                .prepare_and_open(&destination, target, None)
                 .unwrap()
                 .0
                 .scope(),
@@ -4834,7 +5121,7 @@ mod tests {
             index.take_baseline(&path);
         }
         index
-            .prepare_and_open(&root.join("abc901"), &small)
+            .prepare_and_open(&root.join("abc901"), &small, None)
             .unwrap();
         assert!(baselined(&index, "abc901"));
         assert_eq!(
@@ -4844,7 +5131,7 @@ mod tests {
         );
         // A switch back to the large contest completes it before attaching.
         index
-            .prepare_and_open(&root.join("abc900"), &large)
+            .prepare_and_open(&root.join("abc900"), &large, None)
             .unwrap();
         assert!(baselined(&index, "abc900"));
         assert!(index.unstamped.is_empty());
@@ -4862,7 +5149,7 @@ mod tests {
         large_fixture(root, "abc900", 150);
         let mut index = initialized_index(root);
         let destination = root.join("abc100");
-        index.prepare_and_open(&destination, &small).unwrap();
+        index.prepare_and_open(&destination, &small, None).unwrap();
         // Only the recorded callbacks below are admitted.
         index.file_watcher.drop_notifications();
         let ordinary = observed(&destination.join("A.py"));
@@ -4906,7 +5193,7 @@ mod tests {
         let all = contests(root, (900..906).map(|n| format!("abc{n}")));
         let mut index = initialized_index(root);
         let opened = root.join("abc900");
-        index.prepare_and_open(&opened, &all[0]).unwrap();
+        index.prepare_and_open(&opened, &all[0], None).unwrap();
         let unindexed = root.join("abc904/A.py");
         fs::write(&unindexed, "print('first')\n").unwrap();
         index
@@ -5033,7 +5320,7 @@ mod tests {
         let all = contests(root, (900..904).map(|n| format!("abc{n}")));
         let mut index = initialized_index(root);
         index
-            .prepare_and_open(&root.join("abc900"), &all[0])
+            .prepare_and_open(&root.join("abc900"), &all[0], None)
             .unwrap();
         // Deleted before it was indexed: a reconciliation drops it from the queue.
         fs::remove_dir_all(root.join("abc901")).unwrap();
@@ -5060,7 +5347,7 @@ mod tests {
         });
         result.try_recv().unwrap().unwrap();
         index
-            .prepare_and_open(&root.join("abc902"), &all[2])
+            .prepare_and_open(&root.join("abc902"), &all[2], None)
             .unwrap();
         assert!(baselined(&index, "abc902"));
         index.complete_initialization();
@@ -5080,7 +5367,7 @@ mod tests {
         let all = contests(root, (900..906).map(|n| format!("abc{n}")));
         let mut index = initialized_index(root);
         index
-            .prepare_and_open(&root.join("abc900"), &all[0])
+            .prepare_and_open(&root.join("abc900"), &all[0], None)
             .unwrap();
         suspend(&mut index);
         let later = root.join("abc902/A.py");
@@ -5418,7 +5705,7 @@ mod tests {
         let gate = Arc::new(CheckGate::default());
         let mut index = gated_index(root, &gate);
         index
-            .prepare_and_open(&root.join("abc483"), &opened)
+            .prepare_and_open(&root.join("abc483"), &opened, None)
             .unwrap();
         let (failing, held, last) = (
             root.join("abc481/A.py"),
@@ -5526,6 +5813,7 @@ mod tests {
                 paths: Vec::new(),
                 reconcile: true,
                 rescan: false,
+                topology_at: None,
                 recover: false,
                 error: None,
                 peak_paths: 0,
@@ -5611,7 +5899,7 @@ mod tests {
         notify_unsettled(&mut index, &hidden);
 
         // The manual switch: open, then commit with the fence read after the open returned.
-        index.prepare_and_open(&destination, &opened).unwrap();
+        index.prepare_and_open(&destination, &opened, None).unwrap();
         let fence = saves.accepted_sequence();
         assert_eq!(fence, 1);
         gate.release("abc480");
@@ -5754,7 +6042,7 @@ mod tests {
         let gate = Arc::new(CheckGate::default());
         let mut index = gated_index(root, &gate);
         index
-            .prepare_and_open(&root.join("abc483"), &opened)
+            .prepare_and_open(&root.join("abc483"), &opened, None)
             .unwrap();
         let (lost, after) = (root.join("abc480/A.py"), root.join("abc483/A.py"));
         gate.panic_next("abc480");
@@ -5795,7 +6083,7 @@ mod tests {
         index.verification_hook = Some(gate.hook());
         index.file_watcher.drop_notifications();
         index
-            .prepare_and_open(&root.join("abc900"), &all[0])
+            .prepare_and_open(&root.join("abc900"), &all[0], None)
             .unwrap();
         index.index_pending("abc901");
         index.take_baselines_of(index.contests["abc901"].epoch);

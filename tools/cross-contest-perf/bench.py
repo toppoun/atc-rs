@@ -9,6 +9,9 @@ Subcommands (run from the repository root with `python -I`):
            Home. Idle CPU, memory, handles and threads per state and per cycle.
   verify   P4B: an action (save, manual switch, Home -> re-Open) while the first save to a
            hidden large contest is in its contest-level sample check.
+  prepare  P4C: the display preparation of a large contest, by a manual switch (optionally
+           with a save to another contest right after Enter) or by the automatic switch
+           after a save to it.
   init     P4A background initialization: Open -> drawn, then until the status line no longer
            shows "Initializing watches", with one action right after the draw (--during): a
            save to a contest that is not indexed yet, a manual switch, or Home -> re-Open.
@@ -173,6 +176,11 @@ def count(path, name):
 def run_open(args, enabled, index):
     # Unique per process run, so repeated invocations never overwrite traces or events.
     tag = f"{args.label}-{int(enabled)}-{index}-{time.time_ns()}"
+    root = args.root
+    if args.template is not None:
+        # P4C: files never opened before. The copy is made before the process starts.
+        root = args.root / tag
+        copy_workspace(args.template.resolve(), root)
     config = isolated(args.env, enabled, tag)
     prefix = args.trace / "open"
     os.environ["ATC_PHASE8B_TRACE"] = str(prefix)
@@ -180,7 +188,7 @@ def run_open(args, enabled, index):
     os.environ.pop("ATC_PHASE8B_RUNTIME", None)
     first, second = args.ids
     started = time.perf_counter()
-    console = Console(args.binary, [], args.root, config)
+    console = Console(args.binary, [], root, config)
     result = {}
     finished = False
     try:
@@ -200,6 +208,8 @@ def run_open(args, enabled, index):
         finished = True
     finally:
         console.end(finished)
+        if args.template is not None:
+            shutil.rmtree(root, ignore_errors=True)
     spans = traces(prefix, tag)
     for name, span in zip(("first_trace", "switch_trace", "reopen_trace"), spans):
         result[name] = span
@@ -497,6 +507,88 @@ def run_verify(args, enabled, index):
     return result
 
 
+def run_prepare(args, enabled, index):
+    """P4C: the display preparation of the large contest --large. Opens --ids[0], waits until
+    every contest is watched, then either Enter on a Switch Contest modal for --large
+    (--during none, or save: A.py of --ids[1] is saved right after Enter), or with --auto
+    saves --file of the hidden --large contest and waits for the automatic switch to it.
+    Reports the time to the drawn large contest (`shown_ms`, from Enter or from the save),
+    and with an instrumented build the watch thread's turns of 5 ms or more until then
+    (`max_turn_ms`), the other save's save -> accepted (`other_accepted_ms`, including the
+    150 ms fixed window) and the large save's save -> accepted (`large_accepted_ms`). With
+    --template, each run uses a new copy (files never opened before)."""
+    tag = f"{args.label}-{int(enabled)}-{index}-{time.time_ns()}"
+    root = args.root
+    if args.template is not None:
+        root = args.root / tag
+        copy_workspace(args.template.resolve(), root)
+    config = isolated(args.env, enabled, tag)
+    os.environ["ATC_PHASE8B_TRACE"] = str(args.trace / "prepare")
+    os.environ["ATC_PHASE8B_TAG"] = tag
+    log = args.trace / f"events-{tag}.csv"
+    log.write_text("", encoding="utf-8")
+    os.environ["ATC_PHASE8B_RUNTIME"] = str(log)
+    shown, other = args.ids
+    dirs = contest_dirs(root)
+    console = Console(args.binary, [], root, config)
+    result = dict(during=args.during, large=args.large, auto=args.auto)
+    finished = False
+    try:
+        home(console)
+        result["first_ms"] = open_modal(console, shown, "Open Contest", enabled)
+        wait(console, lambda screen: INIT not in screen, timeout=120)
+        time.sleep(args.idle)
+        result["before"] = stats(console)
+        if args.auto:
+            wall = time.time_ns()
+            large = dirs[args.large] / args.file
+            start = time.perf_counter()
+            save(large, f"int main() {{}}\n// {tag} large\n" if large.suffix == ".cpp"
+                 else f"print(input())\n# {tag} large\n")
+        else:
+            before = len(console.data)
+            console.send(b"c")
+            console.wait("Switch Contest", before)
+            console.send(args.large.encode())
+            console.wait(f"> {args.large}", before)
+            wall = time.time_ns()
+            start = time.perf_counter()
+            console.send(b"\r")
+            if args.during == "save":
+                save(dirs[other] / "A.py", f"print(input())\n# {tag} other\n")
+        result["shown_ms"] = (contest(console, args.large, enabled) - start) * 1000
+        drawn = time.time_ns()
+        expected = 1 if (args.auto or args.during == "save") else 0
+        deadline = time.monotonic() + 15
+        while expected and time.monotonic() < deadline:
+            if sum(name == "accepted" and at >= wall for name, at in events(log)) >= expected:
+                break
+            time.sleep(.01)
+        time.sleep(.5)
+        rows = [(name, at) for name, at in events(log) if at >= wall]
+        accepted = [at for name, at in rows if name == "accepted"]
+        turns = [int(name.split("-")[2]) / 1000 for name, at in rows
+                 if name.startswith("turn-us-") and at <= drawn]
+        result["long_turns"] = len(turns)
+        result["max_turn_ms"] = max(turns) if turns else 0.0
+        if accepted:
+            key = "large_accepted_ms" if args.auto else "other_accepted_ms"
+            result[key] = (accepted[0] - wall) / 1e6
+        result["after"] = stats(console)
+        console.send(b":Back to Workspace Home\r")
+        home(console)
+        console.send(b"q")
+        finished = True
+    finally:
+        console.end(finished)
+        if args.template is not None:
+            shutil.rmtree(root, ignore_errors=True)
+    spans = traces(args.trace / "prepare", tag)
+    if spans:
+        result["prepare_trace"] = spans[-1]
+    return result
+
+
 def summary(path):
     rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
     groups = {}
@@ -564,6 +656,7 @@ def summary(path):
                       f"values {[round(item[key], 1) for item in items]}")
             for key in ("regular_open_nofollow", "diagnose_owner", "add_contest",
                         "deferred_sample_check", "sample_utf8_validate",
+                        "view_sample_check", "attach_validation",
                         "workspace_start_ui_wait", "workspace_initialize", "baseline_pass",
                         "baseline_fingerprint", "initial_reconcile_sources",
                         "source_read_and_sha256", "notify_registration_batch",
@@ -598,7 +691,7 @@ def main():
     copy = sub.add_parser("copy")
     copy.add_argument("--source", type=Path, required=True)
     copy.add_argument("--dest", type=Path, required=True)
-    for name in ("open", "runtime", "cycles", "init", "verify"):
+    for name in ("open", "runtime", "cycles", "init", "verify", "prepare"):
         item = sub.add_parser(name)
         item.add_argument("--binary", type=Path, required=True)
         item.add_argument("--root", type=Path, required=True)
@@ -618,6 +711,18 @@ def main():
         if name == "verify":
             item.add_argument("--during", choices=["none", "save", "switch", "home"],
                               default="none")
+            item.add_argument("--large", default="tessoku-book")
+            item.add_argument("--file", default="A.py", help="source saved in --large")
+            item.add_argument("--idle", type=float, default=1)
+            item.add_argument("--template", type=Path,
+                              help="copy this Workspace under --root for each run")
+        if name == "open":
+            item.add_argument("--template", type=Path,
+                              help="copy this Workspace under --root for each run")
+        if name == "prepare":
+            item.add_argument("--during", choices=["none", "save"], default="none")
+            item.add_argument("--auto", action="store_true",
+                              help="save --file in --large instead of a manual switch")
             item.add_argument("--large", default="tessoku-book")
             item.add_argument("--file", default="A.py", help="source saved in --large")
             item.add_argument("--idle", type=float, default=1)
@@ -647,7 +752,7 @@ def main():
     args.trace.mkdir(parents=True, exist_ok=True)
     modes = [mode == "on" for mode in args.modes.split(",")]
     scenario = dict(open=run_open, runtime=run_runtime, cycles=run_cycles,
-                    init=run_init, verify=run_verify)[args.command]
+                    init=run_init, verify=run_verify, prepare=run_prepare)[args.command]
     with args.out.open("a", encoding="utf-8") as output:
         for index in range(args.runs):
             # Alternate the order so neither mode always runs on a warmer cache.

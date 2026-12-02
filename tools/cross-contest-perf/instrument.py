@@ -145,6 +145,12 @@ for file, function, name, variants in [
     fn(file, function, name, variants)
 # P1 and later: the contest-level sample check deferred from watch registration.
 fn(DIAG, "verify_watch_samples", "deferred_sample_check", 1, optional=True)
+# P4C and later: one sample read per view preparation step, reused by the attachment.
+fn(WS, "check_contest_samples", "view_sample_check", 1, optional=True)
+fn("commands/contest.rs", "inspect_contest_view_target", "inspect_view_target", 1, optional=True)
+fn(TUI, "load_watch_input_checked", "load_display_input", 1, optional=True)
+fn("commands/attempt_executor.rs", "accepts_checked_samples", "attach_reuse_check", 1,
+   optional=True)
 edit("commands/attempt_executor.rs",
      "        workspace::diagnosis::verify_watch_samples(\n",
      '        crate::phase8b::runtime("sample-check-begin");\n'

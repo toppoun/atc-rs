@@ -79,6 +79,8 @@ struct WorkspaceInbox {
     sequence: u64,
     reconcile: bool,
     rescan: bool,
+    /// When the latest callback that set `reconcile` or `rescan` was received.
+    topology_at: Option<Instant>,
     recover: bool,
     error: Option<String>,
     peak_paths: usize,
@@ -90,6 +92,9 @@ pub(crate) struct WorkspaceBatch {
     pub(crate) paths: Vec<(PathBuf, u64)>,
     pub(crate) reconcile: bool,
     pub(crate) rescan: bool,
+    /// When the latest callback behind `reconcile` or `rescan` was received, if known. The
+    /// change it reports happened no later than this.
+    pub(crate) topology_at: Option<Instant>,
     pub(crate) recover: bool,
     pub(crate) error: Option<String>,
     pub(crate) peak_paths: usize,
@@ -108,6 +113,7 @@ impl WorkspaceInbox {
                 }
                 if event.need_rescan() {
                     self.rescan = true;
+                    self.topology_at = Some(now);
                     self.deadline.get_or_insert(now + DEBOUNCE_DURATION);
                 }
                 if !is_path_change(event.kind) {
@@ -153,6 +159,7 @@ impl WorkspaceInbox {
                             && !self.paths.contains_key(&path)
                         {
                             self.rescan = true;
+                            self.topology_at = Some(now);
                             continue;
                         }
                         self.sequence += 1;
@@ -160,11 +167,13 @@ impl WorkspaceInbox {
                         self.peak_paths = self.peak_paths.max(self.paths.len());
                     } else {
                         self.reconcile = true;
+                        self.topology_at = Some(now);
                     }
                 }
             }
             Err(error) => {
                 self.rescan = true;
+                self.topology_at = Some(now);
                 self.error.get_or_insert_with(|| error.to_string());
                 self.deadline.get_or_insert(now + DEBOUNCE_DURATION);
             }
@@ -188,6 +197,7 @@ impl WorkspaceInbox {
         if self.early.len() == MAX_WORKSPACE_PATHS_PER_BATCH && !self.early.contains_key(&path) {
             // Like an overflowing batch: a lost callback before the baseline is not recovered.
             self.rescan = true;
+            self.topology_at = Some(now);
             self.deadline.get_or_insert(now + DEBOUNCE_DURATION);
             return;
         }
@@ -214,6 +224,7 @@ impl WorkspaceInbox {
                 .collect(),
             reconcile: std::mem::take(&mut self.reconcile),
             rescan: std::mem::take(&mut self.rescan),
+            topology_at: self.topology_at.take(),
             recover: std::mem::take(&mut self.recover),
             error: self.error.take(),
             peak_paths: self.peak_paths,
@@ -281,6 +292,7 @@ impl WorkspaceFileWatcher {
                 && !inbox.paths.contains_key(&path)
             {
                 inbox.rescan = true;
+                inbox.topology_at = Some(Instant::now());
             } else {
                 inbox.paths.entry(path).or_insert((*epoch, sequence));
                 inbox.peak_paths = inbox.peak_paths.max(inbox.paths.len());
@@ -832,6 +844,35 @@ mod tests {
         assert_eq!(batch.paths.first(), Some(&(files[1].clone(), 7)));
         assert_eq!(batch.paths.last(), Some(&(files[0].clone(), 7)));
         assert!(batch.rescan);
+        // The overflow and the rescan flag arrived at `start`; the later write is a source.
+        assert_eq!(batch.topology_at, Some(start));
+    }
+
+    #[test]
+    fn workspace_batches_carry_the_arrival_of_their_latest_topology_callback() {
+        let start = Instant::now();
+        let mut inbox = WorkspaceInbox::default();
+        let source = Path::new("workspace/abc123/A.py");
+        let marker = Path::new("workspace/.atc-workspace.toml");
+        inbox.interests.paths.insert(source.into(), Some(1));
+        inbox.interests.paths.insert(marker.into(), None);
+        let modify = EventKind::Modify(ModifyKind::Any);
+        inbox.record(source_event(modify, source, 1), start);
+        assert!(inbox.take_received().unwrap().topology_at.is_none());
+        inbox.record(source_event(modify, marker, 0), start);
+        inbox.record(
+            source_event(modify, marker, 0),
+            start + Duration::from_millis(5),
+        );
+        inbox.record(
+            source_event(modify, source, 1),
+            start + Duration::from_millis(9),
+        );
+        let batch = inbox.take_received().unwrap();
+        assert!(batch.reconcile);
+        assert_eq!(batch.topology_at, Some(start + Duration::from_millis(5)));
+        inbox.record(source_event(modify, source, 1), start);
+        assert!(inbox.take_received().unwrap().topology_at.is_none());
     }
 
     #[test]

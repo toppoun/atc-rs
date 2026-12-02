@@ -400,3 +400,144 @@ fn recovery_pending_blocks_but_preparation_and_finalized_recovery_allow_reads() 
         ContestDiagnosis::Blocked(BlockReason::RecoveryRequired { path: archive })
     );
 }
+
+/// The one sample read of a view preparation (P4C) stands for the Workspace watch
+/// contest-level check, so it must accept exactly what that check accepts. The watch check
+/// and `diagnose_contest` share `inspect_samples`; compare against the latter here.
+#[test]
+fn the_view_sample_check_accepts_exactly_what_the_contest_level_check_accepts() {
+    #[derive(Debug, PartialEq)]
+    enum Verdict {
+        Healthy,
+        Repair,
+        Error,
+    }
+    let view = |destination: &Path, contest: &Contest| match super::check_contest_samples(
+        destination,
+        contest,
+    ) {
+        Ok(super::ContestSamplesHealth::Healthy(checked)) => {
+            assert!(checked.is_some(), "a healthy contest has a record");
+            Verdict::Healthy
+        }
+        Ok(super::ContestSamplesHealth::Broken) => Verdict::Repair,
+        Err(_) => Verdict::Error,
+    };
+    let watch = |destination: &Path| match diagnose(destination) {
+        ContestDiagnosis::Healthy { .. } => Verdict::Healthy,
+        ContestDiagnosis::RepairRequired(_) => Verdict::Repair,
+        _ => Verdict::Error,
+    };
+    type Setup = fn(&Path) -> bool;
+    let cases: [(&str, usize, Setup, Verdict); 10] = [
+        (
+            "healthy",
+            2,
+            |d| {
+                write_sample_pair(d, "A", 1, "1\n");
+                write_sample_pair(d, "A", 2, "2\n");
+                true
+            },
+            Verdict::Healthy,
+        ),
+        (
+            "no samples expected, no tests",
+            0,
+            |_| true,
+            Verdict::Healthy,
+        ),
+        ("tests missing", 1, |_| true, Verdict::Repair),
+        (
+            "problem directory missing",
+            1,
+            |d| {
+                fs::create_dir(d.join("tests")).unwrap();
+                true
+            },
+            Verdict::Repair,
+        ),
+        (
+            "count mismatch",
+            1,
+            |d| {
+                write_sample_pair(d, "A", 1, "1\n");
+                write_sample_pair(d, "A", 2, "2\n");
+                true
+            },
+            Verdict::Repair,
+        ),
+        (
+            "missing output",
+            1,
+            |d| {
+                write_sample_pair(d, "A", 1, "1\n");
+                fs::remove_file(d.join("tests/A/sample-1.out")).unwrap();
+                true
+            },
+            Verdict::Repair,
+        ),
+        (
+            "layout gap",
+            1,
+            |d| {
+                write_sample_pair(d, "A", 2, "2\n");
+                true
+            },
+            Verdict::Repair,
+        ),
+        (
+            "invalid UTF-8",
+            1,
+            |d| {
+                write_sample_pair(d, "A", 1, "1\n");
+                fs::write(d.join("tests/A/sample-1.in"), [0xff, 0xfe, b'\n']).unwrap();
+                true
+            },
+            Verdict::Repair,
+        ),
+        (
+            "directory as a sample file",
+            1,
+            |d| {
+                write_sample_pair(d, "A", 1, "1\n");
+                fs::remove_file(d.join("tests/A/sample-1.out")).unwrap();
+                fs::create_dir(d.join("tests/A/sample-1.out")).unwrap();
+                true
+            },
+            Verdict::Error,
+        ),
+        (
+            "linked tests directory",
+            1,
+            |d| {
+                let outside = d.join("outside");
+                write_sample_pair(&outside, "A", 1, "1\n");
+                create_directory_symlink(&outside.join("tests"), &d.join("tests"))
+            },
+            Verdict::Error,
+        ),
+    ];
+    for (name, sample_count, setup, expected) in cases {
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join(CONTEST_ID);
+        let contest = save_manifest(&destination, sample_count);
+        if !setup(&destination) {
+            continue;
+        }
+        assert_eq!(watch(&destination), expected, "{name}: contest-level check");
+        assert_eq!(view(&destination, &contest), expected, "{name}: view check");
+    }
+
+    // A linked sample file.
+    let temp = tempfile::tempdir().unwrap();
+    let destination = temp.path().join(CONTEST_ID);
+    let contest = save_manifest(&destination, 1);
+    write_sample_pair(&destination, "A", 1, "1\n");
+    let target = temp.path().join("target.out");
+    fs::write(&target, "1\n").unwrap();
+    fs::remove_file(destination.join("tests/A/sample-1.out")).unwrap();
+    if create_file_symlink(&target, &destination.join("tests/A/sample-1.out")) {
+        assert_ne!(watch(&destination), Verdict::Healthy);
+        assert_ne!(view(&destination, &contest), Verdict::Healthy);
+    }
+}
