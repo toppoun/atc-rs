@@ -31,7 +31,9 @@ pub(crate) struct WorkspaceFileWatcher {
     #[cfg(all(test, target_os = "macos"))]
     failed_start: bool,
     #[cfg(all(test, target_os = "macos"))]
-    applied_batches: usize,
+    pub(crate) applied_batches: usize,
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) refused_fsevents_paths: std::collections::HashSet<PathBuf>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -92,6 +94,8 @@ struct WorkspaceInbox {
     #[cfg(test)]
     probe_delivered: bool,
     #[cfg(test)]
+    probe_path: Option<PathBuf>,
+    #[cfg(test)]
     ignore_native: bool,
 }
 
@@ -118,10 +122,12 @@ impl WorkspaceInbox {
             Ok(event) => {
                 #[cfg(test)]
                 {
-                    self.probe_delivered |= event
-                        .paths
-                        .iter()
-                        .any(|path| path.ends_with(PROBE_NAME_FOR_TEST));
+                    self.probe_delivered |= event.paths.iter().any(|path| {
+                        self.probe_path.as_ref().map_or_else(
+                            || path.ends_with(PROBE_NAME_FOR_TEST),
+                            |probe| path == probe,
+                        )
+                    });
                 }
                 if event.need_rescan() {
                     self.rescan = true;
@@ -294,6 +300,8 @@ impl WorkspaceFileWatcher {
             failed_start: false,
             #[cfg(all(test, target_os = "macos"))]
             applied_batches: 0,
+            #[cfg(all(test, target_os = "macos"))]
+            refused_fsevents_paths: std::collections::HashSet::new(),
         })
     }
 
@@ -374,6 +382,17 @@ impl WorkspaceFileWatcher {
                 .deadline
                 .get_or_insert(Instant::now() + DEBOUNCE_DURATION);
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn index_fsevents_topology(&self, directory: &Path) {
+        let mut inbox = self
+            .inbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inbox.interests.paths.insert(directory.join(".atc"), None);
+        inbox.interests.paths.insert(directory.join("tests"), None);
+        inbox.interests.contests.insert(directory.to_owned());
     }
 
     /// Pending contest directories with held callbacks.
@@ -590,6 +609,7 @@ impl WorkspaceFileWatcher {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *inbox = WorkspaceInbox {
             sample_version: inbox.sample_version,
+            ignore_native: inbox.ignore_native,
             ..WorkspaceInbox::default()
         };
     }
@@ -616,7 +636,7 @@ impl WorkspaceFileWatcher {
     }
 
     /// Waits until the probe's callback arrived.
-    #[cfg(all(test, not(target_os = "macos")))]
+    #[cfg(test)]
     pub(crate) fn wait_probe_for_test(&self) {
         let deadline = Instant::now() + Duration::from_secs(8);
         while !self
@@ -647,6 +667,13 @@ impl WorkspaceFileWatcher {
         inbox.probe_delivered = false;
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_probe_for_test(&self, path: PathBuf) {
+        let mut inbox = self.inbox.lock().unwrap();
+        inbox.probe_path = Some(path);
+        inbox.probe_delivered = false;
+    }
+
     /// The probe's callback arrived and no batch is waiting. A stream delivers in event
     /// order, so callbacks for earlier writes have arrived and been drained as well.
     #[cfg(test)]
@@ -664,17 +691,19 @@ impl WorkspaceFileWatcher {
             .inbox
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Install the interest just for this callback, independent of native delivery.
-        assert!(!inbox.interests.paths.contains_key(path));
-        inbox
+        // Install the interest for this callback if the test cleared native delivery.
+        let existing = inbox
             .interests
             .paths
             .insert(path.to_path_buf(), Some(epoch));
+        assert!(existing.is_none() || existing == Some(Some(epoch)));
         let event = Event::new(EventKind::Modify(ModifyKind::Any)).add_path(path.to_path_buf());
         #[cfg(target_os = "macos")]
         let event = event.set_user_data(epoch);
         inbox.record(Ok(event), now);
-        inbox.interests.paths.remove(path);
+        if existing.is_none() {
+            inbox.interests.paths.remove(path);
+        }
     }
 }
 

@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::path::{Path, PathBuf};
-#[cfg(any(not(test), not(target_os = "macos")))]
 use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -30,6 +29,8 @@ use super::watch_source::build_watched_sources;
 use super::watch_tui::combine_primary_and_cleanup_results;
 use super::watch_worker::RunWorker;
 
+#[cfg(target_os = "macos")]
+mod macos;
 mod verifier;
 
 #[cfg(test)]
@@ -58,11 +59,9 @@ const VERIFIER_STOP_LIMIT: Duration = Duration::from_secs(5);
 
 // Only one Workspace watch can run in this process. The notify handler, release helper
 // and verifier share this lifetime even when all UI owners have gone away.
-#[cfg(any(not(test), not(target_os = "macos")))]
 #[derive(Default)]
 struct WorkspaceWatchSlot(Mutex<Weak<()>>);
 
-#[cfg(any(not(test), not(target_os = "macos")))]
 impl WorkspaceWatchSlot {
     fn reserve(&self) -> io::Result<Arc<()>> {
         let mut lifetime = self
@@ -256,6 +255,8 @@ enum Command {
     SourceBatch(Vec<PathBuf>, mpsc::Sender<io::Result<()>>),
     #[cfg(test)]
     Isolate(mpsc::Sender<io::Result<()>>),
+    #[cfg(test)]
+    SetProbe(PathBuf, mpsc::Sender<io::Result<()>>),
     #[cfg(test)]
     Settled(mpsc::Sender<io::Result<bool>>),
     #[cfg(test)]
@@ -517,7 +518,15 @@ impl WorkspaceWatcher {
     /// remains. Before this, a pass can admit a write ahead of its delayed notification.
     #[cfg(test)]
     pub(super) fn settle_native_for_test(&self, root: &Path) -> io::Result<()> {
-        std::fs::write(root.join(watcher::PROBE_NAME_FOR_TEST), "probe")?;
+        use std::sync::atomic::AtomicU64;
+        static NEXT_PROBE: AtomicU64 = AtomicU64::new(0);
+        let probe = watcher::watch_directory(root)?.join(format!(
+            "{}-{}",
+            watcher::PROBE_NAME_FOR_TEST,
+            NEXT_PROBE.fetch_add(1, Ordering::Relaxed)
+        ));
+        self.request(|reply| Command::SetProbe(probe.clone(), reply))?;
+        std::fs::write(probe, "probe")?;
         let deadline = Instant::now() + Duration::from_secs(8);
         while !self.request(Command::Settled)? {
             assert!(
@@ -601,6 +610,8 @@ struct WatchIndex {
     contests: BTreeMap<String, WatchedContest>,
     sources: BTreeMap<PathBuf, SourceEntry>,
     installed: BTreeMap<PathBuf, WorkspaceRegistration>,
+    #[cfg(target_os = "macos")]
+    macos_registrations: macos::Registrations,
     manifests: HashMap<PathBuf, Option<WatchManifestStamp>>,
     paused: HashSet<String>,
     /// Workspace Home: saves update the baselines and are never run or offered to a view.
@@ -704,6 +715,10 @@ struct WatchedContest {
     context: Arc<RunContext>,
     results: RunResults,
     epoch: u64,
+    #[cfg(target_os = "macos")]
+    directory: PathBuf,
+    #[cfg(target_os = "macos")]
+    registration: WorkspaceRegistration,
     /// Registration does not read sample files. The contest-level sample check runs on
     /// first use of this generation and only a pass is cached. A new generation (Refresh,
     /// Migrate, manifest or route change) starts unverified, and so does every contest
@@ -791,6 +806,8 @@ impl WatchIndex {
             contests: BTreeMap::new(),
             sources: BTreeMap::new(),
             installed: BTreeMap::new(),
+            #[cfg(target_os = "macos")]
+            macos_registrations: macos::Registrations::default(),
             manifests: HashMap::new(),
             paused: HashSet::new(),
             suspended: false,
@@ -949,7 +966,13 @@ impl WatchIndex {
             }
             *manifest_poll = Instant::now() + MANIFEST_POLL;
         }
-        self.advance_initialization();
+        #[cfg(target_os = "macos")]
+        if self.macos_registrations.retry_due(Instant::now())
+            && self.sync_macos_registrations(None)?
+        {
+            self.publish_status();
+        }
+        self.advance_initialization()?;
         self.advance_recovery(SourceEvent::Recovery)?;
         self.more_admissions |= self.advance_admissions()?;
         Ok(())
@@ -980,7 +1003,9 @@ impl WatchIndex {
             Command::Reconcile { rescan, reply } => {
                 let result = self.reconcile(None);
                 // As the turns that follow would, index what the reconciliation found.
-                self.complete_initialization();
+                if result.is_ok() {
+                    self.complete_initialization();
+                }
                 self.recovery_requested |= rescan && result.is_ok();
                 let _ = reply.send(result);
             }
@@ -1011,6 +1036,7 @@ impl WatchIndex {
             #[cfg(test)]
             Command::Isolate(reply) => {
                 self.file_watcher.drop_notifications();
+                self.file_watcher.isolate_callbacks_for_test();
                 self.recovery = None;
                 self.recovery_requested = false;
                 self.topology_dirty = false;
@@ -1019,6 +1045,11 @@ impl WatchIndex {
             #[cfg(test)]
             Command::Recover(reply) => {
                 self.recovery_requested = true;
+                let _ = reply.send(Ok(()));
+            }
+            #[cfg(test)]
+            Command::SetProbe(path, reply) => {
+                self.file_watcher.set_probe_for_test(path);
                 let _ = reply.send(Ok(()));
             }
             #[cfg(test)]
@@ -1046,10 +1077,15 @@ impl WatchIndex {
     }
 
     fn attach(&mut self, destination: &Path, contest: &Contest) -> io::Result<Attached> {
-        let registration = self.prepare_and_open(destination, contest).or_else(|_| {
-            self.reconcile(None)?;
-            self.prepare_and_open(destination, contest)
-        })?;
+        let registration = self
+            .prepare_and_open(destination, contest)
+            .or_else(|error| {
+                if cfg!(target_os = "macos") && error.kind() == io::ErrorKind::WouldBlock {
+                    return Err(error);
+                }
+                self.reconcile(None)?;
+                self.prepare_and_open(destination, contest)
+            })?;
         let resumed_through = if self.suspended {
             // All callbacks recorded before this cut stay on the Home side. Indexing and
             // filesystem reads for absorption happen after releasing the callback lock.
@@ -1068,6 +1104,8 @@ impl WatchIndex {
                     "contest changed while resuming Workspace watch",
                 ));
             }
+            #[cfg(target_os = "macos")]
+            self.ensure_macos_ready(&contest.contest_id)?;
             Some(
                 self.status
                     .lock()
@@ -1221,10 +1259,14 @@ impl WatchIndex {
         }
         if let Some(epoch) = self.contests.get(id).map(|contest| contest.epoch) {
             self.take_baselines_of(epoch);
-            // FSEvents registers a contest after its baselines (`reconcile`).
             #[cfg(target_os = "macos")]
-            if indexed {
-                self.reconcile(None)?;
+            {
+                if self.is_stopping() {
+                    return Err(closed());
+                }
+                if self.sync_macos_registrations(Some(id))? {
+                    self.publish_status();
+                }
             }
             if indexed && let Some(contest) = self.contests.get(id) {
                 let _ = contest
@@ -1232,8 +1274,10 @@ impl WatchIndex {
                     .send(Message::WorkspaceWatchWarning(self.warning_summary()));
             }
         }
-        self.finish_initialization_if_done();
+        self.finish_initialization_if_done()?;
         self.publish_progress();
+        #[cfg(target_os = "macos")]
+        self.ensure_macos_ready(id)?;
         self.open(destination, contest)
     }
 
@@ -1436,12 +1480,15 @@ impl WatchIndex {
             return Ok(());
         }
         #[cfg(target_os = "macos")]
-        if notified
-            && !path
-                .parent()
-                .and_then(|parent| self.installed.get(parent))
+        if let Some(directory) = path.parent()
+            && !self
+                .installed
+                .get(directory)
                 .is_some_and(|registration| registration.epoch == Some(epoch))
+            && (notified || !self.macos_registrations.failed_epoch(directory, epoch))
         {
+            // Unregistered sources enter recovery only after a confirmed registration
+            // attempt has failed. Baselines staged for their first attempt stay untouched.
             return Ok(());
         }
         let Some(contest) = self
@@ -2237,6 +2284,8 @@ impl WatchIndex {
             let observed = match watcher::watch_directory(&path) {
                 Ok(path) => path,
                 Err(error) => {
+                    #[cfg(target_os = "macos")]
+                    self.retire(&id)?;
                     manifests.remove(&path);
                     diagnostics.report(format!("{}: {error}", path.display()));
                     continue;
@@ -2247,52 +2296,44 @@ impl WatchIndex {
             manifests
                 .entry(path.clone())
                 .or_insert_with(|| workspace::watch_manifest_stamp(&path));
-            let indexed = self.contests.contains_key(&id);
-            // FSEvents registers a contest with its epoch, after its baselines.
-            if cfg!(target_os = "macos") && !indexed {
-                pending.insert(
-                    id,
-                    PendingContest {
-                        route,
-                        directory: observed,
-                    },
-                );
-                continue;
-            }
-            desired.insert(
-                observed.clone(),
-                WorkspaceRegistration::new(route.destination_identity().clone()),
-            );
-            interests.paths.insert(observed.join(".atc"), None);
-            interests.paths.insert(observed.join("tests"), None);
-            interests.contests.insert(observed.clone());
-            if !indexed {
-                // Registered now and indexed later. Callbacks there are held meanwhile.
-                interests
-                    .pending
-                    .insert(observed.clone(), route.destination_identity().clone());
-                pending.insert(
-                    id,
-                    PendingContest {
-                        route,
-                        directory: observed,
-                    },
-                );
-                continue;
-            }
             #[cfg(target_os = "macos")]
-            if let Some(contest) = self.contests.get(&id) {
-                desired
-                    .get_mut(&observed)
-                    .expect("contest directory is desired")
-                    .epoch = Some(contest.epoch);
+            if self
+                .contests
+                .get(&id)
+                .is_some_and(|contest| contest.directory != observed)
+            {
+                self.retire(&id)?;
+            }
+            let indexed = self.contests.contains_key(&id);
+            #[cfg(not(target_os = "macos"))]
+            {
+                desired.insert(
+                    observed.clone(),
+                    WorkspaceRegistration::new(route.destination_identity().clone()),
+                );
+                if !indexed {
+                    // Registered now and indexed later. Callbacks there are held meanwhile.
+                    interests
+                        .pending
+                        .insert(observed.clone(), route.destination_identity().clone());
+                }
+            }
+            if indexed || cfg!(not(target_os = "macos")) {
+                interests.paths.insert(observed.join(".atc"), None);
+                interests.paths.insert(observed.join("tests"), None);
+                interests.contests.insert(observed.clone());
+            }
+            if !indexed {
+                pending.insert(
+                    id,
+                    PendingContest {
+                        route,
+                        directory: observed,
+                    },
+                );
             }
         }
         self.pending = pending;
-        // FSEvents keeps the earlier order: baselines, then registrations whose deferred
-        // recovery follows.
-        #[cfg(target_os = "macos")]
-        self.take_baselines();
         for (path, source) in &self.sources {
             interests.paths.insert(path.clone(), Some(source.epoch));
         }
@@ -2300,12 +2341,10 @@ impl WatchIndex {
         self.file_watcher.set_interests(interests);
 
         #[cfg(target_os = "macos")]
-        self.file_watcher.replace_registrations(
-            &mut self.installed,
-            desired,
-            &self.stop,
-            |error| diagnostics.report_registration(error),
-        )?;
+        {
+            self.macos_registrations.anchors = desired;
+            self.sync_macos_registrations(None)?;
+        }
         #[cfg(not(target_os = "macos"))]
         {
             // Interests are installed and each registration has issued its first read
@@ -2381,6 +2420,8 @@ impl WatchIndex {
             return Ok(());
         };
         let sources = build_watched_sources(&destination, &contest)?;
+        #[cfg(target_os = "macos")]
+        let mut registration = WorkspaceRegistration::new(route.destination_identity().clone());
         let context = Arc::new(RunContext::from_watch_route(
             &self.root,
             route,
@@ -2421,12 +2462,21 @@ impl WatchIndex {
             );
         }
         self.file_watcher.index_sources(observed, &interests);
+        #[cfg(target_os = "macos")]
+        {
+            registration.epoch = Some(epoch);
+            self.file_watcher.index_fsevents_topology(observed);
+        }
         self.contests.insert(
             id.to_owned(),
             WatchedContest {
                 context,
                 results,
                 epoch,
+                #[cfg(target_os = "macos")]
+                directory: observed.to_owned(),
+                #[cfg(target_os = "macos")]
+                registration,
                 samples: SampleCheck::Unverified,
             },
         );
@@ -2456,7 +2506,9 @@ impl WatchIndex {
             self.diagnostics
                 .report(format!("{}: {error}", path.display()));
             self.publish_status();
-        } else if !self.initializing && self.contests.contains_key(id) {
+        }
+        #[cfg(not(target_os = "macos"))]
+        if !self.initializing && self.contests.contains_key(id) {
             // Like a new registration after the initialization: a pass follows.
             self.recovery_requested = true;
         }
@@ -2489,9 +2541,9 @@ impl WatchIndex {
 
     /// One slice of background initialization: the next baselines, or the next contest.
     /// A contest is indexed as a whole; its baselines are read one source at a time.
-    fn advance_initialization(&mut self) {
+    fn advance_initialization(&mut self) -> io::Result<()> {
         if !self.has_init_work() {
-            return;
+            return Ok(());
         }
         let deadline = Instant::now() + INIT_SLICE_TIME;
         for _ in 0..INIT_SLICE_ITEMS {
@@ -2509,15 +2561,18 @@ impl WatchIndex {
                 break;
             }
         }
-        self.finish_initialization_if_done();
+        self.finish_initialization_if_done()?;
         self.publish_progress();
+        Ok(())
     }
 
-    fn finish_initialization_if_done(&mut self) {
+    fn finish_initialization_if_done(&mut self) -> io::Result<()> {
         if self.has_init_work() || self.is_stopping() {
-            return;
+            return Ok(());
         }
         if std::mem::take(&mut self.indexed_unpublished) {
+            #[cfg(target_os = "macos")]
+            self.sync_macos_registrations(None)?;
             // Contests indexed in the background have no warning yet.
             self.publish_status();
         }
@@ -2528,26 +2583,7 @@ impl WatchIndex {
                 self.startup_hook = None;
             }
         }
-        // FSEvents registers new contests with their epochs after the baselines.
-        #[cfg(target_os = "macos")]
-        if self.sources.keys().any(|path| {
-            !path
-                .parent()
-                .is_some_and(|parent| self.installed.contains_key(parent))
-        }) {
-            self.topology_dirty = true;
-        }
-    }
-
-    /// Reads every remaining baseline. FSEvents calls this before its registrations.
-    #[cfg(target_os = "macos")]
-    fn take_baselines(&mut self) {
-        while let Some(path) = self.unstamped.pop_front() {
-            if self.is_stopping() {
-                return;
-            }
-            self.take_baseline(&path);
-        }
+        Ok(())
     }
 
     /// Reads the remaining baselines of one contest generation.
@@ -2596,19 +2632,28 @@ impl WatchIndex {
         }
     }
 
-    /// Initialization progress for the status line: indexed contests with every baseline,
-    /// and every contest found by discovery.
+    fn baselining_epochs(&self) -> HashSet<u64> {
+        self.unstamped
+            .iter()
+            .filter_map(|path| self.sources.get(path).map(|source| source.epoch))
+            .collect()
+    }
+
+    /// Initialization progress for the status line. On macOS a Contest also needs its
+    /// current epoch's logical FSEvents registration.
     fn publish_progress(&self) {
         let progress = self.initializing.then(|| {
-            let baselining: HashSet<_> = self
-                .unstamped
-                .iter()
-                .filter_map(|path| self.sources.get(path).map(|source| source.epoch))
-                .collect();
+            let baselining = self.baselining_epochs();
             let ready = self
                 .contests
                 .values()
-                .filter(|contest| !baselining.contains(&contest.epoch))
+                .filter(|contest| {
+                    #[cfg(target_os = "macos")]
+                    if self.installed.get(&contest.directory) != Some(&contest.registration) {
+                        return false;
+                    }
+                    !baselining.contains(&contest.epoch)
+                })
                 .count();
             (ready, self.contests.len() + self.pending.len())
         });
@@ -2622,7 +2667,7 @@ impl WatchIndex {
     #[cfg(test)]
     fn complete_initialization(&mut self) {
         while self.has_init_work() && !self.is_stopping() {
-            self.advance_initialization();
+            self.advance_initialization().unwrap();
         }
     }
 
@@ -2644,6 +2689,10 @@ impl WatchIndex {
         if let Some(first) = &self.diagnostics.first {
             diagnostics.report(first.clone());
             diagnostics.count += self.diagnostics.count - 1;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(warning) = self.macos_registrations.warning() {
+            diagnostics.report(warning);
         }
         for warning in self.sample_warnings.values() {
             diagnostics.report(warning.clone());
@@ -2682,12 +2731,6 @@ impl Diagnostics {
         self.first.get_or_insert(message);
     }
 
-    #[cfg(target_os = "macos")]
-    fn report_registration(&mut self, message: String) {
-        self.count += 1;
-        self.first = Some(message);
-    }
-
     fn summary(self) -> Option<String> {
         self.first
             .map(|first| format!("Workspace watch ({}): {first}", self.count))
@@ -2696,6 +2739,9 @@ impl Diagnostics {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "macos")]
+    mod macos_regression;
+
     use super::*;
     use crate::model::{Problem, Sample};
     use crate::tui::app::{CaseVerdict, RunPhase, UserInputState, WatchApp};
@@ -2780,6 +2826,8 @@ mod tests {
         index.initialize().unwrap();
         index.complete_initialization();
         index.file_watcher.drop_notifications();
+        #[cfg(target_os = "macos")]
+        index.file_watcher.isolate_callbacks_for_test();
         index
     }
 
@@ -3052,7 +3100,6 @@ mod tests {
     }
 
     /// A complete periodic fingerprint pass.
-    #[cfg(not(target_os = "macos"))]
     fn periodic_pass(index: &mut WatchIndex) {
         index.recovery_requested = true;
         while index.has_recovery_work() {
@@ -3061,7 +3108,6 @@ mod tests {
         index.settle_admissions();
     }
 
-    #[cfg(not(target_os = "macos"))]
     fn latest(index: &WatchIndex) -> SaveReceipt {
         index.status.lock().unwrap().latest_save.clone().unwrap()
     }
@@ -4612,6 +4658,7 @@ mod tests {
         watcher.request(Command::DropNotifications).unwrap();
         #[cfg(target_os = "macos")]
         {
+            watcher.isolate_from_backend().unwrap();
             watcher.source_batch_for_test(vec![path.clone()]).unwrap();
             assert_eq!(watcher.status().accepted, 0);
         }
@@ -6249,6 +6296,8 @@ mod tests {
             .unwrap();
         index.index_pending("abc901");
         index.take_baselines_of(index.contests["abc901"].epoch);
+        #[cfg(target_os = "macos")]
+        index.sync_macos_registrations(Some("abc901")).unwrap();
         gate.hold("abc901");
         let held = root.join("abc901/A.py");
         save_at(&held, "print(1)\n", 1);
@@ -6257,7 +6306,7 @@ mod tests {
         // The background slices of the watch thread, without native batches.
         let mut slices = 0;
         while index.has_init_work() {
-            index.advance_initialization();
+            index.advance_initialization().unwrap();
             index.advance_admissions().unwrap();
             slices += 1;
             assert!(slices < 1000, "initialization did not finish");
@@ -6278,7 +6327,6 @@ mod tests {
         assert_eq!(latest(&index).target.scope.contest_id(), "abc905");
     }
 
-    #[cfg(not(target_os = "macos"))]
     fn r1_callback(watcher: &WorkspaceFileWatcher, path: &Path, at: Instant) {
         use notify::event::{CreateKind, Event, EventKind};
         watcher.record_callback_for_test(
@@ -6315,19 +6363,16 @@ mod tests {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
     #[test]
     fn r1_due_topology_invalidates_a_ready_verdict() {
         r1_topology_before_verdict(true);
     }
 
-    #[cfg(not(target_os = "macos"))]
     #[test]
     fn r1_topology_inside_fixed_window_invalidates_a_ready_verdict() {
         r1_topology_before_verdict(false);
     }
 
-    #[cfg(not(target_os = "macos"))]
     fn r1_topology_before_verdict(due: bool) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -6581,7 +6626,6 @@ mod tests {
         assert_eq!(accepted(&index), 1);
     }
 
-    #[cfg(not(target_os = "macos"))]
     #[test]
     fn r1_invalidation_between_verdict_and_commit_fences_every_admission_effect() {
         let temp = tempfile::tempdir().unwrap();
@@ -6898,11 +6942,13 @@ mod tests {
         }));
         let first = root.join("abc480/A.py");
         let second = root.join("abc481/A.py");
+        fs::write(&first, "print(1)\n").unwrap();
         notify_unsettled(&mut index, &first);
         checking.recv_timeout(Duration::from_secs(5)).unwrap();
         drop(checking);
-        for _ in 0..12 {
+        for revision in 1..=12 {
             topology_notification(&mut index);
+            fs::write(&second, format!("print({revision})\n")).unwrap();
             notify_unsettled(&mut index, &second);
             assert!(index.verifier.as_ref().unwrap().pending_jobs() <= 2);
         }

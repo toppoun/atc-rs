@@ -12,11 +12,11 @@ impl WorkspaceFileWatcher {
     pub(crate) fn replace_registrations(
         &mut self,
         installed: &mut Registrations,
-        desired: Registrations,
+        desired: &Registrations,
         stop: &AtomicBool,
         mut report: impl FnMut(String),
     ) -> io::Result<()> {
-        if *installed == desired || stop.load(Ordering::Acquire) {
+        if installed == desired || stop.load(Ordering::Acquire) {
             return Ok(());
         }
         // Re-register on an execution generation change even if the directory's inode matches.
@@ -37,23 +37,26 @@ impl WorkspaceFileWatcher {
             )
             .collect();
         match self.apply_paths(operations) {
-            Ok(()) => *installed = desired,
+            Ok(()) => *installed = desired.clone(),
             Err(error) => {
                 report(format!("update FSEvents registrations: {}", error.source));
-                if matches!(error.source.kind, ErrorKind::MaxFilesWatch)
-                    && error.origin.is_some()
+                if matches!(&error.origin, Some(PathOp::Watch(..)))
                     && error.remaining.len() + 1 == added.len()
                     && installed
                         .iter()
                         .all(|(path, old)| desired.get(path) == Some(old))
                     && !installed.is_empty()
                 {
-                    // The first addition exceeded the backend's limit. With no earlier
-                    // removals or additions, notify keeps the confirmed stream running.
-                    self.request_recovery();
+                    // The first addition failed before changing the watch set. With
+                    // no removals or additions, notify keeps the confirmed stream running.
                     return Ok(());
                 }
 
+                let confirmed: Registrations = installed
+                    .iter()
+                    .filter(|(path, old)| desired.get(*path) == Some(*old))
+                    .map(|(path, old)| (path.clone(), old.clone()))
+                    .collect();
                 let mut fallback = desired.clone();
                 match (&error.origin, &error.source.kind) {
                     (Some(PathOp::Watch(path, _)), ErrorKind::MaxFilesWatch) => {
@@ -86,6 +89,28 @@ impl WorkspaceFileWatcher {
                         Err(error) => {
                             report(format!("restore FSEvents registrations: {}", error.source));
                             self.reset_backend()?;
+                            // A second bad addition must not take down watches that
+                            // were already confirmed. Missing paths are retried separately.
+                            if fallback != confirmed
+                                && !confirmed.is_empty()
+                                && !stop.load(Ordering::Acquire)
+                            {
+                                match self.apply_paths(
+                                    confirmed
+                                        .iter()
+                                        .map(|(path, old)| watch(path, old))
+                                        .collect(),
+                                ) {
+                                    Ok(()) => *installed = confirmed,
+                                    Err(error) => {
+                                        report(format!(
+                                            "restore confirmed FSEvents registrations: {}",
+                                            error.source
+                                        ));
+                                        self.reset_backend()?;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -111,6 +136,17 @@ impl WorkspaceFileWatcher {
                 notify::Error::new(ErrorKind::WatchStartFailed),
                 None,
                 Vec::new(),
+            )));
+        }
+        #[cfg(test)]
+        if let Some(position) = operations.iter().position(
+            |op| matches!(op, PathOp::Watch(path, _) if self.refused_fsevents_paths.contains(path)),
+        ) {
+            let mut operations = operations.into_iter().skip(position);
+            return Err(Box::new(UpdatePathsError::new(
+                notify::Error::new(ErrorKind::PathNotFound),
+                operations.next(),
+                operations.collect(),
             )));
         }
         self.watcher.update_paths(operations).map_err(Box::new)
@@ -171,7 +207,7 @@ mod tests {
     ) -> Vec<String> {
         let mut errors = Vec::new();
         watcher
-            .replace_registrations(installed, desired, &AtomicBool::new(false), |error| {
+            .replace_registrations(installed, &desired, &AtomicBool::new(false), |error| {
                 errors.push(error);
             })
             .unwrap();
@@ -198,7 +234,7 @@ mod tests {
         assert!(installed == desired);
         let stop = AtomicBool::new(true);
         watcher
-            .replace_registrations(&mut installed, Registrations::new(), &stop, |_| panic!())
+            .replace_registrations(&mut installed, &Registrations::new(), &stop, |_| panic!())
             .unwrap();
         assert_eq!(watcher.applied_batches, 2);
         assert!(installed == desired);
