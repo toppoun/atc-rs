@@ -2,6 +2,8 @@
 
 2026-12-03。比較元は P4D 完了の `f6ac4e957512733fec89770144c23a57ed7cbf09`。修正と検証の対象は `master` の `b6c0262a04c98080ffb0e8270c9afb3bebb88b79` に本修正を適用した作業ツリー。開始時のツリーはクリーンで、`origin/master` より1コミット先だった。差分の対象は [P4D の独立レビュー](contest-view-performance-p4d-review.md) の High 指摘。リリース保留は継続する。
 
+この修正に対する独立レビュー、Windows の検証と全回帰、CI の結果は [P4D-R1 の独立レビュー](contest-view-performance-p4d-r1-review.md) に記録した。この文書は修正時点の記録で、7章の「Windows は未実行」などはその時点の状態を表す。
+
 ## 1. 修正前の副作用
 
 P4D は、表示準備の冒頭で全問題を同じ `ContestTaskSnapshot` に束縛する。問題 A の事後照合が済んだ後、B の開始前に同じパスに別の Contest が現れると、B は古い束縛を保持したままパスから Stress 領域を開いていた。B の共有ロックがなければ no-clobber で `.B.lock` を作り、staging の名前から C を調べる場合は `.C.lock` も作れた。事後照合による段階全体のエラーは、この書き込みより後だった。独立レビューの再現を、未作成ロックと既存ツリーの完全一致を検査する回帰に取り込んだ。 [修正前の調査](contest-view-performance-p4d-review.md)

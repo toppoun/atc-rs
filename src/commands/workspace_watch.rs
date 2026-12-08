@@ -705,6 +705,8 @@ struct WatchIndex {
     #[cfg(test)]
     before_admit: Option<Box<BeforeAdmitHook>>,
     #[cfg(test)]
+    verdict_hook: Option<Box<VerdictHook>>,
+    #[cfg(test)]
     startup_hook: Option<Box<StartupHook>>,
     #[cfg(all(test, not(target_os = "macos")))]
     refused_registrations: HashSet<PathBuf>,
@@ -729,6 +731,10 @@ pub(super) type StartupHook = dyn FnMut(StartupPoint<'_>, &WorkspaceFileWatcher)
 
 #[cfg(test)]
 type BeforeAdmitHook = dyn FnOnce(&WorkspaceFileWatcher) + Send;
+
+/// Runs as a verdict starts to be applied, after the admission slice has begun.
+#[cfg(test)]
+type VerdictHook = dyn FnMut() + Send;
 
 struct PendingContest {
     route: ExplicitContestRoute,
@@ -882,6 +888,8 @@ impl WatchIndex {
             fail_verifier_spawn: false,
             #[cfg(test)]
             before_admit: None,
+            #[cfg(test)]
+            verdict_hook: None,
             #[cfg(test)]
             startup_hook: None,
             #[cfg(all(test, not(target_os = "macos")))]
@@ -2050,6 +2058,10 @@ impl WatchIndex {
 
     /// Only the active token of the current inbox version can change the sample state.
     fn apply_verdict(&mut self, verdict: Verdict) {
+        #[cfg(test)]
+        if let Some(hook) = self.verdict_hook.as_mut() {
+            hook();
+        }
         self.synchronize_sample_checks();
         let Some((id, contest)) = self.contests.iter_mut().find(|(_, contest)| {
             matches!(contest.samples, SampleCheck::Verifying { token, .. } if token == verdict.token)
@@ -6525,10 +6537,9 @@ mod tests {
         assert_eq!(latest(&index).target.scope.contest_id(), "abc483");
     }
 
-    #[test]
-    fn r1_worker_replacement_applies_verdicts_sent_before_its_failure() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
+    /// Saves of `abc480` (sequence 1), `abc481` (2) and `abc482` (3). The verifier panics on
+    /// `abc481` after sending `abc480`'s verdict, and `abc482` is saved once it has ended.
+    fn r1_replaced_worker_index(root: &Path) -> WatchIndex {
         config(root, "");
         let gate = Arc::new(CheckGate::default());
         for id in ["abc480", "abc481", "abc482"] {
@@ -6548,14 +6559,118 @@ mod tests {
                 .unwrap()
                 .wait_for_exit(Duration::from_secs(5))
         );
+        index
+    }
+
+    /// The saves expected to be admitted, by sequence, in order.
+    const R1_ADMITTED: [u64; 2] = [1, 3];
+
+    /// Checks a state between turns: the first `accepted` expected saves were admitted, in
+    /// order and once each, and the rest still wait in order. `abc481`'s rejected save may
+    /// still be queued until its failure is applied.
+    #[track_caller]
+    fn assert_r1_admitted_prefix(index: &WatchIndex) {
+        let accepted = usize::try_from(accepted(index)).unwrap();
+        assert!(accepted <= R1_ADMITTED.len(), "a save was admitted twice");
+        let queued: Vec<u64> = index
+            .admissions
+            .iter()
+            .map(|admission| admission.sequence.unwrap())
+            .filter(|sequence| *sequence != 2)
+            .collect();
+        assert_eq!(queued, R1_ADMITTED[accepted..], "saves wait in their order");
+        if let Some(last) = accepted.checked_sub(1) {
+            assert_eq!(latest(index).sequence, R1_ADMITTED[last]);
+        }
+        assert_eq!(reserved(index), 3, "admission takes no new sequence");
+    }
+
+    /// After every queued save is admitted, further turns admit nothing more.
+    #[track_caller]
+    fn assert_r1_admitted_all(index: &mut WatchIndex) {
+        assert!(verified(index, "abc480"));
+        assert!(!verified(index, "abc481"));
+        assert_eq!(accepted(index), 2);
+        assert_eq!(waiting(index), 0);
+        assert_r1_admitted_prefix(index);
+        assert_eq!(latest(index).target.scope.contest_id(), "abc482");
+        assert!(!index.advance_admissions().unwrap());
+        assert_eq!(accepted(index), 2, "no save is admitted twice");
+    }
+
+    /// Verdicts sent before the verifier failed are applied. The turn that applies the last
+    /// verdict admits the saves it unblocks, or leaves them to the next turn when its
+    /// admission slice has run out. Either way they are admitted in order, once each.
+    #[test]
+    fn r1_worker_replacement_applies_verdicts_sent_before_its_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut index = r1_replaced_worker_index(root);
         let source = root.join("abc482/A.py");
         fs::write(&source, "print(2)\n").unwrap();
         notify_unsettled(&mut index, &source);
+        assert_r1_admitted_prefix(&index);
         wait_checked(&mut index, "abc482");
         assert!(verified(&index, "abc480"));
         assert!(!verified(&index, "abc481"));
-        assert_eq!(accepted(&index), 2);
-        assert_eq!(latest(&index).sequence, 3);
+        assert_r1_admitted_prefix(&index);
+
+        index.settle_admissions();
+        assert_r1_admitted_all(&mut index);
+    }
+
+    /// Deterministic carry-over: every verdict uses up the admission slice of its turn. That
+    /// turn admits nothing and reports more work, and the next turn admits what it unblocked.
+    #[test]
+    fn r1_worker_replacement_admits_verdicts_left_by_an_expired_slice_on_the_next_turn() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut index = r1_replaced_worker_index(root);
+        let applied = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        index.verdict_hook = Some(Box::new({
+            let applied = applied.clone();
+            move || {
+                // The slice deadline was set before this verdict: it has passed on return.
+                thread::sleep(ADMISSION_SLICE_TIME);
+                applied.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+        let source = root.join("abc482/A.py");
+        fs::write(&source, "print(2)\n").unwrap();
+        notify_unsettled(&mut index, &source);
+        assert_r1_admitted_prefix(&index);
+
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut carried = 0;
+        let mut last_verdict_turn = None;
+        let mut turn = 0;
+        while accepted(&index) < 2 {
+            assert!(Instant::now() < deadline, "saves were not admitted");
+            let (verdicts, before) = (applied.load(Ordering::SeqCst), accepted(&index));
+            let more = index.advance_admissions().unwrap();
+            assert_r1_admitted_prefix(&index);
+            if applied.load(Ordering::SeqCst) > verdicts {
+                assert_eq!(accepted(&index), before, "an expired slice admits nothing");
+                assert!(more, "an expired slice leaves its saves to the next turn");
+                if verified(&index, "abc482") {
+                    last_verdict_turn = Some(turn);
+                }
+            } else if accepted(&index) > before {
+                carried += 1;
+                if accepted(&index) == 2 {
+                    assert_eq!(
+                        last_verdict_turn,
+                        Some(turn - 1),
+                        "the turn after the last verdict admits the rest"
+                    );
+                }
+            } else {
+                thread::sleep(Duration::from_millis(2));
+            }
+            turn += 1;
+        }
+        assert!(carried >= 1);
+        assert_r1_admitted_all(&mut index);
     }
 
     #[cfg(not(target_os = "macos"))]
