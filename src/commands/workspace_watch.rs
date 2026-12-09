@@ -5241,7 +5241,28 @@ mod tests {
     /// `initialize` only, as `WorkspaceWatcher::start` returns: discovery and the directory
     /// registrations, no contest indexed. Native delivery stays on.
     fn initialized_index(root: &Path) -> WatchIndex {
-        let mut index = WatchIndex::new(
+        let mut index = uninitialized_index(root);
+        index.initialize().unwrap();
+        index
+    }
+
+    /// `initialized_index` for tests that check state transitions with synthetic
+    /// notifications only and call `prepare_and_open` directly. On macOS the recursive root
+    /// stream can deliver the callbacks of the test's own directory setup and removal late,
+    /// also after a registration update restarts the stream. A topology callback during the
+    /// sample check of an open rightly rejects it (`Interrupted`), and only the production
+    /// `attach` reconciles and retries, so native callbacks are ignored from the start.
+    /// Registrations, baselines and checks still use the real backend.
+    fn synthetic_initialized_index(root: &Path) -> WatchIndex {
+        let mut index = uninitialized_index(root);
+        #[cfg(target_os = "macos")]
+        index.file_watcher.isolate_callbacks_for_test();
+        index.initialize().unwrap();
+        index
+    }
+
+    fn uninitialized_index(root: &Path) -> WatchIndex {
+        WatchIndex::new(
             std::path::absolute(root).unwrap(),
             workspace::contest_directory_identity(root).unwrap(),
             RunnerConfig::default(),
@@ -5249,9 +5270,7 @@ mod tests {
             WorkspaceFileWatcher::new().unwrap(),
             Arc::new(AtomicBool::new(false)),
             Arc::new(Mutex::new(WatchStatus::default())),
-        );
-        index.initialize().unwrap();
-        index
+        )
     }
 
     fn progress(index: &WatchIndex) -> Option<(usize, usize)> {
@@ -5309,7 +5328,7 @@ mod tests {
         let root = temp.path();
         config(root, "");
         let all = contests(root, (900..906).map(|n| format!("abc{n}")));
-        let mut index = initialized_index(root);
+        let mut index = synthetic_initialized_index(root);
         assert!(
             index.contests.is_empty(),
             "Ready does not wait for indexing"
@@ -5371,7 +5390,7 @@ mod tests {
         config(root, "");
         let large = large_fixture(root, "abc900", 90);
         let small = contests(root, ["abc901".to_owned()]).remove(0);
-        let mut index = initialized_index(root);
+        let mut index = synthetic_initialized_index(root);
         index.index_pending("abc900");
         let pending_baselines = index.unstamped.len();
         assert_eq!(pending_baselines, 180);
@@ -5407,7 +5426,7 @@ mod tests {
         config(root, "");
         let small = contests(root, ["abc100".to_owned()]).remove(0);
         large_fixture(root, "abc900", 150);
-        let mut index = initialized_index(root);
+        let mut index = synthetic_initialized_index(root);
         let destination = root.join("abc100");
         index.prepare_and_open(&destination, &small).unwrap();
         // Only the recorded callbacks below are admitted.
@@ -5578,7 +5597,7 @@ mod tests {
         let root = temp.path();
         config(root, "");
         let all = contests(root, (900..904).map(|n| format!("abc{n}")));
-        let mut index = initialized_index(root);
+        let mut index = synthetic_initialized_index(root);
         index
             .prepare_and_open(&root.join("abc900"), &all[0])
             .unwrap();

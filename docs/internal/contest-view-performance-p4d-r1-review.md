@@ -4,6 +4,8 @@
 
 レビューの時点では本番コードとテストを変更していない。レビューの後、既存の監視テストの修正を同じ `master` の作業ツリーに加えた（7.1節）。本番の受付スライスとスケジューリングは変更していない。Windows 固有の実験と比較元での検出力の確認は、`git archive` で取り出した複製（`target/perf-p4d-r1/exp-head`、`exp-base`）にだけテストを追加して行った。過去の統合レビューは繰り返さず、`b6c0262..4f70328` の差分と、そこから直接呼ばれる経路を対象にした。
 
+7.1節の修正は `840fa7a` としてコミットされた。その macOS CI の失敗と修正、macOS 全回帰、リリース前の確認は [P4D-R1 後の macOS CI 修正](contest-view-performance-p4d-r1-macos-ci.md) に記録した。この文書の12章の「残り」は、この文書の時点の状態を表す。
+
 環境: Windows 11 Home（10.0.26300）x86_64、AMD Ryzen 7 9800X3D、31 GiB、ローカル NTFS（リポジトリと計測用 Workspace は D:、テストの一時ディレクトリは C:）、管理者でない通常権限の PowerShell（`IsInRole(Administrator)` が `False`）、rustc・cargo 1.97.1、Python 3.14.4。Microsoft Defender の設定は確認も変更もしていない。
 
 ## 判定
