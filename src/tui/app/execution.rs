@@ -133,11 +133,14 @@ impl ExecutionState {
             }
         }
         if self.stress.source.as_ref() == Some(source) {
-            if self.cancel_stress() {
-                self.stress.id = None;
+            self.stress = if self.cancel_stress() {
+                StressState {
+                    phase: StressPhase::Cancelled,
+                    ..StressState::default()
+                }
             } else {
-                self.stress = StressState::default();
-            }
+                StressState::default()
+            };
             changed = true;
         }
         changed

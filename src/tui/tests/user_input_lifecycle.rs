@@ -599,11 +599,15 @@ fn removing_an_unselected_language_does_not_clear_the_current_source() {
     .unwrap();
     assert!(!handle_messages_with_destination(&mut app, &rx, &run_tx, Some(&destination)).unwrap());
     assert_eq!(format!("{app:?}"), before);
-    assert!(run_rx.try_recv().is_err());
+    assert!(matches!(
+        run_rx.try_recv().unwrap(),
+        RunWorkerCommand::SourceRemoved { source, retired_before: None, .. }
+            if source.file_name() == "A.cpp"
+    ));
 }
 
 #[test]
-fn removing_an_active_stress_source_sends_the_existing_cancel_command() {
+fn removing_an_active_stress_source_retires_it_and_notifies_the_worker() {
     let (_temp, destination, mut app) = fixture();
     let request = app.queue_stress(0, 1).unwrap();
     let (tx, rx) = mpsc::channel();
@@ -619,13 +623,8 @@ fn removing_an_active_stress_source_sends_the_existing_cancel_command() {
         run_rx.try_recv().unwrap(),
         RunWorkerCommand::SourceRemoved { target, .. } if target == app.run_target(0)
     ));
-    assert_eq!(
-        run_rx.try_recv().unwrap(),
-        RunWorkerCommand::CancelStress {
-            target: app.run_target(0),
-            run_id: request.run_id
-        }
-    );
+    assert!(request.source_lifetime.is_retired());
+    assert!(run_rx.try_recv().is_err());
     assert!(app.active_stress_identity().is_none());
     assert_eq!(app.problems()[0].stress.phase, app::StressPhase::Cancelled);
 }

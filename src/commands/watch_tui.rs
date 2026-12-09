@@ -7887,6 +7887,7 @@ mod tests {
         session
             .run_tx
             .send(RunWorkerCommand::Run(RunRequest {
+                source_lifetime: Default::default(),
                 run_id: 1,
                 target,
                 source: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),

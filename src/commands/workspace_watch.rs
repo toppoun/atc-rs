@@ -15,7 +15,7 @@ use crate::safe_file::WatchedFileStamp;
 use crate::source_name::SourceName;
 use crate::tui::message::WorkspaceSavePermit;
 use crate::tui::message::{
-    Message, RunGeneration, RunKind, RunRequest, RunResults, RunTarget, RunWorkerCommand,
+    Message, RunGeneration, RunKind, RunResults, RunTarget, RunWorkerCommand,
 };
 use crate::watcher::{
     self, WatchInterests, WorkspaceBatch, WorkspaceFileWatcher, WorkspaceRegistration,
@@ -1606,7 +1606,10 @@ impl WatchIndex {
         // earlier save is waiting. Otherwise it reserves its place: the check runs on the
         // verifier thread and this thread goes on with commands and notifications.
         let id = source.target.scope.contest_id().to_owned();
-        let ready = !unchanged && contest.samples_verified() && self.admissions.is_empty();
+        let ready = fingerprint.is_some()
+            && !unchanged
+            && contest.samples_verified()
+            && self.admissions.is_empty();
         if ready && self.sample_warnings.remove(&id).is_some() {
             self.publish_status();
         }
@@ -1630,10 +1633,26 @@ impl WatchIndex {
             return Ok(());
         }
 
-        let exists = stamp.is_some();
+        if stamp.is_none() {
+            source.stamp = None;
+            source.overflow_stamp = None;
+            source.baseline_pending = false;
+            source.require_new_write = !notified;
+            // Deletion retires execution immediately, even with sample verification pending
+            // or the save ingress full. Waiting saves of this path predate the removal.
+            self.admissions.retain(|admission| {
+                let keep = admission.epoch != epoch || admission.path != path;
+                if !keep {
+                    self.admission_bytes -= admission.estimated_bytes();
+                }
+                keep
+            });
+            return self.remove_source(path, epoch);
+        }
+
         let admitted = ready
             && self.immediate_remaining > 0
-            && self.try_admit(path, epoch, notified, exists, None, false)?;
+            && self.try_admit(path, epoch, notified, None, false)?;
         let waiting = if admitted {
             self.immediate_remaining -= 1;
             None
@@ -1673,7 +1692,7 @@ impl WatchIndex {
         let Some(mut admission) = waiting else {
             return Ok(());
         };
-        admission.sequence = exists.then(|| {
+        admission.sequence = Some({
             let mut status = self
                 .status
                 .lock()
@@ -1695,7 +1714,6 @@ impl WatchIndex {
         path: &Path,
         epoch: u64,
         notified: bool,
-        exists: bool,
         sequence: Option<u64>,
         revalidate: bool,
     ) -> io::Result<bool> {
@@ -1732,21 +1750,19 @@ impl WatchIndex {
                 let Some(permit) = self.worker.reserve_workspace_save() else {
                     return Ok(false);
                 };
-                self.admit(path, epoch, notified, exists, sequence, permit)?;
+                self.admit(path, epoch, notified, sequence, permit)?;
                 Ok(true)
             })
             .unwrap_or(Ok(false))
     }
 
-    /// Sends the run request of a save, or the removal of its source, with the sequence it
-    /// reserved or a new one. The send and the sequence share the status lock, the boundary
+    /// Sends the run request of a save with the sequence it reserved or a new one. The send and the sequence share the status lock, the boundary
     /// at which a manual switch fences saves.
     fn admit(
         &self,
         path: &Path,
         epoch: u64,
         notified: bool,
-        exists: bool,
         sequence: Option<u64>,
         permit: WorkspaceSavePermit,
     ) -> io::Result<()> {
@@ -1767,79 +1783,97 @@ impl WatchIndex {
         let generation = &contest.context.generation;
         let gate = generation.source_gate(&source.target.task_id);
         let sender = self.worker.sender();
-        if exists {
-            let revision = gate.select_source(&source.name);
-            let request = RunRequest {
-                run_id: generation.next_run_id(),
-                target: source.target.clone(),
-                source: source.name.clone(),
-                debug: source.name.language() == Language::Cpp && contest.results.debug_enabled(),
-                kind: RunKind::Samples,
-            };
-            contest.results.send(Message::WorkspaceSource {
+        let revision = gate.select_source(&source.name);
+        let request = generation.request(
+            &source.target.task_id,
+            source.name.clone(),
+            source.name.language() == Language::Cpp && contest.results.debug_enabled(),
+            RunKind::Samples,
+        );
+        contest.results.send(Message::WorkspaceSource {
+            target: source.target.clone(),
+            revision,
+            path: source.path.clone(),
+            name: source.name.clone(),
+        })?;
+        let mut status = self
+            .status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        sender
+            .send(RunWorkerCommand::WorkspaceSave {
+                permit,
+                command: Box::new(RunWorkerCommand::Run(request)),
+            })
+            .map_err(|_| closed())?;
+        status.accepted += 1;
+        let sequence = sequence.unwrap_or_else(|| {
+            status.reserved += 1;
+            status.reserved
+        });
+        let origin = if notified {
+            SaveOrigin::Notification
+        } else {
+            SaveOrigin::Reconciliation
+        };
+        let save = SaveReceipt {
+            sequence,
+            target: source.target.clone(),
+            name: source.name.clone(),
+            path: source.path.clone(),
+            origin,
+            context: contest.context.clone(),
+            results: contest.results.clone(),
+        };
+        if origin == SaveOrigin::Notification
+            && path
+                .parent()
+                .is_some_and(|parent| self.installed.contains_key(parent))
+        {
+            status.pending_notification = Some(save.clone());
+        }
+        status.latest_save = Some(save);
+        Ok(())
+    }
+
+    fn remove_source(&self, path: &Path, epoch: u64) -> io::Result<()> {
+        let Some(source) = self
+            .sources
+            .get(path)
+            .filter(|source| source.epoch == epoch)
+        else {
+            return Ok(());
+        };
+        let Some(contest) = self
+            .contests
+            .get(source.target.scope.contest_id())
+            .filter(|contest| contest.epoch == epoch)
+        else {
+            return Ok(());
+        };
+        let gate = contest
+            .context
+            .generation
+            .source_gate(&source.target.task_id);
+        let retired_before = gate.remove_source(&source.name);
+        contest
+            .results
+            .source_removed(&contest.context.generation, &source.target, &source.name);
+        if let Some(revision) = retired_before {
+            contest.results.send(Message::WorkspaceSourceRemoved {
                 target: source.target.clone(),
                 revision,
-                source: Some((source.path.clone(), source.name.clone())),
-            })?;
-            let mut status = self
-                .status
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            sender
-                .send(RunWorkerCommand::WorkspaceSave {
-                    permit,
-                    command: Box::new(RunWorkerCommand::Run(request)),
-                })
-                .map_err(|_| closed())?;
-            status.accepted += 1;
-            let sequence = sequence.unwrap_or_else(|| {
-                status.reserved += 1;
-                status.reserved
-            });
-            let origin = if notified {
-                SaveOrigin::Notification
-            } else {
-                SaveOrigin::Reconciliation
-            };
-            let save = SaveReceipt {
-                sequence,
-                target: source.target.clone(),
                 name: source.name.clone(),
-                path: source.path.clone(),
-                origin,
-                context: contest.context.clone(),
-                results: contest.results.clone(),
-            };
-            if origin == SaveOrigin::Notification
-                && path
-                    .parent()
-                    .is_some_and(|parent| self.installed.contains_key(parent))
-            {
-                status.pending_notification = Some(save.clone());
-            }
-            status.latest_save = Some(save);
-        } else {
-            // Only the current source's removal clears the selection and retires User Input.
-            // Any removal invalidates that source's own stored results and Stress.
-            let retired_before = gate.remove_source(&source.name);
-            if let Some(revision) = retired_before {
-                contest.results.send(Message::WorkspaceSource {
-                    target: source.target.clone(),
-                    revision,
-                    source: None,
-                })?;
-            }
-            sender
-                .send(RunWorkerCommand::WorkspaceSave {
-                    permit,
-                    command: Box::new(RunWorkerCommand::SourceRemoved {
-                        target: source.target.clone(),
-                        source: source.name.clone(),
-                        retired_before,
-                    }),
-                })
-                .map_err(|_| closed())?;
+            })?;
         }
+        self.worker
+            .sender()
+            .send(RunWorkerCommand::SourceRemoved {
+                target: source.target.clone(),
+                source: source.name.clone(),
+                retired_before,
+            })
+            .map_err(|_| closed())?;
         Ok(())
     }
 
@@ -2042,7 +2076,7 @@ impl WatchIndex {
             let epoch = admission.epoch;
             let notified = admission.notified;
             let sequence = admission.sequence;
-            if !self.try_admit(&path, epoch, notified, sequence.is_some(), sequence, true)? {
+            if !self.try_admit(&path, epoch, notified, sequence, true)? {
                 self.synchronize_sample_checks();
                 self.restart_sample_checks();
                 blocked = true;
@@ -4407,16 +4441,15 @@ mod tests {
         let (worker, watcher) = start(root, python());
         let (generation, results) = watcher.attach_registration(&directory, &contest).unwrap();
         let (mut app, _inbox) = display(&contest, generation.clone(), &results);
-        let stress = RunRequest {
-            run_id: generation.next_run_id(),
-            target: generation.scope().target("abc483_a"),
-            source: SourceName::primary_fixture("A", Language::Python),
-            debug: false,
-            kind: RunKind::Stress {
+        let stress = generation.request(
+            "abc483_a",
+            SourceName::primary_fixture("A", Language::Python),
+            false,
+            RunKind::Stress {
                 base_seed: 1,
                 count: None,
             },
-        };
+        );
         worker
             .sender()
             .send(RunWorkerCommand::Run(stress.clone()))
@@ -4445,6 +4478,48 @@ mod tests {
         assert_eq!(app.problems()[0].stress.phase, StressPhase::Cancelled);
         assert!(app.problems()[0].stress.failure.is_none());
         stop(worker, watcher);
+    }
+
+    #[test]
+    fn source_removal_does_not_wait_for_cross_contest_save_admission() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        let contest = fixture(root, "abc480", true);
+        let destination = root.join("abc480");
+        let path = destination.join("A.py");
+        fs::write(&path, "print(1)\n").unwrap();
+        let mut index = synthetic_initialized_index(root);
+        let (generation, results) = index.prepare_and_open(&destination, &contest).unwrap();
+        let source = SourceName::primary_fixture("A", Language::Python);
+        let old = generation.request("abc480_a", source.clone(), false, RunKind::Samples);
+        let cpp = generation.request(
+            "abc480_a",
+            SourceName::primary_fixture("A", Language::Cpp),
+            false,
+            RunKind::Samples,
+        );
+
+        // Hold the save path at its normal ingress boundary, without timing the worker.
+        index.immediate_remaining = 0;
+        fs::write(&path, "print(2)\n").unwrap();
+        notify_unsettled(&mut index, &path);
+        assert_eq!(index.admissions.len(), 1);
+        fs::remove_file(&path).unwrap();
+        notify_unsettled(&mut index, &path);
+        assert!(index.admissions.is_empty());
+        assert_eq!(index.admission_bytes, 0);
+        assert!(old.source_lifetime.is_retired());
+        assert!(!cpp.source_lifetime.is_retired());
+
+        fs::write(&path, "print(3)\n").unwrap();
+        let new = generation.request("abc480_a", source, false, RunKind::Samples);
+        let (mut app, _inbox) = display(&contest, generation, &results);
+        results.admitted(&old, 1);
+        assert!(!app.apply_execution_updates());
+        results.admitted(&new, 1);
+        assert!(app.apply_execution_updates());
+        assert_eq!(app.problems()[0].run.id, Some(new.run_id));
     }
 
     /// M2 boundary: the Cross-Contest index still knows primary sources only. Other

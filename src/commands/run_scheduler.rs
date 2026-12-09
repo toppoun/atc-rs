@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use crate::source_name::SourceName;
 use crate::tui::message::{RunId, RunKind, RunRequest, RunScope, RunTarget};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,7 +103,7 @@ impl RunScheduler {
     }
 
     pub(super) fn request_arrived(&mut self, request: RunRequest) -> RequestArrival {
-        if self.user_input_request_retired(&request)
+        if self.request_retired(&request)
             || self
                 .latest_seen
                 .get(&request.target)
@@ -167,11 +168,25 @@ impl RunScheduler {
         debug_assert!(self.invariants_hold());
     }
 
-    fn user_input_request_retired(&self, request: &RunRequest) -> bool {
-        matches!(&request.kind, RunKind::UserInput(snapshot)
+    fn request_retired(&self, request: &RunRequest) -> bool {
+        request.source_lifetime.is_retired()
+            || matches!(&request.kind, RunKind::UserInput(snapshot)
             if snapshot.start_gate.is_retired(snapshot.source_revision)
                 || self.retired_user_input_revisions.get(&request.target)
                     .is_some_and(|minimum| snapshot.source_revision < *minimum))
+    }
+
+    pub(super) fn discard_removed_source(&mut self, target: &RunTarget, source: &SourceName) {
+        let removed = |request: &RunRequest| {
+            request.target == *target
+                && request.source == *source
+                && request.source_lifetime.is_retired()
+        };
+        if self.foreground.as_ref().is_some_and(removed) {
+            self.foreground = None;
+        }
+        self.pending.retain(|request| !removed(request));
+        debug_assert!(self.invariants_hold());
     }
 
     pub(super) fn cancel_stress(
@@ -233,7 +248,7 @@ impl RunScheduler {
                 .foreground
                 .take()
                 .or_else(|| self.pending.pop_front())?;
-            if !self.user_input_request_retired(&request) {
+            if !self.request_retired(&request) {
                 break request;
             }
             retired(&request);
@@ -271,6 +286,7 @@ impl RunScheduler {
         let request = retired.request;
 
         if !retired.requeue_eligible
+            || request.source_lifetime.is_retired()
             || self.latest_seen.get(&request.target) != Some(&request.run_id)
             || self.has_logical_request_for(&request.target)
         {
@@ -368,6 +384,7 @@ mod tests {
 
     fn request(problem: usize, run_id: RunId) -> RunRequest {
         RunRequest {
+            source_lifetime: Default::default(),
             run_id,
             target: RunTarget::fixture(problem),
             source: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),
@@ -623,6 +640,39 @@ mod tests {
     }
 
     #[test]
+    fn removal_retires_waiting_and_requeued_samples_by_source_lifetime() {
+        use crate::tui::message::RunGeneration;
+        let generation = RunGeneration::new("abc123");
+        let source = SourceName::primary_fixture("A", Language::Python);
+        let old = generation.request("task", source.clone(), false, RunKind::Samples);
+        let other = generation.request("other", source.clone(), false, RunKind::Samples);
+
+        let mut scheduler = RunScheduler::default();
+        start(&mut scheduler, old.clone());
+        scheduler.request_arrived(other.clone());
+        let retired = scheduler.retire_active().unwrap();
+        generation.retire_source(&old.target, &source);
+        assert!(!scheduler.requeue_retired(retired));
+        assert_eq!(
+            scheduler.request_arrived(old.clone()),
+            RequestArrival::IgnoredStale
+        );
+        assert_eq!(scheduler.start_next(), Some(other));
+        scheduler.retire_active().unwrap();
+
+        let waiting = generation.request("task", source.clone(), false, RunKind::Samples);
+        scheduler.request_arrived(waiting.clone());
+        generation.retire_source(&waiting.target, &source);
+        assert_eq!(scheduler.start_next(), None);
+
+        let recreated = generation.request("task", source.clone(), false, RunKind::Samples);
+        scheduler.request_arrived(recreated.clone());
+        scheduler.discard_removed_source(&old.target, &source);
+        assert_eq!(scheduler.start_next(), Some(recreated));
+        assert_invariants(&scheduler);
+    }
+
+    #[test]
     fn active_becomes_obsolete_when_same_problem_arrives_during_preemption() {
         let mut scheduler = RunScheduler::default();
         start(&mut scheduler, request(0, 1));
@@ -765,6 +815,7 @@ mod tests {
         scheduler.request_arrived(original.clone());
 
         let duplicate = RunRequest {
+            source_lifetime: Default::default(),
             run_id: 3,
             target: RunTarget::fixture(0),
             source: crate::source_name::SourceName::primary_fixture("A", Language::Python),
@@ -1044,6 +1095,7 @@ mod tests {
     fn accepted_request_preserves_opaque_payload_fields() {
         let mut scheduler = RunScheduler::default();
         let python_debug = RunRequest {
+            source_lifetime: Default::default(),
             run_id: 1,
             target: RunTarget::fixture(0),
             source: crate::source_name::SourceName::primary_fixture("A", Language::Python),

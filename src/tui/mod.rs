@@ -3192,9 +3192,17 @@ fn handle_messages_with_destination(
             Ok(Message::WorkspaceSource {
                 target,
                 revision,
-                source,
+                path,
+                name,
             }) => {
-                changed |= app.workspace_source(target, revision, source);
+                changed |= app.workspace_source(target, revision, path, name);
+            }
+            Ok(Message::WorkspaceSourceRemoved {
+                target,
+                revision,
+                name,
+            }) => {
+                changed |= app.workspace_source_removed(target, revision, name);
             }
             Ok(Message::WorkspaceWatchWarning(warning)) => {
                 changed |= app.workspace_watch_warning != warning;
@@ -3241,25 +3249,14 @@ fn handle_messages_with_destination(
             }) => {
                 if let Some(removal) = app.source_removed(problem, &path, &name) {
                     changed |= removal.changed;
-                    if let Some(retired_before) = removal.retired_before {
-                        send_run_worker_command(
-                            run_tx,
-                            RunWorkerCommand::SourceRemoved {
-                                target: removal.target.clone(),
-                                source: name,
-                                retired_before: Some(retired_before),
-                            },
-                        )?;
-                    }
-                    if let Some(run_id) = removal.stress {
-                        send_run_worker_command(
-                            run_tx,
-                            RunWorkerCommand::CancelStress {
-                                target: removal.target,
-                                run_id,
-                            },
-                        )?;
-                    }
+                    send_run_worker_command(
+                        run_tx,
+                        RunWorkerCommand::SourceRemoved {
+                            target: removal.target,
+                            source: name,
+                            retired_before: removal.retired_before,
+                        },
+                    )?;
                 }
             }
 
@@ -11274,13 +11271,10 @@ mod tests {
         // Running A.py removed while A.cpp is selected: only that Stress is cancelled.
         let (mut app, stress) = python_stress_with_cpp_selected();
         let commands = remove(&mut app, "A.py");
-        assert_eq!(
-            commands,
-            [RunWorkerCommand::CancelStress {
-                target: app.run_target(0),
-                run_id: stress.run_id,
-            }]
-        );
+        assert!(matches!(commands.as_slice(),
+            [RunWorkerCommand::SourceRemoved { target, source, retired_before: None }]
+                if target == &stress.target && source == &stress.source));
+        assert!(stress.source_lifetime.is_retired());
         assert_eq!(
             app.current_problem()
                 .unwrap()
@@ -11301,18 +11295,19 @@ mod tests {
         assert!(
             matches!(
                 commands.as_slice(),
-                [
-                    RunWorkerCommand::SourceRemoved { retired_before: Some(_), .. },
-                    RunWorkerCommand::CancelStress { run_id, .. },
-                ] if *run_id == stress.run_id
+                [RunWorkerCommand::SourceRemoved { source, retired_before: Some(_), .. }]
+                    if source == &stress.source
             ),
             "{commands:?}"
         );
         assert!(app.current_problem().unwrap().source.is_none());
 
-        // Neither selected nor running: nothing is sent and nothing changes.
+        // An unrelated deletion still reaches the worker, without touching the running Stress.
         let (mut app, stress) = python_stress_with_cpp_selected();
-        assert!(remove(&mut app, "A.retry.cpp").is_empty());
+        assert!(matches!(remove(&mut app, "A.retry.cpp").as_slice(),
+            [RunWorkerCommand::SourceRemoved { source, retired_before: None, .. }]
+                if source.file_name() == "A.retry.cpp"));
+        assert!(!stress.source_lifetime.is_retired());
         assert_eq!(app.active_stress_identity(), Some((0, stress.run_id)));
         assert!(app.current_problem().unwrap().source.is_some());
     }
@@ -11357,7 +11352,7 @@ mod tests {
             name: name("B.retry.cpp"),
         })
         .unwrap();
-        // Removing a source that is not selected changes nothing and retires nothing.
+        // Removing a non-selected source retires its request and keeps the selection.
         tx.send(Message::SourceRemoved {
             problem: 1,
             path: PathBuf::from("B.cpp"),
@@ -11365,7 +11360,11 @@ mod tests {
         })
         .unwrap();
         handle_messages(&mut app, &rx, &run_tx).unwrap();
-        assert!(run_rx.try_recv().is_err());
+        assert!(matches!(run_rx.try_recv().unwrap(),
+            RunWorkerCommand::SourceRemoved { source, retired_before: None, .. }
+                if source.file_name() == "B.cpp"));
+        assert!(requests[0].source_lifetime.is_retired());
+        assert!(!requests[1].source_lifetime.is_retired());
         assert_eq!(
             app.current_problem().unwrap().source.as_ref(),
             Some(&selected)

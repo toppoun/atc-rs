@@ -2345,7 +2345,11 @@ pub(crate) fn check_source_file<'l>(
                 if candidate.is_none() {
                     candidate = Some(safe_file::regular_file_id_at(&directory, file_name, &path)?);
                 }
-                if candidate.as_ref() == Some(&helper) {
+                if candidate
+                    .as_ref()
+                    .expect("candidate identity was loaded")
+                    .is_same_file(&helper)?
+                {
                     return Ok(SourceFileCheck::StressHelper);
                 }
             }

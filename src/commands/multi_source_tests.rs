@@ -82,6 +82,7 @@ fn request(problems: &[Problem], name: SourceName, kind: RunKind) -> RunRequest 
         .find(|problem| problem.index == name.index())
         .map_or(&problems[0].task_id, |problem| &problem.task_id);
     RunRequest {
+        source_lifetime: Default::default(),
         run_id: 1,
         target: RunScope::fixture().target(task),
         source: name,

@@ -439,14 +439,19 @@ fn scheduler_loop_inner(
                     let attempt = contexts.get(&request.target.scope).and_then(|entry| {
                         let mut spawn =
                             || spawn_attempt(entry, request.clone(), completion_tx.clone());
-                        match &request.kind {
-                            RunKind::UserInput(snapshot) => snapshot.start_gate.start_if_current(
-                                snapshot.source_revision,
-                                &request.source,
-                                spawn,
-                            ),
-                            _ => Some(spawn()),
-                        }
+                        request
+                            .source_lifetime
+                            .start(|| match &request.kind {
+                                RunKind::UserInput(snapshot) => {
+                                    snapshot.start_gate.start_if_current(
+                                        snapshot.source_revision,
+                                        &request.source,
+                                        spawn,
+                                    )
+                                }
+                                _ => Some(spawn()),
+                            })
+                            .flatten()
                     });
                     (request, attempt)
                 })
@@ -594,26 +599,17 @@ fn process_command(
             source,
             retired_before,
         } => {
-            // The removed source's stored state first: an active Stress of it is marked
-            // cancelled there, as the TUI does in its own view.
-            entry.results.source_removed(&target, &source);
-            if entry.context.is_workspace_watch() {
-                // Only a Stress of the removed source stops; another source's keeps running.
-                let running = scheduler.active_request();
-                let stress = [scheduler.foreground_request(), running.as_ref()]
-                    .into_iter()
-                    .flatten()
-                    .find(|request| {
-                        request.target == target
-                            && request.source == source
-                            && matches!(request.kind, RunKind::Stress { .. })
-                    })
-                    .map(|request| request.run_id);
-                if let Some(run_id) = stress
-                    && process_stress_cancellation(scheduler, active, &target, run_id)?
-                {
-                    entry.results.cancel(&target, run_id);
-                }
+            scheduler.discard_removed_source(&target, &source);
+            let stress = scheduler.active_request().filter(|request| {
+                request.target == target
+                    && request.source == source
+                    && request.source_lifetime.is_retired()
+                    && matches!(request.kind, RunKind::Stress { .. })
+            });
+            if let Some(stress) = stress
+                && process_stress_cancellation(scheduler, active, &target, stress.run_id)?
+            {
+                entry.results.cancelled(&stress);
             }
             let mut waiting = None;
             if let Some(before_source_revision) = retired_before {
@@ -1007,6 +1003,7 @@ mod tests {
 
     fn request(problem: usize, run_id: u64) -> RunRequest {
         RunRequest {
+            source_lifetime: Default::default(),
             run_id,
             target: RunTarget::fixture(problem),
             source: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),
@@ -3123,6 +3120,7 @@ mod tests {
         for run_id in 2..=1_001 {
             let problem = (run_id as usize) % 3;
             let request = RunRequest {
+                source_lifetime: Default::default(),
                 run_id,
                 target: scopes[((run_id as usize) / 3) % scopes.len()]
                     .target(&format!("task_{problem}")),
@@ -3141,6 +3139,7 @@ mod tests {
             send_run(&request_tx, request);
         }
         let sentinel = RunRequest {
+            source_lifetime: Default::default(),
             run_id: 1_002,
             target: RunTarget::fixture(3),
             source: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),

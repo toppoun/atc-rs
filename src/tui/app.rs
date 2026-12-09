@@ -68,8 +68,6 @@ pub(crate) struct SourceRemoval {
     pub(crate) target: RunTarget,
     /// The selected source was removed: User Input requests before this revision retire.
     pub(crate) retired_before: Option<u64>,
-    /// The active Stress of the removed source, to cancel.
-    pub(crate) stress: Option<RunId>,
     /// Whether this view changed.
     pub(crate) changed: bool,
 }
@@ -661,7 +659,6 @@ pub struct ProblemState {
     pub(super) execution: ExecutionState,
     latest_execution_id: Option<RunId>,
     own_request_id: Option<RunId>,
-    cleared_execution_id: Option<RunId>,
     execution_requeues: u64,
     pub source: Option<SourceState>,
     source_revision: u64,
@@ -673,6 +670,7 @@ pub struct ProblemState {
     pub(super) user_input_delete_armed: Option<u64>,
     selection_before_draft: DraftReturnSelection,
     pub detail_mode: DetailMode,
+    followed_stress: Option<RunId>,
 }
 
 impl std::ops::Deref for ProblemState {
@@ -690,6 +688,11 @@ impl std::ops::DerefMut for ProblemState {
 }
 
 impl ProblemState {
+    fn set_detail_mode(&mut self, mode: DetailMode) {
+        self.detail_mode = mode;
+        self.followed_stress = None;
+    }
+
     /// Results of a source other than the selected one are not displayed (R1): a sample run
     /// or Stress attempt of another source is cleared from this projection once it has
     /// ended. One that is still queued or running stays visible so that it can be followed
@@ -1141,9 +1144,6 @@ impl WatchApp {
         if state
             .latest_execution_id
             .is_some_and(|id| update.run_id < id)
-            || state
-                .cleared_execution_id
-                .is_some_and(|id| update.run_id <= id)
         {
             return false;
         }
@@ -1154,6 +1154,7 @@ impl WatchApp {
             if let Some(ready) = state.user_inputs.ready_mut() {
                 ready.runs.clear();
             }
+            self.finish_following_stress(problem);
             if self.selected_problem == problem {
                 self.invalidate_detail();
             }
@@ -1217,6 +1218,7 @@ impl WatchApp {
             view.discard_unprojected_user_inputs(&state.task_id, update.run_id, &ready.runs);
         }
 
+        let stopped_following = self.finish_following_stress(problem);
         if layout_changed && self.selected_problem == problem {
             self.reconcile_case_selection(problem);
         }
@@ -1241,7 +1243,12 @@ impl WatchApp {
                 self.invalidate_detail();
             }
         }
-        run_changed || stress_changed || layout_changed || user_input_changed || requeued
+        run_changed
+            || stress_changed
+            || layout_changed
+            || user_input_changed
+            || requeued
+            || stopped_following
     }
 
     pub(crate) fn set_saved_stress_load_error(&mut self, problem: usize, error: String) {
@@ -1346,7 +1353,6 @@ impl WatchApp {
                     execution: ExecutionState::new(sample_cases, saved_stress_case),
                     latest_execution_id: None,
                     own_request_id: None,
-                    cleared_execution_id: None,
                     execution_requeues: 0,
                     source: None,
                     source_revision: user_input_start_gate.current(),
@@ -1357,6 +1363,7 @@ impl WatchApp {
                     user_input_delete_armed: None,
                     selection_before_draft: DraftReturnSelection::None,
                     detail_mode: DetailMode::Samples,
+                    followed_stress: None,
                 }
             })
             .collect::<Vec<_>>();
@@ -1834,7 +1841,7 @@ impl WatchApp {
         }
 
         let previous = self.displayed_detail_case();
-        self.problems[problem_index].detail_mode = DetailMode::Samples;
+        self.problems[problem_index].set_detail_mode(DetailMode::Samples);
         self.case_selection = Some(draft);
         self.reset_folds_if_displayed_case_changed(previous);
         self.detail_folds.expand(DetailSectionKind::Input);
@@ -2218,6 +2225,34 @@ impl WatchApp {
         self.case_selection = problem.first_case_selection();
     }
 
+    fn finish_following_stress(&mut self, problem: usize) -> bool {
+        let state = &mut self.problems[problem];
+        let Some(followed) = state.followed_stress else {
+            return false;
+        };
+        if state.stress.id == Some(followed) {
+            if matches!(
+                state.stress.phase,
+                StressPhase::Queued | StressPhase::Compiling | StressPhase::Running
+            ) {
+                return false;
+            }
+            if state.source.is_none() || state.other_source(state.stress.source.as_ref()).is_none()
+            {
+                state.followed_stress = None;
+                return false;
+            }
+        }
+        state.set_detail_mode(DetailMode::Samples);
+        if self.selected_problem == problem {
+            self.reconcile_case_selection(problem);
+            self.reset_detail_scroll();
+            self.reset_detail_folds();
+            self.invalidate_detail();
+        }
+        true
+    }
+
     pub fn quit(&mut self) {
         self.should_quit = true;
     }
@@ -2297,7 +2332,7 @@ impl WatchApp {
             return false;
         }
 
-        problem_state.detail_mode = DetailMode::Stress;
+        problem_state.set_detail_mode(DetailMode::Stress);
         problem_state.stress_setup = state;
         if self.selected_problem == problem {
             self.reset_detail_scroll();
@@ -2369,7 +2404,7 @@ impl WatchApp {
         }
         self.disarm_user_input_delete();
         let previous_detail_case = self.displayed_detail_case();
-        self.problems[self.selected_problem].detail_mode = DetailMode::Samples;
+        self.problems[self.selected_problem].set_detail_mode(DetailMode::Samples);
         self.case_selection = Some(next);
         self.reset_folds_if_displayed_case_changed(previous_detail_case);
         self.reset_detail_scroll();
@@ -2398,7 +2433,7 @@ impl WatchApp {
         }
         self.disarm_user_input_delete();
         let previous_detail_case = self.displayed_detail_case();
-        self.problems[self.selected_problem].detail_mode = DetailMode::Samples;
+        self.problems[self.selected_problem].set_detail_mode(DetailMode::Samples);
         self.case_selection = Some(previous);
         self.reset_folds_if_displayed_case_changed(previous_detail_case);
         self.reset_detail_scroll();
@@ -2483,90 +2518,57 @@ impl WatchApp {
         let retired_before = selected
             .then(|| state.user_input_start_gate.remove_source(name))
             .flatten();
-        let stress = state.stress.id.filter(|_| {
-            state.stress.source.as_ref() == Some(name)
-                && matches!(
-                    state.stress.phase,
-                    StressPhase::Queued | StressPhase::Compiling | StressPhase::Running
-                )
-        });
         if let Some(view) = &self.run_view {
-            view.source_removed(&state.task_id, name);
-        }
-        let changed = if let Some(revision) = retired_before {
-            self.clear_removed_source(problem, &target, revision, Some(name));
-            true
+            view.source_removed(&self.run_generation, &target, name);
         } else {
-            let changed = state.execution.source_removed(name);
-            if changed {
-                self.invalidate_detail();
-            }
-            changed
-        };
+            self.run_generation.retire_source(&target, name);
+        }
+        let changed = self.clear_removed_source(problem, &target, name, retired_before);
         Some(SourceRemoval {
             target,
             retired_before,
-            stress,
             changed,
         })
     }
 
-    /// Clears the selection after its source was removed. `removed` names that source when
-    /// known; without it every result of the problem is invalidated, as before M2.
+    /// Apply the removal to this view, including requests it had staged before admission.
     fn clear_removed_source(
         &mut self,
         problem: usize,
         target: &RunTarget,
-        revision: u64,
-        removed: Option<&SourceName>,
-    ) {
+        removed: &SourceName,
+        revision: Option<u64>,
+    ) -> bool {
         let state = &mut self.problems[problem];
-        state.source = None;
-        state.source_revision = revision;
-        state.user_input_delete_armed = None;
+        let mut changed = state.execution.source_removed(removed);
+        if let Some(revision) = revision {
+            state.source = None;
+            state.source_revision = revision;
+            state.user_input_delete_armed = None;
+            changed = true;
+        }
         if let Some(ready) = state.user_inputs.ready_mut() {
-            ready.runs.clear();
+            let before = ready.runs.len();
+            ready
+                .runs
+                .retain(|_, run| run.source.as_ref() != Some(removed));
+            changed |= ready.runs.len() != before;
         }
         self.pending_user_input_runs
-            .retain(|request| &request.target != target);
-        let other_source_active = removed.is_some_and(|removed| {
-            let active = |source: Option<&SourceName>, active: bool| {
-                active && source.is_some_and(|source| source != removed)
-            };
-            active(
-                state.run.source.as_ref(),
-                matches!(
-                    state.run.phase,
-                    RunPhase::Queued | RunPhase::Compiling | RunPhase::Running
-                ),
-            ) || active(
-                state.stress.source.as_ref(),
-                matches!(
-                    state.stress.phase,
-                    StressPhase::Queued | StressPhase::Compiling | StressPhase::Running
-                ),
-            )
-        });
-        // Late results up to this point belong to the removed source unless an attempt of
-        // another source is still running; that one keeps reporting.
-        if !other_source_active {
-            state.cleared_execution_id = state.latest_execution_id;
+            .retain(|request| &request.target != target || &request.source != removed);
+        let stopped_following = self.finish_following_stress(problem);
+        if changed && !stopped_following {
+            self.invalidate_detail();
         }
-        match removed {
-            Some(removed) => {
-                state.execution.source_removed(removed);
-            }
-            None => state.execution.reset_source(),
-        }
-        // Removal invalidates results, but is not a navigation action or an editor action.
-        self.invalidate_detail();
+        changed || stopped_following
     }
 
     pub(super) fn workspace_source(
         &mut self,
         target: RunTarget,
         revision: u64,
-        source: Option<(PathBuf, SourceName)>,
+        path: PathBuf,
+        name: SourceName,
     ) -> bool {
         if self.watch_generation_invalid {
             return false;
@@ -2578,38 +2580,54 @@ impl WatchApp {
         if revision != state.user_input_start_gate.current() || revision <= state.source_revision {
             return false;
         }
-        if let Some((path, name)) = source {
-            let Some(source) =
-                SourceState::new(path, name).filter(|source| source.name.index() == state.index)
-            else {
-                return false;
-            };
-            state.source = Some(source);
-            state.source_revision = revision;
-            state.user_input_delete_armed = None;
-            if let Some(ready) = state.user_inputs.ready_mut() {
-                ready.runs.clear();
-            }
-            state.hide_results_of_other_sources();
-            self.invalidate_detail();
-        } else {
-            // The gate's current source was removed; this view selects the same source.
-            let removed = state.source.as_ref().map(|source| source.name.clone());
-            self.clear_removed_source(problem, &target, revision, removed.as_ref());
+        let Some(source) =
+            SourceState::new(path, name).filter(|source| source.name.index() == state.index)
+        else {
+            return false;
+        };
+        state.source = Some(source);
+        state.source_revision = revision;
+        state.user_input_delete_armed = None;
+        if let Some(ready) = state.user_inputs.ready_mut() {
+            ready.runs.clear();
         }
+        state.hide_results_of_other_sources();
+        self.finish_following_stress(problem);
+        self.invalidate_detail();
         true
+    }
+
+    pub(super) fn workspace_source_removed(
+        &mut self,
+        target: RunTarget,
+        revision: u64,
+        name: SourceName,
+    ) -> bool {
+        let Some(problem) = self.problem_for_run_target(&target) else {
+            return false;
+        };
+        let state = &self.problems[problem];
+        if self.watch_generation_invalid
+            || revision != state.user_input_start_gate.current()
+            || revision <= state.source_revision
+        {
+            return false;
+        }
+        self.clear_removed_source(problem, &target, &name, Some(revision))
     }
 
     pub(super) fn workspace_watch_invalidated(&mut self) {
         self.watch_generation_invalid = true;
         self.run_view = None;
         self.pending_user_input_runs.clear();
-        for problem in &mut self.problems {
+        for index in 0..self.problems.len() {
+            let problem = &mut self.problems[index];
             problem.execution.reset_source();
             problem.execution.stress = StressState::default();
             if let Some(ready) = problem.user_inputs.ready_mut() {
                 ready.runs.clear();
             }
+            self.finish_following_stress(index);
         }
         self.workspace_watch_warning = Some(
             "Workspace watch generation changed. Reopen the contest to display current results."
@@ -2646,7 +2664,7 @@ impl WatchApp {
         let source_changed = state.source.as_ref() != Some(&source);
         let selection_changed =
             self.selected_problem != problem || state.detail_mode != DetailMode::Samples;
-        state.detail_mode = DetailMode::Samples;
+        state.set_detail_mode(DetailMode::Samples);
         if source_changed {
             let revision = state.user_input_start_gate.display_source(&source.name);
             if let Some(ready) = state.user_inputs.ready_mut() {
@@ -2714,11 +2732,12 @@ impl WatchApp {
                 StressPhase::Queued | StressPhase::Compiling | StressPhase::Running
             )
             && state.other_source(state.stress.source.as_ref()).is_some();
-        state.detail_mode = if keeps_running_stress {
-            DetailMode::Stress
+        if keeps_running_stress {
+            state.set_detail_mode(DetailMode::Stress);
+            state.followed_stress = state.stress.id;
         } else {
-            DetailMode::Samples
-        };
+            state.set_detail_mode(DetailMode::Samples);
+        }
         self.selected_problem = problem;
         self.case_selection = self.problems[problem].first_case_selection();
         self.reset_folds_if_displayed_case_changed(previous_detail_case);
@@ -2728,11 +2747,12 @@ impl WatchApp {
         true
     }
     fn retire_other_stress_requests(&mut self, keep_problem: usize) {
-        for (index, problem) in self.problems.iter_mut().enumerate() {
+        for index in 0..self.problems.len() {
             if index == keep_problem {
                 continue;
             }
 
+            let problem = &mut self.problems[index];
             if problem.stress.id.is_some()
                 && matches!(
                     problem.stress.phase,
@@ -2741,6 +2761,7 @@ impl WatchApp {
             {
                 problem.stress.id = None;
                 problem.stress.phase = StressPhase::Cancelled;
+                self.finish_following_stress(index);
             }
         }
     }
@@ -2783,6 +2804,7 @@ impl WatchApp {
         }
 
         self.problems[problem].stress_setup = StressSetupState::None;
+        self.finish_following_stress(problem);
         if affects_current_detail {
             self.invalidate_detail();
         }
@@ -2799,14 +2821,21 @@ impl WatchApp {
         self.retire_other_stress_requests(problem);
         let debug = self.debug && source.language() == Language::Cpp;
 
-        let run_id = self.run_generation.next_run_id();
+        let request = self.run_generation.request(
+            &self.problems[problem].task_id,
+            source,
+            debug,
+            RunKind::Samples,
+        );
 
         let previous_detail_case = self.displayed_detail_case();
-        self.problems[problem].detail_mode = DetailMode::Samples;
-        self.problems[problem].stage_execution(run_id);
-        self.problems[problem]
-            .execution
-            .queue_samples(run_id, source.clone(), debug);
+        self.problems[problem].set_detail_mode(DetailMode::Samples);
+        self.problems[problem].stage_execution(request.run_id);
+        self.problems[problem].execution.queue_samples(
+            request.run_id,
+            request.source.clone(),
+            debug,
+        );
         if self.selected_problem == problem {
             let displayed_case_changed = self.displayed_detail_case() != previous_detail_case;
             if displayed_case_changed || self.selected_user_input().is_none() {
@@ -2819,13 +2848,7 @@ impl WatchApp {
             }
         }
 
-        Some(RunRequest {
-            run_id,
-            target: self.run_target(problem),
-            source,
-            debug,
-            kind: RunKind::Samples,
-        })
+        Some(request)
     }
 
     pub fn queue_stress(&mut self, problem: usize, base_seed: u64) -> Option<RunRequest> {
@@ -2838,13 +2861,24 @@ impl WatchApp {
         self.retire_other_stress_requests(problem);
         let debug = self.debug && source.language() == Language::Cpp;
 
-        let run_id = self.run_generation.next_run_id();
+        let request = self.run_generation.request(
+            &self.problems[problem].task_id,
+            source,
+            debug,
+            RunKind::Stress {
+                base_seed,
+                count: None,
+            },
+        );
 
-        self.problems[problem].detail_mode = DetailMode::Stress;
-        self.problems[problem].stage_execution(run_id);
-        self.problems[problem]
-            .execution
-            .queue_stress(run_id, source.clone(), base_seed, None);
+        self.problems[problem].set_detail_mode(DetailMode::Stress);
+        self.problems[problem].stage_execution(request.run_id);
+        self.problems[problem].execution.queue_stress(
+            request.run_id,
+            request.source.clone(),
+            base_seed,
+            None,
+        );
         self.problems[problem].stress_setup = StressSetupState::None;
         self.reset_detail_scroll();
         if self.selected_problem == problem {
@@ -2852,16 +2886,7 @@ impl WatchApp {
             self.invalidate_detail();
         }
 
-        Some(RunRequest {
-            run_id,
-            target: self.run_target(problem),
-            source,
-            debug,
-            kind: RunKind::Stress {
-                base_seed,
-                count: None,
-            },
-        })
+        Some(request)
     }
 
     pub(super) fn compile_diagnostics(
@@ -2907,6 +2932,7 @@ impl WatchApp {
         state.hide_results_of_other_sources();
         if mode == DetailMode::Stress {
             state.stress_setup = StressSetupState::None;
+            self.finish_following_stress(problem);
         }
         if self.displays_attempt_detail(problem, mode) {
             self.invalidate_detail();
@@ -3000,6 +3026,7 @@ impl WatchApp {
         }
         state.hide_results_of_other_sources();
         state.stress_setup = StressSetupState::None;
+        self.finish_following_stress(problem);
         if self.selected_problem == problem {
             self.reconcile_case_selection(problem);
         }
@@ -6863,7 +6890,6 @@ mod tests {
             let other = source(&["A"], other);
             let removal = app.source_removed(0, other.path(), other.name()).unwrap();
             assert_eq!(removal.retired_before, None);
-            assert_eq!(removal.stress, None);
             assert!(!removal.changed);
         }
         assert_eq!(app.problems[0].source.as_ref(), Some(&selected));
@@ -7327,7 +7353,6 @@ mod tests {
         let cpp = source(&["A"], "A.cpp");
         let removal = app.source_removed(0, cpp.path(), cpp.name()).unwrap();
         assert!(removal.retired_before.is_some());
-        assert_eq!(removal.stress, None);
         assert!(app.problems[0].source.is_none());
         // A.py's attempt continues and keeps reporting, in this view and in the store.
         stress_progress(&results, &stress, 5);
@@ -7345,7 +7370,6 @@ mod tests {
         let python = source(&["A"], "A.py");
         let removal = app.source_removed(0, python.path(), python.name()).unwrap();
         assert_eq!(removal.retired_before, None);
-        assert_eq!(removal.stress, Some(stress.run_id));
         assert!(removal.changed);
         assert_eq!(
             app.problems[0]
@@ -7377,7 +7401,6 @@ mod tests {
         app.apply_execution_updates();
         let removal = app.source_removed(0, cpp.path(), cpp.name()).unwrap();
         assert!(removal.retired_before.is_some());
-        assert_eq!(removal.stress, Some(stress.run_id));
         assert!(app.problems[0].source.is_none());
         assert_eq!(app.active_stress_identity(), None);
     }
@@ -7388,7 +7411,6 @@ mod tests {
         let retry = source(&["A"], "A.retry.cpp");
         let removal = app.source_removed(0, retry.path(), retry.name()).unwrap();
         assert_eq!(removal.retired_before, None);
-        assert_eq!(removal.stress, None);
         assert!(!removal.changed);
         stress_progress(&results, &stress, 2);
         app.apply_execution_updates();
@@ -7412,7 +7434,8 @@ mod tests {
         assert!(app.problems[0].stress.failure.is_none());
         let python = source(&["A"], "A.py");
         let removal = app.source_removed(0, python.path(), python.name()).unwrap();
-        assert_eq!(removal.stress, None);
+        assert_eq!(removal.retired_before, None);
+        assert!(stress.source_lifetime.is_retired());
         drop(app);
         // No later projection brings the removed source's result back; the saved case's
         // input and expected output (problem-wide) remain.
@@ -7433,5 +7456,204 @@ mod tests {
         assert_eq!(app.active_stress_identity(), Some((0, stress.run_id)));
         assert!(app.cancel_stress(0, stress.run_id));
         assert_eq!(app.problems[0].stress.phase, StressPhase::Cancelled);
+    }
+
+    #[test]
+    fn removed_unselected_sample_cannot_return_through_late_admission() {
+        let contest = contest(1);
+        let (mut app, results, generation) = store_app(&contest);
+        let removed = source(&["A"], "A.py");
+        assert!(app.source_opened(0, removed.clone()));
+        let old = app.queue_run(0).unwrap();
+        assert!(app.source_opened(0, source(&["A"], "A.cpp")));
+        let removal = app
+            .source_removed(0, removed.path(), removed.name())
+            .unwrap();
+        assert_eq!(removal.retired_before, None);
+        assert_eq!(
+            app.problems[0].source.as_ref().unwrap().name().file_name(),
+            "A.cpp"
+        );
+
+        // The worker had not seen the request at removal time. Reopen a same-name file
+        // before sending a deliberately delayed admission and its completion.
+        assert!(app.source_opened(0, removed.clone()));
+        results.admitted(&old, 1);
+        finish_with_wrong_answer(&results, &old);
+        assert!(!app.apply_execution_updates());
+        assert_eq!(app.problems[0].run.phase, RunPhase::Idle);
+        drop(app);
+
+        let mut rebuilt = rebuilt_view(&contest, &generation, &results, Some(removed));
+        assert_eq!(rebuilt.problems[0].run.phase, RunPhase::Idle);
+        let new = rebuilt.queue_run(0).unwrap();
+        assert!(new.run_id > old.run_id);
+        finish_samples_with_accepted(&results, &new);
+        results.admitted(&old, 1);
+        finish_with_wrong_answer(&results, &old);
+        assert!(rebuilt.apply_execution_updates());
+        assert_eq!(rebuilt.problems[0].run.id, Some(new.run_id));
+        assert_eq!(
+            rebuilt.problems[0].run.cases[0].verdict,
+            CaseVerdict::Accepted
+        );
+    }
+
+    #[test]
+    fn following_another_sources_stress_returns_to_samples_when_it_ends() {
+        for ending in ["finished", "wrong answer", "error", "stop", "removed"] {
+            let (mut app, results, _, stress) = stress_of_python_while_cpp_is_selected();
+            assert_eq!(app.problems[0].detail_mode, DetailMode::Stress);
+            assert_eq!(app.active_stress_identity(), Some((0, stress.run_id)));
+            assert!(detail_text(&app).contains("source     A.py"));
+            assert!(app.set_detail_scroll_from_user(20));
+
+            match ending {
+                "finished" => results
+                    .send(Message::RunCompleted {
+                        target: stress.target.clone(),
+                        run_id: stress.run_id,
+                    })
+                    .unwrap(),
+                "wrong answer" => fail_stress(&results, &stress, "actual of A.py"),
+                "error" => results
+                    .send(Message::RunFailed {
+                        target: stress.target.clone(),
+                        run_id: stress.run_id,
+                        error: "failed".into(),
+                    })
+                    .unwrap(),
+                "stop" => {
+                    assert!(app.cancel_stress(0, stress.run_id));
+                    results.cancelled(&stress);
+                }
+                "removed" => {
+                    let python = source(&["A"], "A.py");
+                    assert!(
+                        app.source_removed(0, python.path(), python.name())
+                            .unwrap()
+                            .changed
+                    );
+                }
+                _ => unreachable!(),
+            }
+            app.apply_execution_updates();
+            assert_eq!(app.problems[0].detail_mode, DetailMode::Samples, "{ending}");
+            assert!(app.active_stress_identity().is_none());
+            assert_eq!(app.selected_test_case(), Some(0));
+            assert_eq!(app.detail_scroll(), 0);
+            let detail = detail_text(&app);
+            assert!(
+                detail.contains("Waiting for a source change..."),
+                "{ending}: {detail}"
+            );
+            assert!(!detail.contains("Stress has not been started."));
+            if ending == "wrong answer" {
+                assert!(app.next_case());
+                assert_eq!(app.selected_test_case(), Some(1));
+                assert!(detail_text(&app).contains("counterexample"));
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_stress_mode_keeps_its_own_finished_result() {
+        let (mut app, results, _) = store_app(&contest(1));
+        assert!(app.source_opened(0, source(&["A"], "A.py")));
+        let stress = app.queue_stress(0, 1).unwrap();
+        start_stress(&results, &stress);
+        fail_stress(&results, &stress, "my failure");
+        assert!(app.apply_execution_updates());
+        assert_eq!(app.problems[0].detail_mode, DetailMode::Stress);
+        assert!(detail_text(&app).contains("my failure"));
+    }
+
+    #[test]
+    fn saved_counterexample_detail_labels_only_the_source_that_ran_the_row() {
+        let contest = contest(1);
+        let (mut app, results, generation) = store_app(&contest);
+        let primary = source(&["A"], "A.py");
+        let alternate = source(&["A"], "A.3.py");
+        assert!(app.source_opened(0, primary.clone()));
+        let sample = app.queue_run(0).unwrap();
+        finish_samples_with_accepted(&results, &sample);
+        assert!(app.apply_execution_updates());
+        assert!(app.source_opened(0, alternate.clone()));
+        let stress = app.queue_stress(0, 1).unwrap();
+        start_stress(&results, &stress);
+        fail_stress(&results, &stress, "actual of A.3.py");
+        drop(app);
+
+        for (selected, shown) in [
+            (None, true),
+            (Some(alternate), true),
+            (Some(primary), false),
+        ] {
+            let mut restored = rebuilt_view(&contest, &generation, &results, selected);
+            assert!(restored.next_case());
+            let detail = detail_text(&restored);
+            assert_eq!(detail.contains("source     A.3.py"), shown, "{detail}");
+            assert_eq!(detail.contains("actual of A.3.py"), shown, "{detail}");
+            assert_eq!(
+                detail.contains("stderr of actual of A.3.py"),
+                shown,
+                "{detail}"
+            );
+            assert!(detail.contains("counterexample") && detail.contains("expected"));
+            assert!(!detail.contains("source     A.py"));
+            if shown {
+                let mut terminal =
+                    ratatui::Terminal::new(ratatui::backend::TestBackend::new(38, 28)).unwrap();
+                let mut layout = super::super::detail_layout::DetailLayout::default();
+                terminal
+                    .draw(|frame| {
+                        super::super::view::render(frame, &restored, &mut layout);
+                    })
+                    .unwrap();
+                let rendered: String = terminal
+                    .backend()
+                    .buffer()
+                    .content()
+                    .iter()
+                    .map(|cell| cell.symbol())
+                    .collect();
+                assert!(rendered.contains("source     A.3.py"), "{rendered}");
+            }
+        }
+    }
+
+    #[test]
+    fn sample_rerun_labels_the_saved_counterexample_only_after_a_result() {
+        let mut app = WatchApp::new_with_stress_cases(
+            &contest(1),
+            vec![1],
+            vec![Some(Sample {
+                input: "1".into(),
+                output: "2".into(),
+            })],
+        )
+        .unwrap();
+        assert!(app.source_opened(0, source(&["A"], "A.3.py")));
+        let request = app.queue_run(0).unwrap();
+        assert!(app.run_started(0, request.run_id));
+        assert!(app.run_event(
+            0,
+            request.run_id,
+            TestEvent::TestRunStarted { total_cases: 2 }
+        ));
+        assert!(app.next_case());
+        let detail = detail_text(&app);
+        assert!(detail.contains("Pending") && !detail.contains("source     "));
+        assert!(app.run_event(
+            0,
+            request.run_id,
+            TestEvent::TestCaseAccepted {
+                number: 2,
+                elapsed: Duration::from_millis(1),
+            }
+        ));
+        let detail = detail_text(&app);
+        assert!(detail.contains("source     A.3.py"), "{detail}");
+        assert!(detail.contains("AC"), "{detail}");
     }
 }

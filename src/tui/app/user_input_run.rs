@@ -270,9 +270,15 @@ impl WatchApp {
         // Follow the existing one-shot stress policy. Same-problem sample work is obsolete;
         // different-problem sample work remains eligible for the scheduler's normal requeue.
         self.retire_other_stress_requests(problem);
+        let request = self.run_generation.request(
+            &self.problems[problem].task_id,
+            source.clone(),
+            self.debug && source.language() == Language::Cpp,
+            RunKind::UserInput(snapshot.clone()),
+        );
         let state = &mut self.problems[problem];
         state.execution.queue_user_input();
-        let run_id = self.run_generation.next_run_id();
+        let run_id = request.run_id;
         state.stage_execution(run_id);
         state
             .user_inputs
@@ -283,13 +289,7 @@ impl WatchApp {
                 target,
                 UserInputRunState::queued(run_id, Arc::clone(&snapshot), source.clone()),
             );
-        self.pending_user_input_runs.push_back(RunRequest {
-            run_id,
-            target: self.run_target(problem),
-            debug: self.debug && source.language() == Language::Cpp,
-            source,
-            kind: RunKind::UserInput(snapshot),
-        });
+        self.pending_user_input_runs.push_back(request);
         // Never reset selection, editor cursor, input scroll, or folds on a result update.
         self.invalidate_detail();
         true

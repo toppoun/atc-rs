@@ -4,7 +4,7 @@ use std::io;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use crate::language::Language;
@@ -17,6 +17,50 @@ pub type RunId = u64;
 // In-flight requests retain the token, so a live generation cannot be reused.
 #[derive(Debug, Clone)]
 struct GenerationToken(Arc<()>);
+
+type SourceRunLifetimes = Mutex<HashMap<(Arc<str>, String), Weak<Mutex<bool>>>>;
+
+/// All live requests for a source share this flag until the source is removed.
+#[derive(Debug, Clone)]
+pub(crate) struct SourceRunLifetime(Arc<Mutex<bool>>);
+
+impl PartialEq for SourceRunLifetime {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for SourceRunLifetime {}
+
+#[cfg(test)]
+impl Default for SourceRunLifetime {
+    fn default() -> Self {
+        static FIXTURE: std::sync::OnceLock<Arc<Mutex<bool>>> = std::sync::OnceLock::new();
+        Self(FIXTURE.get_or_init(Arc::default).clone())
+    }
+}
+
+impl SourceRunLifetime {
+    pub(crate) fn is_retired(&self) -> bool {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn start<T>(&self, spawn: impl FnOnce() -> T) -> Option<T> {
+        let retired = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *retired {
+            return None;
+        }
+        let started = spawn();
+        drop(retired);
+        Some(started)
+    }
+}
 
 impl PartialEq for GenerationToken {
     fn eq(&self, other: &Self) -> bool {
@@ -42,7 +86,7 @@ impl RunScope {
     pub(crate) fn new(contest_id: &str) -> Self {
         Self {
             contest_id: Arc::from(contest_id),
-            generation: GenerationToken(Arc::new(())),
+            generation: GenerationToken(Arc::default()),
         }
     }
 
@@ -75,6 +119,7 @@ pub(crate) struct RunGeneration {
 struct RunGenerationState {
     next_run_id: AtomicU64,
     source_gates: Mutex<HashMap<String, UserInputRunStartGate>>,
+    source_lifetimes: SourceRunLifetimes,
 }
 
 impl RunGeneration {
@@ -97,6 +142,7 @@ impl RunGeneration {
             state: Arc::new(RunGenerationState {
                 next_run_id: AtomicU64::new(1),
                 source_gates: Mutex::default(),
+                source_lifetimes: Mutex::default(),
             }),
         }
     }
@@ -106,6 +152,57 @@ impl RunGeneration {
             .next_run_id
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .expect("run ID space exhausted")
+    }
+
+    pub(crate) fn request(
+        &self,
+        task_id: &str,
+        source: SourceName,
+        debug: bool,
+        kind: RunKind,
+    ) -> RunRequest {
+        let target = self.scope.target(task_id);
+        let mut lifetimes = self
+            .state
+            .source_lifetimes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (target.task_id.clone(), source.file_name().to_owned());
+        let lifetime = lifetimes
+            .get(&key)
+            .and_then(Weak::upgrade)
+            .unwrap_or_else(|| {
+                // The map keeps only weak references. Drop unused keys when adding a new one.
+                lifetimes.retain(|_, lifetime| lifetime.strong_count() != 0);
+                let lifetime = Arc::new(Mutex::new(false));
+                lifetimes.insert(key, Arc::downgrade(&lifetime));
+                lifetime
+            });
+        RunRequest {
+            run_id: self.next_run_id(),
+            target,
+            source,
+            source_lifetime: SourceRunLifetime(lifetime),
+            debug,
+            kind,
+        }
+    }
+
+    pub(crate) fn retire_source(&self, target: &RunTarget, source: &SourceName) {
+        debug_assert_eq!(self.scope(), &target.scope);
+        let mut lifetimes = self
+            .state
+            .source_lifetimes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(lifetime) = lifetimes
+            .remove(&(target.task_id.clone(), source.file_name().to_owned()))
+            .and_then(|lifetime| lifetime.upgrade())
+        {
+            *lifetime
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        }
     }
 
     pub(crate) fn source_gate(&self, task_id: &str) -> UserInputRunStartGate {
@@ -167,6 +264,7 @@ pub struct RunRequest {
     /// metadata before running and never substitutes another source of the problem, also
     /// when the scheduler requeues the request.
     pub(crate) source: SourceName,
+    pub(crate) source_lifetime: SourceRunLifetime,
     pub debug: bool,
     pub kind: RunKind,
 }
@@ -188,9 +286,8 @@ pub enum RunWorkerCommand {
         target: RunTarget,
         run_id: RunId,
     },
-    /// `source` of `target` was removed. Its stored attempts and results are invalidated and,
-    /// in a Workspace watch, its Stress is cancelled. When it was the current source,
-    /// `retired_before` retires the User Input requests before that revision.
+    /// The sender already retired this source's requests and results. Drop its waiting
+    /// requests and cancel its active Stress. Also retire User Input before the given revision.
     SourceRemoved {
         target: RunTarget,
         source: SourceName,
@@ -739,7 +836,13 @@ pub enum Message {
     WorkspaceSource {
         target: RunTarget,
         revision: u64,
-        source: Option<(PathBuf, SourceName)>,
+        path: PathBuf,
+        name: SourceName,
+    },
+    WorkspaceSourceRemoved {
+        target: RunTarget,
+        revision: u64,
+        name: SourceName,
     },
     WorkspaceWatchWarning(Option<String>),
     WorkspaceWatchInvalidated,

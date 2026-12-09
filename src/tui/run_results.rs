@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use super::app::{CaseState, ExecutionState, UserInputRunState};
 use super::message::{
-    Message, RunId, RunKind, RunRequest, RunScope, RunTarget, StressEvent, TestEvent,
-    UserInputRunStatus, UserInputRunTarget,
+    Message, RunGeneration, RunId, RunKind, RunRequest, RunScope, RunTarget, StressEvent,
+    TestEvent, UserInputRunStatus, UserInputRunTarget,
 };
 use crate::source_name::SourceName;
 
@@ -250,12 +250,21 @@ impl RunResults {
 
     /// `source` of `target` was removed: its stored attempts and results are invalidated so
     /// that no later projection shows them. Other sources' attempts and results stay.
-    pub(crate) fn source_removed(&self, target: &RunTarget, source: &SourceName) {
+    pub(crate) fn source_removed(
+        &self,
+        generation: &RunGeneration,
+        target: &RunTarget,
+        source: &SourceName,
+    ) {
         self.with_store(|state, scope| {
             if scope == &target.scope {
-                state.source_removed(target, source);
+                state.source_removed(generation, target, source);
             }
         });
+        #[cfg(test)]
+        if matches!(self, Self::Raw(_)) {
+            generation.retire_source(target, source);
+        }
     }
 
     pub(crate) fn cancelled(&self, request: &RunRequest) {
@@ -370,7 +379,12 @@ impl RunView {
     }
 
     /// The synchronous form of `RunResults::source_removed` for this view's generation.
-    pub(super) fn source_removed(&self, task_id: &str, source: &SourceName) {
+    pub(super) fn source_removed(
+        &self,
+        generation: &RunGeneration,
+        target: &RunTarget,
+        source: &SourceName,
+    ) {
         let mut store = self
             .store
             .0
@@ -382,7 +396,7 @@ impl RunView {
             .and_then(|entry| entry.view.as_ref())
             .is_some_and(|view| Arc::ptr_eq(&self.token, &view.token))
         {
-            store.source_removed(&self.scope.target(task_id), source);
+            store.source_removed(generation, target, source);
         }
     }
 
@@ -439,7 +453,15 @@ impl Drop for RunView {
 }
 
 impl Store {
-    fn source_removed(&mut self, target: &RunTarget, source: &SourceName) {
+    fn source_removed(
+        &mut self,
+        generation: &RunGeneration,
+        target: &RunTarget,
+        source: &SourceName,
+    ) {
+        // Retire issued requests even when their Run commands have not reached the worker.
+        // The same store lock covers subsequent admission and event application.
+        generation.retire_source(target, source);
         let Some(task) = self
             .scopes
             .get_mut(&target.scope)
@@ -447,6 +469,17 @@ impl Store {
         else {
             return;
         };
+        let current_attempt_removed = (task.execution.run.id == Some(task.run_id)
+            && task.execution.run.source.as_ref() == Some(source))
+            || (task.execution.stress.id == Some(task.run_id)
+                && task.execution.stress.source.as_ref() == Some(source))
+            || task
+                .user_inputs
+                .values()
+                .any(|run| run.run_id == task.run_id && run.source.as_ref() == Some(source));
+        if current_attempt_removed {
+            task.in_flight = false;
+        }
         let mut changed = task.execution.source_removed(source);
         let inputs = task.user_inputs.len();
         task.user_inputs
@@ -470,6 +503,9 @@ impl Store {
     }
 
     fn admitted(&mut self, request: &RunRequest, sample_count: usize) {
+        if request.source_lifetime.is_retired() {
+            return;
+        }
         let Some(entry) = self.scopes.get_mut(&request.target.scope) else {
             return;
         };
@@ -543,7 +579,10 @@ impl Store {
             return;
         };
         let (target, run_id) = match &message {
-            Message::WorkspaceSource { target, .. } if &target.scope == scope => {
+            Message::WorkspaceSource { target, .. }
+            | Message::WorkspaceSourceRemoved { target, .. }
+                if &target.scope == scope =>
+            {
                 if let Some(view) = &entry.view {
                     let _ = view.sender.send(message);
                 }
@@ -815,6 +854,7 @@ mod tests {
 
     fn sample(scope: &RunScope, task: &str, run_id: RunId) -> RunRequest {
         RunRequest {
+            source_lifetime: Default::default(),
             run_id,
             target: scope.target(task),
             source: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),
@@ -839,6 +879,72 @@ mod tests {
                 run_id: request.run_id,
             })
             .unwrap();
+    }
+
+    #[test]
+    fn source_removal_fences_all_request_kinds_within_one_generation() {
+        use crate::tui::message::UserInputRunSnapshot;
+        for kind in [
+            RunKind::Samples,
+            RunKind::Stress {
+                base_seed: 1,
+                count: None,
+            },
+            RunKind::UserInput(Arc::new(UserInputRunSnapshot {
+                problem_index: "A".into(),
+                target: UserInputRunTarget::Persisted(1),
+                input: Arc::from("stdin"),
+                source_revision: 1,
+                start_gate: Default::default(),
+            })),
+        ] {
+            let store = RunResultStore::default();
+            let generation = RunGeneration::new("abc483");
+            let next_generation = RunGeneration::new("abc483");
+            let results = store.register(generation.scope(), RunResultRetention::Workspace);
+            let next_results =
+                store.register(next_generation.scope(), RunResultRetention::Workspace);
+            let source = SourceName::primary_fixture("A", Language::Python);
+            let cpp = SourceName::primary_fixture("A", Language::Cpp);
+            let other = generation.request("task", cpp, false, RunKind::Samples);
+            results.admitted(&other, 0);
+            start(&results, &other);
+            let old = generation.request("task", source.clone(), false, kind.clone());
+            let next = next_generation.request("task", source.clone(), false, kind.clone());
+            assert_eq!(next.run_id, 1);
+
+            results.source_removed(&generation, &old.target, &source);
+            results.admitted(&old, 0);
+            start(&results, &old);
+            complete(&results, &old);
+            {
+                let state = store.0.lock().unwrap();
+                let task = &state.scopes[generation.scope()].tasks["task"];
+                assert_eq!(task.run_id, other.run_id);
+                assert!(task.in_flight);
+            }
+            complete(&results, &other);
+            next_results.admitted(&next, 0);
+            assert_eq!(
+                store.0.lock().unwrap().scopes[next_generation.scope()].tasks["task"].run_id,
+                1
+            );
+
+            let fresh = generation.request("task", source.clone(), false, kind);
+            results.admitted(&fresh, 0);
+            start(&results, &fresh);
+            complete(&results, &old);
+            assert!(store.0.lock().unwrap().scopes[generation.scope()].tasks["task"].in_flight);
+            results.source_removed(&generation, &fresh.target, &source);
+            complete(&results, &fresh);
+            let state = store.0.lock().unwrap();
+            let task = &state.scopes[generation.scope()].tasks["task"];
+            assert_eq!(task.run_id, fresh.run_id);
+            assert!(!task.in_flight);
+            assert_ne!(task.execution.run.source.as_ref(), Some(&source));
+            assert_ne!(task.execution.stress.source.as_ref(), Some(&source));
+            assert!(task.user_inputs.is_empty());
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # 複数ソース対応 M2: 実行対象の明示と通常 Watch への接続
 
-開発者向け。2026-12-09 に M1 のコミット `bf3c0b1` の上で実装した M2 の記録と、実装上の契約です。2026-12-10 の独立レビューの指摘（High 2 件、Medium 4 件、Low 2 件）への対応を反映しています。対応の一覧は [17 章](#17-独立レビューへの対応2026-12-10)です。命名規則そのものは [M1 の記録](multi-source-m1-source-name.md)、背景と M3 以降の構想は[調査](multi-source-and-user-input-study.md)を参照してください。調査の提案と、M1・この文書で確定した仕様が異なる場合は、確定した仕様が優先します。
+開発者向け。2026-12-09 に M1 のコミット `bf3c0b1` の上で実装した M2 の記録と、実装上の契約です。2026-12-10 の独立レビューの指摘（High 2 件、Medium 4 件、Low 2 件）への対応を反映しています。対応は [17 章](#17-独立レビューへの対応2026-12-10) と [18 章](#18-最終独立レビューへの対応)に記録しています。命名規則そのものは [M1 の記録](multi-source-m1-source-name.md)、背景と M3 以降の構想は[調査](multi-source-and-user-input-study.md)を参照してください。調査の提案と、M1・この文書で確定した仕様が異なる場合は、確定した仕様が優先します。
 
 M2 の結果、Cross-Contest Watch が無効な TUI Watch と `atc watch --plain` で、`D.2.cpp`、`D.retry.cpp`、`D.2.py` などを保存すると、そのファイル自体を実行します。同じ問題の別解ソースにも Sample Test、Debug、Stress、User Input を使えます。
 
@@ -20,23 +20,22 @@ M2 の結果、Cross-Contest Watch が無効な TUI Watch と `atc watch --plain
 | --- | --- |
 | `RunRequest.source: SourceName`（[message.rs](../../src/tui/message.rs)） | 発行時点で確定した具体的なソース。`pub(crate)`。`language()` は `source.language()`。`language` フィールドは削除し、言語を二重に持たない。ソースの内容は持たない |
 | `source_name::primary_source_name(labels, index, language)` | `<index>.<extension>` を組み立てて同じ規則で解析し、`index` の正規ソースのときだけ返す。CLI と Cross-Contest の索引が正規ソースを明示するのに使う |
+| `RunGeneration::request`、`RunRequest.source_lifetime` | 世代・task ID・ファイル名で実行要求の有効期間を共有する。削除後の要求は新しい有効期間を使う（6 章） |
 | `SourceName::is_primary()` | 正規ソースかどうか |
 | `workspace::check_source_file(destination, labels, name) -> io::Result<SourceFileCheck>`（[workspace.rs](../../src/workspace.rs)） | 認識時と実行直前のファイルの確認（5 章）。結果は `Runnable`・`Missing`・`StressHelper`。通常ファイルでない別解は `Err` |
 | `safe_file::RegularFileId`、`regular_file_id_at`、`followed_regular_file_id` | 通常ファイルの実体の比較用。候補はディレクトリからリンクをたどらず、ブロックせずに 1 回だけ開き、Helper のパスはリンクをたどって調べる（10 章）。Stress Helper の別名の判定だけに使い、既存の置換・保全処理の識別子（`FileIdentity`）は変えていない |
 | `SourceState`（[app.rs](../../src/tui/app.rs)） | フィールドは非公開。`SourceState::new(path, name)` はパスのファイル名とソース名が一致するときだけ値を返す。`path()`・`name()`・`language()` |
 | `WatchApp::source_saved` / `source_opened` | 保存（リビジョンを進め、呼び出し側が実行する）と、開くだけ（実行しない、保存として扱わない）。旧 `source_changed` / `select_source` はテスト用の正規ソースのフィクスチャとして残し、問題のラベルと一致しない呼び出しはテストを失敗させる |
-| `WatchApp::source_removed(problem, path, name) -> Option<SourceRemoval>` | 選択の解除（パスとソース名が選択中のものと一致するときだけ）、実行中の Stress の取消、終了済みの結果の無効化を、それぞれのソース名で別々に判定する（6 章）。`SourceRemoval` は呼び出し側が送るコマンドの材料（`retired_before`、`stress`、`changed`） |
+| `WatchApp::source_removed(problem, path, name) -> Option<SourceRemoval>` | 選択の解除（パスとソース名が選択中のものと一致するときだけ）、実行中の Stress の取消、終了済みの結果の無効化を、それぞれのソース名で別々に判定する（6 章）。`SourceRemoval` は呼び出し側が送るコマンドの材料（`retired_before`、`changed`） |
 | `RunState.source` / `StressState.source` / `UserInputRunState.source` | 実行したソース。`language()` はそこから取る |
 | `CaseState.source` | 行の結果が Sample Test 自身のものでないときの実行元。Stress の失敗が保存反例の行に書いた判定・実出力・標準エラーは、その Stress のソースに属する。`None` は `RunState.source` に属する |
 | `ExecutionState::source_removed(&SourceName)`、`RunResults::source_removed(target, source)`、`RunView::source_removed(task_id, source)` | 削除されたソースの Sample Test・行・Stress を、画面・結果ストアの両方で無効化する。ほかのソースの状態と、問題共通の保存反例は残す |
 | `ProblemState::other_source` | 実行・結果のソースが選択中のソースと違う（選択がない場合を含む）ときにそのファイル名を返し、ヘッダーと詳細の表示に使う |
 | `UserInputRunStartGate` | 現在のソースを `Option<SourceName>` で持つ。`select_source(&SourceName)`、`display_source(&SourceName)`、`remove_source(&SourceName)`、`start_if_current(revision, &SourceName, start)`（8 章） |
-| `RunWorkerCommand::SourceRemoved { target, source, retired_before }` | 旧 `RetireUserInputRuns`。削除されたソースを持ち、結果ストアのそのソースの状態を無効化し、Workspace Watch ではそのソースの Stress だけを取り消す。`retired_before` は現在のソースが削除されたときだけで、User Input の要求をそのリビジョンより前まで失効させる |
-| `Message::SourceChanged` / `SourceRemoved { problem, path, name }`、`Message::WorkspaceSource { source: Option<(PathBuf, SourceName)> }` | 言語の代わりにソース名を運ぶ |
+| `RunWorkerCommand::SourceRemoved { target, source, retired_before }` | 呼び出し側がストアで失効を確定した後に送る。ワーカーは対象ソースの失効済み待機要求を除き、起動済み Stress を取り消す。選択中のソースを削除した場合は User Input のリビジョンの下限も進める |
+| `Message::SourceChanged` / `SourceRemoved`、`Message::WorkspaceSource` / `WorkspaceSourceRemoved` | 保存・削除を具体的なソース名で伝える |
 | `watch_source::ContestSources`（[watch_source.rs](../../src/commands/watch_source.rs)） | Contest ディレクトリとラベルを持ち、`classify(path)` で通知のパスを問題とソース名に対応付け、`check` / `is_runnable` でファイルを確かめる |
 | `WatchedSource.name`、`SourceEntry.name`、`SaveReceipt.name`、`SavedSource.name` | Cross-Contest Watch の索引は正規ソースを `SourceName` で明示する |
-
-新しいラッパー型は追加していません。`SourceFileCheck` は確認の結果を表す列挙型で、値を包む型ではありません。
 
 ## 3. 実行要求から実行まで
 
@@ -106,20 +105,20 @@ M2 の結果、Cross-Contest Watch が無効な TUI Watch と `atc watch --plain
 | Cross-Contest の自動表示 | `select_saved_source` | 受付のファイル | 表示用に現在値を読む | しない |
 | Refresh 後の復元 | `RefreshResumeState::apply` → `source_opened` | 同じファイル名を新しいラベルで読み直し、同じ問題のソースで実行できるときだけ復元 | 新しい世代で進む | しない |
 
-**削除時の 4 つの判定** — 選択の解除、実行要求の失効（User Input）、実行中の attempt の取消、終了済みの結果の無効化を、削除されたソース名とそれぞれの状態が持つソース名の照合で別々に決めます。
+**削除の失効境界** — 監視側が削除を認識したとき、対象の Contest 世代・task ID・ファイル名の、発行済み要求が共有する有効期間を終わらせます。選択の解除は選択中のファイルを削除した場合だけです。
 
 | 削除 | 選択中 | 実行中 | 結果 |
 | --- | --- | --- | --- |
-| `D.cpp` | `D.cpp` | `D.py` | 選択を解除し、`D.cpp` の User Input の要求を失効。`D.py` の実行は続き、画面とストアに報告し続ける |
-| `D.py` | `D.cpp` | `D.py` | 選択はそのまま。`D.py` の Stress を取り消す（`CancelStress`） |
-| `D.cpp` | `D.cpp` | `D.cpp` | 選択の解除と取消の両方 |
-| `D.retry.cpp` | `D.cpp` | `D.py` | 何も変わらない。コマンドも送らない |
+| `D.cpp` | `D.cpp` | `D.py` | 選択を解除し、`D.cpp` の要求・結果を失効。`D.py` の実行と報告は続く |
+| `D.py` | `D.cpp` | `D.py` | 選択はそのまま。`D.py` の要求・結果を失効し、Stress を取り消す |
+| `D.cpp` | `D.cpp` | `D.cpp` | 選択解除と `D.cpp` の失効。Stress は取り消す |
+| `D.retry.cpp` | `D.cpp` | `D.py` | `D.retry.cpp` だけの失効をワーカーに通知し、選択と実行は保つ |
 
-- Sample Test には従来から取消のコマンドがありません。削除されたソースの Sample Test は、画面とストアの状態を無効化し（以後のイベントは `RunId` が一致しないので適用されない）、未起動なら Executor の確認で失敗します（従来の契約）。
-- User Input は従来どおり、選択中のソースの削除で開始ゲートの `retired_before` を進め、ワーカーの待機中の要求を失効させます。選択していないソースの User Input の要求は、選択が変わった時点で開始ゲート（8 章）を通らなくなっています。
-- 終了済みの Stress の詳細など削除されたソースの結果は、画面と結果ストアの両方から消します。単一 Contest では画面が購読中のストアを同期的に更新し（`RunView::source_removed`）、ワーカーへの `SourceRemoved` も同じ無効化をします。後で画面を作り直しても復活しません。
-- 問題共通のデータ（保存反例の入力と期待出力、ケースの配置、反例のファイル）は消しません。
-- `cleared_execution_id` は、ほかのソースの attempt が実行中でない場合だけ従来どおり設定します。実行中なら、その attempt の報告を止めないために設定しません。
+- 発行は実行種別にかかわらず `RunGeneration::request` を通ります。`RunId` は同じ世代で単調に採番し、要求とイベントの順序・同一性の照合に使います。削除前後の判定には、同じソースの発行と削除を同じロックで直列化する有効期間を使います。再キューは元の期間を保持し、同名再作成後の新しい要求は新しい期間を得ます。
+- 単一 Contest は `RunView::source_removed`、Cross-Contest Watch は `RunResults::source_removed` を呼びます。結果ストアのロック内で、受付前の要求も失効させ、受付済み・終了済みの結果を対象ソース単位で消します。受付は同じロック内で有効期間を確かめます。遅延イベントはストアに残る現在の `RunId` と受付済み状態を照合し、削除済みの結果を再作成しません。画面の再購読もこのストアから始まります。
+- ワーカーには選択やストアの有無にかかわらず `SourceRemoved` を送ります。待機要求を取り除き、既に選ばれた要求も物理起動と同じロックで失効を照合します。Cross-Contest Watch の削除はサンプル検査や保存の受付枠を待たず、同じ登録世代・パスで待つ保存も破棄します。集約後にすでに存在するファイルは、従来どおり保存として扱います。
+- 起動済み Sample の物理取消は追加していません。起動済み User Input の取消・join の管理も従来どおりです。削除対象の Stress は取り消します。他のソースの要求・結果と、問題共通の保存反例は保ちます。
+- 世代内の索引は有効期間への弱参照だけを持ち、削除時にそのキーを外します。残った失効情報は旧要求の最後の参照がなくなった時点で解放されます。新規キーを登録するときは参照が尽きたキーを除き、世代の終了時は索引も解放します。削除履歴の永続化はありません。
 
 **4 つの区別** — 選択中のソースは `ProblemState.source`、実行要求のソースは `RunRequest.source`、実行結果のソースは `RunState.source` など、最後に保存したソースは M2 では記録しません。保存は `source_saved` と `workspace_source` だけから入り、開く操作は `source_opened` と `select_saved_source` に分かれています。M5 で「最後に保存したソース」が必要になれば、前者だけで記録できます。
 
@@ -127,12 +126,12 @@ Refresh の復元はセッション内のメモリだけで行い、永続的な
 
 ## 7. 実行結果の整合性（R1）
 
-- 古いイベントの排除は従来どおり、`RunId`、世代（`RunScope`）、`latest_execution_id`・`cleared_execution_id`、User Input のソースリビジョンで行います。ソース名が一致するだけでイベントを受け付けることはありません。
+- 古いイベントの排除は従来どおり、`RunId`、世代（`RunScope`）、`latest_execution_id` とソースの有効期間、User Input のソースリビジョンで行います。ソース名が一致するだけでイベントを受け付けることはありません。
 - `RunState`・`StressState`・`UserInputRunState` は実行したソース名を持ちます（結果ストアと画面の両方）。
 - 画面は、ソースが選択されているとき、ほかのソースの**終了済み**の Sample Test・Stress の結果を投影から外します（`hide_results_of_other_sources`）。結果ストアの更新の適用時、選択の変更時、個々のイベントの適用時に行います。
 - **問題共通の情報とソース固有の結果** — 保存反例の入力と期待出力（`saved_stress_case`）とケースの配置は問題共通で、どのソースを選んでも残ります。判定・実行時間・実出力・標準エラーはソース固有です。Stress の失敗が保存反例の行に書いた結果は `CaseState.source` で Stress のソースに属し、Sample Test のソース（`RunState.source`）とは別に照合します。Sample Test が未実行（`RunState.source` が `None`）でも、行ごとの照合で隠します。ほかのソースの Sample Test を隠すときも、選択中のソースの Stress が書いた行は残します。反例の保存とファイルの形式は変えていません。
-- **実行中・待機中の attempt は終了まで表示します**。Open Source で別のソースに切り替えたときに、実行中の Stress を見えなくすると取消の操作ができなくなるためです。終了した時点で結果は消えます。保存による切り替えでは新しい要求が古い要求を取り消すので、この状態は Open Source での切り替えのときだけ起こります。ほかのソースの Stress が実行中のまま別のファイルを開いた場合は、Stress の表示を保ちます（従来は Samples の表示に戻っていた）。
-- **実行元の表示** — 実行・結果のソースが選択中のソースと違う場合（選択がない場合を含む）、ヘッダーの状態の前にそのファイル名を付けます。例: `abc484 │ D.2.cpp │ C++ │ DEBUG OFF │ D.cpp: Compiling...`、`… │ STRESS D.cpp: 42...`、選択がない画面の `… │ - │ - │ … │ D.cpp: 3/3 AC`。一致する場合の表示は従来どおりです。状態より前に置くので、狭い端末で右側が切れてもファイル名は残りやすくなります。詳細の表示にも `source     D.cpp` の行を加えます（Sample Test・Stress・User Input）。Stop Stress は実行元にかかわらず実行中の Stress に効きます。
+- **実行中・待機中の attempt は終了まで表示します**。Open Source で別のソースに切り替えたときに、実行中の Stress を見えなくすると取消の操作ができなくなるためです。終了した時点で結果は消えます。保存による切り替えでは新しい要求が古い要求を取り消すので、この状態は Open Source での切り替えのときだけ起こります。ほかのソースの Stress が実行中のまま別のファイルを開いた場合は、Stress の表示を保ちます。追跡していた結果が終了・取消・削除で表示対象から外れたら Samples に戻り、ケース選択と詳細スクロールを再調整します。同じソースの結果を確認する Stress 表示は維持します。
+- **実行元の表示** — 実行・結果のソースが選択中のソースと違う場合（選択がない場合を含む）、ヘッダーの状態の前にそのファイル名を付けます。例: `abc484 │ D.2.cpp │ C++ │ DEBUG OFF │ D.cpp: Compiling...`、`… │ STRESS D.cpp: 42...`、選択がない画面の `… │ - │ - │ … │ D.cpp: 3/3 AC`。一致する場合の表示は従来どおりです。状態より前に置くので、狭い端末で右側が切れてもファイル名は残りやすくなります。詳細の表示にも `source     D.cpp` の行を加えます（Sample Test・Stress・User Input）。保存反例は判定や出力を表示する場合に実行元を出します。Stress の行は `CaseState.source`、Sample による再実行は `RunState.source` を使います。入力と期待出力だけの行には実行元を表示しません。Stop Stress は実行元にかかわらず実行中の Stress に効きます。
 - ソースが選択されていない画面（Cross-Contest の表示の作り直し直後など）では、従来どおり最新の結果を復元し、上の規則で実行元のファイル名を表示します。
 - User Input の結果は、ソースリビジョンが画面の現在の値と一致する場合だけ表示します。ソースが選択されているときは、さらにソース名が一致する場合だけです。選択がない画面では、同じリビジョンの結果を復元し、詳細に実行したファイル名（`source` の行）を表示します（`a_restored_user_input_result_with_nothing_selected_names_its_file`）。
 - ソースごとの結果の履歴やキャッシュは追加していません。ストアは問題ごとの最新の状態だけを持ち、`D.cpp` に戻しても以前の結果は戻りません（ストアの最新が `D.cpp` のもので、画面が作り直された場合は表示されます）。
@@ -159,7 +158,7 @@ Refresh の復元はセッション内のメモリだけで行い、永続的な
 2. ファイル名を、TUI では起動時の、Plain Watch ではそのバッチで読み直したメタデータのラベルで `parse_source_name` にかける。大小文字を変換しない。UTF-8 でない名前は対象外。
 3. ソース名のラベルの問題を特定する。
 
-続いて `check_source_file` でファイルを確かめます。TUI は実行できれば `SourceChanged`、そうでなければ `SourceRemoved` を送ります（削除は選択中の同じファイルだけを失効させる）。Plain Watch は実行できないものを読み飛ばします。
+続いて `check_source_file` でファイルを確かめます。TUI は実行できれば `SourceChanged`、そうでなければ `SourceRemoved` を送ります（削除されたファイルの要求・結果を失効させ、選択中なら選択を解除する）。Plain Watch は実行できないものを読み飛ばします。
 
 既存の仕組みはそのまま使います。150 ms の集約と、同じパスの通知を最後の順にまとめる処理、rename の旧パスと新パスの両方の処理、監視の登録（Contest ディレクトリ単位で、ファイルごとの登録はない）です。全ディレクトリを走査するポーリングは追加していません。
 
@@ -168,7 +167,7 @@ Refresh の復元はセッション内のメモリだけで行い、永続的な
 | 既存ソースの保存、新しい別解の作成 | 保存として認識し、そのファイルを実行 |
 | 同じファイルの連続保存 | 同じ窓なら 1 回。窓をまたげば保存ごと（従来どおり） |
 | 複数ソースの連続保存 | TUI: 集約した通知の順（最後の通知の順）に要求を送り、同じ問題ではスケジューラの規則で最新の要求が勝つ。Plain Watch: 集約したパスを並べ替えて（パスの順）、それぞれを同期で実行する。取り消しはなく、すべて実行する（従来どおり） |
-| 削除、rename の旧名 | `SourceRemoved`。選択中のファイルなら失効 |
+| 削除、rename の旧名 | `SourceRemoved`。削除されたファイルの要求・結果を失効 |
 | エディタの一時ファイル（`D.cpp~`、`.D.2.cpp.swp`、`D.2.cpp.tmp`、`#D.2.cpp#` など） | 命名規則に合わないので無視 |
 | 未知のラベル（`E.2.cpp`）、大小文字の違い（`d.2.cpp`） | 無視 |
 | Stress Helper（`D_gen.py`、ラベル `A.2` の `A.2_gen.py`） | M1 の規則で対象外 |
@@ -187,7 +186,7 @@ Plain Watch と TUI は同じ `ContestSources` を使い、命名規則と確認
 - **Stress Helper の別名** — ラベル `A` と `A.2` があるとき、`A.2_GEN.py` は `A` の名前付きソースとして解析されます。大小文字を区別しないボリュームでは、Stress が `A.2_gen.py` として開くファイルと同じです。`check_source_file` は、Python の別解について、すべてのラベルの Helper のパスがリンクをたどって届くファイルの実体を、別解の実体と比べ、同じなら除外します。OS 名からは判断しないので、大小文字を区別するボリュームの別個のファイルは除外しません。ASCII 以外の大小文字の違い、ハードリンク、Helper のパスにあるシンボリックリンクも同じ実体として扱います。正規ソースは対象外で、M1 の正規ソース優先の互換性（ラベル `A_gen` の `A_gen.py`）を保ちます。ファイル名の比較で実体の比較を代用しません。
 - **実体の比較の手順** — Helper のパスはそれぞれ 1 回だけ調べます。Unix は `stat`（リンクを追う）で device と inode を読み、ファイルを開きません。Windows は属性の読み取りだけの権限と全共有でハンドルを開き、ハンドルで種類と識別子を読みます。存在しないパスと通常ファイルでないものは「同じではない」で、そのほかのエラーは `Err`（実行を許可しない）です。候補は、最初に存在する Helper が見つかったときに 1 回だけ、Contest ディレクトリからリンクをたどらず、ブロックせずに開き、ハンドルで通常ファイルであることと識別子を確かめます。候補を開く回数は Helper の数によらず 0〜1 回です。ハンドルは比較の後に閉じます。
 - **Unix の非ブロッキング** — Helper のパスは開かないので、FIFO に置き換えられても検査は止まりません。候補は `O_NONBLOCK` と `O_NOFOLLOW` で開き、FIFO などに置き換わっていればハンドルの種類で拒否します。解消したのはこの検査自体のブロックだけで、検査の後にコンパイラやインタープリタがパスを開き直すときの置き換え（TOCTOU）は解消していません。
-- **Windows のファイル識別子** — `GetFileInformationByHandleEx(FileIdInfo)` の 64 ビットのボリュームのシリアル番号と 128 ビットのファイル ID を使います（ReFS では 64 ビットのファイル番号の一意性が保証されない）。ファイルシステムが対応していない場合（無効な引数・未対応・無効な関数のエラー）は、従来の `GetFileInformationByHandle` の 32 ビットのシリアル番号と 64 ビットの番号に切り替えます。2 つの形式どうしは等しくなりません。そのほかのエラーは `Err` です。既存の `windows-sys` の feature（`Win32_Storage_FileSystem`、`Win32_Foundation`）だけで実装でき、依存関係は追加していません。この識別子は新しい比較の経路だけで使い、`safe_file` の既存の置換・保全・スナップショットの識別子（64 ビット）は変えていません。
+- **Windows のファイル識別子** — `GetFileInformationByHandleEx(FileIdInfo)` の 64 ビットのボリュームシリアルと 128 ビットのファイル ID を使います。無効な引数・未対応・無効な関数のエラーの場合に限り、同じハンドルの `GetVolumeInformationByHandleW` でファイルシステムを確認します。一意な 64 ビットの番号を使える NTFS でのみ、従来の番号とボリュームシリアルを使います。ReFS・FAT 系・未知のファイルシステム、ファイルシステム情報の取得失敗、その他の API エラーは検査エラーです。異なる方式の ID は比較不能とし、検査エラーで別解を実行しません。既存の置換・保全・スナップショットの `FileIdentity` と依存関係は変えていません。根拠は [Win32 のファイル情報](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/ns-fileapi-by_handle_file_information) と [MS-FSCC の対応表](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/d4bc551b-7aaf-4b4f-ba0e-3a75e7c528f0)です。
 - **リンクとファイルの種類** — 別解はリンクをたどらずに種類を調べ、Windows では `FILE_ATTRIBUTE_REPARSE_POINT` も拒否します（`safe_file::regular_file_exists_at`）。
 - **UTF-8 でない名前** — 解析で対象外になります。
 
@@ -271,13 +270,15 @@ Windows 11（NTFS、大小文字を区別しない既定の構成）、Rust の�
 | R1 の対象 | 終了済みの結果だけを隠し、実行中・待機中の attempt は終了まで表示する | Open Source での切り替え時に、実行中の Stress（回数無制限を含む）を見えなくすると取消できなくなる。結果は終了時に隠すので、ほかのソースの AC・WA が残ることはない |
 | ソースが選択されていない画面 | 従来どおり最新の結果を表示する | Cross-Contest の表示の作り直しで結果を復元する既存の契約を保つ |
 | Stress Helper の別名の除外 | Watch の認識時に加え、Executor の実行直前にも行う | 同じファイルの確認を両方で共有し、認識後の置き換えにも備える |
-| 実行できない別解の通知（TUI） | `SourceRemoved` として送る | 選択中のファイルがリンクなどに置き換わった場合に選択を失効させる。選択していないファイルなら何も変わらない |
+| 実行できない別解の通知（TUI） | `SourceRemoved` として送る | リンクなどに置き換わったファイルの要求・結果を失効させる。選択中のファイルなら選択も解除する |
 | `SourceState` の旧 API | テスト用のフィクスチャとして残し、問題のラベルと一致しないときはテストを失敗させる | 既存の 100 件を超えるテストの意味を変えずに、本番の入口（`source_saved` / `source_opened`）を通す |
 | 利用者向けの文書 | [テストと Watch](../testing.md) に、別解の命名、保存したファイルの実行、未対応の範囲（Cross-Contest、CLI、Open Source、提出）を追記 | 利用者に見える動作が変わるため（AGENTS.md）。一覧・作成・提出は後の段階 |
 
 調査文書の R2（一致しない結果にファイル名を明示）ではなく、指示どおり R1 を採用しています。
 
 ## 15. 未検証事項と制限
+
+この章の検証環境は初回 M2 実装時のものです。最終対応時の検証は [18 章](#18-最終独立レビューへの対応)を参照してください。
 
 - macOS と Linux では実行していません。macOS の FSEvents での rename・atomic save、大小文字を区別しない APFS での別名の除外、大小文字を区別するボリュームで `A.2_GEN.py` を実行する分岐（このテストは Windows では大小文字を区別しない分岐だけを通った）は未確認です。
 - Windows の大小文字を区別するディレクトリ（`fsutil file setCaseSensitiveInfo`）、8.3 形式の短い名前での通知、ReFS・ネットワークドライブは確認していません。通知のファイル名は OS が報告した表記をそのまま解析するので、短い名前で通知された場合は認識しません。
@@ -289,7 +290,7 @@ Windows 11（NTFS、大小文字を区別しない既定の構成）、Rust の�
 - Open Source で別のソースに切り替えたとき、前のソースの実行中の attempt は終了まで表示されます（14 章）。ヘッダーと詳細には実行元のファイル名が付きます。
 - 削除されたソースの Sample Test は、取消のコマンドが従来からないため、起動済みなら物理的には最後まで動きます（結果は画面とストアの両方で無効化され、表示されない）。
 - Unix の FIFO を使うテスト（`safe_file::tests::a_fifo_never_blocks_a_file_identity_check`）は Unix でだけコンパイル・実行されます。Windows では NOT RUN で、コンパイルもこの環境では確認していません。次の macOS のレビューで実行する項目です。
-- ReFS での 128 ビットのファイル ID の比較は実機で確認していません（NOT RUN）。NTFS で通ったことは ReFS の対応の根拠にしていません。`FileIdInfo` に対応しないファイルシステム（FAT など）への切り替えの経路も実機では確認していません（NOT RUN）。
+- ReFS での 128 ビットのファイル ID の比較は実機で確認していません（NOT RUN）。NTFS で通ったことは ReFS の対応の根拠にしていません。`FileIdInfo` が使えないボリュームでの動作も実機では確認していません（NOT RUN）。
 - 単一 Contest の TUI のラベルはセッションの開始時のものです。メタデータの外部変更は Executor の再検証で実行を止め、Refresh でセッションを作り直すまで新しいラベルでは認識しません（従来の契約と同じ）。
 
 ## 16. M3 以降への申し送り
@@ -301,6 +302,8 @@ Windows 11（NTFS、大小文字を区別しない既定の構成）、Rust の�
 - **U1** — `RunRequest.source` と実行結果のソース名があるので、Samples の attempt で User Input を実行するときも同じソースを使えます。
 
 ## 17. 独立レビューへの対応（2026-12-10）
+
+この章は初回レビュー対応時の記録です。削除の同期境界、画面遷移、Windows のファイル識別は [18 章](#18-最終独立レビューへの対応)で更新しました。
 
 M2 の独立レビューの指摘 8 件に対応しました。M3 以降には着手していません。
 
@@ -419,3 +422,27 @@ Windows 11（NTFS、大小文字を区別しない既定の構成、シンボリ
 M1 でも同じ条件で同じ箇所が失敗するので、M2 による回帰ではなく、並行実行の負荷に弱い既存のテスト（1 秒の待ち時間）と判断しました。今回の範囲外なので修正していません。
 
 修正の途中で、今回追加した `removing_a_source_stops_only_its_own_stress_across_contests` も負荷の下で 5 回中 1 回失敗しました。候補の次のケースが、削除されたファイルを開けずに失敗するほうが、削除の通知の処理より先になる競合で、テストの作り方の問題でした。ケースの途中で待つ印のファイルを使い、削除の時点で必ずケースが実行中になるように直しました。その後、単独で 3 回、モジュール全体で 6 回、すべて成功しています。
+
+
+## 18. 最終独立レビューへの対応
+
+- **削除と受付の競合** — 6 章の有効期間を Sample・Stress・User Input のすべてに適用します。非選択ソースの未受付要求と遅延完了、同名再作成、新旧イベントの逆転、ストア再構築、別ソース・別世代の維持を決定的なテストで確認します。Cross-Contest Watch では保存受付待ちのパスを削除する経路も検証します。
+- **Stress 詳細** — 他ソースの実行を追跡していたときだけ、対象が投影から外れれば Samples に戻ります。正常終了・WA・エラー・Stop Stress・削除と、同じソースの結果の維持をテストします。
+- **保存反例の帰属** — 行固有の実行元を優先して表示します。選択なしのストア復元、混在した実行元、同じソース、Sample による再実行、未実行、R1、38 列の描画を検証します。
+- **Windows の識別** — API から分けた判断部分は、同方式の一致・不一致、別ボリューム、NTFS のフォールバック、ReFS・FAT 系・未知のファイルシステムの拒否、取得エラー、方式の異なる ID の比較不能をテストします。Windows ではネイティブビルド、NTFS の通常ファイル・ハードリンク・Helper 側 symlink、ReFS の 128 ビット取得と失敗時の拒否、FAT 系の拒否、ネットワークボリュームの扱いを実機で確認する必要があります。
+
+### 最終検証
+
+macOS 26.6.2（arm64、APFS）、Rust 1.97.1、Apple Clang 17.0.0、Python 3.14.6 で検証しました。
+
+| 検証 | 結果 |
+| --- | --- |
+| `cargo fmt --all -- --check`、両構成の `cargo check --locked`、`git diff --check` | 成功 |
+| `cargo clippy --locked --all-targets --all-features` | 成功。修正前と同じ 13 件の警告 |
+| `cargo test --locked --all-features --no-fail-fast` | 単体 2,434 成功・0 失敗・18 ignore、統合 83 成功・0 失敗・0 ignore |
+| 検証対象の内訳 | 命名 50 件（M1 の 49 件を含む）、M2 初回追加 33 件、初回レビュー対応 21 件、Unix 固有の FIFO テスト、今回追加 10 件が成功 |
+| 擬似端末での実機確認 | 別ソースの Stress の追跡、WA 後の Samples への復帰、保存反例への移動、Stop Stress を確認 |
+| ミューテーション | 作業ツリー外のコピーで、失効境界、ストア受付の失効判定、Stress 追跡終了時の遷移、行固有の実行元、比較不能の扱いを個別に無効にし、各テストが対応する変更を検出した |
+| Windows | Win32 API と NTFS・ReFS・FAT 系・ネットワーク上の動作は NOT RUN。この環境には Windows 用の Rust ターゲットがなく、クロスビルドも NOT RUN |
+
+削除と再作成が通知の集約内に収まり、監視側が欠損を観測しなかった場合は、従来どおり再保存として扱います。ファイル検査とコンパイラ・インタープリタがソースを開くまでの間の置き換えは検出しません。

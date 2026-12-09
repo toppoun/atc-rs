@@ -621,15 +621,27 @@ pub(crate) fn regular_file_exists_at(
 /// The identity of a regular file, for telling whether two paths reach the same file.
 ///
 /// - Unix: device and inode.
-/// - Windows: the 64-bit volume serial number and 128-bit file ID of `FILE_ID_INFO` when the
-///   file system reports it (NTFS and ReFS on current Windows; ReFS does not keep the 64-bit
-///   index unique), otherwise the 32-bit volume serial number and 64-bit index of
-///   `GetFileInformationByHandle`. Identities of the two forms never compare equal.
+/// - Windows: the 64-bit volume serial and 128-bit ID from `FILE_ID_INFO`, or the legacy
+///   serial and 64-bit index on verified NTFS when the extended query is unsupported.
+///   Different identification methods cannot be compared.
 ///
 /// Used only to compare paths within one check; it is not the identity that the existing
 /// replacement and preservation code records.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct RegularFileId(RegularFileIdInner);
+
+impl RegularFileId {
+    pub(crate) fn is_same_file(&self, other: &Self) -> io::Result<bool> {
+        #[cfg(windows)]
+        {
+            self.0.is_same_file(&other.0)
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(self.0 == other.0)
+        }
+    }
+}
 
 #[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -639,10 +651,53 @@ struct RegularFileIdInner {
 }
 
 #[cfg(windows)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum RegularFileIdInner {
-    Extended { volume: u64, file: [u8; 16] },
-    Index { volume: u32, index: u64 },
+use windows_regular_file_id::FileId as RegularFileIdInner;
+
+#[cfg(any(windows, test))]
+mod windows_regular_file_id {
+    use super::io;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(super) enum FileId {
+        Extended { volume: u64, file: [u8; 16] },
+        Index { volume: u32, index: u64 },
+    }
+
+    impl FileId {
+        pub(super) fn is_same_file(&self, other: &Self) -> io::Result<bool> {
+            match (self, other) {
+                (Self::Extended { .. }, Self::Extended { .. })
+                | (Self::Index { .. }, Self::Index { .. }) => Ok(self == other),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "cannot compare files identified by different Windows file ID methods",
+                )),
+            }
+        }
+
+        pub(super) fn with_legacy_fallback(
+            extended: io::Result<Self>,
+            unsupported: impl FnOnce(&io::Error) -> bool,
+            filesystem: impl FnOnce() -> io::Result<String>,
+            legacy: impl FnOnce() -> io::Result<Self>,
+        ) -> io::Result<Self> {
+            match extended {
+                Err(error) if unsupported(&error) => {
+                    let filesystem = filesystem()?;
+                    // The documented legacy index is unique on NTFS. ReFS can return an
+                    // unusable index; the FAT family does not guarantee stable, unique IDs.
+                    if !filesystem.eq_ignore_ascii_case("NTFS") {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            format!("cannot use a legacy file ID on {filesystem:?}: {error}"),
+                        ));
+                    }
+                    legacy()
+                }
+                result => result,
+            }
+        }
+    }
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -742,12 +797,12 @@ fn regular_file_id(file: &fs::File, _path: &Path) -> io::Result<RegularFileId> {
     };
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle,
-        GetFileInformationByHandleEx,
+        GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
     };
     let mut extended = FILE_ID_INFO::default();
     // SAFETY: `file` keeps the handle valid for the call, and the buffer is a writable
     // FILE_ID_INFO of exactly the size passed.
-    if unsafe {
+    let extended = if unsafe {
         GetFileInformationByHandleEx(
             file.as_raw_handle(),
             FileIdInfo,
@@ -756,34 +811,62 @@ fn regular_file_id(file: &fs::File, _path: &Path) -> io::Result<RegularFileId> {
         )
     } != 0
     {
-        return Ok(RegularFileId(RegularFileIdInner::Extended {
+        Ok(RegularFileIdInner::Extended {
             volume: extended.VolumeSerialNumber,
             file: extended.FileId.Identifier,
-        }));
-    }
-    let error = io::Error::last_os_error();
-    // A file system without FILE_ID_INFO (for example FAT) reports the request as invalid
-    // or unsupported. Any other failure is an error, not a fallback.
-    let unsupported = error.raw_os_error().is_some_and(|code| {
-        [
-            ERROR_INVALID_PARAMETER,
-            ERROR_NOT_SUPPORTED,
-            ERROR_INVALID_FUNCTION,
-        ]
-        .contains(&(code as u32))
-    });
-    if !unsupported {
-        return Err(error);
-    }
-    let mut information = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: as above, with a writable BY_HANDLE_FILE_INFORMATION.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(RegularFileId(RegularFileIdInner::Index {
-        volume: information.dwVolumeSerialNumber,
-        index: (u64::from(information.nFileIndexHigh) << 32) | u64::from(information.nFileIndexLow),
-    }))
+        })
+    } else {
+        Err(io::Error::last_os_error())
+    };
+    RegularFileIdInner::with_legacy_fallback(
+        extended,
+        |error| {
+            error.raw_os_error().is_some_and(|code| {
+                matches!(
+                    code as u32,
+                    ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED | ERROR_INVALID_FUNCTION
+                )
+            })
+        },
+        || {
+            let mut name = [0u16; 261];
+            // SAFETY: the same live handle supplies the filesystem. The name buffer is
+            // writable for the specified number of WCHARs; all other outputs are optional.
+            if unsafe {
+                GetVolumeInformationByHandleW(
+                    file.as_raw_handle(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    name.as_mut_ptr(),
+                    name.len() as u32,
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let end = name
+                .iter()
+                .position(|&unit| unit == 0)
+                .unwrap_or(name.len());
+            Ok(String::from_utf16_lossy(&name[..end]))
+        },
+        || {
+            let mut information = BY_HANDLE_FILE_INFORMATION::default();
+            // SAFETY: the handle is still live and the information buffer is writable.
+            if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(RegularFileIdInner::Index {
+                volume: information.dwVolumeSerialNumber,
+                index: (u64::from(information.nFileIndexHigh) << 32)
+                    | u64::from(information.nFileIndexLow),
+            })
+        },
+    )
+    .map(RegularFileId)
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -1853,26 +1936,21 @@ mod tests {
 
         let candidate = regular_file_id_at(&directory, OsStr::new("A.alt.py"), &file).unwrap();
         // The same file through its own path and through a hard link.
-        assert_eq!(
-            followed_regular_file_id(&file).unwrap(),
-            Some(candidate.clone())
-        );
-        assert_eq!(
-            followed_regular_file_id(&hard_link).unwrap(),
-            Some(candidate.clone())
-        );
+        for path in [&file, &hard_link] {
+            let identity = followed_regular_file_id(path).unwrap().unwrap();
+            assert!(candidate.is_same_file(&identity).unwrap());
+        }
         // Equal content is not identity.
         let distinct = followed_regular_file_id(&other).unwrap().unwrap();
-        assert_ne!(distinct, candidate);
+        assert!(!candidate.is_same_file(&distinct).unwrap());
         // Nothing there, or not a regular file: never the same file.
-        assert_eq!(
-            followed_regular_file_id(&temp.path().join("missing_gen.py")).unwrap(),
-            None
-        );
-        assert_eq!(
-            followed_regular_file_id(&temp.path().join("directory_gen.py")).unwrap(),
-            None
-        );
+        for name in ["missing_gen.py", "directory_gen.py"] {
+            assert!(
+                followed_regular_file_id(&temp.path().join(name))
+                    .unwrap()
+                    .is_none()
+            );
+        }
         // The candidate is opened without following links and must be a regular file.
         assert!(
             regular_file_id_at(
@@ -1897,7 +1975,8 @@ mod tests {
         match symlink_file(&file, &link) {
             Ok(()) => {
                 // A helper path that is a link reaches the linked file, as Stress opens it.
-                assert_eq!(followed_regular_file_id(&link).unwrap(), Some(candidate));
+                let identity = followed_regular_file_id(&link).unwrap().unwrap();
+                assert!(candidate.is_same_file(&identity).unwrap());
                 // A candidate that is a link is refused.
                 assert!(regular_file_id_at(&directory, OsStr::new("C_brute.py"), &link).is_err());
             }
@@ -1951,7 +2030,7 @@ mod tests {
         // A helper path that is a FIFO is read with stat only: not a regular file.
         let path = fifo.clone();
         let followed = finishes_without_blocking(&fifo, move || followed_regular_file_id(&path));
-        assert_eq!(followed.unwrap(), None);
+        assert!(followed.unwrap().is_none());
         // A FIFO put where the candidate was checked: opened without blocking, refused.
         let path = fifo.clone();
         let root = temp.path().to_path_buf();
@@ -1963,6 +2042,116 @@ mod tests {
         let link = temp.path().join("B_gen.py");
         std::os::unix::fs::symlink(&fifo, &link).unwrap();
         let followed = finishes_without_blocking(&fifo, move || followed_regular_file_id(&link));
-        assert_eq!(followed.unwrap(), None);
+        assert!(followed.unwrap().is_none());
+    }
+
+    #[test]
+    fn windows_file_ids_compare_only_within_the_same_method() {
+        use super::windows_regular_file_id::FileId;
+        let extended = |volume, file| FileId::Extended {
+            volume,
+            file: [file; 16],
+        };
+        let legacy = |volume, index| FileId::Index { volume, index };
+        for (candidate, same, different_file, different_volume) in [
+            (
+                extended(4, 1),
+                extended(4, 1),
+                extended(4, 2),
+                extended(5, 1),
+            ),
+            (legacy(4, 1), legacy(4, 1), legacy(4, 2), legacy(5, 1)),
+        ] {
+            assert!(candidate.is_same_file(&same).unwrap());
+            assert!(!candidate.is_same_file(&different_file).unwrap());
+            assert!(!candidate.is_same_file(&different_volume).unwrap());
+        }
+        for (candidate, helper) in [
+            (extended(4, 1), legacy(4, 1)),
+            (legacy(5, 1), extended(4, 1)),
+        ] {
+            assert_eq!(
+                candidate.is_same_file(&helper).unwrap_err().kind(),
+                io::ErrorKind::Unsupported
+            );
+        }
+    }
+
+    #[test]
+    fn windows_legacy_file_id_requires_an_unsupported_query_and_verified_ntfs() {
+        use super::windows_regular_file_id::FileId;
+        let extended = FileId::Extended {
+            volume: 4,
+            file: [1; 16],
+        };
+        assert_eq!(
+            FileId::with_legacy_fallback(
+                Ok(extended.clone()),
+                |_| panic!("extended query succeeded"),
+                || panic!("no filesystem query"),
+                || panic!("no legacy query"),
+            )
+            .unwrap(),
+            extended,
+        );
+        let failed = || Err(io::Error::from(io::ErrorKind::Unsupported));
+        let legacy = FileId::Index {
+            volume: 4,
+            index: 1,
+        };
+        assert_eq!(
+            FileId::with_legacy_fallback(
+                failed(),
+                |_| true,
+                || Ok("NTFS".into()),
+                || Ok(legacy.clone())
+            )
+            .unwrap(),
+            legacy,
+        );
+        for filesystem in ["ReFS", "FAT", "FAT32", "exFAT", "unknown", ""] {
+            assert_eq!(
+                FileId::with_legacy_fallback(
+                    failed(),
+                    |_| true,
+                    || Ok(filesystem.into()),
+                    || panic!("no legacy query")
+                )
+                .unwrap_err()
+                .kind(),
+                io::ErrorKind::Unsupported,
+            );
+        }
+        for unsupported in [false, true] {
+            let kind = io::ErrorKind::PermissionDenied;
+            assert_eq!(
+                FileId::with_legacy_fallback(
+                    Err(io::Error::from(kind)),
+                    |_| unsupported,
+                    || {
+                        assert!(
+                            unsupported,
+                            "do not query the filesystem on a transient error"
+                        );
+                        Err(io::Error::from(kind))
+                    },
+                    || panic!("no legacy query"),
+                )
+                .unwrap_err()
+                .kind(),
+                kind,
+            );
+        }
+        assert_eq!(
+            FileId::with_legacy_fallback(
+                failed(),
+                |_| true,
+                || Ok("NTFS".into()),
+                || Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::PermissionDenied,
+        );
     }
 }

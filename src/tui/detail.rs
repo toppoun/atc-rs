@@ -240,15 +240,20 @@ impl<'a> DetailDocument<'a> {
             return;
         }
 
-        if run.id.is_none()
-            && problem.saved_stress_case.is_some()
-            && app.selected_test_case() == Some(problem.sample_cases)
-        {
+        let saved_case_selected = problem.saved_stress_case.is_some()
+            && app.selected_test_case() == Some(problem.sample_cases);
+        if run.id.is_none() && saved_case_selected {
             self.push_saved_stress_case_detail(app, problem);
             return;
         }
 
-        if run.phase != RunPhase::Idle
+        let shows_saved_case = saved_case_selected
+            && matches!(
+                run.phase,
+                RunPhase::Running | RunPhase::Finished | RunPhase::Cancelled
+            );
+        if !shows_saved_case
+            && run.phase != RunPhase::Idle
             && let Some(file) = problem.other_source(run.source.as_ref())
         {
             self.push_owned(format!("source     {file}\n\n"));
@@ -569,6 +574,15 @@ impl<'a> DetailDocument<'a> {
             .map(|case| case.verdict)
             .unwrap_or(CaseVerdict::Pending);
         let elapsed = case.and_then(|case| case.elapsed);
+        if let Some(case) = case
+            && (verdict != CaseVerdict::Pending
+                || elapsed.is_some()
+                || case.actual.is_some()
+                || case.stderr.is_some())
+            && let Some(source) = case.source.as_ref().or(problem.run.source.as_ref())
+        {
+            self.push_owned(format!("source     {}\n\n", source.file_name()));
+        }
 
         self.push_owned(format!(
             "stress 1 / 1   {}{}",
