@@ -33,6 +33,12 @@ const FAILURE_GENERATION_FILES: [&str; 5] = [
 ];
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
+/// The Stress helpers of a problem sit next to its sources as
+/// `<index>_gen.py` and `<index>_brute.py`. Source naming excludes exactly
+/// these names, so both rules read the suffixes from here.
+pub(crate) const GENERATOR_FILE_SUFFIX: &str = "_gen.py";
+pub(crate) const BRUTE_FILE_SUFFIX: &str = "_brute.py";
+
 #[derive(Debug)]
 struct UnscopedStagingError(String);
 

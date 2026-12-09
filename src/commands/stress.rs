@@ -11,7 +11,7 @@ use crate::error::AppError;
 use crate::language::Language;
 use crate::model::Problem;
 use crate::safe_file;
-use crate::stress::{self, StressRequest};
+use crate::stress::{self, BRUTE_FILE_SUFFIX, GENERATOR_FILE_SUFFIX, StressRequest};
 use crate::template::{stress_brute_template, stress_generator_template};
 use crate::ui::{Event, Reporter};
 use crate::workspace;
@@ -162,8 +162,8 @@ fn stress_file_targets_at(
     workspace::validate_problem_index(&problem.index)?;
 
     Ok(StressFileTargets {
-        generator: destination.join(format!("{}_gen.py", problem.index)),
-        brute: destination.join(format!("{}_brute.py", problem.index)),
+        generator: destination.join(format!("{}{GENERATOR_FILE_SUFFIX}", problem.index)),
+        brute: destination.join(format!("{}{BRUTE_FILE_SUFFIX}", problem.index)),
     })
 }
 
@@ -243,8 +243,8 @@ pub(super) fn build_request(
     validate_finite_seed_range(base_seed, count)?;
 
     let candidate_source = destination.join(format!("{}.{}", problem.index, language.extension()));
-    let generator_source = destination.join(format!("{}_gen.py", problem.index));
-    let reference_source = destination.join(format!("{}_brute.py", problem.index));
+    let generator_source = destination.join(format!("{}{GENERATOR_FILE_SUFFIX}", problem.index));
+    let reference_source = destination.join(format!("{}{BRUTE_FILE_SUFFIX}", problem.index));
 
     require_file(&candidate_source, "candidate source")?;
     require_file(&generator_source, "stress generator")?;

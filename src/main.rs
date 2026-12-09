@@ -25,6 +25,9 @@ mod runner;
 mod safe_file;
 mod settings;
 mod settings_store;
+// M1 of multi-source support fixes the naming rules; production callers connect in M2 and later.
+#[cfg_attr(not(test), allow(dead_code))]
+mod source_name;
 mod stress;
 mod template;
 mod tui;
