@@ -36,7 +36,7 @@ use crate::tui::message::{Message, RunGeneration, RunResults};
 use crate::ui::Reporter;
 use crate::watcher;
 
-use super::watch_source::{build_watched_sources, resolve_watched_source};
+use super::watch_source::ContestSources;
 
 const WATCHER_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
@@ -339,7 +339,7 @@ fn start_watcher(
     contest: &Contest,
     tx: mpsc::Sender<Message>,
 ) -> io::Result<WatcherThread> {
-    let watched_sources = build_watched_sources(destination, contest)?;
+    let sources = ContestSources::new(destination, contest);
 
     let file_watcher = watcher::FileWatcher::new(destination)?;
 
@@ -365,7 +365,7 @@ fn start_watcher(
                         }
                     };
 
-                    if !send_source_changes(paths, &watched_sources, &tx) {
+                    if !send_source_changes(paths, &sources, &tx) {
                         return;
                     }
                 }
@@ -394,27 +394,31 @@ fn run_watcher_guarded(panic_tx: mpsc::Sender<Message>, run: impl FnOnce()) -> i
 
 fn send_source_changes(
     paths: Vec<std::path::PathBuf>,
-    watched_sources: &[super::watch_source::WatchedSource],
+    sources: &ContestSources,
     tx: &mpsc::Sender<Message>,
 ) -> bool {
     for path in paths {
-        let Some(source) = resolve_watched_source(watched_sources, &path) else {
+        // Any file directly in the Contest directory whose name is a source of a known
+        // label, including one created after the watch started.
+        let Some((problem, name)) = sources.classify(&path) else {
             continue;
         };
 
-        // notify rename events contain both old and new paths. Resolve each canonical
-        // watched path against the post-debounce filesystem state, including missing paths.
-        let message = if path.is_file() {
+        // notify rename events contain both old and new paths. Resolve each source path
+        // against the post-debounce filesystem state, including missing paths. A path that
+        // is no longer a runnable source (deleted, replaced by a link, or a Stress helper
+        // alias) is a removal; it clears the selection only if it is the selected source.
+        let message = if sources.is_runnable(&name) {
             Message::SourceChanged {
-                problem: source.problem,
+                problem,
                 path,
-                language: source.language,
+                name,
             }
         } else {
             Message::SourceRemoved {
-                problem: source.problem,
+                problem,
                 path,
-                language: source.language,
+                name,
             }
         };
 
@@ -6238,6 +6242,9 @@ mod tests {
                     temp.path(),
                     "contest",
                     &contest.problems[0],
+                    &temp
+                        .path()
+                        .join(format!("{}.cpp", contest.problems[0].index)),
                     Language::Cpp,
                     &runner,
                     false,
@@ -6249,6 +6256,9 @@ mod tests {
                 temp.path(),
                 "contest",
                 &contest.problems[1],
+                &temp
+                    .path()
+                    .join(format!("{}.cpp", contest.problems[1].index)),
                 Language::Cpp,
                 &runner,
                 false,
@@ -6272,6 +6282,9 @@ mod tests {
                     temp.path(),
                     "contest",
                     &contest.problems[1],
+                    &temp
+                        .path()
+                        .join(format!("{}.cpp", contest.problems[1].index)),
                     Language::Cpp,
                     &runner,
                     false,
@@ -6364,6 +6377,9 @@ mod tests {
             temp.path(),
             "contest",
             &contest.problems[0],
+            &temp
+                .path()
+                .join(format!("{}.cpp", contest.problems[0].index)),
             Language::Cpp,
             &RunnerConfig {
                 cpp_compiler: "definitely-not-a-real-compiler".to_string(),
@@ -7873,7 +7889,7 @@ mod tests {
             .send(RunWorkerCommand::Run(RunRequest {
                 run_id: 1,
                 target,
-                language: Language::Cpp,
+                source: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),
                 debug: false,
                 kind: RunKind::Samples,
             }))
@@ -7900,7 +7916,7 @@ mod tests {
                 .send(Message::SourceChanged {
                     problem: 0,
                     path: old_destination.join("A.cpp"),
-                    language: Language::Cpp,
+                    name: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),
                 })
                 .is_err()
         );
@@ -7948,7 +7964,7 @@ mod tests {
             contest_id: "contest".to_string(),
             problems: vec![problem("B"), problem("A")],
         };
-        let watched_sources = build_watched_sources(temp.path(), &contest).unwrap();
+        let watched_sources = ContestSources::new(temp.path(), &contest);
         let b_cpp = temp.path().join("B.cpp");
         let a_py = temp.path().join("A.py");
         let helper = temp.path().join("A_brute.py");
@@ -7969,13 +7985,13 @@ mod tests {
         assert_eq!(messages.len(), 2);
         assert!(matches!(
             &messages[0],
-            Message::SourceChanged { problem: 0, path, language: crate::language::Language::Cpp }
-                if path == &b_cpp
+            Message::SourceChanged { problem: 0, path, name }
+                if path == &b_cpp && name.language() == crate::language::Language::Cpp
         ));
         assert!(matches!(
             &messages[1],
-            Message::SourceChanged { problem: 1, path, language: crate::language::Language::Python }
-                if path == &a_py
+            Message::SourceChanged { problem: 1, path, name }
+                if path == &a_py && name.language() == crate::language::Language::Python
         ));
     }
 
@@ -7986,7 +8002,7 @@ mod tests {
             contest_id: "contest".to_string(),
             problems: vec![problem("A")],
         };
-        let watched_sources = build_watched_sources(temp.path(), &contest).unwrap();
+        let watched_sources = ContestSources::new(temp.path(), &contest);
         let source = temp.path().join("A.py");
         assert!(!source.exists());
         std::fs::write(&source, "source").unwrap();
@@ -8000,9 +8016,205 @@ mod tests {
 
         assert!(matches!(
             rx.try_recv().unwrap(),
-            Message::SourceChanged { problem: 0, path, language: crate::language::Language::Python }
-                if path == source
+            Message::SourceChanged { problem: 0, path, name }
+                if path == source && name.language() == crate::language::Language::Python
         ));
+    }
+
+    /// What `send_source_changes` reported, as `(changed?, problem, file name)`.
+    fn source_messages(rx: &mpsc::Receiver<Message>) -> Vec<(bool, usize, String)> {
+        rx.try_iter()
+            .map(|message| match message {
+                Message::SourceChanged {
+                    problem,
+                    path,
+                    name,
+                } => {
+                    assert_eq!(path.file_name().unwrap(), name.file_name());
+                    (true, problem, name.file_name().to_owned())
+                }
+                Message::SourceRemoved {
+                    problem,
+                    path,
+                    name,
+                } => {
+                    assert_eq!(path.file_name().unwrap(), name.file_name());
+                    (false, problem, name.file_name().to_owned())
+                }
+                other => panic!("unexpected message {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sources_are_recognized_by_name_without_registration() {
+        let temp = tempfile::tempdir().unwrap();
+        let contest = Contest {
+            contest_id: "contest".into(),
+            problems: vec![problem("A"), problem("A.2"), problem("D")],
+        };
+        // Built before any file exists: nothing is registered per file.
+        let sources = ContestSources::new(temp.path(), &contest);
+        let files = [
+            "D.cpp",
+            "D.2.cpp",
+            "D.retry.py",
+            "A.2.cpp",
+            "A.2.3.py",
+            "A.3.cpp",
+            "D_gen.py",
+            "A.2_gen.py",
+            "D.cpp~",
+            "D.2.cpp.tmp",
+            ".D.2.cpp.swp",
+            "#D.2.cpp#",
+            "E.2.cpp",
+            "D.retry.v2.cpp",
+        ];
+        for file in files {
+            std::fs::write(temp.path().join(file), "source").unwrap();
+        }
+        std::fs::create_dir(temp.path().join("D.4.cpp")).unwrap();
+        std::fs::create_dir(temp.path().join("nested")).unwrap();
+        std::fs::write(temp.path().join("nested").join("D.2.cpp"), "source").unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::write(elsewhere.path().join("D.2.cpp"), "source").unwrap();
+        let mut paths: Vec<_> = files.iter().map(|file| temp.path().join(file)).collect();
+        paths.extend([
+            temp.path().join("D.3.cpp"),
+            temp.path().join("D.4.cpp"),
+            temp.path().join("nested").join("D.2.cpp"),
+            elsewhere.path().join("D.2.cpp"),
+        ]);
+        let (tx, rx) = mpsc::channel();
+
+        assert!(send_source_changes(paths, &sources, &tx));
+
+        assert_eq!(
+            source_messages(&rx),
+            [
+                (true, 2, "D.cpp".into()),
+                (true, 2, "D.2.cpp".into()),
+                (true, 2, "D.retry.py".into()),
+                (true, 1, "A.2.cpp".into()),
+                (true, 1, "A.2.3.py".into()),
+                (true, 0, "A.3.cpp".into()),
+                // Missing, or an entry that cannot run: a removal, which clears only a
+                // selection of that same file.
+                (false, 2, "D.3.cpp".into()),
+                (false, 2, "D.4.cpp".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_stress_helper_alias_or_a_link_is_never_reported_as_a_save() {
+        let temp = tempfile::tempdir().unwrap();
+        let contest = Contest {
+            contest_id: "contest".into(),
+            problems: vec![problem("A"), problem("A.2")],
+        };
+        let sources = ContestSources::new(temp.path(), &contest);
+        std::fs::write(temp.path().join("A.py"), "print(1)").unwrap();
+        let alias = temp.path().join("A.2_GEN.py");
+        std::fs::write(&alias, "print(1)").unwrap();
+        let ignores_case = temp.path().join("A.2_gen.py").is_file();
+        let mut paths = vec![alias];
+        let link = temp.path().join("A.link.py");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(temp.path().join("A.py"), &link);
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(temp.path().join("A.py"), &link);
+        match linked {
+            Ok(()) => paths.push(link),
+            Err(error) => eprintln!("skipped the symlink case: {error}"),
+        }
+        let linked = paths.len() == 2;
+        let (tx, rx) = mpsc::channel();
+
+        assert!(send_source_changes(paths, &sources, &tx));
+
+        let mut expected = vec![(!ignores_case, 0, "A.2_GEN.py".to_owned())];
+        if linked {
+            expected.push((false, 0, "A.link.py".into()));
+        }
+        assert_eq!(source_messages(&rx), expected);
+    }
+
+    /// Reads real notifications until `done` holds for everything reported so far.
+    fn watched_messages(
+        watcher: &crate::watcher::FileWatcher,
+        sources: &ContestSources,
+        done: impl Fn(&[(bool, usize, String)]) -> bool,
+    ) -> Vec<(bool, usize, String)> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut seen = Vec::new();
+        while !done(&seen) {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "notifications so far: {seen:?}");
+            if let Some(paths) = watcher
+                .next_batch_timeout_with_cancel(remaining, &|| false)
+                .unwrap()
+            {
+                let (tx, rx) = mpsc::channel();
+                assert!(send_source_changes(paths, sources, &tx));
+                seen.extend(source_messages(&rx));
+            }
+        }
+        seen
+    }
+
+    #[test]
+    fn real_watcher_reports_new_renamed_and_deleted_alternate_sources() {
+        let temp = tempfile::tempdir().unwrap();
+        let contest = Contest {
+            contest_id: "contest".into(),
+            problems: vec![problem("A"), problem("D")],
+        };
+        let sources = ContestSources::new(temp.path(), &contest);
+        let watcher = crate::watcher::FileWatcher::new(temp.path()).unwrap();
+        // Wait until the watch delivers, using a source save as the probe.
+        std::fs::write(temp.path().join("D.cpp"), "probe").unwrap();
+        watched_messages(&watcher, &sources, |seen| {
+            seen.contains(&(true, 1, "D.cpp".into()))
+        });
+
+        // Created after the watch started, by an editor's atomic save.
+        let staged = temp.path().join("D.2.cpp.atc-test-tmp");
+        std::fs::write(&staged, "int main() {}").unwrap();
+        std::fs::rename(&staged, temp.path().join("D.2.cpp")).unwrap();
+        let seen = watched_messages(&watcher, &sources, |seen| {
+            seen.contains(&(true, 1, "D.2.cpp".into()))
+        });
+        assert!(
+            seen.iter().all(|(_, _, file)| file == "D.2.cpp"),
+            "{seen:?}"
+        );
+
+        // Two saves of the same file and a save of another source.
+        std::fs::write(temp.path().join("D.2.cpp"), "int main() { return 0; }").unwrap();
+        std::fs::write(temp.path().join("D.2.cpp"), "int main() { return 0; }\n").unwrap();
+        std::fs::write(temp.path().join("A.retry.py"), "print(1)").unwrap();
+        let seen = watched_messages(&watcher, &sources, |seen| {
+            seen.contains(&(true, 1, "D.2.cpp".into()))
+                && seen.contains(&(true, 0, "A.retry.py".into()))
+        });
+        assert!(seen.iter().all(|(changed, _, _)| *changed), "{seen:?}");
+
+        // Renamed: the old name is removed and the new name is a save.
+        std::fs::rename(temp.path().join("D.2.cpp"), temp.path().join("D.retry.cpp")).unwrap();
+        let seen = watched_messages(&watcher, &sources, |seen| {
+            seen.contains(&(false, 1, "D.2.cpp".into()))
+                && seen.contains(&(true, 1, "D.retry.cpp".into()))
+        });
+        assert!(!seen.contains(&(true, 1, "D.2.cpp".into())), "{seen:?}");
+
+        // Deleted.
+        std::fs::remove_file(temp.path().join("D.retry.cpp")).unwrap();
+        let seen = watched_messages(&watcher, &sources, |seen| {
+            seen.contains(&(false, 1, "D.retry.cpp".into()))
+        });
+        assert!(!seen.iter().any(|(changed, _, _)| *changed), "{seen:?}");
     }
 
     #[test]
@@ -8015,7 +8227,7 @@ mod tests {
                 contest_id: "contest".into(),
                 problems: vec![problem("A")],
             };
-            let watched = build_watched_sources(temp.path(), &contest).unwrap();
+            let watched = ContestSources::new(temp.path(), &contest);
             let watcher = crate::watcher::FileWatcher::new(temp.path()).unwrap();
             let ready = temp.path().join("ready.tmp");
             std::fs::write(&ready, "ready").unwrap();
@@ -8052,8 +8264,8 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             assert!(send_source_changes(paths, &watched, &tx));
             assert!(matches!(rx.try_recv().unwrap(),
-                Message::SourceRemoved { problem: 0, path, language: crate::language::Language::Python }
-                if path == source));
+                Message::SourceRemoved { problem: 0, path, name }
+                if path == source && name.language() == crate::language::Language::Python));
             assert!(rx.try_recv().is_err());
 
             std::fs::write(&source, "print(1)").unwrap();
@@ -8063,8 +8275,8 @@ mod tests {
                 .expect("a real recreation notification");
             assert!(send_source_changes(paths, &watched, &tx));
             assert!(matches!(rx.try_recv().unwrap(),
-                Message::SourceChanged { problem: 0, path, language: crate::language::Language::Python }
-                if path == source));
+                Message::SourceChanged { problem: 0, path, name }
+                if path == source && name.language() == crate::language::Language::Python));
         }
     }
 

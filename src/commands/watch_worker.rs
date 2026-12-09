@@ -440,9 +440,11 @@ fn scheduler_loop_inner(
                         let mut spawn =
                             || spawn_attempt(entry, request.clone(), completion_tx.clone());
                         match &request.kind {
-                            RunKind::UserInput(snapshot) => snapshot
-                                .start_gate
-                                .start_if_current(snapshot.source_revision, spawn),
+                            RunKind::UserInput(snapshot) => snapshot.start_gate.start_if_current(
+                                snapshot.source_revision,
+                                &request.source,
+                                spawn,
+                            ),
                             _ => Some(spawn()),
                         }
                     });
@@ -587,17 +589,24 @@ fn process_command(
             }
             Ok(())
         }
-        RunWorkerCommand::RetireUserInputRuns {
+        RunWorkerCommand::SourceRemoved {
             target,
-            before_source_revision,
+            source,
+            retired_before,
         } => {
+            // The removed source's stored state first: an active Stress of it is marked
+            // cancelled there, as the TUI does in its own view.
+            entry.results.source_removed(&target, &source);
             if entry.context.is_workspace_watch() {
+                // Only a Stress of the removed source stops; another source's keeps running.
                 let running = scheduler.active_request();
                 let stress = [scheduler.foreground_request(), running.as_ref()]
                     .into_iter()
                     .flatten()
                     .find(|request| {
-                        request.target == target && matches!(request.kind, RunKind::Stress { .. })
+                        request.target == target
+                            && request.source == source
+                            && matches!(request.kind, RunKind::Stress { .. })
                     })
                     .map(|request| request.run_id);
                 if let Some(run_id) = stress
@@ -606,16 +615,18 @@ fn process_command(
                     entry.results.cancel(&target, run_id);
                 }
             }
-            let waiting = scheduler
-                .foreground_request()
-                .filter(|request| {
-                    request.target == target
-                        && matches!(&request.kind, RunKind::UserInput(snapshot)
-                    if snapshot.source_revision < before_source_revision)
-                })
-                .cloned();
-            scheduler.retire_user_input_runs(&target, before_source_revision);
-            entry.results.source_removed(&target);
+            let mut waiting = None;
+            if let Some(before_source_revision) = retired_before {
+                waiting = scheduler
+                    .foreground_request()
+                    .filter(|request| {
+                        request.target == target
+                            && matches!(&request.kind, RunKind::UserInput(snapshot)
+                        if snapshot.source_revision < before_source_revision)
+                    })
+                    .cloned();
+                scheduler.retire_user_input_runs(&target, before_source_revision);
+            }
             if let Some(waiting) = waiting {
                 entry.results.cancelled(&waiting);
             }
@@ -998,7 +1009,7 @@ mod tests {
         RunRequest {
             run_id,
             target: RunTarget::fixture(problem),
-            language: Language::Cpp,
+            source: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),
             debug: false,
             kind: crate::tui::message::RunKind::Samples,
         }
@@ -1075,7 +1086,7 @@ mod tests {
         let b = register_retained_fixture(&fake.worker, "abc480");
         let first = scoped_sample(a.1.scope(), "same_task", 1);
         let hidden = RunRequest {
-            language: Language::Python,
+            source: crate::source_name::SourceName::primary_fixture("A", Language::Python),
             ..scoped_sample(b.1.scope(), "same_task", 1)
         };
         send_run(&fake.request_tx, first.clone());
@@ -1278,7 +1289,10 @@ mod tests {
                 )
                 .unwrap();
             let request = RunRequest {
-                language: Language::Python,
+                source: crate::source_name::SourceName::primary_fixture(
+                    &contest.problems[0].index,
+                    Language::Python,
+                ),
                 debug: true,
                 ..scoped_sample(generation.scope(), &contest.problems[0].task_id, 1)
             };
@@ -1549,16 +1563,20 @@ mod tests {
     }
 
     fn user_input_request(problem: usize, run_id: u64, source_revision: u64) -> RunRequest {
-        use crate::tui::message::{UserInputRunSnapshot, UserInputRunTarget};
+        use crate::tui::message::{
+            UserInputRunSnapshot, UserInputRunStartGate, UserInputRunTarget,
+        };
+        let base = request(problem, run_id);
         RunRequest {
             kind: RunKind::UserInput(Arc::new(UserInputRunSnapshot {
                 problem_index: format!("P{problem}"),
                 target: UserInputRunTarget::Persisted(7),
                 input: Arc::from("old stdin"),
                 source_revision,
-                start_gate: Default::default(),
+                // The TUI issues a request only for its current source and revision.
+                start_gate: UserInputRunStartGate::fixture(source_revision, &base.source),
             })),
-            ..request(problem, run_id)
+            ..base
         }
     }
 
@@ -1568,9 +1586,10 @@ mod tests {
         before_source_revision: u64,
     ) {
         sender
-            .send(RunWorkerCommand::RetireUserInputRuns {
+            .send(RunWorkerCommand::SourceRemoved {
                 target: RunTarget::fixture(problem),
-                before_source_revision,
+                source: request(problem, 0).source,
+                retired_before: Some(before_source_revision),
             })
             .unwrap();
     }
@@ -1694,6 +1713,54 @@ mod tests {
                 message,
                 Message::RunCompleted { target, run_id: 1 } if target == &RunTarget::fixture(2)
             )
+        });
+        assert!(fake.spawned_rx.try_recv().is_err());
+        fake.stop();
+    }
+
+    #[test]
+    fn a_user_input_request_of_a_source_switched_away_never_reaches_the_spawn_closure() {
+        let fake = FakeWorker::start();
+        // A sample attempt of another problem keeps the worker busy.
+        fake.send(1, 1);
+        let busy = fake.spawned();
+        let old = user_input_request(0, 2, 1);
+        let RunKind::UserInput(snapshot) = &old.kind else {
+            unreachable!()
+        };
+        let gate = snapshot.start_gate.clone();
+        send_run(&fake.request_tx, old.clone());
+        wait_cancel_requested(&busy.cancellation);
+        // Before the worker can start the request, the TUI opens another source of the
+        // same problem and language.
+        let switched_to = crate::source_name::SourceName::fixture(&["A"], "A.2.cpp");
+        let switched = gate.select_source(&switched_to);
+        busy.finish(Finish::Cancelled);
+        // The preempted sample is requeued; the old request is never spawned.
+        let requeued = fake.spawned();
+        assert_eq!(requeued.request, request(1, 1));
+        requeued.finish(Finish::Completed);
+        messages_until(&fake.message_rx, |message| {
+            matches!(message, Message::RunCompleted { run_id: 1, .. })
+        });
+        assert!(fake.spawned_rx.try_recv().is_err());
+
+        // A request of the selected source at its revision starts.
+        let fresh = RunRequest {
+            run_id: 3,
+            source: switched_to,
+            kind: RunKind::UserInput(Arc::new(crate::tui::message::UserInputRunSnapshot {
+                source_revision: switched,
+                ..(**snapshot).clone()
+            })),
+            ..old
+        };
+        send_run(&fake.request_tx, fresh.clone());
+        let started = fake.spawned();
+        assert_eq!(started.request, fresh);
+        started.finish(Finish::Completed);
+        messages_until(&fake.message_rx, |message| {
+            matches!(message, Message::RunCompleted { run_id: 3, .. })
         });
         assert!(fake.spawned_rx.try_recv().is_err());
         fake.stop();
@@ -3059,11 +3126,14 @@ mod tests {
                 run_id,
                 target: scopes[((run_id as usize) / 3) % scopes.len()]
                     .target(&format!("task_{problem}")),
-                language: if run_id % 5 == 0 {
-                    Language::Python
-                } else {
-                    Language::Cpp
-                },
+                source: crate::source_name::SourceName::primary_fixture(
+                    "A",
+                    if run_id % 5 == 0 {
+                        Language::Python
+                    } else {
+                        Language::Cpp
+                    },
+                ),
                 debug: run_id % 2 == 0 && run_id % 5 != 0,
                 kind: crate::tui::message::RunKind::Samples,
             };
@@ -3073,7 +3143,7 @@ mod tests {
         let sentinel = RunRequest {
             run_id: 1_002,
             target: RunTarget::fixture(3),
-            language: Language::Cpp,
+            source: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),
             debug: true,
             kind: crate::tui::message::RunKind::Samples,
         };

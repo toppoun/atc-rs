@@ -9,6 +9,7 @@ use super::message::{
     Message, RunId, RunKind, RunRequest, RunScope, RunTarget, StressEvent, TestEvent,
     UserInputRunStatus, UserInputRunTarget,
 };
+use crate::source_name::SourceName;
 
 const MAX_COMPLETED_TASKS: usize = 64;
 const MAX_COMPLETED_BYTES: usize = 64 * 1024 * 1024;
@@ -247,16 +248,12 @@ impl RunResults {
         debug
     }
 
-    pub(crate) fn source_removed(&self, target: &RunTarget) {
+    /// `source` of `target` was removed: its stored attempts and results are invalidated so
+    /// that no later projection shows them. Other sources' attempts and results stay.
+    pub(crate) fn source_removed(&self, target: &RunTarget, source: &SourceName) {
         self.with_store(|state, scope| {
-            if scope == &target.scope
-                && let Some(entry) = state.scopes.get_mut(scope)
-                && let Some(task) = entry.tasks.get_mut(&target.task_id)
-            {
-                task.execution.reset_source();
-                task.user_inputs.clear();
-                let run_id = task.run_id;
-                state.changed(target, run_id);
+            if scope == &target.scope {
+                state.source_removed(target, source);
             }
         });
     }
@@ -372,6 +369,23 @@ impl RunView {
             .collect()
     }
 
+    /// The synchronous form of `RunResults::source_removed` for this view's generation.
+    pub(super) fn source_removed(&self, task_id: &str, source: &SourceName) {
+        let mut store = self
+            .store
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if store
+            .scopes
+            .get(&self.scope)
+            .and_then(|entry| entry.view.as_ref())
+            .is_some_and(|view| Arc::ptr_eq(&self.token, &view.token))
+        {
+            store.source_removed(&self.scope.target(task_id), source);
+        }
+    }
+
     pub(super) fn discard_unprojected_user_inputs(
         &self,
         task_id: &str,
@@ -425,6 +439,25 @@ impl Drop for RunView {
 }
 
 impl Store {
+    fn source_removed(&mut self, target: &RunTarget, source: &SourceName) {
+        let Some(task) = self
+            .scopes
+            .get_mut(&target.scope)
+            .and_then(|entry| entry.tasks.get_mut(&target.task_id))
+        else {
+            return;
+        };
+        let mut changed = task.execution.source_removed(source);
+        let inputs = task.user_inputs.len();
+        task.user_inputs
+            .retain(|_, run| run.source.as_ref() != Some(source));
+        changed |= task.user_inputs.len() != inputs;
+        if changed {
+            let run_id = task.run_id;
+            self.changed(target, run_id);
+        }
+    }
+
     fn remove_completed_budget(&mut self, scope: &RunScope) {
         self.completed.retain(|(target, bytes)| {
             if &target.scope == scope {
@@ -469,12 +502,12 @@ impl Store {
         match &request.kind {
             RunKind::Samples => {
                 task.execution
-                    .queue_samples(request.run_id, request.language, request.debug)
+                    .queue_samples(request.run_id, request.source.clone(), request.debug)
             }
             RunKind::Stress { base_seed, count } => {
                 task.execution.queue_stress(
                     request.run_id,
-                    request.language,
+                    request.source.clone(),
                     *base_seed,
                     count.map(|count| count.get()),
                 );
@@ -483,7 +516,11 @@ impl Store {
                 task.execution.queue_user_input();
                 task.user_inputs.insert(
                     snapshot.target,
-                    UserInputRunState::queued(request.run_id, snapshot.clone(), request.language),
+                    UserInputRunState::queued(
+                        request.run_id,
+                        snapshot.clone(),
+                        request.source.clone(),
+                    ),
                 );
                 if entry.retention == RunResultRetention::Workspace
                     && task.user_inputs.len() > MAX_USER_INPUT_RESULTS_PER_TASK
@@ -744,6 +781,7 @@ impl TaskResult {
             *case = CaseState {
                 verdict: case.verdict,
                 elapsed: case.elapsed,
+                source: case.source.take(),
                 ..CaseState::default()
             };
         }
@@ -779,7 +817,7 @@ mod tests {
         RunRequest {
             run_id,
             target: scope.target(task),
-            language: Language::Cpp,
+            source: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),
             debug: false,
             kind: RunKind::Samples,
         }

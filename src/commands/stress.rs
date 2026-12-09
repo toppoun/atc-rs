@@ -214,10 +214,14 @@ pub(crate) fn stress(
         Some(count.unwrap_or(DEFAULT_STRESS_COUNT))
     };
 
+    // The CLI keeps running the primary source `<index>.<extension>`.
+    let candidate_source =
+        super::test::primary_source_path(&destination, &contest, problem, language)?;
     let request = build_request(
         &destination,
         &contest.contest_id,
         problem,
+        &candidate_source,
         language,
         &config.runner,
         debug,
@@ -229,10 +233,15 @@ pub(crate) fn stress(
     Ok(())
 }
 
+/// `candidate_source` is the source under test, chosen by the caller. The generator and
+/// the reference solution stay per problem (`<index>_gen.py`, `<index>_brute.py`), whichever
+/// source of the problem is the candidate.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_request(
     destination: &Path,
     contest_id: &str,
     problem: &Problem,
+    candidate_source: &Path,
     language: Language,
     runner: &RunnerConfig,
     debug: bool,
@@ -242,7 +251,7 @@ pub(super) fn build_request(
     validate_debug_language(language, debug)?;
     validate_finite_seed_range(base_seed, count)?;
 
-    let candidate_source = destination.join(format!("{}.{}", problem.index, language.extension()));
+    let candidate_source = candidate_source.to_path_buf();
     let generator_source = destination.join(format!("{}{GENERATOR_FILE_SUFFIX}", problem.index));
     let reference_source = destination.join(format!("{}{BRUTE_FILE_SUFFIX}", problem.index));
 

@@ -23,14 +23,14 @@ impl ExecutionState {
         }
     }
 
-    pub(crate) fn queue_samples(&mut self, run_id: RunId, language: Language, debug: bool) {
+    pub(crate) fn queue_samples(&mut self, run_id: RunId, source: SourceName, debug: bool) {
         let total_cases = self.total_cases;
         self.cancel_stress();
         self.stress.id = None;
         self.run = RunState {
             id: Some(run_id),
             phase: RunPhase::Queued,
-            language: Some(language),
+            source: Some(source),
             debug,
             test_run_started: false,
             accepted: 0,
@@ -45,7 +45,7 @@ impl ExecutionState {
     pub(crate) fn queue_stress(
         &mut self,
         run_id: RunId,
-        language: Language,
+        source: SourceName,
         base_seed: u64,
         count: Option<u64>,
     ) {
@@ -54,7 +54,7 @@ impl ExecutionState {
         self.stress = StressState {
             id: Some(run_id),
             phase: StressPhase::Queued,
-            language: Some(language),
+            source: Some(source),
             base_seed: Some(base_seed),
             case_limit: count,
             case_number: 0,
@@ -96,6 +96,51 @@ impl ExecutionState {
         }
         self.stress.phase = StressPhase::Cancelled;
         true
+    }
+
+    /// `source` was removed or stopped being runnable. Its results and attempts stop being
+    /// displayed or extended: its sample run and the rows it wrote are cleared, its active
+    /// Stress is marked cancelled (no later event applies), and its ended Stress is cleared.
+    /// Other sources' attempts and results, the case layout, and the saved Stress case (its
+    /// input, expected output, and files) stay.
+    pub(crate) fn source_removed(&mut self, source: &SourceName) -> bool {
+        let mut changed = false;
+        if self.run.source.as_ref() == Some(source) {
+            let other_rows: Vec<_> = self
+                .run
+                .cases
+                .iter()
+                .enumerate()
+                .filter(|(_, case)| case.source.as_ref().is_some_and(|row| row != source))
+                .map(|(position, case)| (position, case.clone()))
+                .collect();
+            self.run = RunState {
+                total_cases: self.total_cases,
+                cases: vec![CaseState::default(); self.total_cases],
+                ..RunState::default()
+            };
+            for (position, case) in other_rows {
+                if let Some(slot) = self.run.cases.get_mut(position) {
+                    *slot = case;
+                }
+            }
+            changed = true;
+        }
+        for case in &mut self.run.cases {
+            if case.source.as_ref() == Some(source) {
+                *case = CaseState::default();
+                changed = true;
+            }
+        }
+        if self.stress.source.as_ref() == Some(source) {
+            if self.cancel_stress() {
+                self.stress.id = None;
+            } else {
+                self.stress = StressState::default();
+            }
+            changed = true;
+        }
+        changed
     }
 
     pub(crate) fn reset_source(&mut self) {
@@ -167,7 +212,7 @@ impl ExecutionState {
                 if run.phase != RunPhase::Queued {
                     false
                 } else {
-                    run.phase = match run.language {
+                    run.phase = match run.language() {
                         Some(Language::Cpp) => RunPhase::Compiling,
                         _ => RunPhase::Running,
                     };
@@ -181,7 +226,7 @@ impl ExecutionState {
                 if stress.phase != StressPhase::Queued {
                     false
                 } else {
-                    stress.phase = match stress.language {
+                    stress.phase = match stress.language() {
                         Some(Language::Cpp) => StressPhase::Compiling,
                         _ => StressPhase::Running,
                     };
@@ -575,6 +620,9 @@ impl ExecutionState {
             self.run.accepted = self.run.accepted.saturating_sub(1);
         }
         if let Some(case) = self.run.cases.get_mut(stress_index) {
+            // The verdict, output, and stderr are this Stress candidate's, which need not be
+            // the sample run's source (or a sample run may not exist yet).
+            case.source = self.stress.source.clone();
             case.verdict = match kind {
                 CandidateFailureKind::WrongAnswer => CaseVerdict::WrongAnswer,
                 CandidateFailureKind::RuntimeError => CaseVerdict::RuntimeError,

@@ -1,6 +1,7 @@
 use crate::language::Language;
 use crate::model::{Contest, Problem, Sample};
 use crate::safe_file;
+use crate::source_name::SourceName;
 use crate::workspace_registry::DirectoryIdentity;
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
 use cap_std::ambient_authority;
@@ -2267,6 +2268,90 @@ pub(crate) fn source_file_path(
     validate_path_component(name, "source name")?;
 
     Ok(destination.join(format!("{}.{}", name, language.extension())))
+}
+
+/// What [`check_source_file`] found for a source name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SourceFileCheck {
+    /// A file that may be recognized and run as this source.
+    Runnable,
+    /// No such file. For an alternate source this also covers an entry whose exact
+    /// spelling differs (a case variant on a volume that ignores case).
+    Missing,
+    /// An alternate source that is the file a Stress helper path of some label opens.
+    StressHelper,
+}
+
+/// Checks the source `name` directly in the Contest directory `destination` when a save is
+/// recognized and again right before it runs. `labels` are the problem labels `name` was
+/// read under.
+///
+/// - A primary source keeps its historical check, `Path::is_file`, which follows links.
+/// - An alternate source must be a regular file (not a symlink, reparse point, directory, or
+///   other entry type; `Err` otherwise), opened without following links from the Contest
+///   directory, spelled exactly `name` in the directory listing even where the filesystem
+///   ignores case, and not the file that a Stress helper path (`<label>_gen.py`,
+///   `<label>_brute.py`) of any label reaches. On a volume that ignores case, `A.2_GEN.py`
+///   parses as a named source of `A` but is what Stress opens as the generator of `A.2`.
+///   The comparison uses file identity (`safe_file::RegularFileId`), so a volume that
+///   respects case keeps both files, and hard links or a link at the Helper path count as
+///   the same file. Each Helper path is looked up once (Unix: `stat`, never an open, so a
+///   FIFO cannot block; Windows: an attribute-only handle); the candidate is opened at most
+///   once, without following links and without blocking. Identification errors are `Err`.
+///
+/// The result describes the moment of the check. The compiler or interpreter later opens
+/// the path by name; a replacement in between is not detected.
+pub(crate) fn check_source_file<'l>(
+    destination: &Path,
+    labels: impl IntoIterator<Item = &'l str>,
+    name: &SourceName,
+) -> io::Result<SourceFileCheck> {
+    let path = destination.join(name.file_name());
+    if name.is_primary() {
+        return Ok(if path.is_file() {
+            SourceFileCheck::Runnable
+        } else {
+            SourceFileCheck::Missing
+        });
+    }
+    let file_name = OsStr::new(name.file_name());
+    let directory = open_contest_destination_nofollow(destination)?;
+    if !safe_file::regular_file_exists_at(&directory, file_name, &path)? {
+        return Ok(SourceFileCheck::Missing);
+    }
+    let mut spelled_exactly = false;
+    for entry in directory.entries()? {
+        if entry?.file_name() == file_name {
+            spelled_exactly = true;
+            break;
+        }
+    }
+    if !spelled_exactly {
+        return Ok(SourceFileCheck::Missing);
+    }
+    if name.language() == Language::Python {
+        // Each Helper path is looked up once. The candidate is opened at most once per
+        // check, when the first existing Helper needs comparing.
+        let mut candidate = None;
+        for label in labels {
+            for suffix in [
+                crate::stress::GENERATOR_FILE_SUFFIX,
+                crate::stress::BRUTE_FILE_SUFFIX,
+            ] {
+                let helper = destination.join(format!("{label}{suffix}"));
+                let Some(helper) = safe_file::followed_regular_file_id(&helper)? else {
+                    continue;
+                };
+                if candidate.is_none() {
+                    candidate = Some(safe_file::regular_file_id_at(&directory, file_name, &path)?);
+                }
+                if candidate.as_ref() == Some(&helper) {
+                    return Ok(SourceFileCheck::StressHelper);
+                }
+            }
+        }
+    }
+    Ok(SourceFileCheck::Runnable)
 }
 
 pub fn create_source_files(

@@ -166,7 +166,10 @@ fn source_message_between_preflights_preserves_editor_routing_and_exact_edit_sta
             tx.send(Message::SourceChanged {
                 problem,
                 path: destination.join(if problem == 0 { "A.py" } else { "B.py" }),
-                language: Language::Python,
+                name: crate::source_name::SourceName::primary_fixture(
+                    if problem == 0 { "A" } else { "B" },
+                    Language::Python,
+                ),
             })
             .unwrap();
             handle_messages_with_destination(&mut app, &rx, &run_tx, Some(&destination)).unwrap();
@@ -225,7 +228,7 @@ fn background_tick_waits_for_all_delivered_terminal_events_not_only_q() {
     tx.send(Message::SourceChanged {
         problem: 1,
         path: destination.join("B.py"),
-        language: Language::Python,
+        name: crate::source_name::SourceName::primary_fixture("B", Language::Python),
     })
     .unwrap();
     for event in [
@@ -324,15 +327,16 @@ fn source_removal_invalidates_old_runs_preserves_edits_and_allows_recreation() {
     tx.send(Message::SourceRemoved {
         problem: 0,
         path: destination.join("A.py"),
-        language: Language::Python,
+        name: crate::source_name::SourceName::primary_fixture("A", Language::Python),
     })
     .unwrap();
     handle_messages_with_destination(&mut app, &rx, &run_tx, Some(&destination)).unwrap();
     assert_eq!(
         run_rx.try_recv().unwrap(),
-        RunWorkerCommand::RetireUserInputRuns {
+        RunWorkerCommand::SourceRemoved {
             target: app.run_target(0),
-            before_source_revision: snapshot.source_revision + 1,
+            source: crate::source_name::SourceName::primary_fixture("A", Language::Python),
+            retired_before: Some(snapshot.source_revision + 1),
         }
     );
     assert!(snapshot.start_gate.is_retired(snapshot.source_revision));
@@ -386,12 +390,12 @@ fn source_removal_invalidates_old_runs_preserves_edits_and_allows_recreation() {
     tx.send(Message::SourceChanged {
         problem: 0,
         path: destination.join("A.py"),
-        language: Language::Python,
+        name: crate::source_name::SourceName::primary_fixture("A", Language::Python),
     })
     .unwrap();
     handle_messages_with_destination(&mut app, &rx, &run_tx, Some(&destination)).unwrap();
     assert_eq!(
-        app.problems()[0].source.as_ref().unwrap().path,
+        app.problems()[0].source.as_ref().unwrap().path(),
         destination.join("A.py")
     );
     assert!(matches!(
@@ -409,15 +413,19 @@ fn source_removal_invalidates_old_runs_preserves_edits_and_allows_recreation() {
     };
     assert_eq!(next_snapshot.source_revision, snapshot.source_revision + 2);
     assert_eq!(
-        next_snapshot
-            .start_gate
-            .start_if_current(next_snapshot.source_revision, || "new run"),
+        next_snapshot.start_gate.start_if_current(
+            next_snapshot.source_revision,
+            &next.source,
+            || "new run"
+        ),
         Some("new run")
     );
     assert!(
         snapshot
             .start_gate
-            .start_if_current(snapshot.source_revision, || panic!("old run admitted"))
+            .start_if_current(snapshot.source_revision, &next.source, || {
+                panic!("old run admitted")
+            })
             .is_none()
     );
 }
@@ -462,14 +470,14 @@ fn source_notifications_clear_finished_input_results_only_for_the_changed_proble
             Message::SourceRemoved {
                 problem: 0,
                 path,
-                language: Language::Python,
+                name: crate::source_name::SourceName::primary_fixture("A", Language::Python),
             }
         } else {
             fs::write(&path, "print(1)").unwrap();
             Message::SourceChanged {
                 problem: 0,
                 path,
-                language: Language::Python,
+                name: crate::source_name::SourceName::primary_fixture("A", Language::Python),
             }
         };
         tx.send(message).unwrap();
@@ -488,7 +496,7 @@ fn source_notifications_clear_finished_input_results_only_for_the_changed_proble
         if removed {
             assert!(matches!(
                 requests.as_slice(),
-                [RunWorkerCommand::RetireUserInputRuns { target, .. }] if target == &app.run_target(0)
+                [RunWorkerCommand::SourceRemoved { target, .. }] if target == &app.run_target(0)
             ));
         } else {
             assert!(matches!(
@@ -514,14 +522,14 @@ fn source_removal_discards_input_requests_that_have_not_reached_the_worker() {
     tx.send(Message::SourceRemoved {
         problem: 0,
         path: destination.join("A.py"),
-        language: Language::Python,
+        name: crate::source_name::SourceName::primary_fixture("A", Language::Python),
     })
     .unwrap();
     handle_messages_with_destination(&mut app, &rx, &run_tx, Some(&destination)).unwrap();
     assert!(app.take_user_input_run_request().is_none());
     assert!(matches!(
         run_rx.try_recv().unwrap(),
-        RunWorkerCommand::RetireUserInputRuns { target, .. } if target == app.run_target(0)
+        RunWorkerCommand::SourceRemoved { target, .. } if target == app.run_target(0)
     ));
     assert!(run_rx.try_recv().is_err());
     assert_eq!(app.selected_user_input_edit(), Some(&editor));
@@ -534,7 +542,9 @@ fn source_removal_revokes_sent_requests_even_after_their_ui_result_was_cleared()
     let (run_tx, run_rx) = mpsc::channel();
     run_selected_user_input(&mut app, Some(&destination));
     flush_user_input_run_requests(&mut app, &run_tx).unwrap();
-    let RunKind::UserInput(old) = received_run(&run_rx).kind else {
+    let old_request = received_run(&run_rx);
+    let old_source = old_request.source.clone();
+    let RunKind::UserInput(old) = old_request.kind else {
         panic!("expected User Input");
     };
     assert!(app.take_user_input_run_request().is_none());
@@ -553,20 +563,21 @@ fn source_removal_revokes_sent_requests_even_after_their_ui_result_was_cleared()
     tx.send(Message::SourceRemoved {
         problem: 0,
         path: destination.join("A.py"),
-        language: Language::Python,
+        name: crate::source_name::SourceName::primary_fixture("A", Language::Python),
     })
     .unwrap();
     handle_messages_with_destination(&mut app, &rx, &run_tx, Some(&destination)).unwrap();
     assert_eq!(
         run_rx.try_recv().unwrap(),
-        RunWorkerCommand::RetireUserInputRuns {
+        RunWorkerCommand::SourceRemoved {
             target: app.run_target(0),
-            before_source_revision: old.source_revision + 1
+            source: crate::source_name::SourceName::primary_fixture("A", Language::Python),
+            retired_before: Some(old.source_revision + 1),
         }
     );
     assert!(
         old.start_gate
-            .start_if_current(old.source_revision, || panic!(
+            .start_if_current(old.source_revision, &old_source, || panic!(
                 "sent request was not revoked"
             ))
             .is_none()
@@ -583,7 +594,7 @@ fn removing_an_unselected_language_does_not_clear_the_current_source() {
     tx.send(Message::SourceRemoved {
         problem: 0,
         path: destination.join("A.cpp"),
-        language: Language::Cpp,
+        name: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),
     })
     .unwrap();
     assert!(!handle_messages_with_destination(&mut app, &rx, &run_tx, Some(&destination)).unwrap());
@@ -600,13 +611,13 @@ fn removing_an_active_stress_source_sends_the_existing_cancel_command() {
     tx.send(Message::SourceRemoved {
         problem: 0,
         path: destination.join("A.py"),
-        language: Language::Python,
+        name: crate::source_name::SourceName::primary_fixture("A", Language::Python),
     })
     .unwrap();
     handle_messages_with_destination(&mut app, &rx, &run_tx, Some(&destination)).unwrap();
     assert!(matches!(
         run_rx.try_recv().unwrap(),
-        RunWorkerCommand::RetireUserInputRuns { target, .. } if target == app.run_target(0)
+        RunWorkerCommand::SourceRemoved { target, .. } if target == app.run_target(0)
     ));
     assert_eq!(
         run_rx.try_recv().unwrap(),

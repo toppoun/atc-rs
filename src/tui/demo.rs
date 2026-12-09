@@ -14,7 +14,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use time::{Date, Month, OffsetDateTime, PlainDateTime, Time, UtcOffset};
 
-use super::app::WatchApp;
+use super::app::{SourceState, WatchApp};
 use super::detail_layout::DetailLayout;
 use super::submission::{
     SubmissionDisplayState, SubmissionHistoryEntry, SubmissionKey, SubmissionViewState,
@@ -125,12 +125,18 @@ impl DemoHarness {
             vec![2; problem_count],
             vec![None; problem_count],
         )?;
-        for (problem, label) in (b'A'..=b'E').enumerate() {
-            app.select_source(
-                problem,
-                PathBuf::from(format!("{}.cpp", char::from(label))),
-                Language::Cpp,
-            );
+        let labels = || {
+            contest
+                .problems
+                .iter()
+                .map(|problem| problem.index.as_str())
+        };
+        for (problem, state) in contest.problems.iter().enumerate() {
+            let source =
+                crate::source_name::primary_source_name(labels(), &state.index, Language::Cpp)
+                    .and_then(|name| SourceState::new(PathBuf::from(name.file_name()), name))
+                    .ok_or_else(|| io::Error::other("invalid demo source"))?;
+            app.source_opened(problem, source);
         }
         app.toggle_debug();
         app.select_problem(1);

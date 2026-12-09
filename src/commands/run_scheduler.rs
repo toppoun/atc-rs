@@ -370,7 +370,7 @@ mod tests {
         RunRequest {
             run_id,
             target: RunTarget::fixture(problem),
-            language: Language::Cpp,
+            source: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),
             debug: false,
             kind: RunKind::Samples,
         }
@@ -603,6 +603,26 @@ mod tests {
     }
 
     #[test]
+    fn a_requeued_request_keeps_its_own_source() {
+        use crate::source_name::SourceName;
+        let mut scheduler = RunScheduler::default();
+        let named = RunRequest {
+            source: SourceName::fixture(&["A", "B"], "A.retry.cpp"),
+            ..request(0, 1)
+        };
+        start(&mut scheduler, named.clone());
+        scheduler.request_arrived(request(1, 2));
+        let retired = scheduler.retire_active().unwrap();
+        assert!(scheduler.requeue_retired(retired));
+        assert_eq!(pending_ids(&scheduler), [(0, 1)]);
+        // Requeue never re-targets the request to the primary or another selected source.
+        assert_eq!(scheduler.start_next(), Some(request(1, 2)));
+        scheduler.retire_active();
+        assert_eq!(scheduler.start_next(), Some(named));
+        assert_invariants(&scheduler);
+    }
+
+    #[test]
     fn active_becomes_obsolete_when_same_problem_arrives_during_preemption() {
         let mut scheduler = RunScheduler::default();
         start(&mut scheduler, request(0, 1));
@@ -747,7 +767,7 @@ mod tests {
         let duplicate = RunRequest {
             run_id: 3,
             target: RunTarget::fixture(0),
-            language: Language::Python,
+            source: crate::source_name::SourceName::primary_fixture("A", Language::Python),
             debug: true,
             kind: RunKind::Samples,
         };
@@ -1026,7 +1046,7 @@ mod tests {
         let python_debug = RunRequest {
             run_id: 1,
             target: RunTarget::fixture(0),
-            language: Language::Python,
+            source: crate::source_name::SourceName::primary_fixture("A", Language::Python),
             debug: true,
             kind: RunKind::Samples,
         };

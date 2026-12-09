@@ -25,7 +25,8 @@ mod runner;
 mod safe_file;
 mod settings;
 mod settings_store;
-// M1 of multi-source support fixes the naming rules; production callers connect in M2 and later.
+// Naming rules of multiple sources per problem (M1). Parsing is used by Watch and execution
+// since M2; generating names (`next_source_name`) and some accessors connect in M4.
 #[cfg_attr(not(test), allow(dead_code))]
 mod source_name;
 mod stress;

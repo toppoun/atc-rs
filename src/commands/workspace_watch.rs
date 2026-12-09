@@ -12,6 +12,7 @@ use crate::config::RunnerConfig;
 use crate::language::Language;
 use crate::model::Contest;
 use crate::safe_file::WatchedFileStamp;
+use crate::source_name::SourceName;
 use crate::tui::message::WorkspaceSavePermit;
 use crate::tui::message::{
     Message, RunGeneration, RunKind, RunRequest, RunResults, RunTarget, RunWorkerCommand,
@@ -138,7 +139,8 @@ pub(super) struct WatchStatus {
 pub(super) struct SaveReceipt {
     pub(super) sequence: u64,
     pub(super) target: RunTarget,
-    pub(super) language: Language,
+    /// The saved source. The index knows primary sources only in this phase.
+    pub(super) name: SourceName,
     pub(super) path: PathBuf,
     pub(super) origin: SaveOrigin,
     pub(super) context: Arc<RunContext>,
@@ -816,7 +818,8 @@ impl Admission {
 struct SourceEntry {
     path: PathBuf,
     target: RunTarget,
-    language: Language,
+    /// The explicit primary source this entry watches.
+    name: SourceName,
     epoch: u64,
     stamp: Option<WatchedFileStamp>,
     require_new_write: bool,
@@ -1765,18 +1768,18 @@ impl WatchIndex {
         let gate = generation.source_gate(&source.target.task_id);
         let sender = self.worker.sender();
         if exists {
-            let revision = gate.select_source(source.language);
+            let revision = gate.select_source(&source.name);
             let request = RunRequest {
                 run_id: generation.next_run_id(),
                 target: source.target.clone(),
-                language: source.language,
-                debug: source.language == Language::Cpp && contest.results.debug_enabled(),
+                source: source.name.clone(),
+                debug: source.name.language() == Language::Cpp && contest.results.debug_enabled(),
                 kind: RunKind::Samples,
             };
             contest.results.send(Message::WorkspaceSource {
                 target: source.target.clone(),
                 revision,
-                source: Some((source.path.clone(), source.language)),
+                source: Some((source.path.clone(), source.name.clone())),
             })?;
             let mut status = self
                 .status
@@ -1801,7 +1804,7 @@ impl WatchIndex {
             let save = SaveReceipt {
                 sequence,
                 target: source.target.clone(),
-                language: source.language,
+                name: source.name.clone(),
                 path: source.path.clone(),
                 origin,
                 context: contest.context.clone(),
@@ -1815,18 +1818,24 @@ impl WatchIndex {
                 status.pending_notification = Some(save.clone());
             }
             status.latest_save = Some(save);
-        } else if let Some(revision) = gate.remove_source(source.language) {
-            contest.results.send(Message::WorkspaceSource {
-                target: source.target.clone(),
-                revision,
-                source: None,
-            })?;
+        } else {
+            // Only the current source's removal clears the selection and retires User Input.
+            // Any removal invalidates that source's own stored results and Stress.
+            let retired_before = gate.remove_source(&source.name);
+            if let Some(revision) = retired_before {
+                contest.results.send(Message::WorkspaceSource {
+                    target: source.target.clone(),
+                    revision,
+                    source: None,
+                })?;
+            }
             sender
                 .send(RunWorkerCommand::WorkspaceSave {
                     permit,
-                    command: Box::new(RunWorkerCommand::RetireUserInputRuns {
+                    command: Box::new(RunWorkerCommand::SourceRemoved {
                         target: source.target.clone(),
-                        before_source_revision: revision,
+                        source: source.name.clone(),
+                        retired_before,
                     }),
                 })
                 .map_err(|_| closed())?;
@@ -2499,7 +2508,7 @@ impl WatchIndex {
                         .scope()
                         .target(&contest.problems[source.problem].task_id),
                     path: source.path,
-                    language: source.language,
+                    name: source.name,
                     epoch,
                     stamp: None,
                     // A native event with the baseline's file stamp can be a delayed
@@ -2940,7 +2949,7 @@ mod tests {
             let item = &index.sources[&observed(&path)];
             assert_eq!(item.path, path);
             assert_eq!(item.target, generation.scope().target("abc483_a"));
-            assert_eq!(item.language, language);
+            assert_eq!(item.name.language(), language);
             assert_eq!(item.stamp.is_some(), exists);
         }
         index.reconcile(None).unwrap();
@@ -3616,7 +3625,7 @@ mod tests {
         let ordinary = observed(&destination.join("A.py"));
         let epoch = index.sources[&ordinary].epoch;
         for entry in index.sources.values().filter(|entry| {
-            entry.language == Language::Python
+            entry.name.language() == Language::Python
                 && entry.target.scope.contest_id() != contest.contest_id
         }) {
             fs::write(&entry.path, "pass\n").unwrap();
@@ -4345,7 +4354,10 @@ mod tests {
         let accepted = wait_for(|| watcher.status().latest_save);
         assert_eq!(accepted.target.scope.contest_id(), "abc480");
         assert_eq!(accepted.target.task_id.as_ref(), "abc480_a");
-        assert_eq!(accepted.language, Language::Python);
+        assert_eq!(accepted.name.language(), Language::Python);
+        // Cross-Contest Watch still names the primary source explicitly (dynamic names: M3).
+        assert!(accepted.name.is_primary());
+        assert_eq!(accepted.name.file_name(), "A.py");
         assert_eq!(accepted.sequence, 1);
         let (generation, results) = watcher
             .attach_registration(&root.join("abc480"), &b)
@@ -4362,6 +4374,96 @@ mod tests {
         assert_eq!(visible.contest_id(), "abc483");
         assert_eq!(visible.current_problem().unwrap().run.phase, RunPhase::Idle);
         assert!(inbox.try_recv().is_err());
+        assert_eq!(watcher.status().accepted, 1);
+        stop(worker, watcher);
+    }
+
+    /// Cross-Contest removals: deleting one source stops only that source's Stress attempt.
+    #[test]
+    fn removing_a_source_stops_only_its_own_stress_across_contests() {
+        use crate::tui::app::StressPhase;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        let contest = fixture(root, "abc483", true);
+        let directory = root.join("abc483");
+        let hold = directory.join("hold");
+        let held = directory.join("held");
+        // A case waits while `hold` exists and reports that it waits. Once a case waits, the
+        // attempt can end only by cancellation, never by a later case missing its file.
+        let marker = |path: &Path| path.to_string_lossy().replace('\\', "/");
+        fs::write(
+            directory.join("A.py"),
+            format!(
+                "import os, time\ndata = input()\nwhile os.path.exists({:?}):\n    open({:?}, 'w').close()\n    time.sleep(0.02)\nprint(data)\n",
+                marker(&hold),
+                marker(&held),
+            ),
+        )
+        .unwrap();
+        fs::write(directory.join("A.cpp"), "int main() {}\n").unwrap();
+        fs::write(directory.join("A_gen.py"), "print(1)\n").unwrap();
+        fs::write(directory.join("A_brute.py"), "print(input())\n").unwrap();
+        let (worker, watcher) = start(root, python());
+        let (generation, results) = watcher.attach_registration(&directory, &contest).unwrap();
+        let (mut app, _inbox) = display(&contest, generation.clone(), &results);
+        let stress = RunRequest {
+            run_id: generation.next_run_id(),
+            target: generation.scope().target("abc483_a"),
+            source: SourceName::primary_fixture("A", Language::Python),
+            debug: false,
+            kind: RunKind::Stress {
+                base_seed: 1,
+                count: None,
+            },
+        };
+        worker
+            .sender()
+            .send(RunWorkerCommand::Run(stress.clone()))
+            .unwrap();
+        let passed = |app: &mut WatchApp| {
+            app.apply_execution_updates();
+            let state = &app.problems()[0].stress;
+            (state.id == Some(stress.run_id) && state.phase == StressPhase::Running)
+                .then_some(state.passed)
+        };
+        let before = wait_for(|| passed(&mut app).filter(|passed| *passed > 0));
+
+        // A.cpp is removed: A.py's attempt keeps running and reporting.
+        fs::remove_file(directory.join("A.cpp")).unwrap();
+        thread::sleep(Duration::from_millis(600));
+        wait_for(|| passed(&mut app).filter(|passed| *passed > before));
+
+        // A.py is removed while one of its cases waits: its attempt is cancelled.
+        fs::write(&hold, "").unwrap();
+        wait_for(|| held.exists().then_some(()));
+        fs::remove_file(directory.join("A.py")).unwrap();
+        wait_for(|| {
+            app.apply_execution_updates();
+            (app.problems()[0].stress.phase != StressPhase::Running).then_some(())
+        });
+        assert_eq!(app.problems()[0].stress.phase, StressPhase::Cancelled);
+        assert!(app.problems()[0].stress.failure.is_none());
+        stop(worker, watcher);
+    }
+
+    /// M2 boundary: the Cross-Contest index still knows primary sources only. Other
+    /// sources are recognized there in M3; until then their saves are not admitted.
+    #[test]
+    fn cross_contest_watch_still_admits_primary_sources_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        fixture(root, "abc483", false);
+        let contest = root.join("abc483");
+        let (worker, watcher) = start(root, RunnerConfig::default());
+        fs::write(contest.join("A.2.py"), "print(2)\n").unwrap();
+        fs::write(contest.join("A.retry.py"), "print(3)\n").unwrap();
+        thread::sleep(Duration::from_millis(350));
+        assert_eq!(watcher.status().accepted, 0);
+        fs::write(contest.join("A.py"), "print(1)\n").unwrap();
+        let accepted = wait_for(|| watcher.status().latest_save);
+        assert_eq!(accepted.name.file_name(), "A.py");
         assert_eq!(watcher.status().accepted, 1);
         stop(worker, watcher);
     }
@@ -4768,7 +4870,7 @@ mod tests {
         let displayed = saves.latest_after(0).0.unwrap();
         assert_eq!(displayed.sequence, 2);
         assert_eq!(displayed.target.scope.contest_id(), "abc480");
-        assert_eq!(displayed.language, Language::Cpp);
+        assert_eq!(displayed.name.language(), Language::Cpp);
         assert_eq!(displayed.path, last);
         assert!(!saves.is_current(1));
 

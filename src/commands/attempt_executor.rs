@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,13 +10,16 @@ use crate::attempt::{AttemptCancellation, AttemptOutcome, run_attempt};
 use crate::config::RunnerConfig;
 use crate::error::AppError;
 use crate::model::{Contest, Problem};
+use crate::source_name::{SourceName, parse_source_name};
 #[cfg(test)]
 use crate::tui::message::RunScope;
 use crate::tui::message::{
     Message, RunGeneration, RunId, RunKind, RunRequest, RunResults, RunTarget,
 };
 use crate::tui::reporter::ChannelReporter;
-use crate::workspace::{self, ContestTaskSnapshot, ExplicitContestRoute, WatchManifestStamp};
+use crate::workspace::{
+    self, ContestTaskSnapshot, ExplicitContestRoute, SourceFileCheck, WatchManifestStamp,
+};
 
 use super::stress::build_request as build_stress_request;
 use super::test::test_problem_with_cancel;
@@ -234,6 +238,46 @@ impl RunContext {
             .iter()
             .find(|problem| problem.task_id == task_id)
     }
+
+    /// The path of `source`, checked right before a physical attempt runs it.
+    ///
+    /// The name is read again under this generation's problem labels and must give back
+    /// exactly the requested problem, language, and variant; a label added or removed since
+    /// the request can reclassify it. The file must then be runnable
+    /// (`workspace::check_source_file`, and in a Workspace watch also a regular file in the
+    /// registered directory). Nothing falls back to another source of the problem.
+    fn resolve_source(&self, problem: &Problem, source: &SourceName) -> io::Result<PathBuf> {
+        let labels = || self.problems.iter().map(|problem| problem.index.as_str());
+        let current = parse_source_name(labels(), OsStr::new(source.file_name()));
+        if source.index() != problem.index || current.as_ref() != Some(source) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{} is not a source of problem {} under the current contest metadata",
+                    source.file_name(),
+                    problem.index
+                ),
+            ));
+        }
+        let path = self.destination.join(source.file_name());
+        let missing = || {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("source file not found: {}", path.display()),
+            )
+        };
+        if self.workspace_watch && self.source_stamp(&path)?.is_none() {
+            return Err(missing());
+        }
+        match workspace::check_source_file(&self.destination, labels(), source)? {
+            SourceFileCheck::Runnable => Ok(path),
+            SourceFileCheck::Missing => Err(missing()),
+            SourceFileCheck::StressHelper => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("source file is a Stress helper: {}", path.display()),
+            )),
+        }
+    }
 }
 
 pub(super) struct AttemptExecutor;
@@ -268,20 +312,7 @@ impl AttemptExecutor {
                         context.stale.store(true, Ordering::Release);
                         return Err(error.into());
                     }
-                    if context.workspace_watch {
-                        let source = workspace::source_file_path(
-                            &context.destination,
-                            &problem.index,
-                            request.language,
-                        )?;
-                        if context.source_stamp(&source)?.is_none() {
-                            return Err(io::Error::new(
-                                io::ErrorKind::NotFound,
-                                format!("source file not found: {}", source.display()),
-                            )
-                            .into());
-                        }
-                    }
+                    let source = context.resolve_source(problem, &request.source)?;
 
                     match &request.kind {
                         RunKind::UserInput(snapshot) => {
@@ -294,6 +325,7 @@ impl AttemptExecutor {
                             super::user_input_run::run(
                                 &context.destination,
                                 problem,
+                                &source,
                                 &request,
                                 &context.runner_config,
                                 &results,
@@ -304,7 +336,8 @@ impl AttemptExecutor {
                             &context.destination,
                             context.generation.scope().contest_id(),
                             problem,
-                            request.language,
+                            &source,
+                            request.language(),
                             &context.runner_config,
                             request.debug,
                             reporter,
@@ -315,7 +348,8 @@ impl AttemptExecutor {
                                 &context.destination,
                                 context.generation.scope().contest_id(),
                                 problem,
-                                request.language,
+                                &source,
+                                request.language(),
                                 &context.runner_config,
                                 request.debug,
                                 *base_seed,
@@ -515,7 +549,7 @@ mod tests {
         RunRequest {
             run_id: 7,
             target: RunScope::fixture().target("abc123_a"),
-            language: Language::Python,
+            source: crate::source_name::SourceName::primary_fixture("A", Language::Python),
             debug: false,
             kind: RunKind::Samples,
         }

@@ -149,7 +149,7 @@ impl SavedViewSwitch {
         let source = SavedSource {
             target: save.target,
             path: save.path,
-            language: save.language,
+            name: save.name,
         };
         if let Some(session) = session {
             self.next = Some((session, source));

@@ -1172,6 +1172,27 @@ fn assert_round_trip_with(labels: &[&str], source: &SourceName) {
 
 /// A small deterministic generator so the randomized tests need no new
 /// dependency and fail reproducibly.
+
+#[test]
+fn the_primary_source_is_named_through_the_same_rules() {
+    for labels in [&["A", "A.2"][..], &["A.2", "A"][..]] {
+        let a = primary_source_name(labels.iter().copied(), "A", Cpp).unwrap();
+        assert_eq!(a.file_name(), "A.cpp");
+        assert_eq!(a.variant(), Primary);
+        assert!(a.is_primary());
+        // `A.2.cpp` belongs to the label `A.2`, never to `A` as source 2.
+        let a2 = primary_source_name(labels.iter().copied(), "A.2", Python).unwrap();
+        assert_eq!(a2.file_name(), "A.2.py");
+        assert_eq!(a2.index(), "A.2");
+        assert_eq!(Some(a2), parse(labels, "A.2.py"));
+    }
+    // Only labels of the metadata, compared exactly.
+    assert!(primary_source_name(["A"], "A.2", Cpp).is_none());
+    assert!(primary_source_name(["A"], "a", Cpp).is_none());
+    assert!(primary_source_name(["A", ".."], "..", Cpp).is_none());
+    assert!(!parse(&["A"], "A.2.cpp").unwrap().is_primary());
+}
+
 struct Rng(u64);
 
 impl Rng {

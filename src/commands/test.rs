@@ -8,7 +8,7 @@ use crate::runner::{self, ExecutionOutcome};
 use crate::ui::{Event, Reporter};
 use crate::workspace;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy)]
@@ -230,10 +230,13 @@ pub(crate) fn test(
 
     validate_debug_language(language, debug)?;
 
+    // The CLI keeps testing the primary source `<index>.<extension>`.
+    let source = primary_source_path(&destination, &contest, problem, language)?;
     test_problem(
         &destination,
         &contest.contest_id,
         problem,
+        &source,
         language,
         &config.runner,
         debug,
@@ -241,12 +244,37 @@ pub(crate) fn test(
     )
 }
 
+/// The path of the primary source of `problem`, named explicitly under the labels of
+/// `contest`. The CLI commands run only primary sources.
+pub(super) fn primary_source_path(
+    destination: &Path,
+    contest: &Contest,
+    problem: &Problem,
+    language: Language,
+) -> io::Result<PathBuf> {
+    let labels = contest
+        .problems
+        .iter()
+        .map(|problem| problem.index.as_str());
+    let name = crate::source_name::primary_source_name(labels, &problem.index, language)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid problem index: {}", problem.index),
+            )
+        })?;
+    Ok(destination.join(name.file_name()))
+}
+
 // 通常の test / plain watch 用。
 // cancel は絶対に発生しない。
+// `source` は呼び出し側が確定したソースファイル（`language` はその言語）。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn test_problem(
     destination: &Path,
     contest_id: &str,
     problem: &Problem,
+    source: &Path,
     language: Language,
     runner_config: &RunnerConfig,
     debug: bool,
@@ -256,6 +284,7 @@ pub(super) fn test_problem(
         destination,
         contest_id,
         problem,
+        source,
         language,
         runner_config,
         debug,
@@ -272,6 +301,7 @@ pub(super) fn test_problem_with_cancel(
     destination: &Path,
     contest_id: &str,
     problem: &Problem,
+    source: &Path,
     language: Language,
     runner_config: &RunnerConfig,
     debug: bool,
@@ -282,6 +312,7 @@ pub(super) fn test_problem_with_cancel(
         destination,
         contest_id,
         problem,
+        source,
         language,
         runner_config,
         debug,
@@ -300,6 +331,7 @@ pub(super) fn test_problem_with_debug_header(
     destination: &Path,
     contest_id: &str,
     problem: &Problem,
+    source: &Path,
     language: Language,
     runner_config: &RunnerConfig,
     debug: bool,
@@ -310,6 +342,7 @@ pub(super) fn test_problem_with_debug_header(
         destination,
         contest_id,
         problem,
+        source,
         language,
         runner_config,
         debug,
@@ -326,6 +359,7 @@ fn test_problem_with_debug_header_and_cancel(
     destination: &Path,
     contest_id: &str,
     problem: &Problem,
+    source: &Path,
     language: Language,
     runner_config: &RunnerConfig,
     debug: bool,
@@ -333,8 +367,6 @@ fn test_problem_with_debug_header_and_cancel(
     materialize_debug_header: impl FnOnce() -> Result<std::path::PathBuf, AppError>,
     is_cancelled: Option<&dyn Fn() -> bool>,
 ) -> Result<(), AppError> {
-    let source = destination.join(format!("{}.{}", problem.index, language.extension()));
-
     if !source.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -390,7 +422,7 @@ fn test_problem_with_debug_header_and_cancel(
                 |sample| {
                     if let Some(is_cancelled) = is_cancelled {
                         runner::execute_python_with_cancel_in(
-                            &source,
+                            source,
                             &sample.input,
                             &runner_config.python,
                             timeout,
@@ -399,7 +431,7 @@ fn test_problem_with_debug_header_and_cancel(
                         )
                     } else {
                         runner::execute_python_in(
-                            &source,
+                            source,
                             &sample.input,
                             &runner_config.python,
                             timeout,
@@ -429,7 +461,7 @@ fn test_problem_with_debug_header_and_cancel(
 
             let compile_result = if let Some(is_cancelled) = is_cancelled {
                 runner::compile_cpp_with_cancel_in(
-                    &source,
+                    source,
                     &output,
                     &runner_config.cpp_compiler,
                     &runner_config.cpp_flags,
@@ -440,7 +472,7 @@ fn test_problem_with_debug_header_and_cancel(
                 )?
             } else {
                 runner::compile_cpp_in(
-                    &source,
+                    source,
                     &output,
                     &runner_config.cpp_compiler,
                     &runner_config.cpp_flags,

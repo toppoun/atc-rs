@@ -1108,21 +1108,15 @@ pub(super) fn render_frontend_with_pointer(
     let area = frame.area();
     let current_problem = app.current_problem();
 
+    // The selected source's file name, for example `D.2.cpp`.
     let source = current_problem
         .and_then(|problem| problem.source.as_ref())
-        .map(|source| {
-            source
-                .path
-                .file_name()
-                .unwrap_or(source.path.as_os_str())
-                .to_string_lossy()
-                .into_owned()
-        })
+        .map(|source| source.name().file_name().to_owned())
         .unwrap_or_else(|| "-".to_string());
 
     let language = current_problem
         .and_then(|problem| problem.source.as_ref())
-        .map(|source| language_label(source.language))
+        .map(|source| language_label(source.language()))
         .unwrap_or("-");
 
     let debug = debug_status(app);
@@ -2285,7 +2279,7 @@ fn run_summary(problem: &ProblemState) -> String {
 
     let run = &problem.run;
 
-    match run.phase {
+    let summary = match run.phase {
         RunPhase::Idle => "Idle".to_string(),
         RunPhase::Queued => "Queued".to_string(),
         RunPhase::Compiling => "Compiling...".to_string(),
@@ -2305,6 +2299,12 @@ fn run_summary(problem: &ProblemState) -> String {
         RunPhase::NoSamples => "No Samples".to_string(),
         RunPhase::Cancelled => "Cancelled".to_string(),
         RunPhase::Failed => "Failed".to_string(),
+    };
+    // An attempt of another file (still running after a switch, or restored with nothing
+    // selected) names that file before its state, so a narrow header keeps it.
+    match problem.other_source(run.source.as_ref()) {
+        Some(file) if run.phase != RunPhase::Idle => format!("{file}: {summary}"),
+        _ => summary,
     }
 }
 
@@ -2329,19 +2329,23 @@ fn stress_setup_summary(problem: &ProblemState) -> Option<String> {
 fn stress_summary(problem: &ProblemState) -> String {
     let stress = &problem.stress;
 
-    match stress.phase {
-        StressPhase::Idle => "Idle".to_string(),
-        StressPhase::Queued => "STRESS Queued".to_string(),
-        StressPhase::Compiling => "STRESS Compiling...".to_string(),
-        StressPhase::Running => format!("STRESS {}...", stress.passed),
+    let state = match stress.phase {
+        StressPhase::Idle => return "Idle".to_string(),
+        StressPhase::Queued => "Queued".to_string(),
+        StressPhase::Compiling => "Compiling...".to_string(),
+        StressPhase::Running => format!("{}...", stress.passed),
         StressPhase::Failed => stress
             .failure
             .as_ref()
-            .map(|failure| format!("STRESS {}", failure.kind.as_str()))
-            .unwrap_or_else(|| "STRESS Failed".to_string()),
-        StressPhase::Finished => format!("STRESS {} passed", stress.passed),
-        StressPhase::Cancelled => "STRESS Cancelled".to_string(),
-        StressPhase::Error => "STRESS Error".to_string(),
+            .map(|failure| failure.kind.as_str().to_string())
+            .unwrap_or_else(|| "Failed".to_string()),
+        StressPhase::Finished => format!("{} passed", stress.passed),
+        StressPhase::Cancelled => "Cancelled".to_string(),
+        StressPhase::Error => "Error".to_string(),
+    };
+    match problem.other_source(stress.source.as_ref()) {
+        Some(file) => format!("STRESS {file}: {state}"),
+        None => format!("STRESS {state}"),
     }
 }
 
@@ -2414,7 +2418,7 @@ fn debug_status(app: &WatchApp) -> &'static str {
         return if next { "DEBUG ON" } else { "DEBUG OFF" };
     }
     let last = app.current_problem().and_then(|problem| {
-        (problem.run.id.is_some() && problem.run.language == Some(Language::Cpp))
+        (problem.run.id.is_some() && problem.run.language() == Some(Language::Cpp))
             .then_some(problem.run.debug)
     });
     match (next, last) {
@@ -3066,6 +3070,262 @@ mod tests {
 
     fn buffer_symbols(buffer: &ratatui::buffer::Buffer) -> String {
         buffer.content().iter().map(|cell| cell.symbol()).collect()
+    }
+
+    fn named_source(file: &str) -> crate::tui::app::SourceState {
+        crate::tui::app::SourceState::new(
+            PathBuf::from(file),
+            crate::source_name::SourceName::fixture(&["A"], file),
+        )
+        .unwrap()
+    }
+
+    fn header(app: &WatchApp, width: u16) -> String {
+        rendered_buffer_text(app, width, 20)
+            .lines()
+            .next()
+            .unwrap()
+            .to_owned()
+    }
+
+    #[test]
+    fn the_header_labels_an_attempt_of_another_source_with_its_file() {
+        let mut app = app();
+        assert!(app.source_saved(0, named_source("A.cpp")));
+        let samples = app.queue_run(0).unwrap();
+        assert!(app.run_started(0, samples.run_id));
+        // The selected source's own attempt: unchanged.
+        let own = header(&app, 120);
+        assert!(own.contains(" │ A.cpp │ C++ │ "), "{own}");
+        assert!(own.contains(" │ Compiling... "), "{own}");
+        assert!(!own.contains("A.cpp: "), "{own}");
+
+        // Another file opened while A.cpp compiles: selected and running files differ.
+        assert!(app.source_opened(0, named_source("A.2.cpp")));
+        let switched = header(&app, 120);
+        assert!(switched.contains(" │ A.2.cpp │ C++ │ "), "{switched}");
+        assert!(switched.contains(" │ A.cpp: Compiling... "), "{switched}");
+
+        // A narrow terminal cuts the state before the file name.
+        let narrow = header(&app, 48);
+        assert!(narrow.contains("A.cpp:"), "{narrow}");
+        assert!(!narrow.contains("Compiling..."), "{narrow}");
+    }
+
+    #[test]
+    fn the_header_and_detail_label_a_running_stress_of_another_source() {
+        let mut app = app();
+        assert!(app.source_opened(0, named_source("A.cpp")));
+        let stress = app.queue_stress(0, 1).unwrap();
+        assert!(app.run_started(0, stress.run_id));
+        assert!(app.stress_event(
+            0,
+            stress.run_id,
+            StressEvent::Started {
+                base_seed: 1,
+                case_limit: None,
+            }
+        ));
+        let own = header(&app, 120);
+        assert!(own.contains(" │ STRESS 0... "), "{own}");
+        assert!(!own.contains("STRESS A.cpp"), "{own}");
+
+        assert!(app.source_opened(0, named_source("A.2.cpp")));
+        // The Stress view stays and names the file under test; Stop Stress still applies.
+        let switched = header(&app, 120);
+        assert!(switched.contains(" │ A.2.cpp │ C++ │ "), "{switched}");
+        assert!(switched.contains(" │ STRESS A.cpp: 0... "), "{switched}");
+        let detail: String = crate::tui::detail::DetailDocument::from_app(&app)
+            .segments()
+            .map(|segment| segment.text())
+            .collect();
+        assert!(detail.contains("source     A.cpp"), "{detail}");
+        assert_eq!(app.active_stress_identity(), Some((0, stress.run_id)));
+    }
+
+    #[test]
+    fn a_restored_result_with_nothing_selected_names_its_file() {
+        use crate::tui::message::{Message, RunGeneration, TestEvent};
+        use crate::tui::run_results::{RunResultRetention, RunResultStore};
+        let contest = Contest {
+            contest_id: "abc123".to_string(),
+            problems: vec![Problem {
+                index: "A".to_string(),
+                title: "Problem A".to_string(),
+                task_id: "abc123_a".to_string(),
+                url: "https://example.invalid/a".to_string(),
+                sample_count: 1,
+            }],
+        };
+        let generation = RunGeneration::new("abc123");
+        let results =
+            RunResultStore::default().register(generation.scope(), RunResultRetention::Contest);
+        let view = |selected: Option<&str>| {
+            let mut app = WatchApp::new_with_run_generation(
+                &contest,
+                generation.clone(),
+                vec![1],
+                vec![None],
+                vec![UserInputState::loaded(Vec::new())],
+            )
+            .unwrap();
+            if let Some(file) = selected {
+                assert!(app.source_saved(0, named_source(file)));
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::mem::forget(rx);
+            app.attach_run_view(results.attach(tx).unwrap()).unwrap();
+            app
+        };
+        let mut first = view(Some("A.cpp"));
+        let request = first.queue_run(0).unwrap();
+        results.admitted(&request, 1);
+        results
+            .send(Message::RunStarted {
+                run_id: request.run_id,
+                target: request.target.clone(),
+            })
+            .unwrap();
+        for event in [
+            TestEvent::TestRunStarted { total_cases: 1 },
+            TestEvent::TestCaseAccepted {
+                number: 1,
+                elapsed: Duration::from_millis(1),
+            },
+            TestEvent::TestRunFinished {
+                accepted: 1,
+                total_cases: 1,
+            },
+        ] {
+            results
+                .send(Message::RunEvent {
+                    run_id: request.run_id,
+                    target: request.target.clone(),
+                    event,
+                })
+                .unwrap();
+        }
+        results
+            .send(Message::RunCompleted {
+                run_id: request.run_id,
+                target: request.target.clone(),
+            })
+            .unwrap();
+        drop(first);
+
+        let restored = view(None);
+        let line = header(&restored, 120);
+        assert!(line.contains(" │ - │ - │ "), "{line}");
+        assert!(line.contains(" │ A.cpp: 1/1 AC "), "{line}");
+    }
+
+    #[test]
+    fn a_restored_user_input_result_with_nothing_selected_names_its_file() {
+        use crate::tui::app::{CaseSelection, PersistedUserInputState, UserInputSelection};
+        use crate::tui::message::{
+            Message, RunGeneration, RunKind, UserInputRunEvent, UserInputRunResult,
+            UserInputRunStatus,
+        };
+        use crate::tui::run_results::{RunResultRetention, RunResultStore};
+        let contest = Contest {
+            contest_id: "abc123".to_string(),
+            problems: vec![Problem {
+                index: "A".to_string(),
+                title: "Problem A".to_string(),
+                task_id: "abc123_a".to_string(),
+                url: "https://example.invalid/a".to_string(),
+                sample_count: 1,
+            }],
+        };
+        let generation = RunGeneration::new("abc123");
+        let results =
+            RunResultStore::default().register(generation.scope(), RunResultRetention::Contest);
+        let view = |selected: Option<&str>| {
+            let mut app = WatchApp::new_with_run_generation(
+                &contest,
+                generation.clone(),
+                vec![1],
+                vec![None],
+                vec![UserInputState::loaded(vec![PersistedUserInputState {
+                    id: 1,
+                    content: "stdin".to_string(),
+                }])],
+            )
+            .unwrap();
+            if let Some(file) = selected {
+                assert!(app.source_saved(0, named_source(file)));
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::mem::forget(rx);
+            app.attach_run_view(results.attach(tx).unwrap()).unwrap();
+            assert!(app.select_case(CaseSelection::UserInput(UserInputSelection::Persisted(1))));
+            app
+        };
+        let detail = |app: &WatchApp| -> String {
+            crate::tui::detail::DetailDocument::from_app(app)
+                .segments()
+                .map(|segment| segment.text())
+                .collect()
+        };
+
+        let mut first = view(Some("A.py"));
+        assert!(first.enqueue_selected_user_input());
+        let request = first.take_user_input_run_request().unwrap();
+        let RunKind::UserInput(snapshot) = &request.kind else {
+            unreachable!()
+        };
+        results.admitted(&request, 1);
+        results
+            .send(Message::UserInputRunEvent {
+                run_id: request.run_id,
+                target: request.target.clone(),
+                snapshot: snapshot.clone(),
+                event: UserInputRunEvent::Finished(UserInputRunResult {
+                    status: UserInputRunStatus::Finished,
+                    stdout: "output".to_string(),
+                    stderr: String::new(),
+                    elapsed: Duration::from_millis(1),
+                }),
+            })
+            .unwrap();
+        first.apply_execution_updates();
+        // The selected source's own result: no label.
+        let own = detail(&first);
+        assert!(own.contains("Finished"), "{own}");
+        assert!(!own.contains("source     "), "{own}");
+        drop(first);
+
+        // A rebuilt view with nothing selected restores the result at the same source
+        // revision and names the file it ran.
+        let restored = view(None);
+        let text = detail(&restored);
+        assert!(text.contains("Finished"), "{text}");
+        assert!(text.contains("source     A.py"), "{text}");
+    }
+
+    #[test]
+    fn the_header_names_the_selected_source_file() {
+        let mut app = app();
+        for (file, language) in [
+            ("A.2.cpp", "C++"),
+            ("A.retry.py", "Python"),
+            ("A.cpp", "C++"),
+        ] {
+            let name = crate::source_name::SourceName::fixture(&["A"], file);
+            let source =
+                crate::tui::app::SourceState::new(PathBuf::from("contest").join(file), name)
+                    .unwrap();
+            assert!(app.source_opened(0, source));
+            let header = rendered_buffer_text(&app, 120, 20)
+                .lines()
+                .next()
+                .unwrap()
+                .to_owned();
+            assert!(
+                header.contains(&format!(" abc123 │ {file} │ {language} │ ")),
+                "{header}"
+            );
+        }
     }
 
     fn rendered_buffer_text(app: &WatchApp, width: u16, height: u16) -> String {

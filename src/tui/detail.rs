@@ -248,6 +248,12 @@ impl<'a> DetailDocument<'a> {
             return;
         }
 
+        if run.phase != RunPhase::Idle
+            && let Some(file) = problem.other_source(run.source.as_ref())
+        {
+            self.push_owned(format!("source     {file}\n\n"));
+        }
+
         match run.phase {
             RunPhase::Idle => {
                 self.push_static("Waiting for a source change...");
@@ -300,6 +306,12 @@ impl<'a> DetailDocument<'a> {
 
     fn push_stress_detail(&mut self, app: &'a WatchApp, problem: &'a ProblemState) {
         let stress = &problem.stress;
+
+        if stress.phase != StressPhase::Idle
+            && let Some(file) = problem.other_source(stress.source.as_ref())
+        {
+            self.push_owned(format!("source     {file}\n\n"));
+        }
 
         match stress.phase {
             StressPhase::Idle => {
@@ -643,6 +655,10 @@ impl<'a> DetailDocument<'a> {
                 run.status.label(),
                 elapsed_label(run.elapsed)
             ));
+            // Restored with nothing selected: name the file this input ran.
+            if let Some(file) = problem.other_source(run.source.as_ref()) {
+                self.push_owned(format!("\nsource     {file}"));
+            }
             if let Some(diagnostic) = &run.diagnostic {
                 self.push_owned(format!("\nError: {diagnostic}"));
             }

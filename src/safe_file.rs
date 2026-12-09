@@ -618,6 +618,181 @@ pub(crate) fn regular_file_exists_at(
     }
 }
 
+/// The identity of a regular file, for telling whether two paths reach the same file.
+///
+/// - Unix: device and inode.
+/// - Windows: the 64-bit volume serial number and 128-bit file ID of `FILE_ID_INFO` when the
+///   file system reports it (NTFS and ReFS on current Windows; ReFS does not keep the 64-bit
+///   index unique), otherwise the 32-bit volume serial number and 64-bit index of
+///   `GetFileInformationByHandle`. Identities of the two forms never compare equal.
+///
+/// Used only to compare paths within one check; it is not the identity that the existing
+/// replacement and preservation code records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RegularFileId(RegularFileIdInner);
+
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RegularFileIdInner {
+    device: u64,
+    inode: u64,
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RegularFileIdInner {
+    Extended { volume: u64, file: [u8; 16] },
+    Index { volume: u32, index: u64 },
+}
+
+#[cfg(not(any(unix, windows)))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RegularFileIdInner {
+    canonical_path: PathBuf,
+}
+
+/// The identity of the regular file `name` of `directory`, opened once, without following
+/// links and without blocking (a FIFO or device put in its place does not hang the open).
+/// The type is checked on the opened handle; anything but a regular file is `Err`.
+pub(crate) fn regular_file_id_at(
+    directory: &Dir,
+    name: &OsStr,
+    path: &Path,
+) -> io::Result<RegularFileId> {
+    let file = open_file_nofollow_at(directory, name)?;
+    let metadata = file.metadata()?;
+    require_regular_file(&cap_std::fs::Metadata::from_just_metadata(metadata), path)?;
+    regular_file_id(&file, path)
+}
+
+/// The identity of the regular file that opening `path` reaches, following links as a
+/// compiler or interpreter does. `None` when nothing is there or it is not a regular file.
+/// Other errors are returned, never turned into "not the same file".
+///
+/// Unix reads the identity with `stat` and never opens the file, so a FIFO at `path` cannot
+/// block the check. Windows opens a handle with attribute access only and full sharing.
+pub(crate) fn followed_regular_file_id(path: &Path) -> io::Result<Option<RegularFileId>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let metadata = match fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        Ok(metadata.is_file().then(|| {
+            RegularFileId(RegularFileIdInner {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            })
+        }))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE,
+        };
+        let file = match fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            // Directories open too, so that their type is read from the handle.
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !file.metadata()?.is_file() {
+            return Ok(None);
+        }
+        regular_file_id(&file, path).map(Some)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        match fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        }
+        Ok(Some(RegularFileId(RegularFileIdInner {
+            canonical_path: fs::canonicalize(path)?,
+        })))
+    }
+}
+
+#[cfg(unix)]
+fn regular_file_id(file: &fs::File, _path: &Path) -> io::Result<RegularFileId> {
+    use std::os::unix::fs::MetadataExt as _;
+    let metadata = file.metadata()?;
+    Ok(RegularFileId(RegularFileIdInner {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    }))
+}
+
+#[cfg(windows)]
+fn regular_file_id(file: &fs::File, _path: &Path) -> io::Result<RegularFileId> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Foundation::{
+        ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx,
+    };
+    let mut extended = FILE_ID_INFO::default();
+    // SAFETY: `file` keeps the handle valid for the call, and the buffer is a writable
+    // FILE_ID_INFO of exactly the size passed.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            std::ptr::from_mut(&mut extended).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    } != 0
+    {
+        return Ok(RegularFileId(RegularFileIdInner::Extended {
+            volume: extended.VolumeSerialNumber,
+            file: extended.FileId.Identifier,
+        }));
+    }
+    let error = io::Error::last_os_error();
+    // A file system without FILE_ID_INFO (for example FAT) reports the request as invalid
+    // or unsupported. Any other failure is an error, not a fallback.
+    let unsupported = error.raw_os_error().is_some_and(|code| {
+        [
+            ERROR_INVALID_PARAMETER,
+            ERROR_NOT_SUPPORTED,
+            ERROR_INVALID_FUNCTION,
+        ]
+        .contains(&(code as u32))
+    });
+    if !unsupported {
+        return Err(error);
+    }
+    let mut information = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: as above, with a writable BY_HANDLE_FILE_INFORMATION.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(RegularFileId(RegularFileIdInner::Index {
+        volume: information.dwVolumeSerialNumber,
+        index: (u64::from(information.nFileIndexHigh) << 32) | u64::from(information.nFileIndexLow),
+    }))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn regular_file_id(_file: &fs::File, path: &Path) -> io::Result<RegularFileId> {
+    Ok(RegularFileId(RegularFileIdInner {
+        canonical_path: fs::canonicalize(path)?,
+    }))
+}
+
 pub(crate) fn read_bounded_regular_text_at(
     directory: &Dir,
     name: &OsStr,
@@ -1646,5 +1821,148 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(fs::read_to_string(&source).unwrap(), "ours\n");
         assert!(!temp.path().join("dest").exists());
+    }
+
+    // --- File identity for Stress helper aliases (M2 review) ---
+
+    fn open_dir(path: &Path) -> Dir {
+        Dir::open_ambient_dir(path, cap_std::ambient_authority()).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn symlink_file(target: &Path, link: &Path) -> io::Result<()> {
+        std::os::unix::fs::symlink(target, link)
+    }
+
+    #[cfg(windows)]
+    fn symlink_file(target: &Path, link: &Path) -> io::Result<()> {
+        std::os::windows::fs::symlink_file(target, link)
+    }
+
+    #[test]
+    fn followed_identities_tell_files_apart_and_join_their_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("A.alt.py");
+        let other = temp.path().join("B.py");
+        let hard_link = temp.path().join("A_gen.py");
+        fs::write(&file, "print(1)\n").unwrap();
+        fs::write(&other, "print(1)\n").unwrap();
+        fs::hard_link(&file, &hard_link).unwrap();
+        fs::create_dir(temp.path().join("directory_gen.py")).unwrap();
+        let directory = open_dir(temp.path());
+
+        let candidate = regular_file_id_at(&directory, OsStr::new("A.alt.py"), &file).unwrap();
+        // The same file through its own path and through a hard link.
+        assert_eq!(
+            followed_regular_file_id(&file).unwrap(),
+            Some(candidate.clone())
+        );
+        assert_eq!(
+            followed_regular_file_id(&hard_link).unwrap(),
+            Some(candidate.clone())
+        );
+        // Equal content is not identity.
+        let distinct = followed_regular_file_id(&other).unwrap().unwrap();
+        assert_ne!(distinct, candidate);
+        // Nothing there, or not a regular file: never the same file.
+        assert_eq!(
+            followed_regular_file_id(&temp.path().join("missing_gen.py")).unwrap(),
+            None
+        );
+        assert_eq!(
+            followed_regular_file_id(&temp.path().join("directory_gen.py")).unwrap(),
+            None
+        );
+        // The candidate is opened without following links and must be a regular file.
+        assert!(
+            regular_file_id_at(
+                &directory,
+                OsStr::new("directory_gen.py"),
+                &temp.path().join("directory_gen.py")
+            )
+            .is_err()
+        );
+        assert_eq!(
+            regular_file_id_at(
+                &directory,
+                OsStr::new("missing.py"),
+                &temp.path().join("missing.py")
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::NotFound
+        );
+
+        let link = temp.path().join("C_brute.py");
+        match symlink_file(&file, &link) {
+            Ok(()) => {
+                // A helper path that is a link reaches the linked file, as Stress opens it.
+                assert_eq!(followed_regular_file_id(&link).unwrap(), Some(candidate));
+                // A candidate that is a link is refused.
+                assert!(regular_file_id_at(&directory, OsStr::new("C_brute.py"), &link).is_err());
+            }
+            Err(error) => eprintln!("skipped the symlink case: {error}"),
+        }
+    }
+
+    /// Runs `check` on another thread. If it does not return in time, a writer is opened on
+    /// `fifo` so that a blocked reader returns, the thread is joined, and the test fails.
+    #[cfg(unix)]
+    fn finishes_without_blocking<T: Send + 'static>(
+        fifo: &Path,
+        check: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = check();
+            let _ = done_tx.send(());
+            result
+        });
+        let finished = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .is_ok();
+        if !finished {
+            // O_RDWR on a FIFO does not block and releases a reader blocked in open.
+            let _writer = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(fifo)
+                .unwrap();
+            let _ = worker.join();
+            panic!("the identity check blocked on a FIFO");
+        }
+        worker.join().unwrap()
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) {
+        use std::os::unix::ffi::OsStrExt as _;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `path` is a valid NUL-terminated string for the duration of the call.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_never_blocks_a_file_identity_check() {
+        let temp = tempfile::tempdir().unwrap();
+        let fifo = temp.path().join("A_gen.py");
+        make_fifo(&fifo);
+        // A helper path that is a FIFO is read with stat only: not a regular file.
+        let path = fifo.clone();
+        let followed = finishes_without_blocking(&fifo, move || followed_regular_file_id(&path));
+        assert_eq!(followed.unwrap(), None);
+        // A FIFO put where the candidate was checked: opened without blocking, refused.
+        let path = fifo.clone();
+        let root = temp.path().to_path_buf();
+        let candidate = finishes_without_blocking(&fifo, move || {
+            regular_file_id_at(&open_dir(&root), OsStr::new("A_gen.py"), &path).map(|_| ())
+        });
+        assert!(candidate.is_err());
+        // A link to a FIFO as the helper path is followed with stat as well.
+        let link = temp.path().join("B_gen.py");
+        std::os::unix::fs::symlink(&fifo, &link).unwrap();
+        let followed = finishes_without_blocking(&fifo, move || followed_regular_file_id(&link));
+        assert_eq!(followed.unwrap(), None);
     }
 }

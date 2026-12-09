@@ -114,8 +114,27 @@ impl SourceName {
         }
     }
 
+    /// Whether this is the primary source `<index>.<extension>`.
+    pub(crate) fn is_primary(&self) -> bool {
+        self.variant == VariantKind::Primary
+    }
+
     fn stem_len(&self) -> usize {
         self.file_name.len() - self.language.extension().len() - 1
+    }
+}
+
+#[cfg(test)]
+impl SourceName {
+    /// The primary source of `index` checked against the single label `index`.
+    pub(crate) fn primary_fixture(index: &str, language: Language) -> Self {
+        primary_source_name([index], index, language).expect("fixture label must be valid")
+    }
+
+    /// `file_name` parsed under `labels`. Panics when it is not a source.
+    pub(crate) fn fixture(labels: &[&str], file_name: &str) -> Self {
+        parse_source_name(labels.iter().copied(), OsStr::new(file_name))
+            .unwrap_or_else(|| panic!("{file_name:?} is not a source under {labels:?}"))
     }
 }
 
@@ -175,6 +194,22 @@ pub(crate) fn parse_source_name<'l>(
     let file_name = file_name.to_str()?;
     let classification = classify(labels, file_name)?;
     Some(classification.into_source_name(file_name.to_owned()))
+}
+
+/// The primary source `<index>.<extension>` of `index`, read under `labels` like any other
+/// name. `None` when `index` is not a valid label in `labels`.
+///
+/// Paths that keep running the primary source (the CLI, and the Cross-Contest Watch index
+/// until it learns other names) name it with this instead of assembling a file name.
+pub(crate) fn primary_source_name<'l>(
+    labels: impl IntoIterator<Item = &'l str>,
+    index: &str,
+    language: Language,
+) -> Option<SourceName> {
+    let file_name = compose_file_name(index, SourceVariant::Primary, language);
+    let source = classify(labels, &file_name)?.into_source_name(file_name);
+    (source.index() == index && source.is_primary() && source.language() == language)
+        .then_some(source)
 }
 
 /// Chooses the name of a new source of `index` in `language`.

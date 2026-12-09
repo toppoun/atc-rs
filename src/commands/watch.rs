@@ -7,7 +7,7 @@ use crate::ui::{Event, Reporter};
 use crate::{watcher, workspace};
 use std::path::Path;
 
-use super::watch_source::{build_watched_sources, resolve_watched_source};
+use super::watch_source::ContestSources;
 
 pub(crate) fn watch(
     cli_contest: Option<&str>,
@@ -59,11 +59,12 @@ fn process_changed_paths(
         runner_config,
         paths,
         reporter,
-        |destination, problem, language, runner_config, debug, reporter| {
+        |destination, problem, source, language, runner_config, debug, reporter| {
             test_problem(
                 destination,
                 &contest.contest_id,
                 problem,
+                source,
                 language,
                 runner_config,
                 debug,
@@ -82,31 +83,36 @@ fn process_changed_paths_with(
     mut run_test: impl FnMut(
         &Path,
         &Problem,
+        &Path,
         Language,
         &RunnerConfig,
         bool,
         &mut dyn Reporter,
     ) -> Result<(), AppError>,
 ) -> Result<(), AppError> {
-    let watched_sources = build_watched_sources(destination, contest)?;
+    // The same naming rules as the TUI Watch, under the labels of this batch's metadata.
+    // Every save names the file that runs: `D.2.cpp` tests `D.2.cpp`.
+    let sources = ContestSources::new(destination, contest);
 
     for path in paths {
-        if !path.is_file() {
+        let Some((problem, name)) = sources.classify(&path) else {
+            continue;
+        };
+        // Checked right before the run: absent files, links and other entries that are not
+        // a runnable alternate source, and Stress helper aliases are skipped.
+        if !sources.is_runnable(&name) {
             continue;
         }
 
-        let Some(source) = resolve_watched_source(&watched_sources, &path) else {
-            continue;
-        };
-
-        let problem = &contest.problems[source.problem];
+        let problem = &contest.problems[problem];
 
         reporter.report(Event::WatchSourceChanged { source: &path });
 
         if let Err(error) = run_test(
             destination,
             problem,
-            source.language,
+            &path,
+            name.language(),
             runner_config,
             false,
             reporter,
@@ -202,6 +208,10 @@ mod tests {
                         "test-finished:{problem_index}:{accepted}:{total_cases}"
                     ));
                 }
+                Event::TestCaseWrongAnswer { number, .. } => {
+                    self.events.push(format!("case-wrong:{number}"));
+                }
+                Event::TestCaseComparison { .. } => {}
                 _ => panic!("unexpected event while testing watch"),
             }
         }
@@ -490,8 +500,9 @@ mod tests {
             &RunnerConfig::default(),
             vec![source.clone()],
             &mut reporter,
-            |_, problem, language, _, debug, reporter| {
+            |_, problem, run_source, language, _, debug, reporter| {
                 assert_eq!(problem.index, "A");
+                assert_eq!(run_source, source);
                 assert_eq!(language, Language::Python);
                 assert!(!debug);
                 reporter.report(Event::TestRunStarted {
@@ -602,28 +613,155 @@ mod tests {
             problems: vec![problem("A"), problem("D")],
         };
 
-        let sources = build_watched_sources(destination, &contest).unwrap();
+        let sources = ContestSources::new(destination, &contest);
 
-        let cpp = resolve_watched_source(&sources, &destination.join("A.cpp")).unwrap();
+        let (problem, cpp) = sources.classify(&destination.join("A.cpp")).unwrap();
 
-        assert_eq!(cpp.problem, 0);
-        assert_eq!(cpp.language, Language::Cpp);
+        assert_eq!(problem, 0);
+        assert_eq!(cpp.language(), Language::Cpp);
 
-        let python = resolve_watched_source(&sources, &destination.join("A.py")).unwrap();
+        let (problem, python) = sources.classify(&destination.join("A.py")).unwrap();
 
-        assert_eq!(python.problem, 0);
-        assert_eq!(python.language, Language::Python);
+        assert_eq!(problem, 0);
+        assert_eq!(python.language(), Language::Python);
 
-        assert!(resolve_watched_source(&sources, &destination.join("D_brute.py")).is_none());
-
-        assert!(
-            resolve_watched_source(&sources, &destination.join("tempCodeRunnerFile.py")).is_none()
-        );
-
-        assert!(resolve_watched_source(&sources, &destination.join("A.rs")).is_none());
+        assert!(sources.classify(&destination.join("D_brute.py")).is_none());
 
         assert!(
-            resolve_watched_source(&sources, &destination.join("nested").join("A.cpp")).is_none()
+            sources
+                .classify(&destination.join("tempCodeRunnerFile.py"))
+                .is_none()
         );
+
+        assert!(sources.classify(&destination.join("A.rs")).is_none());
+
+        assert!(
+            sources
+                .classify(&destination.join("nested").join("A.cpp"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn plain_watch_runs_each_saved_source_by_name_and_skips_the_rest() {
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path();
+        let contest = contest(vec![problem("A"), problem("A.2"), problem("D")]);
+        let files = [
+            "D.2.py",
+            "D.retry.cpp",
+            "A.2.cpp",
+            "A.2.3.py",
+            "A.3.cpp",
+            "D_gen.py",
+            "A.2_brute.py",
+            "D.cpp~",
+            "D.2.py.tmp",
+            ".D.2.py.swp",
+            "E.2.py",
+            "d.9.py",
+        ];
+        for file in files {
+            std::fs::write(destination.join(file), "source").unwrap();
+        }
+        std::fs::create_dir(destination.join("D.4.py")).unwrap();
+        std::fs::create_dir(destination.join("nested")).unwrap();
+        std::fs::write(destination.join("nested").join("D.5.py"), "source").unwrap();
+        let mut paths: Vec<_> = files.iter().map(|file| destination.join(file)).collect();
+        paths.extend([
+            destination.join("D.3.py"),
+            destination.join("D.4.py"),
+            destination.join("nested").join("D.5.py"),
+        ]);
+        let mut runs = Vec::new();
+        let mut reporter = RecordingReporter::default();
+
+        process_changed_paths_with(
+            destination,
+            &contest,
+            &RunnerConfig::default(),
+            paths,
+            &mut reporter,
+            |_, problem, source, language, _, _, _| {
+                runs.push((problem.index.clone(), source.to_path_buf(), language));
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            runs,
+            [
+                ("D".into(), destination.join("D.2.py"), Language::Python),
+                ("D".into(), destination.join("D.retry.cpp"), Language::Cpp),
+                ("A.2".into(), destination.join("A.2.cpp"), Language::Cpp),
+                ("A.2".into(), destination.join("A.2.3.py"), Language::Python),
+                ("A".into(), destination.join("A.3.cpp"), Language::Cpp),
+            ]
+        );
+    }
+
+    #[test]
+    fn plain_watch_tests_the_saved_file_itself() {
+        let python = ["python3", "python"]
+            .into_iter()
+            .find(|python| {
+                std::process::Command::new(python)
+                    .arg("--version")
+                    .output()
+                    .is_ok_and(|output| output.status.success())
+            })
+            .expect("watch test requires Python");
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path();
+        let mut problem = problem("D");
+        problem.sample_count = 1;
+        workspace::save_samples(
+            destination,
+            &problem,
+            &[crate::model::Sample {
+                input: "\n".into(),
+                output: "2\n".into(),
+            }],
+        )
+        .unwrap();
+        let contest = contest(vec![problem]);
+        workspace::save_metadata(destination, &contest).unwrap();
+        std::fs::write(destination.join("D.py"), "print(1)\n").unwrap();
+        std::fs::write(destination.join("D.2.py"), "print(2)\n").unwrap();
+        let runner = RunnerConfig {
+            python: python.into(),
+            ..RunnerConfig::default()
+        };
+
+        for (file, verdict) in [
+            ("D.2.py", "case-accepted:1"),
+            ("D.py", "case-wrong:1"),
+            ("D.2.py", "case-accepted:1"),
+        ] {
+            let source = destination.join(file);
+            let mut reporter = RecordingReporter::default();
+            process_changed_paths(
+                destination,
+                &contest,
+                &runner,
+                vec![source.clone()],
+                &mut reporter,
+            )
+            .unwrap();
+            assert_eq!(
+                reporter.events,
+                [
+                    format!("changed:{}", source.display()),
+                    "test-started:D:1".into(),
+                    verdict.into(),
+                    format!(
+                        "test-finished:D:{}:1",
+                        u8::from(verdict == "case-accepted:1")
+                    ),
+                ],
+                "{file}"
+            );
+        }
     }
 }

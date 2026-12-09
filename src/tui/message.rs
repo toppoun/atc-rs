@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use crate::language::Language;
 use crate::model::Sample;
+use crate::source_name::SourceName;
 use crate::stress::CandidateFailureKind;
 
 pub type RunId = u64;
@@ -161,7 +162,11 @@ impl RunKind {
 pub struct RunRequest {
     pub run_id: RunId,
     pub target: RunTarget,
-    pub language: Language,
+    /// The exact source file this request runs, fixed when the request is issued. The
+    /// language comes from it. The executor reads the name again under the registered
+    /// metadata before running and never substitutes another source of the problem, also
+    /// when the scheduler requeues the request.
+    pub(crate) source: SourceName,
     pub debug: bool,
     pub kind: RunKind,
 }
@@ -169,6 +174,10 @@ pub struct RunRequest {
 impl RunRequest {
     pub(crate) fn matches(&self, target: &RunTarget, run_id: RunId) -> bool {
         self.target == *target && self.run_id == run_id
+    }
+
+    pub(crate) fn language(&self) -> Language {
+        self.source.language()
     }
 }
 
@@ -179,9 +188,13 @@ pub enum RunWorkerCommand {
         target: RunTarget,
         run_id: RunId,
     },
-    RetireUserInputRuns {
+    /// `source` of `target` was removed. Its stored attempts and results are invalidated and,
+    /// in a Workspace watch, its Stress is cancelled. When it was the current source,
+    /// `retired_before` retires the User Input requests before that revision.
+    SourceRemoved {
         target: RunTarget,
-        before_source_revision: u64,
+        source: SourceName,
+        retired_before: Option<u64>,
     },
     WorkspaceSave {
         permit: WorkspaceSavePermit,
@@ -193,7 +206,7 @@ impl RunWorkerCommand {
     pub(crate) fn target(&self) -> &RunTarget {
         match self {
             Self::Run(request) => &request.target,
-            Self::CancelStress { target, .. } | Self::RetireUserInputRuns { target, .. } => target,
+            Self::CancelStress { target, .. } | Self::SourceRemoved { target, .. } => target,
             Self::WorkspaceSave { command, .. } => command.target(),
         }
     }
@@ -242,6 +255,8 @@ pub enum UserInputRunTarget {
 
 // Shared only by requests for one task in one execution generation. Removal and physical
 // attempt admission use the same lock, including when the worker command is still queued.
+// The current source is a concrete file (`SourceName`), so removing another source of the
+// same problem and language never retires the current one.
 #[derive(Debug, Clone, Default)]
 pub struct UserInputRunStartGate(Arc<Mutex<SourceRevisions>>);
 
@@ -249,16 +264,16 @@ pub struct UserInputRunStartGate(Arc<Mutex<SourceRevisions>>);
 struct SourceRevisions {
     current: u64,
     retired_before: u64,
-    language: Option<Language>,
+    source: Option<SourceName>,
 }
 
 impl UserInputRunStartGate {
-    pub(super) fn display_source(&self, language: Language) -> u64 {
+    pub(super) fn display_source(&self, source: &SourceName) -> u64 {
         let mut revisions = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        revisions.language = Some(language);
+        revisions.source = Some(source.clone());
         revisions.current
     }
 
@@ -269,27 +284,45 @@ impl UserInputRunStartGate {
             .current
     }
 
-    pub(crate) fn select_source(&self, language: Language) -> u64 {
+    pub(crate) fn select_source(&self, source: &SourceName) -> u64 {
         let mut revisions = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        revisions.language = Some(language);
+        revisions.source = Some(source.clone());
         revisions.advance()
     }
 
-    pub(crate) fn remove_source(&self, language: Language) -> Option<u64> {
+    /// Retires the requests of `source` if it is the current source. Removing any other
+    /// source, including one of the same language, changes nothing.
+    pub(crate) fn remove_source(&self, source: &SourceName) -> Option<u64> {
         let mut revisions = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if revisions.language != Some(language) {
+        if revisions.source.as_ref() != Some(source) {
             return None;
         }
-        revisions.language = None;
+        revisions.source = None;
         let revision = revisions.advance();
         revisions.retired_before = revision;
         Some(revision)
+    }
+
+    /// A gate whose current source is `source` at `source_revision`, as the TUI leaves it
+    /// when it issues a User Input request.
+    #[cfg(test)]
+    pub(crate) fn fixture(source_revision: u64, source: &SourceName) -> Self {
+        let gate = Self::default();
+        {
+            let mut revisions = gate
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            revisions.current = source_revision;
+            revisions.source = Some(source.clone());
+        }
+        gate
     }
 
     #[cfg(test)]
@@ -311,16 +344,24 @@ impl UserInputRunStartGate {
                 .retired_before
     }
 
+    /// Runs `start` (the physical spawn) only for a request of the current source at the
+    /// current revision, and not retired by a removal. A request of an earlier selection, of
+    /// another source shown at the same revision (`display_source`), or of an earlier save of
+    /// the same source never starts. Attempts already started are not affected.
     pub(crate) fn start_if_current<T>(
         &self,
         source_revision: u64,
+        source: &SourceName,
         start: impl FnOnce() -> T,
     ) -> Option<T> {
         let revisions = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if source_revision < revisions.retired_before {
+        if source_revision < revisions.retired_before
+            || source_revision != revisions.current
+            || revisions.source.as_ref() != Some(source)
+        {
             return None;
         }
         // Keep the guard until spawning has finished; a check followed by an unlocked spawn
@@ -367,16 +408,32 @@ impl Eq for UserInputRunSnapshot {}
 #[cfg(test)]
 mod user_input_start_gate_tests {
     use super::*;
+    use std::cell::Cell;
     use std::sync::mpsc;
+
+    fn name(file: &str) -> SourceName {
+        SourceName::fixture(&["D"], file)
+    }
+
+    /// Whether `start_if_current` called its spawn closure for this request.
+    fn spawned(gate: &UserInputRunStartGate, revision: u64, source: &SourceName) -> bool {
+        let called = Cell::new(false);
+        let started = gate.start_if_current(revision, source, || called.set(true));
+        assert_eq!(started.is_some(), called.get());
+        called.get()
+    }
 
     #[test]
     fn removal_and_physical_spawn_share_one_admission_boundary() {
         let gate = UserInputRunStartGate::default();
+        let source = name("D.cpp");
+        let revision = gate.select_source(&source);
         let worker_gate = gate.clone();
+        let worker_source = source.clone();
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let worker = std::thread::spawn(move || {
-            worker_gate.start_if_current(1, || {
+            worker_gate.start_if_current(revision, &worker_source, || {
                 entered_tx.send(()).unwrap();
                 release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
                 "started"
@@ -388,13 +445,145 @@ mod user_input_start_gate_tests {
         release_tx.send(()).unwrap();
         assert_eq!(worker.join().unwrap(), Some("started"));
         assert!(locked_through_spawn);
-        gate.retire_before(2);
-        gate.retire_before(1); // Delayed removal cannot lower the boundary.
+        gate.retire_before(revision + 1);
+        gate.retire_before(revision); // Delayed removal cannot lower the boundary.
         assert!(
-            gate.start_if_current(1, || panic!("retired request spawned"))
+            gate.start_if_current(revision, &source, || panic!("retired request spawned"))
                 .is_none()
         );
-        assert_eq!(gate.start_if_current(3, || "recreated"), Some("recreated"));
+        let recreated = gate.select_source(&source);
+        assert_eq!(
+            gate.start_if_current(recreated, &source, || "recreated"),
+            Some("recreated")
+        );
+    }
+
+    #[test]
+    fn the_gate_identifies_the_current_source_by_file_and_not_by_language() {
+        let gate = UserInputRunStartGate::default();
+        let primary = gate.select_source(&name("D.cpp"));
+        let current = gate.select_source(&name("D.2.cpp"));
+        assert!(current > primary);
+        // A request of the earlier source is superseded by revision, as before.
+        assert!(!gate.is_retired(primary));
+        // Removing other sources of the problem, including one of the same language,
+        // neither retires the current source nor its requests.
+        for other in ["D.cpp", "D.retry.cpp", "D.2.py"] {
+            assert_eq!(gate.remove_source(&name(other)), None, "{other}");
+        }
+        assert!(!gate.is_retired(current));
+        assert!(spawned(&gate, current, &name("D.2.cpp")));
+        // Removing the current source retires everything up to the removal.
+        let removed = gate.remove_source(&name("D.2.cpp")).unwrap();
+        assert!(removed > current);
+        assert!(gate.is_retired(current));
+        assert!(!spawned(&gate, current, &name("D.2.cpp")));
+        // The current source is gone: a later removal of it is not a second removal.
+        assert_eq!(gate.remove_source(&name("D.2.cpp")), None);
+        // Saving another source starts a new current source.
+        let next = gate.select_source(&name("D.retry.cpp"));
+        assert!(next > removed);
+        assert!(spawned(&gate, next, &name("D.retry.cpp")));
+    }
+
+    #[test]
+    fn a_request_starts_only_for_the_current_source_at_the_current_revision() {
+        // Switching to another source of the same language.
+        let gate = UserInputRunStartGate::default();
+        let old = gate.select_source(&name("D.2.cpp"));
+        let switched = gate.select_source(&name("D.cpp"));
+        assert!(!spawned(&gate, old, &name("D.2.cpp")));
+        assert!(spawned(&gate, switched, &name("D.cpp")));
+
+        // Switching to another language.
+        let gate = UserInputRunStartGate::default();
+        let old = gate.select_source(&name("D.cpp"));
+        let switched = gate.select_source(&name("D.py"));
+        assert!(!spawned(&gate, old, &name("D.cpp")));
+        assert!(spawned(&gate, switched, &name("D.py")));
+
+        // A new revision of the same source (saved again).
+        let gate = UserInputRunStartGate::default();
+        let old = gate.select_source(&name("D.2.cpp"));
+        let saved = gate.select_source(&name("D.2.cpp"));
+        assert!(!spawned(&gate, old, &name("D.2.cpp")));
+        assert!(spawned(&gate, saved, &name("D.2.cpp")));
+
+        // Back to the original source: the old request is still of an old revision.
+        let gate = UserInputRunStartGate::default();
+        let old = gate.select_source(&name("D.2.cpp"));
+        gate.select_source(&name("D.cpp"));
+        let back = gate.select_source(&name("D.2.cpp"));
+        assert!(!spawned(&gate, old, &name("D.2.cpp")));
+        assert!(spawned(&gate, back, &name("D.2.cpp")));
+
+        // Another source shown at the same revision (an automatic display).
+        let gate = UserInputRunStartGate::default();
+        let revision = gate.select_source(&name("D.2.cpp"));
+        assert_eq!(gate.display_source(&name("D.cpp")), revision);
+        assert!(!spawned(&gate, revision, &name("D.2.cpp")));
+        assert!(spawned(&gate, revision, &name("D.cpp")));
+
+        // A request naming another file than its revision's source never starts.
+        let gate = UserInputRunStartGate::default();
+        let revision = gate.select_source(&name("D.cpp"));
+        assert!(!spawned(&gate, revision, &name("D.py")));
+        assert!(!spawned(&gate, revision + 1, &name("D.cpp")));
+    }
+
+    #[test]
+    fn removals_retire_only_the_current_source() {
+        // The current source is removed: its request never starts, also after a reselect.
+        let gate = UserInputRunStartGate::default();
+        let current = gate.select_source(&name("D.cpp"));
+        gate.remove_source(&name("D.cpp")).unwrap();
+        assert!(!spawned(&gate, current, &name("D.cpp")));
+        let recreated = gate.select_source(&name("D.cpp"));
+        assert!(!spawned(&gate, current, &name("D.cpp")));
+        assert!(spawned(&gate, recreated, &name("D.cpp")));
+
+        // Another source is removed: the current request still starts.
+        let gate = UserInputRunStartGate::default();
+        let current = gate.select_source(&name("D.cpp"));
+        assert_eq!(gate.remove_source(&name("D.2.cpp")), None);
+        assert!(spawned(&gate, current, &name("D.cpp")));
+    }
+
+    #[test]
+    fn a_selection_change_waits_for_a_spawn_in_progress_and_then_wins() {
+        let gate = UserInputRunStartGate::default();
+        let old = gate.select_source(&name("D.2.cpp"));
+        let worker_gate = gate.clone();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            worker_gate.start_if_current(old, &name("D.2.cpp"), || {
+                entered_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                "started"
+            })
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let selecting_gate = gate.clone();
+        let (selected_tx, selected_rx) = mpsc::channel();
+        let selector = std::thread::spawn(move || {
+            let revision = selecting_gate.select_source(&name("D.cpp"));
+            selected_tx.send(revision).unwrap();
+            revision
+        });
+        // The selection change cannot slip in between the check and the spawn.
+        assert!(
+            selected_rx
+                .recv_timeout(Duration::from_millis(100))
+                .is_err()
+        );
+        release_tx.send(()).unwrap();
+        // The spawn that began first completes; it is an attempt, not a request.
+        assert_eq!(worker.join().unwrap(), Some("started"));
+        let switched = selector.join().unwrap();
+        // A second start of the old request after the change does not happen.
+        assert!(!spawned(&gate, old, &name("D.2.cpp")));
+        assert!(spawned(&gate, switched, &name("D.cpp")));
     }
 }
 
@@ -550,7 +739,7 @@ pub enum Message {
     WorkspaceSource {
         target: RunTarget,
         revision: u64,
-        source: Option<(PathBuf, Language)>,
+        source: Option<(PathBuf, SourceName)>,
     },
     WorkspaceWatchWarning(Option<String>),
     WorkspaceWatchInvalidated,
@@ -560,15 +749,17 @@ pub enum Message {
         snapshot: Arc<UserInputRunSnapshot>,
         event: UserInputRunEvent,
     },
+    /// A save of `name`, a regular file at `path` directly in the Contest directory.
     SourceChanged {
         problem: usize,
         path: PathBuf,
-        language: Language,
+        name: SourceName,
     },
+    /// `path` is gone or no longer a runnable source.
     SourceRemoved {
         problem: usize,
         path: PathBuf,
-        language: Language,
+        name: SourceName,
     },
 
     WatcherFailed(io::Error),

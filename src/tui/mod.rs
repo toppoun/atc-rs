@@ -25,6 +25,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 
 use std::collections::VecDeque;
+use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -38,7 +39,7 @@ use crate::error::AppError;
 use crate::language::{Language, PythonRuntime};
 use crate::model::Contest;
 use crate::ui::{Event, Reporter};
-use app::WatchApp;
+use app::{SourceState, WatchApp};
 use detail_layout::{DetailAnalysisCommand, DetailAnalysisResult};
 pub(crate) use detail_layout::{
     DetailAnalysisCommand as SessionDetailAnalysisCommand,
@@ -279,17 +280,46 @@ impl OpenSourceModal {
     }
 }
 
+/// The language of the selected source when it is the primary source in `destination`.
+/// Open Source, Open Template, and Submit still list primary sources only.
 fn canonical_current_source_language(
     destination: &Path,
     app: &WatchApp,
     problem: usize,
 ) -> Option<Language> {
-    let problem = app.problems().get(problem)?;
-    let source = problem.source.as_ref()?;
-    crate::workspace::source_file_path(destination, &problem.index, source.language)
-        .ok()
-        .filter(|path| *path == source.path)
-        .map(|_| source.language)
+    app.problems()
+        .get(problem)?
+        .source
+        .as_ref()
+        .and_then(|source| primary_source_language(destination, source))
+}
+
+fn primary_source_language(destination: &Path, source: &SourceState) -> Option<Language> {
+    (source.name().is_primary() && source.path() == destination.join(source.name().file_name()))
+        .then(|| source.language())
+}
+
+/// The primary source of `problem` in `app`'s Contest, as a selectable source at `path`.
+fn primary_source_state(
+    app: &WatchApp,
+    problem: usize,
+    language: Language,
+    path: PathBuf,
+) -> io::Result<SourceState> {
+    let index = &app
+        .problems()
+        .get(problem)
+        .ok_or_else(|| io::Error::other("problem is not in this contest"))?
+        .index;
+    let labels = app.problems().iter().map(|problem| problem.index.as_str());
+    crate::source_name::primary_source_name(labels, index, language)
+        .and_then(|name| SourceState::new(path, name))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("not the {} source of problem {index}", language.extension()),
+            )
+        })
 }
 
 fn submission_view_state(app: &WatchApp, hub: &SubmissionHub) -> submission::SubmissionViewState {
@@ -476,8 +506,16 @@ impl OpenSourceController {
             target
         };
 
+        let source = match primary_source_state(app, problem, language, target.clone()) {
+            Ok(source) => source,
+            Err(error) => {
+                self.set_error(error.to_string());
+                return Ok(true);
+            }
+        };
         let previous_problem = app.selected_problem();
-        app.select_source(problem, target.clone(), language);
+        // Opening selects the source without running it and is not recorded as a save.
+        app.source_opened(problem, source);
         sync_user_inputs_on_problem_entry(app, previous_problem, Some(&self.destination));
         let launch = editor.launch(&resolved, &target);
         match launch {
@@ -1059,15 +1097,7 @@ impl EditorTargetController {
 
     fn open_template(&mut self, app: &WatchApp) -> bool {
         let current_language = app.current_problem().and_then(|problem| {
-            let source = problem.source.as_ref()?;
-            crate::workspace::source_file_path(
-                &self.current_destination,
-                &problem.index,
-                source.language,
-            )
-            .ok()
-            .filter(|path| *path == source.path)
-            .map(|_| source.language)
+            primary_source_language(&self.current_destination, problem.source.as_ref()?)
         });
         self.modal = Some(OpenTemplateModal::new(
             self.templates_dir.clone(),
@@ -1442,7 +1472,8 @@ pub(crate) enum SessionExit {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct RefreshResumeState {
     problem_index: Option<String>,
-    source_language: Option<Language>,
+    /// The file name of the selected source, kept only in memory for this session.
+    source_file_name: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -1478,15 +1509,14 @@ impl RefreshResumeState {
             return Self::default();
         };
         let problem_index = problem.index.clone();
-        let source_language = problem.source.as_ref().and_then(|source| {
-            crate::workspace::source_file_path(destination, &problem_index, source.language)
-                .ok()
-                .filter(|path| *path == source.path)
-                .map(|_| source.language)
-        });
+        let source_file_name = problem
+            .source
+            .as_ref()
+            .filter(|source| source.path() == destination.join(source.name().file_name()))
+            .map(|source| source.name().file_name().to_owned());
         Self {
             problem_index: Some(problem_index),
-            source_language,
+            source_file_name,
         }
     }
 
@@ -1503,15 +1533,25 @@ impl RefreshResumeState {
         };
         app.select_problem(problem);
 
-        let Some(language) = self.source_language else {
+        let Some(file_name) = self.source_file_name.as_deref() else {
             return;
         };
-        let Ok(path) = crate::workspace::source_file_path(destination, problem_index, language)
+        // Restore the selection only while it is still a source of the same problem under
+        // the refreshed labels and still a runnable file. Never fall back to another source.
+        let labels = || app.problems().iter().map(|problem| problem.index.as_str());
+        let Some(name) = crate::source_name::parse_source_name(labels(), OsStr::new(file_name))
+            .filter(|name| name.index() == problem_index)
         else {
             return;
         };
-        if path.is_file() {
-            app.select_source(problem, path, language);
+        if !matches!(
+            crate::workspace::check_source_file(destination, labels(), &name),
+            Ok(crate::workspace::SourceFileCheck::Runnable)
+        ) {
+            return;
+        }
+        if let Some(source) = SourceState::new(destination.join(file_name), name) {
+            app.source_opened(problem, source);
         }
     }
 }
@@ -2658,7 +2698,7 @@ pub(crate) struct SessionFrontend<R> {
 pub(crate) struct SavedSource {
     pub(crate) target: message::RunTarget,
     pub(crate) path: std::path::PathBuf,
-    pub(crate) language: Language,
+    pub(crate) name: crate::source_name::SourceName,
 }
 
 pub(crate) enum SavedViewEvent {
@@ -3178,10 +3218,12 @@ fn handle_messages_with_destination(
             Ok(Message::SourceChanged {
                 problem,
                 path,
-                language,
+                name,
             }) => {
                 let previous_problem = app.selected_problem();
-                if app.source_changed(problem, path, language) {
+                if let Some(source) = SourceState::new(path, name)
+                    && app.source_saved(problem, source)
+                {
                     sync_user_inputs_on_problem_entry(app, previous_problem, current_destination);
                     changed = true;
                     queue_problem_run(app, problem, run_tx)?;
@@ -3195,26 +3237,27 @@ fn handle_messages_with_destination(
             Ok(Message::SourceRemoved {
                 problem,
                 path,
-                language,
+                name,
             }) => {
-                let stress = app
-                    .active_stress_identity()
-                    .filter(|(active, _)| *active == problem);
-                if let Some((target, before_source_revision)) =
-                    app.source_removed(problem, &path, language)
-                {
-                    changed = true;
-                    send_run_worker_command(
-                        run_tx,
-                        RunWorkerCommand::RetireUserInputRuns {
-                            target: target.clone(),
-                            before_source_revision,
-                        },
-                    )?;
-                    if let Some((_, run_id)) = stress {
+                if let Some(removal) = app.source_removed(problem, &path, &name) {
+                    changed |= removal.changed;
+                    if let Some(retired_before) = removal.retired_before {
                         send_run_worker_command(
                             run_tx,
-                            RunWorkerCommand::CancelStress { target, run_id },
+                            RunWorkerCommand::SourceRemoved {
+                                target: removal.target.clone(),
+                                source: name,
+                                retired_before: Some(retired_before),
+                            },
+                        )?;
+                    }
+                    if let Some(run_id) = removal.stress {
+                        send_run_worker_command(
+                            run_tx,
+                            RunWorkerCommand::CancelStress {
+                                target: removal.target,
+                                run_id,
+                            },
                         )?;
                     }
                 }
@@ -5566,7 +5609,7 @@ mod tests {
         let mut view = select_on_unblocked_save(SavedSource {
             target: app.run_target(1),
             path: destination.join("B.py"),
-            language: Language::Python,
+            name: crate::source_name::SourceName::fixture(&["A", "B"], "B.py"),
         });
         assert!(app.begin_new_user_input().unwrap());
         assert!(app.edit_user_input_insert("pending draft"));
@@ -5610,7 +5653,7 @@ mod tests {
         let mut view = select_on_unblocked_save(SavedSource {
             target: app.run_target(1),
             path: destination.join("B.py"),
-            language: Language::Python,
+            name: crate::source_name::SourceName::fixture(&["A", "B"], "B.py"),
         });
         let hub = SubmissionHub::new();
         let mut submit = SubmitController::new(
@@ -5804,7 +5847,7 @@ mod tests {
             RunWorkerCommand::CancelStress { target, run_id } => {
                 panic!("expected run command, got stress cancellation {target:?}/{run_id}")
             }
-            RunWorkerCommand::RetireUserInputRuns { .. } => {
+            RunWorkerCommand::SourceRemoved { .. } => {
                 panic!("expected run command, got User Input retirement")
             }
             RunWorkerCommand::WorkspaceSave { .. } => {
@@ -7594,8 +7637,8 @@ mod tests {
             );
             assert!(!controller.modal_active());
             let source = app.current_problem().unwrap().source.as_ref().unwrap();
-            assert_eq!(source.language, selected);
-            assert_eq!(source.path, selected_path);
+            assert_eq!(source.language(), selected);
+            assert_eq!(source.path(), selected_path);
             match mode {
                 EditorLaunchMode::External => {
                     assert_eq!(editor.external_targets, [selected_path]);
@@ -7667,8 +7710,8 @@ mod tests {
             std::slice::from_ref(&target)
         );
         let source = app.current_problem().unwrap().source.as_ref().unwrap();
-        assert_eq!(source.path, target);
-        assert_eq!(source.language, Language::Python);
+        assert_eq!(source.path(), target);
+        assert_eq!(source.language(), Language::Python);
         assert!(!controller.modal_active());
     }
 
@@ -7705,7 +7748,12 @@ mod tests {
         assert!(!temp.path().join("A.py").exists());
         assert!(creator.calls.is_empty());
         assert_eq!(
-            app.current_problem().unwrap().source.as_ref().unwrap().path,
+            app.current_problem()
+                .unwrap()
+                .source
+                .as_ref()
+                .unwrap()
+                .path(),
             cpp
         );
         assert!(
@@ -7739,7 +7787,12 @@ mod tests {
         );
         assert!(resolved.external_targets.is_empty());
         assert_eq!(
-            app.current_problem().unwrap().source.as_ref().unwrap().path,
+            app.current_problem()
+                .unwrap()
+                .source
+                .as_ref()
+                .unwrap()
+                .path(),
             cpp
         );
 
@@ -7769,7 +7822,12 @@ mod tests {
             Some(Language::Python)
         );
         assert_eq!(
-            app.current_problem().unwrap().source.as_ref().unwrap().path,
+            app.current_problem()
+                .unwrap()
+                .source
+                .as_ref()
+                .unwrap()
+                .path(),
             python
         );
         assert!(
@@ -7820,7 +7878,12 @@ mod tests {
         );
         assert!(editor.external_targets.is_empty());
         assert_eq!(
-            app.current_problem().unwrap().source.as_ref().unwrap().path,
+            app.current_problem()
+                .unwrap()
+                .source
+                .as_ref()
+                .unwrap()
+                .path(),
             cpp
         );
         assert!(controller.modal_active());
@@ -7853,7 +7916,12 @@ mod tests {
 
         assert!(error.to_string().contains("restore the TUI terminal"));
         assert_eq!(
-            app.current_problem().unwrap().source.as_ref().unwrap().path,
+            app.current_problem()
+                .unwrap()
+                .source
+                .as_ref()
+                .unwrap()
+                .path(),
             python
         );
         assert!(controller.modal_active());
@@ -8221,7 +8289,7 @@ mod tests {
         let mut mismatched = app();
         assert!(mismatched.source_changed(
             0,
-            temp.path().join("unexpected-location.py"),
+            temp.path().join("unexpected-location").join("A.py"),
             Language::Python,
         ));
         let mut controller =
@@ -10141,8 +10209,8 @@ mod tests {
         old_tx
             .send(Message::SourceChanged {
                 problem: 0,
-                path: PathBuf::from("old-session-A.cpp"),
-                language: Language::Cpp,
+                path: PathBuf::from("old-session").join("A.cpp"),
+                name: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),
             })
             .unwrap();
         assert!(handle_messages(&mut old_app, &old_rx, &run_tx).unwrap());
@@ -10153,8 +10221,8 @@ mod tests {
                 .source
                 .as_ref()
                 .unwrap()
-                .path,
-            PathBuf::from("old-session-A.cpp")
+                .path(),
+            PathBuf::from("old-session").join("A.cpp")
         );
 
         release_tx.send(()).unwrap();
@@ -10255,8 +10323,8 @@ mod tests {
         old_tx
             .send(Message::SourceChanged {
                 problem: 0,
-                path: PathBuf::from("old-session-still-live.cpp"),
-                language: Language::Cpp,
+                path: PathBuf::from("old-session-still-live").join("A.cpp"),
+                name: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),
             })
             .unwrap();
         assert!(handle_messages(&mut old_app, &old_rx, &run_tx).unwrap());
@@ -10267,8 +10335,8 @@ mod tests {
                 .source
                 .as_ref()
                 .unwrap()
-                .path,
-            PathBuf::from("old-session-still-live.cpp")
+                .path(),
+            PathBuf::from("old-session-still-live").join("A.cpp")
         );
 
         release_tx.send(()).unwrap();
@@ -10292,8 +10360,8 @@ mod tests {
         old_tx
             .send(Message::SourceChanged {
                 problem: 0,
-                path: PathBuf::from("old-session-after-repair-failure.cpp"),
-                language: Language::Cpp,
+                path: PathBuf::from("old-session-after-repair-failure").join("A.cpp"),
+                name: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),
             })
             .unwrap();
         assert!(handle_messages(&mut old_app, &old_rx, &run_tx).unwrap());
@@ -10304,8 +10372,8 @@ mod tests {
                 .source
                 .as_ref()
                 .unwrap()
-                .path,
-            PathBuf::from("old-session-after-repair-failure.cpp")
+                .path(),
+            PathBuf::from("old-session-after-repair-failure").join("A.cpp")
         );
     }
 
@@ -10806,7 +10874,7 @@ mod tests {
 
         assert!(controller.refresh_requested);
         assert_eq!(resume.problem_index.as_deref(), Some("A"));
-        assert_eq!(resume.source_language, Some(Language::Python));
+        assert_eq!(resume.source_file_name.as_deref(), Some("A.py"));
     }
 
     #[test]
@@ -11098,8 +11166,8 @@ mod tests {
 
         assert_eq!(fresh.current_problem().unwrap().index, "D");
         let source = fresh.current_problem().unwrap().source.as_ref().unwrap();
-        assert_eq!(source.path, python);
-        assert_eq!(source.language, Language::Python);
+        assert_eq!(source.path(), python);
+        assert_eq!(source.language(), Language::Python);
         assert_eq!(fresh.selected_case(), 0);
         assert_eq!(
             fresh.current_problem().unwrap().run.phase,
@@ -11110,6 +11178,224 @@ mod tests {
             app::StressPhase::Idle
         );
         assert_eq!(fresh.current_problem().unwrap().run.id, None);
+    }
+
+    #[test]
+    fn refresh_resume_restores_a_valid_alternate_selection_and_never_falls_back() {
+        let temp = tempfile::tempdir().unwrap();
+        let contest = contest_with_problems(&[1, 1, 1, 1]);
+        std::fs::write(temp.path().join("D.py"), "print(1)\n").unwrap();
+        std::fs::write(temp.path().join("D.retry.py"), "print(2)\n").unwrap();
+        let mut old = WatchApp::new(&contest, vec![1; 4]).unwrap();
+        let name = crate::source_name::SourceName::fixture(&["A", "B", "C", "D"], "D.retry.py");
+        let selected = SourceState::new(temp.path().join("D.retry.py"), name).unwrap();
+        assert!(old.source_saved(3, selected.clone()));
+        let resume = RefreshResumeState::capture(&old, temp.path());
+        assert_eq!(resume.source_file_name.as_deref(), Some("D.retry.py"));
+
+        // Still a source of the same problem under the refreshed labels: restored.
+        let mut fresh = WatchApp::new(&contest, vec![1; 4]).unwrap();
+        resume.apply(&mut fresh, temp.path());
+        assert_eq!(
+            fresh.current_problem().unwrap().source.as_ref(),
+            Some(&selected)
+        );
+        assert_eq!(fresh.current_problem().unwrap().run.id, None);
+
+        // The refreshed labels read the name differently: not restored, no fallback.
+        let mut relabeled = contest_with_problems(&[1, 1, 1, 1]);
+        relabeled.problems[2].index = "D.retry".into();
+        let mut other_labels = WatchApp::new(&relabeled, vec![1; 4]).unwrap();
+        resume.apply(&mut other_labels, temp.path());
+        assert_eq!(other_labels.current_problem().unwrap().index, "D");
+        assert!(other_labels.current_problem().unwrap().source.is_none());
+
+        // Deleted since: not restored, and D.py is not selected instead.
+        std::fs::remove_file(temp.path().join("D.retry.py")).unwrap();
+        let mut deleted = WatchApp::new(&contest, vec![1; 4]).unwrap();
+        resume.apply(&mut deleted, temp.path());
+        assert_eq!(deleted.current_problem().unwrap().index, "D");
+        assert!(deleted.current_problem().unwrap().source.is_none());
+
+        // Replaced by a directory: not a runnable alternate, not restored.
+        std::fs::create_dir(temp.path().join("D.retry.py")).unwrap();
+        let mut directory = WatchApp::new(&contest, vec![1; 4]).unwrap();
+        resume.apply(&mut directory, temp.path());
+        assert!(directory.current_problem().unwrap().source.is_none());
+    }
+
+    /// A.py runs Stress (started from A.py) while A.cpp is opened afterwards.
+    fn python_stress_with_cpp_selected() -> (WatchApp, RunRequest) {
+        let mut app = app_with_problems(&[1]);
+        assert!(app.select_source(0, PathBuf::from("A.py"), Language::Python));
+        let stress = app.queue_stress(0, 1).unwrap();
+        assert!(app.run_started(0, stress.run_id));
+        assert!(app.stress_event(
+            0,
+            stress.run_id,
+            message::StressEvent::Started {
+                base_seed: 1,
+                case_limit: None,
+            }
+        ));
+        assert!(app.select_source(0, PathBuf::from("A.cpp"), Language::Cpp));
+        (app, stress)
+    }
+
+    fn remove(app: &mut WatchApp, file: &str) -> Vec<RunWorkerCommand> {
+        let (tx, rx) = mpsc::channel();
+        let (run_tx, run_rx) = mpsc::channel();
+        tx.send(Message::SourceRemoved {
+            problem: 0,
+            path: PathBuf::from(file),
+            name: crate::source_name::SourceName::fixture(&["A"], file),
+        })
+        .unwrap();
+        handle_messages(app, &rx, &run_tx).unwrap();
+        run_rx.try_iter().collect()
+    }
+
+    #[test]
+    fn removal_commands_follow_the_removed_source_not_the_problem() {
+        // Selected A.cpp removed while A.py runs Stress: the selection retires, A.py runs on.
+        let (mut app, stress) = python_stress_with_cpp_selected();
+        let commands = remove(&mut app, "A.cpp");
+        assert!(
+            matches!(
+                commands.as_slice(),
+                [RunWorkerCommand::SourceRemoved { source, retired_before: Some(_), .. }]
+                    if source.file_name() == "A.cpp"
+            ),
+            "{commands:?}"
+        );
+        assert!(app.current_problem().unwrap().source.is_none());
+        assert_eq!(app.active_stress_identity(), Some((0, stress.run_id)));
+
+        // Running A.py removed while A.cpp is selected: only that Stress is cancelled.
+        let (mut app, stress) = python_stress_with_cpp_selected();
+        let commands = remove(&mut app, "A.py");
+        assert_eq!(
+            commands,
+            [RunWorkerCommand::CancelStress {
+                target: app.run_target(0),
+                run_id: stress.run_id,
+            }]
+        );
+        assert_eq!(
+            app.current_problem()
+                .unwrap()
+                .source
+                .as_ref()
+                .unwrap()
+                .path(),
+            Path::new("A.cpp")
+        );
+        assert_eq!(app.active_stress_identity(), None);
+
+        // Selected and running both A.py: both stop.
+        let mut app = app_with_problems(&[1]);
+        assert!(app.select_source(0, PathBuf::from("A.py"), Language::Python));
+        let stress = app.queue_stress(0, 1).unwrap();
+        assert!(app.run_started(0, stress.run_id));
+        let commands = remove(&mut app, "A.py");
+        assert!(
+            matches!(
+                commands.as_slice(),
+                [
+                    RunWorkerCommand::SourceRemoved { retired_before: Some(_), .. },
+                    RunWorkerCommand::CancelStress { run_id, .. },
+                ] if *run_id == stress.run_id
+            ),
+            "{commands:?}"
+        );
+        assert!(app.current_problem().unwrap().source.is_none());
+
+        // Neither selected nor running: nothing is sent and nothing changes.
+        let (mut app, stress) = python_stress_with_cpp_selected();
+        assert!(remove(&mut app, "A.retry.cpp").is_empty());
+        assert_eq!(app.active_stress_identity(), Some((0, stress.run_id)));
+        assert!(app.current_problem().unwrap().source.is_some());
+    }
+
+    #[test]
+    fn saving_removing_and_resaving_alternate_sources_through_messages() {
+        let mut app = app_with_problems(&[1, 1]);
+        let labels = ["A", "B"];
+        let name = |file| crate::source_name::SourceName::fixture(&labels, file);
+        let (tx, rx) = mpsc::channel();
+        let (run_tx, run_rx) = mpsc::channel();
+
+        tx.send(Message::SourceChanged {
+            problem: 1,
+            path: PathBuf::from("B.cpp"),
+            name: name("B.cpp"),
+        })
+        .unwrap();
+        tx.send(Message::SourceChanged {
+            problem: 1,
+            path: PathBuf::from("B.2.cpp"),
+            name: name("B.2.cpp"),
+        })
+        .unwrap();
+        assert!(handle_messages(&mut app, &rx, &run_tx).unwrap());
+        let requests = received_runs(&run_rx);
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| request.source.file_name())
+                .collect::<Vec<_>>(),
+            ["B.cpp", "B.2.cpp"]
+        );
+        assert!(requests[1].run_id > requests[0].run_id);
+        let selected = app.current_problem().unwrap().source.clone().unwrap();
+        assert_eq!(selected.name().file_name(), "B.2.cpp");
+
+        // A message whose path and name disagree is not a source.
+        tx.send(Message::SourceChanged {
+            problem: 1,
+            path: PathBuf::from("B.cpp"),
+            name: name("B.retry.cpp"),
+        })
+        .unwrap();
+        // Removing a source that is not selected changes nothing and retires nothing.
+        tx.send(Message::SourceRemoved {
+            problem: 1,
+            path: PathBuf::from("B.cpp"),
+            name: name("B.cpp"),
+        })
+        .unwrap();
+        handle_messages(&mut app, &rx, &run_tx).unwrap();
+        assert!(run_rx.try_recv().is_err());
+        assert_eq!(
+            app.current_problem().unwrap().source.as_ref(),
+            Some(&selected)
+        );
+
+        // Removing the selected source retires its User Input runs and runs nothing else.
+        tx.send(Message::SourceRemoved {
+            problem: 1,
+            path: PathBuf::from("B.2.cpp"),
+            name: name("B.2.cpp"),
+        })
+        .unwrap();
+        assert!(handle_messages(&mut app, &rx, &run_tx).unwrap());
+        assert!(matches!(
+            run_rx.try_iter().collect::<Vec<_>>().as_slice(),
+            [RunWorkerCommand::SourceRemoved { .. }]
+        ));
+        assert!(app.current_problem().unwrap().source.is_none());
+
+        // A save of another source selects and runs it.
+        tx.send(Message::SourceChanged {
+            problem: 1,
+            path: PathBuf::from("B.retry.py"),
+            name: name("B.retry.py"),
+        })
+        .unwrap();
+        assert!(handle_messages(&mut app, &rx, &run_tx).unwrap());
+        let request = received_run(&run_rx);
+        assert_eq!(request.source.file_name(), "B.retry.py");
+        assert_eq!(request.language(), Language::Python);
     }
 
     #[test]
@@ -11147,7 +11433,7 @@ mod tests {
         old.toggle_samples_pane();
         let resume = RefreshResumeState::capture(&old, temp.path());
         assert_eq!(resume.problem_index.as_deref(), Some("B"));
-        assert_eq!(resume.source_language, None);
+        assert_eq!(resume.source_file_name, None);
         let mut preferences = FrontendPreferences::default();
         preferences.capture(&old);
 
@@ -11170,8 +11456,8 @@ mod tests {
         old_tx
             .send(Message::SourceChanged {
                 problem: 0,
-                path: PathBuf::from("old-session-A.py"),
-                language: Language::Python,
+                path: PathBuf::from("old-session").join("A.py"),
+                name: crate::source_name::SourceName::primary_fixture("A", Language::Python),
             })
             .unwrap();
 
@@ -11185,8 +11471,8 @@ mod tests {
                 .source
                 .as_ref()
                 .unwrap()
-                .path,
-            PathBuf::from("old-session-A.py")
+                .path(),
+            PathBuf::from("old-session").join("A.py")
         );
     }
 
@@ -11487,19 +11773,19 @@ mod tests {
         tx.send(Message::SourceChanged {
             problem: 0,
             path: PathBuf::from("A.cpp"),
-            language: Language::Cpp,
+            name: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),
         })
         .unwrap();
         tx.send(Message::SourceChanged {
             problem: 1,
             path: PathBuf::from("B.cpp"),
-            language: Language::Cpp,
+            name: crate::source_name::SourceName::primary_fixture("B", Language::Cpp),
         })
         .unwrap();
         tx.send(Message::SourceChanged {
             problem: 1,
             path: PathBuf::from("B.py"),
-            language: Language::Python,
+            name: crate::source_name::SourceName::primary_fixture("B", Language::Python),
         })
         .unwrap();
 
@@ -11511,8 +11797,8 @@ mod tests {
         assert_eq!(problem.index, "B");
         assert_eq!(app.selected_case(), 0);
         let source = problem.source.as_ref().unwrap();
-        assert_eq!(source.path, Path::new("B.py"));
-        assert_eq!(source.language, Language::Python);
+        assert_eq!(source.path(), Path::new("B.py"));
+        assert_eq!(source.language(), Language::Python);
     }
 
     #[test]
@@ -11527,7 +11813,7 @@ mod tests {
             tx.send(Message::SourceChanged {
                 problem: 0,
                 path: PathBuf::from("A.cpp"),
-                language: Language::Cpp,
+                name: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),
             })
             .unwrap();
         }
@@ -11536,7 +11822,7 @@ mod tests {
         tx.send(Message::SourceChanged {
             problem: 0,
             path: PathBuf::from("A.py"),
-            language: Language::Python,
+            name: crate::source_name::SourceName::primary_fixture("A", Language::Python),
         })
         .unwrap();
 
@@ -11549,7 +11835,7 @@ mod tests {
                 .source
                 .as_ref()
                 .unwrap()
-                .language,
+                .language(),
             Language::Cpp
         );
 
@@ -11572,7 +11858,7 @@ mod tests {
                 .source
                 .as_ref()
                 .unwrap()
-                .language,
+                .language(),
             Language::Python
         );
 
@@ -11581,7 +11867,7 @@ mod tests {
         assert_eq!(second_requests.len(), 1);
         assert_eq!(second_requests[0].run_id, MAX_MESSAGES_PER_TICK as u64 + 1);
         assert_eq!(second_requests[0].target, app.run_target(0));
-        assert_eq!(second_requests[0].language, Language::Python);
+        assert_eq!(second_requests[0].language(), Language::Python);
     }
 
     #[test]
@@ -11821,7 +12107,7 @@ mod tests {
         tx.send(Message::SourceChanged {
             problem: 1,
             path: PathBuf::from("B.py"),
-            language: Language::Python,
+            name: crate::source_name::SourceName::primary_fixture("B", Language::Python),
         })
         .unwrap();
 
@@ -11835,7 +12121,7 @@ mod tests {
 
         assert_eq!(request.run_id, 1);
         assert_eq!(request.target, app.run_target(1));
-        assert_eq!(request.language, Language::Python);
+        assert_eq!(request.language(), Language::Python);
         assert!(!request.debug);
 
         // Message処理後もkeyboard操作できる
@@ -11901,7 +12187,7 @@ mod tests {
         tx.send(Message::SourceChanged {
             problem: 0,
             path: source,
-            language: Language::Cpp,
+            name: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),
         })
         .unwrap();
         assert!(handle_messages(&mut app, &rx, &run_tx).unwrap());
@@ -11964,7 +12250,7 @@ mod tests {
         tx.send(Message::SourceChanged {
             problem: 0,
             path: PathBuf::from("A.cpp"),
-            language: Language::Cpp,
+            name: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),
         })
         .unwrap();
         tx.send(Message::RunStarted {
@@ -11975,7 +12261,7 @@ mod tests {
         tx.send(Message::SourceChanged {
             problem: 0,
             path: PathBuf::from("A.py"),
-            language: Language::Python,
+            name: crate::source_name::SourceName::primary_fixture("A", Language::Python),
         })
         .unwrap();
         tx.send(Message::RunEvent {
@@ -11999,12 +12285,12 @@ mod tests {
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0].run_id, 1);
         assert_eq!(requests[1].run_id, 2);
-        assert_eq!(requests[1].language, Language::Python);
+        assert_eq!(requests[1].language(), Language::Python);
 
         let run = &app.current_problem().unwrap().run;
         assert_eq!(run.id, Some(2));
         assert_eq!(run.phase, app::RunPhase::Queued);
-        assert_eq!(run.language, Some(Language::Python));
+        assert_eq!(run.language(), Some(Language::Python));
         assert_eq!(run.accepted, 0);
     }
 
@@ -13384,7 +13670,7 @@ mod tests {
             .send(Message::SourceChanged {
                 problem: 1,
                 path: destination.join("B.py"),
-                language: Language::Python,
+                name: crate::source_name::SourceName::primary_fixture("B", Language::Python),
             })
             .unwrap();
         assert!(
@@ -16397,7 +16683,7 @@ mod tests {
         let request = received_run(&run_rx);
 
         assert_eq!(request.target, app.run_target(0));
-        assert_eq!(request.language, Language::Cpp);
+        assert_eq!(request.language(), Language::Cpp);
         assert!(!request.debug);
     }
 
@@ -16445,7 +16731,7 @@ mod tests {
         let request = received_run(&run_rx);
         assert_eq!(request.run_id, 1);
         assert_eq!(request.target, app.run_target(0));
-        assert_eq!(request.language, Language::Cpp);
+        assert_eq!(request.language(), Language::Cpp);
         assert!(request.debug);
         assert!(matches!(
             request.kind,
@@ -16476,7 +16762,7 @@ mod tests {
 
         let request = received_run(&run_rx);
         assert_eq!(request.target, app.run_target(0));
-        assert_eq!(request.language, Language::Cpp);
+        assert_eq!(request.language(), Language::Cpp);
         assert!(matches!(
             request.kind,
             message::RunKind::Stress { count: None, .. }
@@ -16839,7 +17125,7 @@ mod tests {
 
         let request = received_run(&run_rx);
         assert_eq!(request.target, app.run_target(0));
-        assert_eq!(request.language, Language::Cpp);
+        assert_eq!(request.language(), Language::Cpp);
     }
 
     #[test]
@@ -16964,7 +17250,7 @@ mod tests {
         let request = received_run(&run_rx);
 
         assert_eq!(request.target, app.run_target(0));
-        assert_eq!(request.language, Language::Cpp);
+        assert_eq!(request.language(), Language::Cpp);
         assert!(request.debug);
         for kind in [
             detail::DetailSectionKind::Input,
@@ -17020,7 +17306,7 @@ mod tests {
             .send(Message::SourceChanged {
                 problem: 0,
                 path: PathBuf::from("A.cpp"),
-                language: Language::Cpp,
+                name: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),
             })
             .unwrap();
         assert!(handle_messages(&mut app, &message_rx, &run_tx).unwrap());
@@ -17046,7 +17332,7 @@ mod tests {
             .send(Message::SourceChanged {
                 problem: 0,
                 path: PathBuf::from("A.py"),
-                language: Language::Python,
+                name: crate::source_name::SourceName::primary_fixture("A", Language::Python),
             })
             .unwrap();
         assert!(handle_messages(&mut app, &message_rx, &run_tx).unwrap());
@@ -17063,7 +17349,7 @@ mod tests {
         assert_eq!(
             requests
                 .iter()
-                .map(|request| (request.language, request.debug))
+                .map(|request| (request.language(), request.debug))
                 .collect::<Vec<_>>(),
             [
                 (Language::Cpp, false),
@@ -17076,7 +17362,7 @@ mod tests {
         let run = &app.current_problem().unwrap().run;
         assert_eq!(run.id, Some(4));
         assert_eq!(run.phase, app::RunPhase::Queued);
-        assert_eq!(run.language, Some(Language::Python));
+        assert_eq!(run.language(), Some(Language::Python));
         assert!(app.debug_enabled());
 
         assert!(!app.run_failed(0, 3, "stale failure".to_string()));
@@ -17100,7 +17386,10 @@ mod tests {
                         .send(Message::SourceChanged {
                             problem: 0,
                             path: PathBuf::from("A.cpp"),
-                            language: Language::Cpp,
+                            name: crate::source_name::SourceName::primary_fixture(
+                                "A",
+                                Language::Cpp,
+                            ),
                         })
                         .unwrap();
                     assert!(handle_messages(&mut app, &message_rx, &run_tx).unwrap());
@@ -17134,14 +17423,14 @@ mod tests {
             (1..=300).collect::<Vec<_>>()
         );
         assert!(requests.iter().all(|request| {
-            request.target == app.run_target(0) && request.language == Language::Cpp
+            request.target == app.run_target(0) && request.language() == Language::Cpp
         }));
 
         let latest = requests.last().unwrap();
         let run = &app.current_problem().unwrap().run;
         assert_eq!(run.id, Some(latest.run_id));
         assert_eq!(run.phase, app::RunPhase::Queued);
-        assert_eq!(run.language, Some(latest.language));
+        assert_eq!(run.language(), Some(latest.language()));
         assert_eq!(latest.debug, app.debug_enabled());
     }
 }

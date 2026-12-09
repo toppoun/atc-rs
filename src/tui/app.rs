@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::fmt;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,12 +16,62 @@ use super::message::{
 };
 use crate::language::Language;
 use crate::model::{Contest, Sample};
+use crate::source_name::SourceName;
 use crate::stress::CandidateFailureKind;
 
-#[derive(Debug)]
+/// The source selected for a problem: the file that runs, opens, and appears in the header.
+///
+/// `path` names a file directly in the Contest directory and its file name is `name`'s.
+/// The language is `name`'s; nothing else stores it. `WatchApp` accepts a value only for
+/// the problem whose label is `name.index()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceState {
-    pub path: PathBuf,
-    pub language: Language,
+    path: PathBuf,
+    name: SourceName,
+}
+
+impl SourceState {
+    /// `None` when the file name of `path` is not `name`.
+    pub(crate) fn new(path: PathBuf, name: SourceName) -> Option<Self> {
+        (path.file_name() == Some(OsStr::new(name.file_name()))).then_some(Self { path, name })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn name(&self) -> &SourceName {
+        &self.name
+    }
+
+    pub fn language(&self) -> Language {
+        self.name.language()
+    }
+
+    /// The primary source at `path`, whose file stem is taken as the problem label.
+    #[cfg(test)]
+    pub(crate) fn primary_fixture(path: impl Into<PathBuf>, language: Language) -> Self {
+        let path = path.into();
+        let index = path
+            .file_stem()
+            .and_then(OsStr::to_str)
+            .expect("fixture source has a UTF-8 file stem")
+            .to_owned();
+        Self::new(path, SourceName::primary_fixture(&index, language))
+            .expect("fixture path names the primary source of its stem")
+    }
+}
+
+/// What removing a source changed, for the worker commands the caller sends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SourceRemoval {
+    pub(crate) target: RunTarget,
+    /// The selected source was removed: User Input requests before this revision retire.
+    pub(crate) retired_before: Option<u64>,
+    /// The active Stress of the removed source, to cancel.
+    pub(crate) stress: Option<RunId>,
+    /// Whether this view changed.
+    pub(crate) changed: bool,
 }
 
 mod execution;
@@ -33,7 +83,8 @@ mod user_input_run;
 pub struct UserInputRunState {
     pub run_id: RunId,
     pub snapshot: Arc<UserInputRunSnapshot>,
-    pub language: Option<Language>,
+    /// The source this input ran, or `None` when no source was selected.
+    pub(crate) source: Option<SourceName>,
     pub status: UserInputRunStatus,
     pub stdout: Arc<String>,
     pub stderr: Arc<String>,
@@ -545,6 +596,63 @@ impl UserInputState {
     }
 }
 
+/// R1: removes from a display projection every result of a source other than `selected`.
+///
+/// - The sample run of another source is cleared once it has ended. A queued or running
+///   attempt stays visible so that it can be followed and cancelled.
+/// - A row written by another source's Stress failure is cleared, whichever source the
+///   sample run belongs to (also when no sample run exists). A row written by `selected`
+///   survives the clearing of another source's run.
+/// - The Stress state of another source is cleared once it has ended.
+///
+/// The saved Stress case's input and expected output are problem-wide and stay.
+fn hide_results_of_other_sources(execution: &mut ExecutionState, selected: &SourceName) -> bool {
+    let other = |source: Option<&SourceName>| source.is_some_and(|source| source != selected);
+    let mut changed = false;
+    if other(execution.run.source.as_ref())
+        && !matches!(
+            execution.run.phase,
+            RunPhase::Queued | RunPhase::Compiling | RunPhase::Running
+        )
+    {
+        let own_rows: Vec<_> = execution
+            .run
+            .cases
+            .iter()
+            .enumerate()
+            .filter(|(_, case)| case.source.as_ref() == Some(selected))
+            .map(|(position, case)| (position, case.clone()))
+            .collect();
+        execution.run = RunState {
+            total_cases: execution.total_cases,
+            cases: vec![CaseState::default(); execution.total_cases],
+            ..RunState::default()
+        };
+        for (position, case) in own_rows {
+            if let Some(slot) = execution.run.cases.get_mut(position) {
+                *slot = case;
+            }
+        }
+        changed = true;
+    }
+    for case in &mut execution.run.cases {
+        if other(case.source.as_ref()) {
+            *case = CaseState::default();
+            changed = true;
+        }
+    }
+    if other(execution.stress.source.as_ref())
+        && !matches!(
+            execution.stress.phase,
+            StressPhase::Queued | StressPhase::Compiling | StressPhase::Running
+        )
+    {
+        execution.stress = StressState::default();
+        changed = true;
+    }
+    changed
+}
+
 #[derive(Debug)]
 pub struct ProblemState {
     pub index: String,
@@ -582,6 +690,25 @@ impl std::ops::DerefMut for ProblemState {
 }
 
 impl ProblemState {
+    /// Results of a source other than the selected one are not displayed (R1): a sample run
+    /// or Stress attempt of another source is cleared from this projection once it has
+    /// ended. One that is still queued or running stays visible so that it can be followed
+    /// and cancelled. The execution store keeps its latest state; no result is kept per source.
+    fn hide_results_of_other_sources(&mut self) -> bool {
+        let Some(selected) = self.source.as_ref().map(SourceState::name) else {
+            return false;
+        };
+        hide_results_of_other_sources(&mut self.execution, selected)
+    }
+
+    /// The file name of `source` when it is not the selected source (also when nothing is
+    /// selected), so that an attempt or result of another file is labeled with that file
+    /// and never presented as the selected source's.
+    pub(crate) fn other_source<'a>(&self, source: Option<&'a SourceName>) -> Option<&'a str> {
+        let source = source?;
+        (self.source.as_ref().map(SourceState::name) != Some(source)).then(|| source.file_name())
+    }
+
     fn stage_execution(&mut self, run_id: RunId) {
         self.latest_execution_id = Some(run_id);
         self.own_request_id = Some(run_id);
@@ -829,7 +956,8 @@ pub struct StressFailureState {
 pub struct StressState {
     pub id: Option<RunId>,
     pub phase: StressPhase,
-    pub language: Option<Language>,
+    /// The candidate source of this Stress attempt.
+    pub(crate) source: Option<SourceName>,
     pub base_seed: Option<u64>,
     pub case_limit: Option<u64>,
     pub case_number: u64,
@@ -847,7 +975,7 @@ impl Default for StressState {
         Self {
             id: None,
             phase: StressPhase::Idle,
-            language: None,
+            source: None,
             base_seed: None,
             case_limit: None,
             case_number: 0,
@@ -893,6 +1021,11 @@ pub struct CaseState {
     pub expected: Option<Arc<String>>,
     pub actual: Option<Arc<String>>,
     pub stderr: Option<Arc<String>>,
+    /// The source that produced this row when it is not the sample run's own result: a Stress
+    /// failure writes its verdict, output, and stderr into the saved-case row. `None` means
+    /// the row belongs to `RunState::source`. The saved case's input and expected output are
+    /// problem-wide and live in `ExecutionState::saved_stress_case`.
+    pub(crate) source: Option<SourceName>,
 }
 
 impl Default for CaseState {
@@ -904,6 +1037,7 @@ impl Default for CaseState {
             expected: None,
             actual: None,
             stderr: None,
+            source: None,
         }
     }
 }
@@ -912,7 +1046,8 @@ impl Default for CaseState {
 pub struct RunState {
     pub id: Option<RunId>,
     pub phase: RunPhase,
-    pub language: Option<Language>,
+    /// The source this sample run tests.
+    pub(crate) source: Option<SourceName>,
     pub debug: bool,
     test_run_started: bool,
 
@@ -929,7 +1064,7 @@ impl Default for RunState {
         Self {
             id: None,
             phase: RunPhase::Idle,
-            language: None,
+            source: None,
             debug: false,
             test_run_started: false,
 
@@ -941,6 +1076,24 @@ impl Default for RunState {
 
             cases: Vec::new(),
         }
+    }
+}
+
+impl RunState {
+    pub(crate) fn language(&self) -> Option<Language> {
+        self.source.as_ref().map(SourceName::language)
+    }
+}
+
+impl StressState {
+    pub(crate) fn language(&self) -> Option<Language> {
+        self.source.as_ref().map(SourceName::language)
+    }
+}
+
+impl UserInputRunState {
+    pub(crate) fn language(&self) -> Option<Language> {
+        self.source.as_ref().map(SourceName::language)
     }
 }
 
@@ -1027,6 +1180,11 @@ impl WatchApp {
             }
         }
 
+        // The store holds the task's latest attempt, which may belong to a source other than
+        // the selected one (opened since, or saved elsewhere while this view was detached).
+        if let Some(selected) = state.source.as_ref().map(SourceState::name) {
+            hide_results_of_other_sources(&mut result.execution, selected);
+        }
         let layout_changed = state.sample_cases != result.execution.sample_cases
             || state.total_cases != result.execution.total_cases
             || state.saved_stress_case != result.execution.saved_stress_case;
@@ -2075,7 +2233,7 @@ impl WatchApp {
         self.current_problem()?
             .source
             .as_ref()
-            .map(|source| source.language)
+            .map(SourceState::language)
     }
 
     pub fn stress_setup_required(&self, problem: usize) -> bool {
@@ -2247,33 +2405,121 @@ impl WatchApp {
         self.invalidate_detail();
         true
     }
-    pub fn source_changed(&mut self, problem: usize, path: PathBuf, language: Language) -> bool {
-        self.set_source(problem, path, language, true)
+    /// A save of `source`. It becomes the problem's selected source with a new source
+    /// revision, even when it was selected already, and the caller queues its sample run.
+    /// Saves are recorded only here and in `workspace_source`; opening a file is
+    /// `source_opened` and never counts as a save.
+    pub fn source_saved(&mut self, problem: usize, source: SourceState) -> bool {
+        self.set_source(problem, source, true)
     }
 
+    /// Opening `source` selects it without running it.
+    pub fn source_opened(&mut self, problem: usize, source: SourceState) -> bool {
+        self.set_source(problem, source, false)
+    }
+
+    /// Test fixture: a save of the primary source at `path` (its stem is the label).
+    #[cfg(test)]
+    pub fn source_changed(&mut self, problem: usize, path: PathBuf, language: Language) -> bool {
+        let source = self.primary_source_fixture(problem, path, language);
+        self.source_saved(problem, source)
+    }
+
+    /// Test fixture: opening the primary source at `path` (its stem is the label).
+    #[cfg(test)]
+    pub fn select_source(&mut self, problem: usize, path: PathBuf, language: Language) -> bool {
+        let source = self.primary_source_fixture(problem, path, language);
+        self.source_opened(problem, source)
+    }
+
+    /// A fixture must name the problem it is given; only an out-of-range problem may be
+    /// used to check refusal.
+    #[cfg(test)]
+    fn primary_source_fixture(
+        &self,
+        problem: usize,
+        path: PathBuf,
+        language: Language,
+    ) -> SourceState {
+        let source = SourceState::primary_fixture(path, language);
+        if let Some(state) = self.problems.get(problem) {
+            assert_eq!(
+                source.name.index(),
+                state.index,
+                "fixture source does not belong to the problem"
+            );
+        }
+        source
+    }
+
+    /// `name` at `path` was removed or stopped being runnable. Four things are decided apart,
+    /// each by comparing source names:
+    ///
+    /// - the selection is cleared only if `name` at `path` is the selected source (its User
+    ///   Input requests are retired through the start gate);
+    /// - an active Stress is cancelled only if it runs `name`;
+    /// - the sample run and rows of `name` are invalidated, and its ended Stress is cleared,
+    ///   in this view and in the execution store, so they do not come back on a later update;
+    /// - attempts and results of other sources, the case layout, and the saved Stress case
+    ///   stay. Nothing falls back to another source.
+    ///
+    /// `None` when `name` is not a source of `problem`.
     pub fn source_removed(
         &mut self,
         problem: usize,
-        path: &std::path::Path,
-        language: Language,
-    ) -> Option<(RunTarget, u64)> {
-        let state = self.problems.get_mut(problem)?;
-        // A problem can have both C++ and Python files. Removing the other source must not
-        // invalidate the one currently selected for execution.
-        if !state
-            .source
-            .as_ref()
-            .is_some_and(|source| source.path == path && source.language == language)
-        {
+        path: &Path,
+        name: &SourceName,
+    ) -> Option<SourceRemoval> {
+        let state = self.problems.get(problem)?;
+        if state.index != name.index() {
             return None;
         }
-        let before_source_revision = state.user_input_start_gate.remove_source(language)?;
         let target = self.run_target(problem);
-        self.clear_removed_source(problem, &target, before_source_revision);
-        Some((target, before_source_revision))
+        let state = &mut self.problems[problem];
+        let selected = state
+            .source
+            .as_ref()
+            .is_some_and(|source| source.path == path && source.name == *name);
+        let retired_before = selected
+            .then(|| state.user_input_start_gate.remove_source(name))
+            .flatten();
+        let stress = state.stress.id.filter(|_| {
+            state.stress.source.as_ref() == Some(name)
+                && matches!(
+                    state.stress.phase,
+                    StressPhase::Queued | StressPhase::Compiling | StressPhase::Running
+                )
+        });
+        if let Some(view) = &self.run_view {
+            view.source_removed(&state.task_id, name);
+        }
+        let changed = if let Some(revision) = retired_before {
+            self.clear_removed_source(problem, &target, revision, Some(name));
+            true
+        } else {
+            let changed = state.execution.source_removed(name);
+            if changed {
+                self.invalidate_detail();
+            }
+            changed
+        };
+        Some(SourceRemoval {
+            target,
+            retired_before,
+            stress,
+            changed,
+        })
     }
 
-    fn clear_removed_source(&mut self, problem: usize, target: &RunTarget, revision: u64) {
+    /// Clears the selection after its source was removed. `removed` names that source when
+    /// known; without it every result of the problem is invalidated, as before M2.
+    fn clear_removed_source(
+        &mut self,
+        problem: usize,
+        target: &RunTarget,
+        revision: u64,
+        removed: Option<&SourceName>,
+    ) {
         let state = &mut self.problems[problem];
         state.source = None;
         state.source_revision = revision;
@@ -2283,8 +2529,35 @@ impl WatchApp {
         }
         self.pending_user_input_runs
             .retain(|request| &request.target != target);
-        state.cleared_execution_id = state.latest_execution_id;
-        state.execution.reset_source();
+        let other_source_active = removed.is_some_and(|removed| {
+            let active = |source: Option<&SourceName>, active: bool| {
+                active && source.is_some_and(|source| source != removed)
+            };
+            active(
+                state.run.source.as_ref(),
+                matches!(
+                    state.run.phase,
+                    RunPhase::Queued | RunPhase::Compiling | RunPhase::Running
+                ),
+            ) || active(
+                state.stress.source.as_ref(),
+                matches!(
+                    state.stress.phase,
+                    StressPhase::Queued | StressPhase::Compiling | StressPhase::Running
+                ),
+            )
+        });
+        // Late results up to this point belong to the removed source unless an attempt of
+        // another source is still running; that one keeps reporting.
+        if !other_source_active {
+            state.cleared_execution_id = state.latest_execution_id;
+        }
+        match removed {
+            Some(removed) => {
+                state.execution.source_removed(removed);
+            }
+            None => state.execution.reset_source(),
+        }
         // Removal invalidates results, but is not a navigation action or an editor action.
         self.invalidate_detail();
     }
@@ -2293,7 +2566,7 @@ impl WatchApp {
         &mut self,
         target: RunTarget,
         revision: u64,
-        source: Option<(PathBuf, Language)>,
+        source: Option<(PathBuf, SourceName)>,
     ) -> bool {
         if self.watch_generation_invalid {
             return false;
@@ -2305,16 +2578,24 @@ impl WatchApp {
         if revision != state.user_input_start_gate.current() || revision <= state.source_revision {
             return false;
         }
-        if let Some((path, language)) = source {
-            state.source = Some(SourceState { path, language });
+        if let Some((path, name)) = source {
+            let Some(source) =
+                SourceState::new(path, name).filter(|source| source.name.index() == state.index)
+            else {
+                return false;
+            };
+            state.source = Some(source);
             state.source_revision = revision;
             state.user_input_delete_armed = None;
             if let Some(ready) = state.user_inputs.ready_mut() {
                 ready.runs.clear();
             }
+            state.hide_results_of_other_sources();
             self.invalidate_detail();
         } else {
-            self.clear_removed_source(problem, &target, revision);
+            // The gate's current source was removed; this view selects the same source.
+            let removed = state.source.as_ref().map(|source| source.name.clone());
+            self.clear_removed_source(problem, &target, revision, removed.as_ref());
         }
         true
     }
@@ -2337,14 +2618,10 @@ impl WatchApp {
         self.invalidate_detail();
     }
 
-    pub fn select_source(&mut self, problem: usize, path: PathBuf, language: Language) -> bool {
-        self.set_source(problem, path, language, false)
-    }
-
     pub(super) fn select_saved_source(
         &mut self,
         saved: super::SavedSource,
-        destination: &std::path::Path,
+        destination: &Path,
     ) -> bool {
         if self.watch_generation_invalid {
             return false;
@@ -2352,38 +2629,35 @@ impl WatchApp {
         let Some(problem) = self.problem_for_run_target(&saved.target) else {
             return false;
         };
-        let Ok(path) = crate::workspace::source_file_path(
-            destination,
-            &self.problems[problem].index,
-            saved.language,
-        ) else {
-            return false;
-        };
-        if path.file_name() != saved.path.file_name() {
+        // The receipt names the saved file. Display that file in this view's Contest
+        // directory, and only as a source of the receipt's problem.
+        if saved.name.index() != self.problems[problem].index
+            || saved.path.file_name() != Some(OsStr::new(saved.name.file_name()))
+        {
             return false;
         }
+        let Some(source) = SourceState::new(destination.join(saved.name.file_name()), saved.name)
+        else {
+            return false;
+        };
         let previous = self.displayed_detail_case();
         self.disarm_user_input_delete();
         let state = &mut self.problems[problem];
-        let source_changed = !state
-            .source
-            .as_ref()
-            .is_some_and(|source| source.path == path && source.language == saved.language);
+        let source_changed = state.source.as_ref() != Some(&source);
         let selection_changed =
             self.selected_problem != problem || state.detail_mode != DetailMode::Samples;
         state.detail_mode = DetailMode::Samples;
         if source_changed {
-            let revision = state.user_input_start_gate.display_source(saved.language);
-            state.source = Some(SourceState {
-                path,
-                language: saved.language,
-            });
-            state.source_revision = revision;
+            let revision = state.user_input_start_gate.display_source(&source.name);
             if let Some(ready) = state.user_inputs.ready_mut() {
                 ready.runs.retain(|_, run| {
-                    run.snapshot.source_revision == revision && run.language == Some(saved.language)
+                    run.snapshot.source_revision == revision
+                        && run.source.as_ref() == Some(&source.name)
                 });
             }
+            state.source = Some(source);
+            state.source_revision = revision;
+            state.hide_results_of_other_sources();
         }
         self.selected_problem = problem;
         if selection_changed {
@@ -2397,47 +2671,54 @@ impl WatchApp {
         selection_changed || source_changed
     }
 
-    fn set_source(
-        &mut self,
-        problem: usize,
-        path: PathBuf,
-        language: Language,
-        changed: bool,
-    ) -> bool {
-        if problem >= self.problems.len() {
+    fn set_source(&mut self, problem: usize, source: SourceState, changed: bool) -> bool {
+        // A source belongs to the problem whose label it carries.
+        if self
+            .problems
+            .get(problem)
+            .is_none_or(|state| state.index != source.name.index())
+        {
             return false;
         }
 
         let preserve_editor = changed && self.user_input_editor_active();
         self.disarm_user_input_delete();
         let previous_detail_case = self.displayed_detail_case();
-        let same_source = self.problems[problem]
-            .source
-            .as_ref()
-            .is_some_and(|source| source.path == path && source.language == language);
+        let state = &mut self.problems[problem];
+        let same_source = state.source.as_ref() == Some(&source);
         // Notifications invalidate results even if edits were coalesced by the watcher.
         // Merely opening the already-selected source does not constitute a source change.
         if changed || !same_source {
-            self.problems[problem].source_revision = self.problems[problem]
-                .user_input_start_gate
-                .select_source(language);
-            if let Some(ready) = self.problems[problem].user_inputs.ready_mut() {
+            state.source_revision = state.user_input_start_gate.select_source(&source.name);
+            if let Some(ready) = state.user_inputs.ready_mut() {
                 ready.runs.clear();
             }
         }
-        let source = SourceState { path, language };
-        debug_assert_eq!(
-            source.path.extension(),
-            Some(OsStr::new(source.language.extension()))
-        );
-        self.problems[problem].source = Some(source);
+        state.source = Some(source);
+        if !same_source {
+            state.hide_results_of_other_sources();
+        }
         if preserve_editor {
             // Continue tracking and testing saves without taking input focus from an editor,
             // even when the notification concerns a different problem.
             self.invalidate_detail();
             return true;
         }
-        self.problems[problem].detail_mode = DetailMode::Samples;
+        // Opening another file while a Stress attempt of a different source still runs keeps
+        // the Stress view, so that the attempt (labeled with its own file) stays visible and
+        // can be stopped. A save queues a sample run, which supersedes the attempt.
+        let state = &mut self.problems[problem];
+        let keeps_running_stress = !changed
+            && matches!(
+                state.stress.phase,
+                StressPhase::Queued | StressPhase::Compiling | StressPhase::Running
+            )
+            && state.other_source(state.stress.source.as_ref()).is_some();
+        state.detail_mode = if keeps_running_stress {
+            DetailMode::Stress
+        } else {
+            DetailMode::Samples
+        };
         self.selected_problem = problem;
         self.case_selection = self.problems[problem].first_case_selection();
         self.reset_folds_if_displayed_case_changed(previous_detail_case);
@@ -2513,10 +2794,10 @@ impl WatchApp {
             return None;
         }
         self.disarm_user_input_delete();
-        let language = self.problems.get(problem)?.source.as_ref()?.language;
+        let source = self.problems.get(problem)?.source.as_ref()?.name.clone();
         self.retire_user_input_runs();
         self.retire_other_stress_requests(problem);
-        let debug = self.debug && language == Language::Cpp;
+        let debug = self.debug && source.language() == Language::Cpp;
 
         let run_id = self.run_generation.next_run_id();
 
@@ -2525,7 +2806,7 @@ impl WatchApp {
         self.problems[problem].stage_execution(run_id);
         self.problems[problem]
             .execution
-            .queue_samples(run_id, language, debug);
+            .queue_samples(run_id, source.clone(), debug);
         if self.selected_problem == problem {
             let displayed_case_changed = self.displayed_detail_case() != previous_detail_case;
             if displayed_case_changed || self.selected_user_input().is_none() {
@@ -2541,7 +2822,7 @@ impl WatchApp {
         Some(RunRequest {
             run_id,
             target: self.run_target(problem),
-            language,
+            source,
             debug,
             kind: RunKind::Samples,
         })
@@ -2552,10 +2833,10 @@ impl WatchApp {
             return None;
         }
         self.disarm_user_input_delete();
-        let language = self.problems.get(problem)?.source.as_ref()?.language;
+        let source = self.problems.get(problem)?.source.as_ref()?.name.clone();
         self.retire_user_input_runs();
         self.retire_other_stress_requests(problem);
-        let debug = self.debug && language == Language::Cpp;
+        let debug = self.debug && source.language() == Language::Cpp;
 
         let run_id = self.run_generation.next_run_id();
 
@@ -2563,7 +2844,7 @@ impl WatchApp {
         self.problems[problem].stage_execution(run_id);
         self.problems[problem]
             .execution
-            .queue_stress(run_id, language, base_seed, None);
+            .queue_stress(run_id, source.clone(), base_seed, None);
         self.problems[problem].stress_setup = StressSetupState::None;
         self.reset_detail_scroll();
         if self.selected_problem == problem {
@@ -2574,7 +2855,7 @@ impl WatchApp {
         Some(RunRequest {
             run_id,
             target: self.run_target(problem),
-            language,
+            source,
             debug,
             kind: RunKind::Stress {
                 base_seed,
@@ -2623,6 +2904,7 @@ impl WatchApp {
         if !apply(&mut state.execution) {
             return false;
         }
+        state.hide_results_of_other_sources();
         if mode == DetailMode::Stress {
             state.stress_setup = StressSetupState::None;
         }
@@ -2676,6 +2958,7 @@ impl WatchApp {
         if !state.execution.run_event(run_id, event) {
             return false;
         }
+        state.hide_results_of_other_sources();
         if layout_event || case_count_event {
             if self.selected_problem == problem {
                 self.reconcile_case_selection(problem);
@@ -2715,6 +2998,7 @@ impl WatchApp {
         if !state.execution.stress_event(run_id, event) {
             return false;
         }
+        state.hide_results_of_other_sources();
         state.stress_setup = StressSetupState::None;
         if self.selected_problem == problem {
             self.reconcile_case_selection(problem);
@@ -2816,8 +3100,12 @@ mod tests {
         assert!(!old_gate.is_retired(old_revision));
         assert!(
             rebuilt
-                .source_removed(0, &source, Language::Python)
-                .is_some()
+                .source_removed(
+                    0,
+                    &source,
+                    &crate::source_name::SourceName::primary_fixture("A", Language::Python),
+                )
+                .is_some_and(|removal| removal.retired_before.is_some())
         );
         assert!(old_gate.is_retired(old_revision));
     }
@@ -4482,7 +4770,7 @@ mod tests {
         let source = app.current_problem().unwrap().source.as_ref().unwrap();
 
         assert_eq!(source.path, PathBuf::from("B.cpp"));
-        assert_eq!(source.language, Language::Cpp);
+        assert_eq!(source.language(), Language::Cpp);
 
         assert_selection_invariant(&app);
     }
@@ -4510,7 +4798,7 @@ mod tests {
         let source = app.current_problem().unwrap().source.as_ref().unwrap();
 
         assert_eq!(source.path, PathBuf::from("A.py"));
-        assert_eq!(source.language, Language::Python);
+        assert_eq!(source.language(), Language::Python);
     }
 
     #[test]
@@ -4533,14 +4821,14 @@ mod tests {
 
         assert_eq!(request.run_id, 1);
         assert_eq!(request.target, app.run_target(0));
-        assert_eq!(request.language, Language::Cpp);
+        assert_eq!(request.language(), Language::Cpp);
         assert!(!request.debug);
 
         let run = &app.current_problem().unwrap().run;
 
         assert_eq!(run.id, Some(1));
         assert_eq!(run.phase, RunPhase::Queued);
-        assert_eq!(run.language, Some(Language::Cpp));
+        assert_eq!(run.language(), Some(Language::Cpp));
     }
 
     #[test]
@@ -5338,7 +5626,7 @@ mod tests {
 
         let run = &app.problems[0].run;
         assert_eq!(run.id, Some(run_id));
-        assert_eq!(run.language, Some(Language::Cpp));
+        assert_eq!(run.language(), Some(Language::Cpp));
         assert_eq!(run.phase, RunPhase::Queued);
         assert!(!run.test_run_started);
         assert_eq!(run.total_cases, 3);
@@ -5462,7 +5750,7 @@ mod tests {
         let run = &app.problems[0].run;
         assert_eq!(run.id, Some(current.run_id));
         assert_eq!(run.phase, RunPhase::Queued);
-        assert_eq!(run.language, Some(current.language));
+        assert_eq!(run.language(), Some(current.language()));
         assert_eq!(app.detail_revision(), revision);
     }
 
@@ -5521,7 +5809,7 @@ mod tests {
         let request = app.queue_stress(0, 1234).unwrap();
 
         assert_eq!(request.target, app.run_target(0));
-        assert_eq!(request.language, Language::Cpp);
+        assert_eq!(request.language(), Language::Cpp);
         assert!(matches!(
             request.kind,
             RunKind::Stress {
@@ -6393,5 +6681,757 @@ mod tests {
         assert_eq!(app.problems[0].run.total_cases, 1);
         assert_eq!(app.problems[0].run.cases.len(), 1);
         assert_selection_invariant(&app);
+    }
+
+    // --- M2: concrete sources, selection, and result ownership ---
+
+    use crate::tui::message::{Message, RunResults};
+
+    fn source(labels: &[&str], file: &str) -> SourceState {
+        SourceState::new(
+            PathBuf::from(file),
+            crate::source_name::SourceName::fixture(labels, file),
+        )
+        .unwrap()
+    }
+
+    fn store_app(contest: &Contest) -> (WatchApp, RunResults, RunGeneration) {
+        use super::super::run_results::{RunResultRetention, RunResultStore};
+        let generation = RunGeneration::new(&contest.contest_id);
+        let mut app = WatchApp::new_with_run_generation(
+            contest,
+            generation.clone(),
+            vec![1; contest.problems.len()],
+            vec![None; contest.problems.len()],
+            vec![loaded_user_inputs(&[]); contest.problems.len()],
+        )
+        .unwrap();
+        let results =
+            RunResultStore::default().register(generation.scope(), RunResultRetention::Contest);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        std::mem::forget(_rx);
+        app.attach_run_view(results.attach(tx).unwrap()).unwrap();
+        (app, results, generation)
+    }
+
+    fn finish_with_wrong_answer(results: &RunResults, request: &RunRequest) {
+        for message in [
+            Message::RunStarted {
+                run_id: request.run_id,
+                target: request.target.clone(),
+            },
+            Message::RunEvent {
+                run_id: request.run_id,
+                target: request.target.clone(),
+                event: TestEvent::TestRunStarted { total_cases: 1 },
+            },
+            Message::RunEvent {
+                run_id: request.run_id,
+                target: request.target.clone(),
+                event: TestEvent::TestCaseWrongAnswer {
+                    number: 1,
+                    elapsed: Duration::from_millis(1),
+                },
+            },
+            Message::RunEvent {
+                run_id: request.run_id,
+                target: request.target.clone(),
+                event: TestEvent::TestRunFinished {
+                    accepted: 0,
+                    total_cases: 1,
+                },
+            },
+            Message::RunCompleted {
+                run_id: request.run_id,
+                target: request.target.clone(),
+            },
+        ] {
+            results.send(message).unwrap();
+        }
+    }
+
+    #[test]
+    fn each_save_makes_the_saved_file_the_run_target() {
+        let labels = ["A"];
+        let mut app = WatchApp::new(&contest(1), vec![1]).unwrap();
+        for file in ["A.cpp", "A.2.cpp", "A.retry.cpp", "A.2.py", "A.cpp"] {
+            let saved = source(&labels, file);
+            let before = app.problems[0].source_revision;
+            assert!(app.source_saved(0, saved.clone()), "{file}");
+            assert_eq!(app.problems[0].source.as_ref(), Some(&saved));
+            assert!(app.problems[0].source_revision > before, "{file}");
+            let request = app.queue_run(0).unwrap();
+            assert_eq!(request.source.file_name(), file);
+            assert_eq!(request.language(), saved.language());
+            assert_eq!(app.problems[0].run.source.as_ref(), Some(saved.name()));
+        }
+    }
+
+    #[test]
+    fn debug_applies_to_cpp_alternates_and_not_to_python_ones() {
+        let mut app = WatchApp::new(&contest(1), vec![1]).unwrap();
+        app.toggle_debug();
+        for (file, debug) in [
+            ("A.2.cpp", true),
+            ("A.retry.py", false),
+            ("A.retry.cpp", true),
+        ] {
+            assert!(app.source_saved(0, source(&["A"], file)));
+            let request = app.queue_run(0).unwrap();
+            assert_eq!(request.source.file_name(), file);
+            assert_eq!(request.debug, debug, "{file}");
+            assert_eq!(app.problems[0].run.debug, debug, "{file}");
+        }
+    }
+
+    #[test]
+    fn resaving_the_same_source_advances_the_revision_and_reruns_it() {
+        let mut app = WatchApp::new(&contest(1), vec![1]).unwrap();
+        let saved = source(&["A"], "A.2.cpp");
+        assert!(app.source_saved(0, saved.clone()));
+        let first = app.queue_run(0).unwrap();
+        let revision = app.problems[0].source_revision;
+        assert!(app.source_saved(0, saved.clone()));
+        assert!(app.problems[0].source_revision > revision);
+        let second = app.queue_run(0).unwrap();
+        assert_eq!(second.source, first.source);
+        assert!(second.run_id > first.run_id);
+    }
+
+    #[test]
+    fn a_source_is_accepted_only_for_its_own_problem() {
+        let mut app = WatchApp::new(&contest(2), vec![1, 1]).unwrap();
+        let other = source(&["A", "B"], "B.2.cpp");
+        assert!(!app.source_saved(0, other.clone()));
+        assert!(!app.source_opened(0, other));
+        assert!(app.problems[0].source.is_none());
+        assert!(app.queue_run(0).is_none());
+        assert!(
+            SourceState::new(
+                PathBuf::from("A.cpp"),
+                crate::source_name::SourceName::fixture(&["A"], "A.2.cpp")
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn opening_another_source_selects_it_without_a_run_or_a_save() {
+        let mut app = WatchApp::new(&contest(1), vec![1]).unwrap();
+        assert!(app.source_saved(0, source(&["A"], "A.cpp")));
+        let request = app.queue_run(0).unwrap();
+        assert!(app.run_started(0, request.run_id));
+        assert!(app.run_event(
+            0,
+            request.run_id,
+            TestEvent::TestRunStarted { total_cases: 1 }
+        ));
+        assert!(app.run_event(
+            0,
+            request.run_id,
+            TestEvent::TestCaseAccepted {
+                number: 1,
+                elapsed: Duration::from_millis(1),
+            }
+        ));
+        assert!(app.run_completed(0, request.run_id));
+        assert_eq!(app.problems[0].run.phase, RunPhase::Finished);
+
+        let opened = source(&["A"], "A.2.cpp");
+        assert!(app.source_opened(0, opened.clone()));
+        assert_eq!(app.problems[0].source.as_ref(), Some(&opened));
+        // The AC of A.cpp is not shown as the result of A.2.cpp, and nothing was queued.
+        assert_eq!(app.problems[0].run.phase, RunPhase::Idle);
+        assert_eq!(app.problems[0].run.id, None);
+        assert_eq!(app.problems[0].run.cases[0].verdict, CaseVerdict::Pending);
+        assert!(app.take_user_input_run_request().is_none());
+        // Opening the selected source again changes nothing.
+        let revision = app.problems[0].source_revision;
+        assert!(app.source_opened(0, opened));
+        assert_eq!(app.problems[0].source_revision, revision);
+    }
+
+    #[test]
+    fn removing_an_unselected_source_keeps_the_selection_and_its_runs() {
+        let mut app = WatchApp::new(&contest(1), vec![1]).unwrap();
+        let selected = source(&["A"], "A.2.cpp");
+        assert!(app.source_saved(0, selected.clone()));
+        let request = app.queue_run(0).unwrap();
+        let gate = app.problems[0].user_input_start_gate.clone();
+        let revision = app.problems[0].source_revision;
+        for other in ["A.cpp", "A.retry.cpp", "A.2.py"] {
+            let other = source(&["A"], other);
+            let removal = app.source_removed(0, other.path(), other.name()).unwrap();
+            assert_eq!(removal.retired_before, None);
+            assert_eq!(removal.stress, None);
+            assert!(!removal.changed);
+        }
+        assert_eq!(app.problems[0].source.as_ref(), Some(&selected));
+        assert!(!gate.is_retired(revision));
+        assert_eq!(app.problems[0].run.id, Some(request.run_id));
+        // The selection is a file: the same name in another directory is another file.
+        let removal = app
+            .source_removed(0, Path::new("elsewhere/A.2.cpp"), selected.name())
+            .unwrap();
+        assert_eq!(removal.retired_before, None);
+        assert_eq!(app.problems[0].source.as_ref(), Some(&selected));
+        assert!(!gate.is_retired(revision));
+        // A source of another problem is not this problem's.
+        let other_problem = SourceState::new(
+            PathBuf::from("B.cpp"),
+            crate::source_name::SourceName::fixture(&["A", "B"], "B.cpp"),
+        )
+        .unwrap();
+        assert!(
+            app.source_removed(0, other_problem.path(), other_problem.name())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn removing_the_selected_source_clears_it_without_falling_back() {
+        let mut app = WatchApp::new(&contest(1), vec![1]).unwrap();
+        assert!(app.source_saved(0, source(&["A"], "A.cpp")));
+        let selected = source(&["A"], "A.2.cpp");
+        assert!(app.source_saved(0, selected.clone()));
+        let request = app.queue_run(0).unwrap();
+        let gate = app.problems[0].user_input_start_gate.clone();
+        let revision = app.problems[0].source_revision;
+        let removal = app
+            .source_removed(0, selected.path(), selected.name())
+            .unwrap();
+        assert_eq!(removal.target, request.target);
+        assert!(gate.is_retired(revision));
+        assert!(removal.retired_before.unwrap() > revision);
+        assert!(removal.changed);
+        assert!(app.problems[0].source.is_none());
+        assert_eq!(app.problems[0].run.phase, RunPhase::Idle);
+        // A.cpp still exists, but nothing runs until a source is saved or opened again.
+        assert!(app.queue_run(0).is_none());
+        assert!(app.queue_stress(0, 1).is_none());
+        assert!(!app.run_completed(0, request.run_id));
+    }
+
+    #[test]
+    fn stress_and_user_input_requests_name_the_selected_source() {
+        let mut app = WatchApp::new_with_run_generation(
+            &contest(1),
+            RunGeneration::new("abc123"),
+            vec![1],
+            vec![None],
+            vec![loaded_user_inputs(&[(1, "stdin")])],
+        )
+        .unwrap();
+        let selected = source(&["A"], "A.retry.py");
+        assert!(app.source_saved(0, selected.clone()));
+        let stress = app.queue_stress(0, 7).unwrap();
+        assert_eq!(&stress.source, selected.name());
+        assert_eq!(
+            app.problems[0].stress.source.as_ref(),
+            Some(selected.name())
+        );
+
+        app.case_selection = Some(CaseSelection::UserInput(UserInputSelection::Persisted(1)));
+        assert!(app.enqueue_selected_user_input());
+        let user_input = app.take_user_input_run_request().unwrap();
+        assert_eq!(&user_input.source, selected.name());
+        let ready = app.problems[0].user_inputs.ready().unwrap();
+        let run = ready.last_run(UserInputSelection::Persisted(1)).unwrap();
+        assert_eq!(run.source.as_ref(), Some(selected.name()));
+    }
+
+    #[test]
+    fn a_late_result_of_the_previous_source_is_never_shown_for_the_saved_one() {
+        let contest = contest(1);
+        let (mut app, results, _) = store_app(&contest);
+        assert!(app.source_saved(0, source(&["A"], "A.cpp")));
+        let first = app.queue_run(0).unwrap();
+        results.admitted(&first, 1);
+        assert!(app.source_saved(0, source(&["A"], "A.2.cpp")));
+        let second = app.queue_run(0).unwrap();
+        results.admitted(&second, 1);
+        // The attempt of A.cpp reports late, both directly and through the store.
+        finish_with_wrong_answer(&results, &first);
+        assert!(!app.run_completed(0, first.run_id));
+        app.apply_execution_updates();
+        let run = &app.problems[0].run;
+        assert_eq!(run.id, Some(second.run_id));
+        assert_eq!(
+            run.source.as_ref().map(|name| name.file_name()),
+            Some("A.2.cpp")
+        );
+        assert_eq!(run.phase, RunPhase::Queued);
+        assert_eq!(run.cases[0].verdict, CaseVerdict::Pending);
+    }
+
+    #[test]
+    fn stored_results_of_another_source_are_hidden_and_an_active_run_stays_visible() {
+        let contest = contest(1);
+        let (mut app, results, generation) = store_app(&contest);
+        assert!(app.source_saved(0, source(&["A"], "A.cpp")));
+        let first = app.queue_run(0).unwrap();
+        results.admitted(&first, 1);
+        results
+            .send(Message::RunStarted {
+                run_id: first.run_id,
+                target: first.target.clone(),
+            })
+            .unwrap();
+        app.apply_execution_updates();
+
+        // Opened while A.cpp still runs: the attempt stays visible so it can be followed.
+        assert!(app.source_opened(0, source(&["A"], "A.2.cpp")));
+        assert_eq!(app.problems[0].run.id, Some(first.run_id));
+        assert!(matches!(
+            app.problems[0].run.phase,
+            RunPhase::Compiling | RunPhase::Running
+        ));
+
+        // Its verdict is not shown for A.2.cpp once it ends.
+        finish_with_wrong_answer(&results, &first);
+        app.apply_execution_updates();
+        assert_eq!(app.problems[0].run.phase, RunPhase::Idle);
+        assert_eq!(app.problems[0].run.cases[0].verdict, CaseVerdict::Pending);
+
+        // A view rebuilt with A.2.cpp selected never shows the stored A.cpp verdict.
+        drop(app);
+        let generation_app = |selected: Option<SourceState>| {
+            let mut app = WatchApp::new_with_run_generation(
+                &contest,
+                generation.clone(),
+                vec![1],
+                vec![None],
+                vec![loaded_user_inputs(&[])],
+            )
+            .unwrap();
+            if let Some(selected) = selected {
+                assert!(app.source_opened(0, selected));
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::mem::forget(rx);
+            app.attach_run_view(results.attach(tx).unwrap()).unwrap();
+            app
+        };
+        let rebuilt = generation_app(Some(source(&["A"], "A.2.cpp")));
+        assert_eq!(rebuilt.problems[0].run.phase, RunPhase::Idle);
+        drop(rebuilt);
+        // Without a selected source the latest result is restored as before.
+        let restored = generation_app(None);
+        assert_eq!(restored.problems[0].run.phase, RunPhase::Finished);
+        assert_eq!(
+            restored.problems[0].run.cases[0].verdict,
+            CaseVerdict::WrongAnswer
+        );
+        drop(restored);
+        // With the source of the result selected, it is shown.
+        let same = generation_app(Some(source(&["A"], "A.cpp")));
+        assert_eq!(same.problems[0].run.phase, RunPhase::Finished);
+    }
+
+    // --- M2 review: Stress rows, removal of sources, attribution ---
+
+    fn start_stress(results: &RunResults, request: &RunRequest) {
+        results.admitted(request, 1);
+        for message in [
+            Message::RunStarted {
+                run_id: request.run_id,
+                target: request.target.clone(),
+            },
+            Message::StressEvent {
+                run_id: request.run_id,
+                target: request.target.clone(),
+                event: StressEvent::Started {
+                    base_seed: 1,
+                    case_limit: None,
+                },
+            },
+        ] {
+            results.send(message).unwrap();
+        }
+    }
+
+    fn stress_progress(results: &RunResults, request: &RunRequest, passed: u64) {
+        results
+            .send(Message::StressEvent {
+                run_id: request.run_id,
+                target: request.target.clone(),
+                event: StressEvent::Progress {
+                    case_number: passed + 1,
+                    seed: passed + 1,
+                    passed,
+                    elapsed: Duration::from_millis(1),
+                    cases_per_second: 1.0,
+                },
+            })
+            .unwrap();
+    }
+
+    fn fail_stress(results: &RunResults, request: &RunRequest, actual: &str) {
+        results
+            .send(Message::StressEvent {
+                run_id: request.run_id,
+                target: request.target.clone(),
+                event: StressEvent::Failed {
+                    kind: CandidateFailureKind::WrongAnswer,
+                    case_number: 3,
+                    base_seed: 1,
+                    seed: 3,
+                    input: "counterexample\n".into(),
+                    expected: "expected\n".into(),
+                    actual: actual.into(),
+                    stderr: format!("stderr of {actual}"),
+                    candidate_elapsed: Duration::from_millis(2),
+                    elapsed: Duration::from_millis(3),
+                    saved_to: PathBuf::from(".atc/stress/A"),
+                },
+            })
+            .unwrap();
+    }
+
+    fn finish_samples_with_accepted(results: &RunResults, request: &RunRequest) {
+        results.admitted(request, 1);
+        for message in [
+            Message::RunStarted {
+                run_id: request.run_id,
+                target: request.target.clone(),
+            },
+            Message::RunEvent {
+                run_id: request.run_id,
+                target: request.target.clone(),
+                event: TestEvent::TestRunStarted { total_cases: 1 },
+            },
+            Message::RunEvent {
+                run_id: request.run_id,
+                target: request.target.clone(),
+                event: TestEvent::TestCaseAccepted {
+                    number: 1,
+                    elapsed: Duration::from_millis(1),
+                },
+            },
+            Message::RunEvent {
+                run_id: request.run_id,
+                target: request.target.clone(),
+                event: TestEvent::TestRunFinished {
+                    accepted: 1,
+                    total_cases: 1,
+                },
+            },
+            Message::RunCompleted {
+                run_id: request.run_id,
+                target: request.target.clone(),
+            },
+        ] {
+            results.send(message).unwrap();
+        }
+    }
+
+    /// A new view of the same generation, with `selected` selected before the store is
+    /// projected (as when a view is rebuilt).
+    fn rebuilt_view(
+        contest: &Contest,
+        generation: &RunGeneration,
+        results: &RunResults,
+        selected: Option<SourceState>,
+    ) -> WatchApp {
+        let mut app = WatchApp::new_with_run_generation(
+            contest,
+            generation.clone(),
+            vec![1; contest.problems.len()],
+            vec![None; contest.problems.len()],
+            vec![loaded_user_inputs(&[]); contest.problems.len()],
+        )
+        .unwrap();
+        if let Some(selected) = selected {
+            assert!(app.source_opened(0, selected));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::mem::forget(rx);
+        app.attach_run_view(results.attach(tx).unwrap()).unwrap();
+        app
+    }
+
+    fn assert_stress_row_hidden(app: &WatchApp) {
+        let problem = &app.problems[0];
+        // The saved case is problem-wide: its input and expected output stay.
+        let saved = problem.saved_stress_case.as_ref().unwrap();
+        assert_eq!(saved.input.as_str(), "counterexample\n");
+        assert_eq!(saved.expected.as_str(), "expected\n");
+        assert_eq!(problem.total_cases, 2);
+        let row = &problem.run.cases[1];
+        assert_eq!(row.verdict, CaseVerdict::Pending);
+        assert_eq!(row.actual, None);
+        assert_eq!(row.stderr, None);
+        assert_eq!(row.elapsed, None);
+        assert!(problem.stress.failure.is_none());
+    }
+
+    #[test]
+    fn a_stress_failure_of_another_source_never_fills_the_selected_sources_rows() {
+        // Another language, and another source of the same language.
+        for (stressed, opened) in [("A.cpp", "A.py"), ("A.cpp", "A.2.cpp")] {
+            let contest = contest(1);
+            let (mut app, results, generation) = store_app(&contest);
+            assert!(app.source_opened(0, source(&["A"], stressed)));
+            // No sample run exists: RunState::source is None.
+            let stress = app.queue_stress(0, 1).unwrap();
+            start_stress(&results, &stress);
+            app.apply_execution_updates();
+            assert!(app.source_opened(0, source(&["A"], opened)));
+            fail_stress(&results, &stress, "stressed output\n");
+            app.apply_execution_updates();
+            assert_eq!(app.problems[0].run.source, None);
+            assert_stress_row_hidden(&app);
+            assert_eq!(app.problems[0].stress.phase, StressPhase::Idle);
+            drop(app);
+
+            // Rebuilt from the store with the other source selected: still hidden.
+            let other = rebuilt_view(
+                &contest,
+                &generation,
+                &results,
+                Some(source(&["A"], opened)),
+            );
+            assert_stress_row_hidden(&other);
+            drop(other);
+
+            // With the stressed source selected, the failure shows as before.
+            let own = rebuilt_view(
+                &contest,
+                &generation,
+                &results,
+                Some(source(&["A"], stressed)),
+            );
+            let row = &own.problems[0].run.cases[1];
+            assert_eq!(row.verdict, CaseVerdict::WrongAnswer, "{stressed}");
+            assert_eq!(
+                row.actual.as_deref().map(String::as_str),
+                Some("stressed output\n")
+            );
+            assert_eq!(own.problems[0].stress.phase, StressPhase::Failed);
+            drop(own);
+
+            // Restored with nothing selected, the row keeps its attribution.
+            let restored = rebuilt_view(&contest, &generation, &results, None);
+            let row = &restored.problems[0].run.cases[1];
+            assert_eq!(row.verdict, CaseVerdict::WrongAnswer);
+            assert_eq!(
+                row.source.as_ref().map(SourceName::file_name),
+                Some(stressed)
+            );
+        }
+    }
+
+    #[test]
+    fn a_stress_failure_of_another_source_keeps_the_selected_sources_sample_rows() {
+        let contest = contest(1);
+        let (mut app, results, generation) = store_app(&contest);
+        let python = source(&["A"], "A.py");
+        let cpp = source(&["A"], "A.cpp");
+        assert!(app.source_saved(0, python.clone()));
+        let samples = app.queue_run(0).unwrap();
+        finish_samples_with_accepted(&results, &samples);
+        app.apply_execution_updates();
+        assert!(app.source_opened(0, cpp.clone()));
+        let stress = app.queue_stress(0, 1).unwrap();
+        start_stress(&results, &stress);
+        assert!(app.source_opened(0, python.clone()));
+        fail_stress(&results, &stress, "cpp output\n");
+        app.apply_execution_updates();
+        // A.py's own sample result stays; the new row of A.cpp's failure is not A.py's.
+        let run = &app.problems[0].run;
+        assert_eq!(run.source.as_ref(), Some(python.name()));
+        assert_eq!(run.cases[0].verdict, CaseVerdict::Accepted);
+        assert_eq!(run.accepted, 1);
+        assert_stress_row_hidden(&app);
+        drop(app);
+
+        // A.cpp selected: A.py's sample result is hidden, A.cpp's own row is kept.
+        let own = rebuilt_view(&contest, &generation, &results, Some(cpp));
+        let run = &own.problems[0].run;
+        assert_eq!(run.cases[0].verdict, CaseVerdict::Pending);
+        assert_eq!(run.cases[1].verdict, CaseVerdict::WrongAnswer);
+        assert_eq!(
+            run.cases[1].actual.as_deref().map(String::as_str),
+            Some("cpp output\n")
+        );
+    }
+
+    #[test]
+    fn a_stress_failure_of_the_selected_source_is_shown_in_its_row() {
+        let contest = contest(1);
+        let (mut app, results, _) = store_app(&contest);
+        assert!(app.source_opened(0, source(&["A"], "A.2.py")));
+        let stress = app.queue_stress(0, 1).unwrap();
+        start_stress(&results, &stress);
+        fail_stress(&results, &stress, "own output\n");
+        app.apply_execution_updates();
+        let problem = &app.problems[0];
+        assert_eq!(problem.stress.phase, StressPhase::Failed);
+        let row = &problem.run.cases[1];
+        assert_eq!(row.verdict, CaseVerdict::WrongAnswer);
+        assert_eq!(
+            row.actual.as_deref().map(String::as_str),
+            Some("own output\n")
+        );
+        assert_eq!(
+            row.stderr.as_deref().map(String::as_str),
+            Some("stderr of own output\n")
+        );
+    }
+
+    #[test]
+    fn a_late_stress_failure_of_a_superseded_attempt_changes_nothing() {
+        let contest = contest(1);
+        let (mut app, results, _) = store_app(&contest);
+        assert!(app.source_opened(0, source(&["A"], "A.cpp")));
+        let old = app.queue_stress(0, 1).unwrap();
+        start_stress(&results, &old);
+        assert!(app.source_opened(0, source(&["A"], "A.2.cpp")));
+        let new = app.queue_stress(0, 2).unwrap();
+        start_stress(&results, &new);
+        fail_stress(&results, &old, "late output\n");
+        assert!(!app.stress_event(
+            0,
+            old.run_id,
+            StressEvent::Cancelled {
+                cases: 0,
+                elapsed: Duration::ZERO,
+            }
+        ));
+        app.apply_execution_updates();
+        let problem = &app.problems[0];
+        assert!(problem.saved_stress_case.is_none());
+        assert_eq!(problem.total_cases, 1);
+        assert_eq!(problem.stress.id, Some(new.run_id));
+        assert_eq!(problem.stress.phase, StressPhase::Running);
+        assert!(problem.stress.failure.is_none());
+    }
+
+    /// A.py runs a Stress attempt while A.cpp is selected (opened after the start).
+    fn stress_of_python_while_cpp_is_selected() -> (WatchApp, RunResults, RunGeneration, RunRequest)
+    {
+        let contest = contest(1);
+        let (mut app, results, generation) = store_app(&contest);
+        assert!(app.source_opened(0, source(&["A"], "A.py")));
+        let stress = app.queue_stress(0, 1).unwrap();
+        start_stress(&results, &stress);
+        app.apply_execution_updates();
+        assert!(app.source_opened(0, source(&["A"], "A.cpp")));
+        assert_eq!(app.problems[0].stress.phase, StressPhase::Running);
+        (app, results, generation, stress)
+    }
+
+    #[test]
+    fn removing_only_the_selected_source_keeps_another_sources_stress_running() {
+        let (mut app, results, _, stress) = stress_of_python_while_cpp_is_selected();
+        let cpp = source(&["A"], "A.cpp");
+        let removal = app.source_removed(0, cpp.path(), cpp.name()).unwrap();
+        assert!(removal.retired_before.is_some());
+        assert_eq!(removal.stress, None);
+        assert!(app.problems[0].source.is_none());
+        // A.py's attempt continues and keeps reporting, in this view and in the store.
+        stress_progress(&results, &stress, 5);
+        app.apply_execution_updates();
+        let problem = &app.problems[0];
+        assert_eq!(problem.stress.id, Some(stress.run_id));
+        assert_eq!(problem.stress.phase, StressPhase::Running);
+        assert_eq!(problem.stress.passed, 5);
+        assert_eq!(app.active_stress_identity(), Some((0, stress.run_id)));
+    }
+
+    #[test]
+    fn removing_the_running_source_cancels_it_and_keeps_the_selection() {
+        let (mut app, results, generation, stress) = stress_of_python_while_cpp_is_selected();
+        let python = source(&["A"], "A.py");
+        let removal = app.source_removed(0, python.path(), python.name()).unwrap();
+        assert_eq!(removal.retired_before, None);
+        assert_eq!(removal.stress, Some(stress.run_id));
+        assert!(removal.changed);
+        assert_eq!(
+            app.problems[0]
+                .source
+                .as_ref()
+                .map(|source| source.name().file_name()),
+            Some("A.cpp")
+        );
+        assert_eq!(app.active_stress_identity(), None);
+        // A late failure of the cancelled attempt is not applied anywhere.
+        fail_stress(&results, &stress, "late output\n");
+        app.apply_execution_updates();
+        assert!(app.problems[0].stress.failure.is_none());
+        assert!(app.problems[0].saved_stress_case.is_none());
+        drop(app);
+        let restored = rebuilt_view(&contest(1), &generation, &results, None);
+        assert!(restored.problems[0].stress.failure.is_none());
+        assert_ne!(restored.problems[0].stress.phase, StressPhase::Running);
+    }
+
+    #[test]
+    fn removing_a_source_that_is_selected_and_running_clears_both() {
+        let contest = contest(1);
+        let (mut app, results, _) = store_app(&contest);
+        let cpp = source(&["A"], "A.cpp");
+        assert!(app.source_opened(0, cpp.clone()));
+        let stress = app.queue_stress(0, 1).unwrap();
+        start_stress(&results, &stress);
+        app.apply_execution_updates();
+        let removal = app.source_removed(0, cpp.path(), cpp.name()).unwrap();
+        assert!(removal.retired_before.is_some());
+        assert_eq!(removal.stress, Some(stress.run_id));
+        assert!(app.problems[0].source.is_none());
+        assert_eq!(app.active_stress_identity(), None);
+    }
+
+    #[test]
+    fn removing_an_unrelated_source_changes_neither_selection_nor_attempt() {
+        let (mut app, results, _, stress) = stress_of_python_while_cpp_is_selected();
+        let retry = source(&["A"], "A.retry.cpp");
+        let removal = app.source_removed(0, retry.path(), retry.name()).unwrap();
+        assert_eq!(removal.retired_before, None);
+        assert_eq!(removal.stress, None);
+        assert!(!removal.changed);
+        stress_progress(&results, &stress, 2);
+        app.apply_execution_updates();
+        assert_eq!(
+            app.problems[0]
+                .source
+                .as_ref()
+                .map(|source| source.name().file_name()),
+            Some("A.cpp")
+        );
+        assert_eq!(app.active_stress_identity(), Some((0, stress.run_id)));
+        assert_eq!(app.problems[0].stress.passed, 2);
+    }
+
+    #[test]
+    fn removing_the_source_of_an_ended_stress_drops_it_from_the_store() {
+        let (mut app, results, generation, stress) = stress_of_python_while_cpp_is_selected();
+        fail_stress(&results, &stress, "python output\n");
+        app.apply_execution_updates();
+        // Hidden while A.cpp is selected, but kept in the store.
+        assert!(app.problems[0].stress.failure.is_none());
+        let python = source(&["A"], "A.py");
+        let removal = app.source_removed(0, python.path(), python.name()).unwrap();
+        assert_eq!(removal.stress, None);
+        drop(app);
+        // No later projection brings the removed source's result back; the saved case's
+        // input and expected output (problem-wide) remain.
+        let restored = rebuilt_view(&contest(1), &generation, &results, None);
+        let problem = &restored.problems[0];
+        assert!(problem.stress.failure.is_none());
+        assert_eq!(problem.stress.phase, StressPhase::Idle);
+        assert_eq!(problem.run.cases[1].verdict, CaseVerdict::Pending);
+        assert_eq!(
+            problem.saved_stress_case.as_ref().unwrap().input.as_str(),
+            "counterexample\n"
+        );
+    }
+
+    #[test]
+    fn stop_stress_still_reaches_an_attempt_of_another_source() {
+        let (mut app, _results, _, stress) = stress_of_python_while_cpp_is_selected();
+        assert_eq!(app.active_stress_identity(), Some((0, stress.run_id)));
+        assert!(app.cancel_stress(0, stress.run_id));
+        assert_eq!(app.problems[0].stress.phase, StressPhase::Cancelled);
     }
 }

@@ -721,7 +721,7 @@ fn source_revision_clears_all_results_preserves_editor_and_only_queues_samples()
     tx.send(Message::SourceChanged {
         problem: 0,
         path,
-        language: Language::Python,
+        name: crate::source_name::SourceName::primary_fixture("A", Language::Python),
     })
     .unwrap();
     handle_messages_with_destination(&mut app, &rx, &run_tx, Some(&destination)).unwrap();
@@ -1284,7 +1284,7 @@ fn source_a_b_run_b_restore_a_delayed_notification_never_retains_b_result() {
         vec![Message::SourceChanged {
             problem: 0,
             path,
-            language: Language::Python,
+            name: crate::source_name::SourceName::primary_fixture("A", Language::Python),
         }],
     );
     assert!(last(&app, 7).is_none());
@@ -1334,7 +1334,7 @@ fn source_notification_during_execution_rejects_old_worker_messages() {
     let mut batch = vec![Message::SourceChanged {
         problem: 0,
         path: destination.join("A.py"),
-        language: Language::Python,
+        name: crate::source_name::SourceName::primary_fixture("A", Language::Python),
     }];
     batch.extend(messages);
     let queued = deliver(&mut app, &destination, batch);
@@ -1370,7 +1370,7 @@ fn opening_current_source_keeps_result_but_notification_clears_it_and_only_runs_
         vec![Message::SourceChanged {
             problem: 0,
             path: path.clone(),
-            language: Language::Python,
+            name: crate::source_name::SourceName::primary_fixture("A", Language::Python),
         }],
     );
     assert!(last(&app, 7).is_none());
@@ -1398,7 +1398,7 @@ fn source_notification_for_missing_file_clears_result_and_never_resurrects_it() 
         vec![Message::SourceChanged {
             problem: 0,
             path: destination.join("A.py"),
-            language: Language::Python,
+            name: crate::source_name::SourceName::primary_fixture("A", Language::Python),
         }],
     );
     assert!(matches!(

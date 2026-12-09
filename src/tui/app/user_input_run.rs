@@ -4,12 +4,12 @@ impl UserInputRunState {
     pub(crate) fn queued(
         run_id: RunId,
         snapshot: Arc<UserInputRunSnapshot>,
-        language: Language,
+        source: SourceName,
     ) -> Self {
         Self {
             run_id,
             snapshot,
-            language: Some(language),
+            source: Some(source),
             status: UserInputRunStatus::Queued,
             stdout: Arc::default(),
             stderr: Arc::default(),
@@ -22,7 +22,7 @@ impl UserInputRunState {
         if self.status != UserInputRunStatus::Queued {
             return false;
         }
-        self.status = if self.language == Some(Language::Cpp) {
+        self.status = if self.language() == Some(Language::Cpp) {
             UserInputRunStatus::Compiling
         } else {
             UserInputRunStatus::Running
@@ -104,7 +104,7 @@ impl ProblemState {
         let before = ready.runs.len();
         ready.runs.retain(|target, local| {
             local.run_id > latest
-                || local.language.is_none()
+                || local.source.is_none()
                 || runs
                     .get(target)
                     .is_some_and(|stored| stored.run_id == local.run_id)
@@ -129,7 +129,7 @@ impl ProblemState {
             || self
                 .source
                 .as_ref()
-                .is_some_and(|source| Some(source.language) != run.language)
+                .is_some_and(|source| Some(&source.name) != run.source.as_ref())
             || ready.run_content(target) != Some(run.snapshot.input.as_ref())
             || requires_local && !local.is_some_and(|local| local.run_id == run.run_id)
             || local == Some(&run)
@@ -230,7 +230,7 @@ impl WatchApp {
             return false;
         }
         let state = &self.problems[problem];
-        let language = state.source.as_ref().map(|source| source.language);
+        let source = state.source.as_ref().map(|source| source.name.clone());
         let snapshot = Arc::new(UserInputRunSnapshot {
             problem_index: state.index.clone(),
             target,
@@ -238,7 +238,7 @@ impl WatchApp {
             source_revision: state.source_revision,
             start_gate: state.user_input_start_gate.clone(),
         });
-        let Some(language) = language else {
+        let Some(source) = source else {
             // Match the sample runner's source-selection prerequisite, but make failure visible
             // on this input rather than misreporting it as a User Input storage sync failure.
             let run_id = self.run_generation.next_run_id();
@@ -252,7 +252,7 @@ impl WatchApp {
                     UserInputRunState {
                         run_id,
                         snapshot,
-                        language: None,
+                        source: None,
                         status: UserInputRunStatus::Failed,
                         stdout: Arc::default(),
                         stderr: Arc::default(),
@@ -281,13 +281,13 @@ impl WatchApp {
             .runs
             .insert(
                 target,
-                UserInputRunState::queued(run_id, Arc::clone(&snapshot), language),
+                UserInputRunState::queued(run_id, Arc::clone(&snapshot), source.clone()),
             );
         self.pending_user_input_runs.push_back(RunRequest {
             run_id,
             target: self.run_target(problem),
-            language,
-            debug: self.debug && language == Language::Cpp,
+            debug: self.debug && source.language() == Language::Cpp,
+            source,
             kind: RunKind::UserInput(snapshot),
         });
         // Never reset selection, editor cursor, input scroll, or folds on a result update.
@@ -336,7 +336,7 @@ impl WatchApp {
                 && run.status.is_active()
                 && run.snapshot.source_revision == state.source_revision
                 && run.snapshot.problem_index == state.index
-                && state.source.as_ref().map(|source| source.language) == run.language
+                && state.source.as_ref().map(|source| &source.name) == run.source.as_ref()
                 && ready.run_content(*target) == Some(run.snapshot.input.as_ref()))
             .then_some(*target)
         })?;

@@ -17,9 +17,11 @@ use crate::tui::message::{
 use super::test::duration_from_seconds;
 
 // A one-shot execution, with no Sample, comparator, saved-case load, or storage write.
+// `source` is the request's source file, checked by the executor.
 pub(super) fn run(
     destination: &Path,
     problem: &Problem,
+    source: &Path,
     request: &RunRequest,
     config: &RunnerConfig,
     messages: &RunResults,
@@ -30,7 +32,6 @@ pub(super) fn run(
     };
     // Match the normal sample runner's live source path and execution semantics.
     // Only stdin is captured by the request; the compiler/interpreter reads the source.
-    let source = crate::workspace::source_file_path(destination, &problem.index, request.language)?;
     if !source.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -53,11 +54,11 @@ pub(super) fn run(
             })
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "TUI receiver disconnected"))
     };
-    let result = match request.language {
+    let result = match request.language() {
         Language::Python => {
             publish(UserInputRunEvent::Running)?;
             runner::execute_python_with_cancel_in(
-                &source,
+                source,
                 &snapshot.input,
                 &config.python,
                 timeout,
@@ -80,7 +81,7 @@ pub(super) fn run(
                 },
             };
             let compiled = runner::compile_cpp_with_cancel_in(
-                &source,
+                source,
                 &output,
                 &config.cpp_compiler,
                 &config.cpp_flags,
@@ -174,7 +175,9 @@ mod tests {
     use super::super::attempt_executor::TestAttemptExecutor;
     use super::*;
     use crate::attempt::AttemptOutcome;
-    use crate::tui::message::{RunScope, UserInputRunSnapshot, UserInputRunTarget};
+    use crate::tui::message::{
+        RunScope, UserInputRunSnapshot, UserInputRunStartGate, UserInputRunTarget,
+    };
     use std::sync::{Arc, mpsc};
     use std::time::{Duration, Instant};
 
@@ -199,18 +202,19 @@ mod tests {
     }
 
     fn request(language: Language, input: &str) -> RunRequest {
+        let source = crate::source_name::SourceName::primary_fixture("A", language);
         RunRequest {
             target: RunScope::fixture().target("abc123_a"),
             run_id: 17,
-            language,
             debug: false,
             kind: RunKind::UserInput(Arc::new(UserInputRunSnapshot {
                 problem_index: "A".to_string(),
                 target: UserInputRunTarget::Draft(4),
                 input: Arc::from(input),
                 source_revision: 8,
-                start_gate: Default::default(),
+                start_gate: UserInputRunStartGate::fixture(8, &source),
             })),
+            source,
         }
     }
 
@@ -238,7 +242,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(
             temp.path()
-                .join(format!("A.{}", request.language.extension())),
+                .join(format!("A.{}", request.language().extension())),
             source,
         )
         .unwrap();
@@ -472,7 +476,7 @@ mod tests {
         let x = RunRequest {
             target: RunScope::fixture().target("abc123_b"),
             run_id: 1,
-            language: Language::Python,
+            source: crate::source_name::SourceName::primary_fixture("B", Language::Python),
             debug: false,
             kind: RunKind::Samples,
         };
@@ -489,9 +493,10 @@ mod tests {
         old_snapshot
             .start_gate
             .retire_before(before_source_revision);
-        let retirement = RunWorkerCommand::RetireUserInputRuns {
+        let retirement = RunWorkerCommand::SourceRemoved {
             target: old.target.clone(),
-            before_source_revision,
+            source: old.source.clone(),
+            retired_before: Some(before_source_revision),
         };
         sender.send(retirement.clone()).unwrap();
         std::fs::write(&source, "import sys,pathlib\ndata=sys.stdin.buffer.read()\nwith pathlib.Path('executed').open('ab') as f: f.write(data)\nsys.stdout.buffer.write(data)\n").unwrap();
@@ -511,7 +516,9 @@ mod tests {
             unreachable!()
         };
         let snapshot = Arc::make_mut(snapshot);
-        snapshot.source_revision += 2;
+        // The TUI selects the recreated source before it issues a new request.
+        snapshot.source_revision = snapshot.start_gate.select_source(&fresh.source);
+        assert_eq!(snapshot.source_revision, before_source_revision + 1);
         snapshot.input = Arc::from("new stdin");
         let fresh_id = fresh.run_id;
         sender.send(RunWorkerCommand::Run(fresh)).unwrap();
