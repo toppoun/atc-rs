@@ -52,6 +52,27 @@ impl UserInputReadyState {
     pub(super) fn discard_draft_run(&mut self) {
         self.runs
             .retain(|target, _| !matches!(target, UserInputRunTarget::Draft(_)));
+        self.staged_runs
+            .retain(|_, (run, _)| !matches!(run.snapshot.target, UserInputRunTarget::Draft(_)));
+    }
+
+    pub(super) fn remove_runs(&mut self, target: UserInputRunTarget) {
+        self.runs.remove(&target);
+        self.staged_runs
+            .retain(|_, (run, _)| run.snapshot.target != target);
+    }
+
+    pub(super) fn clear_runs(&mut self) {
+        self.runs.clear();
+        self.staged_runs.clear();
+    }
+
+    pub(super) fn retain_runs(&mut self, keep: impl Fn(&UserInputRunState) -> bool) -> bool {
+        let before = self.runs.len() + self.staged_runs.len();
+        self.runs.retain(|_, run| keep(run));
+        self.staged_runs
+            .retain(|_, (run, lifetime)| !lifetime.is_retired() && keep(run));
+        before != self.runs.len() + self.staged_runs.len()
     }
 
     fn run_target(&self, selection: UserInputSelection) -> UserInputRunTarget {
@@ -62,7 +83,13 @@ impl UserInputReadyState {
     }
 
     pub fn last_run(&self, selection: UserInputSelection) -> Option<&UserInputRunState> {
-        self.runs.get(&self.run_target(selection))
+        let target = self.run_target(selection);
+        self.staged_runs
+            .values()
+            .rev()
+            .find(|(run, lifetime)| run.snapshot.target == target && !lifetime.is_retired())
+            .map(|(run, _)| run)
+            .or_else(|| self.runs.get(&target))
     }
 
     fn run_content(&self, target: UserInputRunTarget) -> Option<&str> {
@@ -95,24 +122,36 @@ impl UserInputReadyState {
 impl ProblemState {
     pub(super) fn apply_user_input_results(
         &mut self,
-        latest: RunId,
+        latest: Option<RunId>,
         runs: HashMap<UserInputRunTarget, UserInputRunState>,
     ) -> bool {
         let Some(ready) = self.user_inputs.ready_mut() else {
             return false;
         };
+        let revision = self.source_revision;
+        let selection = self.source.as_ref().map(SourceState::name);
         let before = ready.runs.len();
         ready.runs.retain(|target, local| {
-            local.run_id > latest
-                || local.source.is_none()
-                || runs
-                    .get(target)
-                    .is_some_and(|stored| stored.run_id == local.run_id)
+            local.snapshot.source_revision == revision
+                && (local.source.is_none()
+                    || selection.is_none_or(|source| local.source.as_ref() == Some(source))
+                        && runs
+                            .get(target)
+                            .is_some_and(|stored| stored.run_id == local.run_id))
         });
         let mut changed = ready.runs.len() != before;
         for run in runs.into_values() {
             changed |= self.apply_user_input_projection(run);
         }
+        let ready = self
+            .user_inputs
+            .ready_mut()
+            .expect("User Input remains ready");
+        let before = ready.staged_runs.len();
+        ready.staged_runs.retain(|id, (_, lifetime)| {
+            !lifetime.is_retired() && latest.is_none_or(|latest| *id > latest)
+        });
+        changed |= before != ready.staged_runs.len();
         changed
     }
 
@@ -122,6 +161,12 @@ impl ProblemState {
         };
         let target = run.snapshot.target;
         let local = ready.runs.get(&target);
+        let staged = ready
+            .staged_runs
+            .get(&run.run_id)
+            .is_some_and(|(local, lifetime)| {
+                local.snapshot == run.snapshot && !lifetime.is_retired()
+            });
         let requires_local = self.own_request_id.is_some_and(|own| run.run_id <= own)
             || matches!(target, UserInputRunTarget::Draft(_));
         if run.snapshot.source_revision != self.source_revision
@@ -131,7 +176,7 @@ impl ProblemState {
                 .as_ref()
                 .is_some_and(|source| Some(&source.name) != run.source.as_ref())
             || ready.run_content(target) != Some(run.snapshot.input.as_ref())
-            || requires_local && !local.is_some_and(|local| local.run_id == run.run_id)
+            || requires_local && !staged && !local.is_some_and(|local| local.run_id == run.run_id)
             || local == Some(&run)
         {
             return false;
@@ -169,7 +214,7 @@ impl WatchApp {
             Ok(Some(input)) => {
                 debug_assert_eq!(input.id, id);
                 if ready.persisted[position] != input {
-                    ready.runs.remove(&UserInputRunTarget::Persisted(id));
+                    ready.remove_runs(UserInputRunTarget::Persisted(id));
                     ready.persisted[position] = input;
                 }
                 state.user_input_sync_notice = None;
@@ -177,7 +222,7 @@ impl WatchApp {
             }
             Ok(None) => {
                 ready.persisted.remove(position);
-                ready.runs.remove(&UserInputRunTarget::Persisted(id));
+                ready.remove_runs(UserInputRunTarget::Persisted(id));
                 state.user_input_sync_notice = Some(Arc::new(format!(
                     "User Input {} was removed externally.",
                     position + 1
@@ -266,10 +311,11 @@ impl WatchApp {
             self.invalidate_detail();
             return true;
         };
-        self.retire_user_input_runs();
-        // Follow the existing one-shot stress policy. Same-problem sample work is obsolete;
-        // different-problem sample work remains eligible for the scheduler's normal requeue.
-        self.retire_other_stress_requests(problem);
+        let tracked = self.run_view.is_some();
+        if !tracked {
+            self.retire_user_input_runs();
+            self.retire_other_stress_requests(problem);
+        }
         let request = self.run_generation.request(
             &self.problems[problem].task_id,
             source.clone(),
@@ -277,18 +323,22 @@ impl WatchApp {
             RunKind::UserInput(snapshot.clone()),
         );
         let state = &mut self.problems[problem];
-        state.execution.queue_user_input();
-        let run_id = request.run_id;
-        state.stage_execution(run_id);
-        state
+        state.record_request(request.run_id);
+        if !tracked {
+            state.execution.queue_user_input();
+        }
+        let ready = state
             .user_inputs
             .ready_mut()
-            .expect("run target must be ready")
-            .runs
-            .insert(
-                target,
-                UserInputRunState::queued(run_id, Arc::clone(&snapshot), source.clone()),
-            );
+            .expect("run target must be ready");
+        let run = UserInputRunState::queued(request.run_id, snapshot, source);
+        if tracked {
+            ready
+                .staged_runs
+                .insert(request.run_id, (run, request.source_lifetime.clone()));
+        } else {
+            ready.runs.insert(target, run);
+        }
         self.pending_user_input_runs.push_back(request);
         // Never reset selection, editor cursor, input scroll, or folds on a result update.
         self.invalidate_detail();
@@ -306,7 +356,7 @@ impl WatchApp {
         let Some(ready) = self.problems[self.selected_problem].user_inputs.ready_mut() else {
             return;
         };
-        ready.runs.remove(&ready.run_target(selection));
+        ready.remove_runs(ready.run_target(selection));
     }
 
     pub(super) fn retire_user_input_runs(&mut self) {

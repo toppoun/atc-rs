@@ -41,7 +41,7 @@ struct ScopeResults {
 struct Subscriber {
     token: Arc<()>,
     sender: Sender<Message>,
-    dirty: HashMap<Arc<str>, RunId>,
+    dirty: HashMap<Arc<str>, Option<RunId>>,
     debug: bool,
 }
 
@@ -57,7 +57,7 @@ pub(super) struct TaskResult {
 
 pub(super) struct ExecutionUpdate {
     pub(super) task_id: Arc<str>,
-    pub(super) run_id: RunId,
+    pub(super) run_id: Option<RunId>,
     pub(super) result: Option<TaskResult>,
 }
 
@@ -140,7 +140,7 @@ impl RunResults {
                 let dirty = entry
                     .tasks
                     .iter()
-                    .map(|(task_id, result)| (task_id.clone(), result.run_id))
+                    .map(|(task_id, result)| (task_id.clone(), Some(result.run_id)))
                     .collect::<HashMap<_, _>>();
                 // The initial dirty set and registration share the same lock as publication.
                 if !dirty.is_empty() {
@@ -222,18 +222,51 @@ impl RunResults {
             });
             entry.tasks.shrink_to_fit();
             for (task, run_id) in discarded {
-                entry.mark_dirty(&task, run_id);
+                entry.mark_dirty(&task, Some(run_id));
             }
             state.remove_completed_budget(scope);
         });
     }
 
-    pub(crate) fn admitted(&self, request: &RunRequest, sample_count: usize) {
+    /// Commit scheduler admission and its effects under the same lock as source removal.
+    /// A rejected callback must leave worker state untouched. An accepted callback only
+    /// mutates worker-owned state and requests cancellation.
+    pub(crate) fn admit<'a>(
+        &self,
+        request: &RunRequest,
+        sample_count: usize,
+        displaced: impl IntoIterator<Item = &'a RunRequest>,
+        commit: impl FnOnce() -> bool,
+    ) -> bool {
+        #[cfg(test)]
+        if matches!(self, Self::Raw(_)) {
+            return !request.source_lifetime.is_retired() && commit();
+        }
+        let mut accepted = false;
         self.with_store(|state, scope| {
-            if scope == &request.target.scope {
-                state.admitted(request, sample_count);
+            if scope != &request.target.scope || !state.can_admit(request) || !commit() {
+                return;
             }
+            for previous in displaced {
+                state.cancel(&previous.target, previous.run_id);
+            }
+            state.admitted(request, sample_count);
+            accepted = true;
         });
+        accepted
+    }
+
+    pub(crate) fn rejected(&self, request: &RunRequest, error: Option<String>) -> io::Result<()> {
+        self.send(Message::RunRejected {
+            target: request.target.clone(),
+            run_id: request.run_id,
+            error,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn admitted(&self, request: &RunRequest, sample_count: usize) {
+        self.admit(request, sample_count, [], || true);
     }
 
     pub(crate) fn debug_enabled(&self) -> bool {
@@ -255,16 +288,18 @@ impl RunResults {
         generation: &RunGeneration,
         target: &RunTarget,
         source: &SourceName,
-    ) {
+    ) -> bool {
+        let mut removed = false;
         self.with_store(|state, scope| {
             if scope == &target.scope {
-                state.source_removed(generation, target, source);
+                removed = state.source_removed(generation, target, source);
             }
         });
         #[cfg(test)]
         if matches!(self, Self::Raw(_)) {
-            generation.retire_source(target, source);
+            removed = generation.retire_source(target, source);
         }
+        removed
     }
 
     pub(crate) fn cancelled(&self, request: &RunRequest) {
@@ -273,13 +308,9 @@ impl RunResults {
 
     pub(crate) fn cancel(&self, target: &RunTarget, run_id: RunId) {
         self.with_store(|state, scope| {
-            state.apply(
-                scope,
-                Message::RunCancelled {
-                    target: target.clone(),
-                    run_id,
-                },
-            );
+            if scope == &target.scope {
+                state.cancel(target, run_id);
+            }
         });
     }
 
@@ -371,11 +402,60 @@ impl RunView {
                 let result = entry.tasks.get(&task_id).cloned();
                 ExecutionUpdate {
                     task_id,
-                    run_id,
+                    run_id: result.as_ref().map(|task| task.run_id).or(run_id),
                     result,
                 }
             })
             .collect()
+    }
+
+    /// Reproject the current result after the view clears its source selection.
+    pub(super) fn task_update(&self, task_id: &str) -> Option<ExecutionUpdate> {
+        let store = self
+            .store
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = store.scopes.get(&self.scope)?;
+        entry
+            .view
+            .as_ref()
+            .filter(|view| Arc::ptr_eq(&self.token, &view.token))?;
+        let result = entry.tasks.get(task_id).cloned();
+        Some(ExecutionUpdate {
+            task_id: Arc::from(task_id),
+            run_id: result.as_ref().map(|task| task.run_id),
+            result,
+        })
+    }
+
+    /// Only the current subscriber can target a cancellable, accepted Stress run.
+    pub(super) fn active_stress(&self) -> Option<(Arc<str>, RunId)> {
+        let store = self
+            .store
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = store.scopes.get(&self.scope)?;
+        entry
+            .view
+            .as_ref()
+            .filter(|view| Arc::ptr_eq(&self.token, &view.token))?;
+        let mut active = entry.tasks.iter().filter(|(_, task)| {
+            task.in_flight
+                && task.execution.stress.id == Some(task.run_id)
+                && matches!(
+                    task.execution.stress.phase,
+                    super::app::StressPhase::Queued
+                        | super::app::StressPhase::Compiling
+                        | super::app::StressPhase::Running
+                )
+        });
+        let (task_id, task) = active.next()?;
+        active
+            .next()
+            .is_none()
+            .then(|| (task_id.clone(), task.run_id))
     }
 
     /// The synchronous form of `RunResults::source_removed` for this view's generation.
@@ -458,16 +538,18 @@ impl Store {
         generation: &RunGeneration,
         target: &RunTarget,
         source: &SourceName,
-    ) {
+    ) -> bool {
         // Retire issued requests even when their Run commands have not reached the worker.
         // The same store lock covers subsequent admission and event application.
-        generation.retire_source(target, source);
-        let Some(task) = self
-            .scopes
-            .get_mut(&target.scope)
-            .and_then(|entry| entry.tasks.get_mut(&target.task_id))
-        else {
-            return;
+        let retired = generation.retire_source(target, source);
+        let Some(entry) = self.scopes.get_mut(&target.scope) else {
+            return retired;
+        };
+        let Some(task) = entry.tasks.get_mut(&target.task_id) else {
+            if retired {
+                entry.mark_dirty(&target.task_id, None);
+            }
+            return retired;
         };
         let current_attempt_removed = (task.execution.run.id == Some(task.run_id)
             && task.execution.run.source.as_ref() == Some(source))
@@ -485,10 +567,14 @@ impl Store {
         task.user_inputs
             .retain(|_, run| run.source.as_ref() != Some(source));
         changed |= task.user_inputs.len() != inputs;
+        let run_id = task.run_id;
         if changed {
-            let run_id = task.run_id;
             self.changed(target, run_id);
+        } else if retired {
+            // A staged request can have hidden this task's last authoritative update.
+            entry.mark_dirty(&target.task_id, Some(run_id));
         }
+        changed || retired
     }
 
     fn remove_completed_budget(&mut self, scope: &RunScope) {
@@ -502,20 +588,21 @@ impl Store {
         });
     }
 
+    fn can_admit(&self, request: &RunRequest) -> bool {
+        !request.source_lifetime.is_retired()
+            && self.scopes.get(&request.target.scope).is_some_and(|entry| {
+                entry
+                    .tasks
+                    .get(&request.target.task_id)
+                    .is_none_or(|task| task.run_id < request.run_id)
+            })
+    }
+
     fn admitted(&mut self, request: &RunRequest, sample_count: usize) {
-        if request.source_lifetime.is_retired() {
-            return;
-        }
-        let Some(entry) = self.scopes.get_mut(&request.target.scope) else {
-            return;
-        };
-        if entry
-            .tasks
-            .get(&request.target.task_id)
-            .is_some_and(|task| task.run_id >= request.run_id)
-        {
-            return;
-        }
+        let entry = self
+            .scopes
+            .get_mut(&request.target.scope)
+            .expect("validated run scope");
         let task = entry
             .tasks
             .entry(request.target.task_id.clone())
@@ -574,12 +661,23 @@ impl Store {
         self.changed(&request.target, request.run_id);
     }
 
+    fn cancel(&mut self, target: &RunTarget, run_id: RunId) {
+        self.apply(
+            &target.scope,
+            Message::RunCancelled {
+                target: target.clone(),
+                run_id,
+            },
+        );
+    }
+
     fn apply(&mut self, scope: &RunScope, message: Message) {
         let Some(entry) = self.scopes.get_mut(scope) else {
             return;
         };
         let (target, run_id) = match &message {
-            Message::WorkspaceSource { target, .. }
+            Message::RunRejected { target, .. }
+            | Message::WorkspaceSource { target, .. }
             | Message::WorkspaceSourceRemoved { target, .. }
                 if &target.scope == scope =>
             {
@@ -634,7 +732,7 @@ impl Store {
             .scopes
             .get_mut(&target.scope)
             .expect("result scope is registered");
-        entry.mark_dirty(&target.task_id, run_id);
+        entry.mark_dirty(&target.task_id, Some(run_id));
         if entry.retention == RunResultRetention::Contest {
             return;
         }
@@ -673,15 +771,16 @@ impl Store {
         if entry.tasks.is_empty() {
             entry.tasks.shrink_to_fit();
         }
-        entry.mark_dirty(&target.task_id, task.run_id);
+        entry.mark_dirty(&target.task_id, Some(task.run_id));
     }
 }
 
 impl ScopeResults {
-    fn mark_dirty(&mut self, task_id: &Arc<str>, run_id: RunId) {
+    fn mark_dirty(&mut self, task_id: &Arc<str>, run_id: Option<RunId>) {
         if let Some(view) = self.view.as_mut() {
             let notify = view.dirty.is_empty();
-            view.dirty.insert(task_id.clone(), run_id);
+            let dirty = view.dirty.entry(task_id.clone()).or_default();
+            *dirty = (*dirty).max(run_id);
             if notify && view.sender.send(Message::ExecutionChanged).is_err() {
                 self.view = None;
             }
@@ -945,6 +1044,59 @@ mod tests {
             assert_ne!(task.execution.stress.source.as_ref(), Some(&source));
             assert!(task.user_inputs.is_empty());
         }
+    }
+
+    #[test]
+    fn scheduler_commit_holds_the_store_lock_until_registration_and_displacement() {
+        let store = RunResultStore::default();
+        let generation = RunGeneration::new("abc483");
+        let results = store.register(generation.scope(), RunResultRetention::Workspace);
+        let other = generation.request(
+            "other",
+            SourceName::primary_fixture("B", Language::Cpp),
+            false,
+            RunKind::Stress {
+                base_seed: 1,
+                count: None,
+            },
+        );
+        results.admitted(&other, 1);
+        start(&results, &other);
+        let requested = generation.request(
+            "task",
+            SourceName::primary_fixture("A", Language::Python),
+            false,
+            RunKind::Samples,
+        );
+        let (checked_tx, checked_rx) = mpsc::channel();
+        let (commit_tx, commit_rx) = mpsc::channel();
+        let (remove_tx, remove_rx) = mpsc::channel();
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                results.admit(&requested, 1, [&other], move || {
+                    checked_tx.send(()).unwrap();
+                    commit_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    true
+                });
+            });
+            checked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(store.0.try_lock().is_err());
+            threads.spawn(|| {
+                remove_tx.send(()).unwrap();
+                results.source_removed(&generation, &requested.target, &requested.source);
+            });
+            remove_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            commit_tx.send(()).unwrap();
+        });
+        let state = store.0.lock().unwrap();
+        let tasks = &state.scopes[generation.scope()].tasks;
+        assert_eq!(tasks["task"].run_id, requested.run_id);
+        assert!(tasks["task"].execution.run.id.is_none());
+        assert!(!tasks["task"].in_flight);
+        assert_eq!(
+            tasks["other"].execution.stress.phase,
+            crate::tui::app::StressPhase::Cancelled
+        );
     }
 
     #[test]

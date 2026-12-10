@@ -188,7 +188,7 @@ impl RunGeneration {
         }
     }
 
-    pub(crate) fn retire_source(&self, target: &RunTarget, source: &SourceName) {
+    pub(crate) fn retire_source(&self, target: &RunTarget, source: &SourceName) -> bool {
         debug_assert_eq!(self.scope(), &target.scope);
         let mut lifetimes = self
             .state
@@ -202,7 +202,9 @@ impl RunGeneration {
             *lifetime
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+            return true;
         }
+        false
     }
 
     pub(crate) fn source_gate(&self, task_id: &str) -> UserInputRunStartGate {
@@ -365,6 +367,13 @@ struct SourceRevisions {
 }
 
 impl UserInputRunStartGate {
+    pub(crate) fn is_current(&self, revision: u64, source: &SourceName) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .allows(revision, source)
+    }
+
     pub(super) fn display_source(&self, source: &SourceName) -> u64 {
         let mut revisions = self
             .0
@@ -455,10 +464,7 @@ impl UserInputRunStartGate {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if source_revision < revisions.retired_before
-            || source_revision != revisions.current
-            || revisions.source.as_ref() != Some(source)
-        {
+        if !revisions.allows(source_revision, source) {
             return None;
         }
         // Keep the guard until spawning has finished; a check followed by an unlocked spawn
@@ -470,6 +476,12 @@ impl UserInputRunStartGate {
 }
 
 impl SourceRevisions {
+    fn allows(&self, revision: u64, source: &SourceName) -> bool {
+        revision >= self.retired_before
+            && revision == self.current
+            && self.source.as_ref() == Some(source)
+    }
+
     fn advance(&mut self) -> u64 {
         self.current = self
             .current
@@ -833,6 +845,11 @@ pub enum StressEvent {
 #[derive(Debug)]
 pub enum Message {
     ExecutionChanged,
+    RunRejected {
+        target: RunTarget,
+        run_id: RunId,
+        error: Option<String>,
+    },
     WorkspaceSource {
         target: RunTarget,
         revision: u64,

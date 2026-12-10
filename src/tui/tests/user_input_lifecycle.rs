@@ -249,7 +249,8 @@ fn background_tick_waits_for_all_delivered_terminal_events_not_only_q() {
                     submissions: &mut submissions,
                     submit: &mut submit,
                 },
-                &mut layout
+                &mut layout,
+                false,
             )
             .unwrap()
         );
@@ -267,7 +268,8 @@ fn background_tick_waits_for_all_delivered_terminal_events_not_only_q() {
                 submissions: &mut submissions,
                 submit: &mut submit,
             },
-            &mut layout
+            &mut layout,
+            false,
         )
         .unwrap()
     );

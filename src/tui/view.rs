@@ -1020,7 +1020,12 @@ fn render_footer(
         ))
     } else if let Some(status) = &app.saved_view_status {
         Line::raw(fit_command_palette_row(status, content_width))
-    } else if let Some(warning) = &app.workspace_watch_warning {
+    } else if let Some(warning) = app
+        .selected_problem()
+        .and_then(|problem| app.problems()[problem].run_rejection.as_ref())
+        .map(|(_, error)| error)
+        .or(app.workspace_watch_warning.as_ref())
+    {
         Line::styled(
             fit_command_palette_row(warning, content_width),
             Style::default().fg(Color::Yellow),

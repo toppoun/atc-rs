@@ -1555,7 +1555,13 @@ impl WatchIndex {
         }
         let stamp = match contest.context.source_stamp(&source.path) {
             Ok(stamp) => stamp,
-            Err(error) if error.kind() == io::ErrorKind::InvalidInput => None,
+            Err(error)
+                if error.kind() == io::ErrorKind::InvalidInput
+                    && error.raw_os_error().is_none() =>
+            {
+                // An entry that failed the no-follow regular-file check is no longer runnable.
+                None
+            }
             Err(_) => {
                 // A write/rename can still be in progress. Leave the old fingerprint so
                 // another notification or reconciliation can recover the final state.
@@ -1583,18 +1589,34 @@ impl WatchIndex {
             source.require_new_write = !self.file_watcher.has_pending_source(path, epoch);
             return Ok(());
         }
-        if let (Some(current), Some(previous)) = (&stamp, &source.stamp)
+        let Some(stamp) = stamp else {
+            if self.stop.load(Ordering::Acquire) || self.worker.is_stopping() {
+                return Ok(());
+            }
+            source.stamp = None;
+            source.overflow_stamp = None;
+            source.baseline_pending = false;
+            source.require_new_write = !notified;
+            // The bound directory was checked by source_stamp. The baseline can be empty
+            // even if the view has already issued work. Fence the observed absence before
+            // save admission or a newer notification, which will inspect the path again.
+            self.admissions.retain(|admission| {
+                let keep = admission.epoch != epoch || admission.path != path;
+                if !keep {
+                    self.admission_bytes -= admission.estimated_bytes();
+                }
+                keep
+            });
+            return self.remove_source(path, epoch);
+        };
+        if let Some(previous) = &source.stamp
             && (!notified || source.require_new_write)
-            && current.same_write_as(previous)
+            && stamp.same_write_as(previous)
         {
             return Ok(());
         }
-        let fingerprint = stamp.as_ref().map(|stamp| &stamp.fingerprint);
         let previous_fingerprint = source.stamp.as_ref().map(|stamp| &stamp.fingerprint);
-        if fingerprint.is_none() && previous_fingerprint.is_none() {
-            return Ok(());
-        }
-        let unchanged = !notified && fingerprint == previous_fingerprint;
+        let unchanged = !notified && previous_fingerprint == Some(&stamp.fingerprint);
         if !unchanged
             && !*verified
                 .entry(epoch)
@@ -1606,10 +1628,7 @@ impl WatchIndex {
         // earlier save is waiting. Otherwise it reserves its place: the check runs on the
         // verifier thread and this thread goes on with commands and notifications.
         let id = source.target.scope.contest_id().to_owned();
-        let ready = fingerprint.is_some()
-            && !unchanged
-            && contest.samples_verified()
-            && self.admissions.is_empty();
+        let ready = !unchanged && contest.samples_verified() && self.admissions.is_empty();
         if ready && self.sample_warnings.remove(&id).is_some() {
             self.publish_status();
         }
@@ -1628,26 +1647,9 @@ impl WatchIndex {
         }
         if unchanged {
             source.require_new_write = false;
-            source.stamp = stamp;
+            source.stamp = Some(stamp);
             source.overflow_stamp = None;
             return Ok(());
-        }
-
-        if stamp.is_none() {
-            source.stamp = None;
-            source.overflow_stamp = None;
-            source.baseline_pending = false;
-            source.require_new_write = !notified;
-            // Deletion retires execution immediately, even with sample verification pending
-            // or the save ingress full. Waiting saves of this path predate the removal.
-            self.admissions.retain(|admission| {
-                let keep = admission.epoch != epoch || admission.path != path;
-                if !keep {
-                    self.admission_bytes -= admission.estimated_bytes();
-                }
-                keep
-            });
-            return self.remove_source(path, epoch);
         }
 
         let admitted = ready
@@ -1676,7 +1678,7 @@ impl WatchIndex {
                 self.sources
                     .get_mut(path)
                     .expect("live source")
-                    .overflow_stamp = Some(stamp);
+                    .overflow_stamp = Some(Some(stamp));
                 if !std::mem::replace(&mut self.admission_overflow, true) {
                     self.publish_status();
                 }
@@ -1685,7 +1687,7 @@ impl WatchIndex {
             Some(admission)
         };
         let source = self.sources.get_mut(path).expect("live source");
-        source.stamp = stamp;
+        source.stamp = Some(stamp);
         source.overflow_stamp = None;
         source.baseline_pending = false;
         source.require_new_write = !notified;
@@ -1856,15 +1858,20 @@ impl WatchIndex {
             .generation
             .source_gate(&source.target.task_id);
         let retired_before = gate.remove_source(&source.name);
-        contest
-            .results
-            .source_removed(&contest.context.generation, &source.target, &source.name);
+        let removed = contest.results.source_removed(
+            &contest.context.generation,
+            &source.target,
+            &source.name,
+        );
         if let Some(revision) = retired_before {
             contest.results.send(Message::WorkspaceSourceRemoved {
                 target: source.target.clone(),
                 revision,
                 name: source.name.clone(),
             })?;
+        }
+        if !removed && retired_before.is_none() {
+            return Ok(());
         }
         self.worker
             .sender()
@@ -4520,6 +4527,86 @@ mod tests {
         results.admitted(&new, 1);
         assert!(app.apply_execution_updates());
         assert_eq!(app.problems()[0].run.id, Some(new.run_id));
+    }
+
+    #[test]
+    fn missing_baseline_still_fences_issued_runs_for_that_source_and_epoch() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        let contest = fixture(root, "abc480", true);
+        let destination = root.join("abc480");
+        let path = destination.join("A.py");
+        let watched_path = observed(&path);
+        let mut index = synthetic_initialized_index(root);
+        let (generation, results) = index.prepare_and_open(&destination, &contest).unwrap();
+        let name = SourceName::primary_fixture("A", Language::Python);
+        let (mut app, inbox) = display(&contest, generation.clone(), &results);
+
+        assert!(index.sources[&watched_path].stamp.is_none());
+        notify_unsettled(&mut index, &path);
+        assert!(inbox.try_recv().is_err());
+        assert!(index.admissions.is_empty());
+
+        fs::write(&path, "print(1)\n").unwrap();
+        let source = crate::tui::app::SourceState::new(path.clone(), name.clone()).unwrap();
+        assert!(app.source_opened(0, source));
+        let old = app.queue_run(0).unwrap();
+        let other = generation.request(
+            "abc480_a",
+            SourceName::primary_fixture("A", Language::Cpp),
+            false,
+            RunKind::Samples,
+        );
+        fs::remove_file(&path).unwrap();
+        // The first batch never saw the file present. Its UI request nevertheless exists.
+        assert!(index.sources[&watched_path].stamp.is_none());
+        notify_unsettled(&mut index, &path);
+        notify_unsettled(&mut index, &path);
+        assert!(old.source_lifetime.is_retired());
+        assert!(!other.source_lifetime.is_retired());
+        assert!(index.admissions.is_empty());
+        assert!(matches!(
+            inbox.try_recv().unwrap(),
+            Message::ExecutionChanged
+        ));
+        assert!(matches!(
+            inbox.try_recv().unwrap(),
+            Message::WorkspaceSourceRemoved { .. }
+        ));
+        assert!(inbox.try_recv().is_err());
+        results.admitted(&old, 1);
+        assert!(app.apply_execution_updates());
+        assert!(app.problems()[0].run.id.is_none());
+
+        fs::write(&path, "print(2)\n").unwrap();
+        let fresh = generation.request("abc480_a", name.clone(), false, RunKind::Samples);
+        index.immediate_remaining = 0;
+        // A callback can be late. The path now exists and the callback is a save candidate.
+        notify_unsettled(&mut index, &path);
+        assert!(!fresh.source_lifetime.is_retired());
+        assert_eq!(index.admissions.len(), 1);
+        results.admitted(&fresh, 1);
+        assert!(app.apply_execution_updates());
+        assert_eq!(app.problems()[0].run.id, Some(fresh.run_id));
+
+        let old_epoch = index.sources[&watched_path].epoch;
+        index.retire("abc480").unwrap();
+        index.reconcile(None).unwrap();
+        index.complete_initialization();
+        let (renewed, _) = index.prepare_and_open(&destination, &contest).unwrap();
+        let current = renewed.request("abc480_a", name, false, RunKind::Samples);
+        assert_ne!(current.target.scope, fresh.target.scope);
+        fs::remove_file(&path).unwrap();
+        index
+            .source_event(
+                &watched_path,
+                old_epoch,
+                SourceEvent::Notification,
+                &mut HashMap::new(),
+            )
+            .unwrap();
+        assert!(!current.source_lifetime.is_retired());
     }
 
     /// M2 boundary: the Cross-Contest index still knows primary sources only. Other

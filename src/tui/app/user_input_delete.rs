@@ -56,7 +56,7 @@ impl WatchApp {
                     .expect("checked delete target");
                 let position = ready.persisted.iter().position(|input| input.id == id);
                 ready.persisted.retain(|input| input.id != id);
-                ready.runs.remove(&UserInputRunTarget::Persisted(id));
+                ready.remove_runs(UserInputRunTarget::Persisted(id));
                 self.pending_user_input_runs.retain(|request| {
                     request.target != target || !matches!(
                         &request.kind,

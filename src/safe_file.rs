@@ -682,6 +682,10 @@ mod windows_regular_file_id {
             legacy: impl FnOnce() -> io::Result<Self>,
         ) -> io::Result<Self> {
             match extended {
+                Ok(Self::Extended { file, .. }) if file == [0; 16] => Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "Windows returned an unusable all-zero 128-bit file ID",
+                )),
                 Err(error) if unsupported(&error) => {
                     let filesystem = filesystem()?;
                     // The documented legacy index is unique on NTFS. ReFS can return an
@@ -2072,6 +2076,31 @@ mod tests {
         ] {
             assert_eq!(
                 candidate.is_same_file(&helper).unwrap_err().kind(),
+                io::ErrorKind::Unsupported
+            );
+        }
+    }
+
+    #[test]
+    fn windows_success_with_an_all_zero_file_id_cannot_authorize_a_comparison() {
+        use super::windows_regular_file_id::FileId;
+        let query = |value| {
+            FileId::with_legacy_fallback(
+                Ok(FileId::Extended {
+                    volume: 4,
+                    file: [value; 16],
+                }),
+                |_| panic!("the API reported success"),
+                || panic!("no filesystem query"),
+                || panic!("no legacy query"),
+            )
+        };
+        let compare = |candidate, helper| query(candidate)?.is_same_file(&query(helper)?);
+        assert!(compare(1, 1).unwrap());
+        assert!(!compare(1, 2).unwrap());
+        for (candidate, helper) in [(0, 0), (0, 1), (1, 0)] {
+            assert_eq!(
+                compare(candidate, helper).unwrap_err().kind(),
                 io::ErrorKind::Unsupported
             );
         }

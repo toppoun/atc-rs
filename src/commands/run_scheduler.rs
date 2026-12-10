@@ -104,6 +104,8 @@ impl RunScheduler {
 
     pub(super) fn request_arrived(&mut self, request: RunRequest) -> RequestArrival {
         if self.request_retired(&request)
+            || matches!(&request.kind, RunKind::UserInput(snapshot)
+                if !snapshot.start_gate.is_current(snapshot.source_revision, &request.source))
             || self
                 .latest_seen
                 .get(&request.target)
@@ -1110,16 +1112,19 @@ mod tests {
     }
 
     fn user_input_request(problem: usize, run_id: RunId) -> RunRequest {
-        use crate::tui::message::{UserInputRunSnapshot, UserInputRunTarget};
+        use crate::tui::message::{
+            UserInputRunSnapshot, UserInputRunStartGate, UserInputRunTarget,
+        };
+        let request = request(problem, run_id);
         RunRequest {
             kind: RunKind::UserInput(std::sync::Arc::new(UserInputRunSnapshot {
                 problem_index: "A".to_string(),
                 target: UserInputRunTarget::Persisted(7),
                 input: std::sync::Arc::from("exact\r\n\t界\n"),
                 source_revision: 3,
-                start_gate: Default::default(),
+                start_gate: UserInputRunStartGate::fixture(3, &request.source),
             })),
-            ..request(problem, run_id)
+            ..request
         }
     }
 
@@ -1253,7 +1258,9 @@ mod tests {
         let RunKind::UserInput(snapshot) = &mut fresh.kind else {
             unreachable!()
         };
-        std::sync::Arc::make_mut(snapshot).source_revision = 5;
+        let snapshot = std::sync::Arc::make_mut(snapshot);
+        snapshot.source_revision = 5;
+        snapshot.start_gate = crate::tui::message::UserInputRunStartGate::fixture(5, &fresh.source);
         scheduler.request_arrived(fresh.clone());
         scheduler.retire_user_input_runs(&RunTarget::fixture(0), 4); // Delayed/repeated removal must not kill fresh work.
         scheduler.retire_user_input_runs(&RunTarget::fixture(0), 2);

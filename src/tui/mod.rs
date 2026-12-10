@@ -3178,17 +3178,39 @@ fn handle_messages(
     handle_messages_with_destination(app, message_rx, run_tx, None)
 }
 
+#[cfg(test)]
 fn handle_messages_with_destination(
     app: &mut WatchApp,
     message_rx: &Receiver<Message>,
     run_tx: &Sender<RunWorkerCommand>,
     current_destination: Option<&Path>,
 ) -> io::Result<bool> {
+    handle_view_messages(app, message_rx, run_tx, current_destination, false)
+}
+
+fn handle_view_messages(
+    app: &mut WatchApp,
+    message_rx: &Receiver<Message>,
+    run_tx: &Sender<RunWorkerCommand>,
+    current_destination: Option<&Path>,
+    command_palette_open: bool,
+) -> io::Result<bool> {
     let mut changed = false;
 
     for _ in 0..MAX_MESSAGES_PER_TICK {
         match message_rx.try_recv() {
-            Ok(Message::ExecutionChanged) => changed |= app.apply_execution_updates(),
+            Ok(Message::ExecutionChanged) => {
+                // Stop Stress uses the result store even when the execution projection
+                // has not visibly changed (for example, accepting a provisional queue entry).
+                changed |= app.apply_execution_updates() || command_palette_open;
+            }
+            Ok(Message::RunRejected {
+                target,
+                run_id,
+                error,
+            }) => {
+                changed |= app.run_rejected(&target, run_id, error);
+            }
             Ok(Message::WorkspaceSource {
                 target,
                 revision,
@@ -3403,6 +3425,7 @@ fn handle_background_events(
     channels: SessionChannels<'_>,
     controllers: BackgroundControllers<'_, '_>,
     detail_layout: &mut detail_layout::DetailLayout,
+    command_palette_open: bool,
 ) -> io::Result<bool> {
     // A delivered terminal batch owns its routing state until it is consumed. It can yield
     // for a redraw or an earlier input action, but background events cannot reinterpret its
@@ -3410,11 +3433,12 @@ fn handle_background_events(
     if !terminal_events.is_empty() {
         return Ok(false);
     }
-    let mut changed = handle_messages_with_destination(
+    let mut changed = handle_view_messages(
         app,
         channels.message_rx,
         channels.run_tx,
         Some(destination),
+        command_palette_open,
     )?;
     changed |= controllers.submissions.handle_events();
     changed |= controllers.submit.reconcile(controllers.submissions);
@@ -3425,11 +3449,12 @@ fn handle_background_events(
     changed |= controllers.contest_refresh.handle_operation_messages();
     if controllers.contest_refresh.refresh_requested {
         // Capture the latest source transition before the outer shutdown/apply lifecycle.
-        changed |= handle_messages_with_destination(
+        changed |= handle_view_messages(
             app,
             channels.message_rx,
             channels.run_tx,
             Some(destination),
+            command_palette_open,
         )?;
         return Ok(changed);
     }
@@ -3612,6 +3637,7 @@ where
                 submit: &mut submit,
             },
             &mut detail_layout,
+            command_palette.is_active(),
         )? {
             dirty = true;
         }
@@ -5185,7 +5211,7 @@ fn execute_frontend_action(
                     run_id,
                 },
             )?;
-            Ok(app.cancel_stress(problem, run_id))
+            Ok(app.stop_stress_sent(problem, run_id))
         }
         FrontendAction::InitializeStress => {
             let Some(problem) = app.selected_problem() else {
@@ -8809,6 +8835,175 @@ mod tests {
                 run_id: stress.run_id,
             }
         );
+    }
+
+    #[test]
+    fn open_palette_redraws_stop_stress_from_accepted_execution() {
+        use super::run_results::{RunResultRetention, RunResultStore};
+
+        #[derive(Debug)]
+        enum End {
+            Completed,
+            Cancelled,
+            Removed,
+            Preempted,
+        }
+
+        for end in [End::Completed, End::Cancelled, End::Removed, End::Preempted] {
+            let contest = contest_with_problems(&[1, 1]);
+            let generation = message::RunGeneration::new(&contest.contest_id);
+            let results =
+                RunResultStore::default().register(generation.scope(), RunResultRetention::Contest);
+            let mut app = WatchApp::new_with_run_generation(
+                &contest,
+                generation.clone(),
+                vec![1, 1],
+                vec![None, None],
+                vec![app::UserInputState::default(); 2],
+            )
+            .unwrap();
+            let (message_tx, message_rx) = mpsc::channel();
+            app.attach_run_view(results.attach(message_tx).unwrap())
+                .unwrap();
+            assert!(app.source_changed(1, PathBuf::from("B.py"), Language::Python));
+            assert!(app.source_changed(0, PathBuf::from("A.py"), Language::Python));
+            let stress = app.queue_stress(0, 123).unwrap();
+            let (run_tx, run_rx) = mpsc::channel();
+            let mut palette = CommandPalette::default();
+            palette.open();
+            palette.query = "stop".to_string();
+            let mut terminal = Terminal::new(TestBackend::new(100, 25)).unwrap();
+            let draw =
+                |terminal: &mut Terminal<TestBackend>, app: &WatchApp, palette: &CommandPalette| {
+                    let mut layout = detail_layout::DetailLayout::default();
+                    terminal
+                        .draw(|frame| {
+                            view::render_frontend_with_mouse_mode(
+                                frame,
+                                app,
+                                &mut layout,
+                                MouseMode::Cells,
+                                false,
+                                view::FrontendOverlays {
+                                    command_palette: Some(palette),
+                                    ..view::FrontendOverlays::default()
+                                },
+                            );
+                        })
+                        .unwrap();
+                };
+            let assert_displayed = |terminal: &Terminal<TestBackend>, available: bool| {
+                let text: String = terminal
+                    .backend()
+                    .buffer()
+                    .content()
+                    .iter()
+                    .map(ratatui::buffer::Cell::symbol)
+                    .collect();
+                assert!(text.contains("Stop Stress"));
+                assert_eq!(
+                    text.contains("Unavailable: stress is not running"),
+                    !available,
+                    "{end:?}: expected Stop Stress availability {available}"
+                );
+            };
+            let press_stop = |app: &mut WatchApp, palette: &mut CommandPalette, available| {
+                let mut events =
+                    VecDeque::from([TerminalEvent::Key(key(KeyCode::Enter, KeyEventKind::Press))]);
+                assert_eq!(
+                    handle_frontend_terminal_events(
+                        app,
+                        &view::RenderInfo::default(),
+                        &mut events,
+                        &run_tx,
+                        None,
+                        None,
+                        palette,
+                    )
+                    .unwrap(),
+                    available,
+                );
+                if available {
+                    assert_eq!(
+                        run_rx.try_recv().unwrap(),
+                        RunWorkerCommand::CancelStress {
+                            target: stress.target.clone(),
+                            run_id: stress.run_id,
+                        }
+                    );
+                    palette.open();
+                    palette.query = "stop".to_string();
+                } else {
+                    assert!(run_rx.try_recv().is_err());
+                }
+                assert!(palette.is_active());
+            };
+            let update_display =
+                |app: &mut WatchApp,
+                 palette: &CommandPalette,
+                 terminal: &mut Terminal<TestBackend>| {
+                    if handle_view_messages(app, &message_rx, &run_tx, None, palette.is_active())
+                        .unwrap()
+                    {
+                        draw(terminal, app, palette);
+                    }
+                };
+            // Open and render before the store sees the request. Once admitted, the projection
+            // still looks queued, but the open palette must redraw without another keypress.
+            draw(&mut terminal, &app, &palette);
+            assert_displayed(&terminal, false);
+            press_stop(&mut app, &mut palette, false);
+            results.admitted(&stress, 1);
+            update_display(&mut app, &palette, &mut terminal);
+            assert_displayed(&terminal, true);
+            press_stop(&mut app, &mut palette, true);
+
+            for message in [
+                Message::RunStarted {
+                    target: stress.target.clone(),
+                    run_id: stress.run_id,
+                },
+                Message::StressEvent {
+                    target: stress.target.clone(),
+                    run_id: stress.run_id,
+                    event: message::StressEvent::Started {
+                        base_seed: 123,
+                        case_limit: None,
+                    },
+                },
+            ] {
+                results.send(message).unwrap();
+            }
+            update_display(&mut app, &palette, &mut terminal);
+            assert_eq!(app.problems()[0].stress.phase, app::StressPhase::Running);
+            assert!(app.select_problem(1));
+            assert!(app.begin_new_user_input().unwrap());
+            assert!(app.enqueue_selected_user_input());
+            assert!(app.take_user_input_run_request().is_some());
+            let sample = app.queue_run(1).unwrap();
+            // A provisional Sample on the Stress task can also cover its terminal projection.
+            app.queue_run(0).unwrap();
+            draw(&mut terminal, &app, &palette);
+            assert_displayed(&terminal, true);
+            press_stop(&mut app, &mut palette, true);
+
+            match end {
+                End::Completed => results
+                    .send(Message::RunCompleted {
+                        target: stress.target.clone(),
+                        run_id: stress.run_id,
+                    })
+                    .unwrap(),
+                End::Cancelled => results.cancelled(&stress),
+                End::Removed => {
+                    assert!(results.source_removed(&generation, &stress.target, &stress.source));
+                }
+                End::Preempted => assert!(results.admit(&sample, 1, [&stress], || true)),
+            }
+            update_display(&mut app, &palette, &mut terminal);
+            assert_displayed(&terminal, false);
+            press_stop(&mut app, &mut palette, false);
+        }
     }
 
     #[test]

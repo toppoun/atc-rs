@@ -551,18 +551,8 @@ fn process_command(
         RunWorkerCommand::WorkspaceSave { .. } => unreachable!("workspace save was unwrapped"),
         RunWorkerCommand::Run(request) => {
             let Some(sample_count) = entry.context.sample_count(&request.target.task_id) else {
-                return Ok(());
+                return entry.results.rejected(&request, None);
             };
-            if entry.context.is_stale() {
-                entry.results.admitted(&request, sample_count);
-                return entry.results.send(Message::RunFailed {
-                    run_id: request.run_id,
-                    target: request.target,
-                    error: "contest data or Workspace route changed; reopen the contest and retry"
-                        .into(),
-                });
-            }
-
             let previous_foreground = scheduler
                 .foreground_request()
                 .filter(|request| !request.kind.preserve_on_preemption())
@@ -570,21 +560,42 @@ fn process_command(
             let previous_active = scheduler
                 .active_request()
                 .filter(|request| !request.kind.preserve_on_preemption());
-            let RequestArrival::Accepted { cancel_active } =
-                scheduler.request_arrived(request.clone())
-            else {
-                return Ok(());
-            };
-            for displaced in [previous_foreground, previous_active].iter().flatten() {
-                cancel_result(contexts, displaced);
-            }
-            entry.results.admitted(&request, sample_count);
-            if cancel_active {
-                let active = active.ok_or_else(|| {
-                    io::Error::other("scheduler requested cancellation without a physical attempt")
-                })?;
+            if let Some(active) = active {
                 ensure_identity(scheduler, active)?;
-                active.request_cancel();
+            } else if scheduler.active_request().is_some() {
+                return Err(io::Error::other(
+                    "logical active request has no physical attempt",
+                ));
+            }
+            let displaced = [previous_foreground.as_ref(), previous_active.as_ref()];
+            let mut rejection = None;
+            let accepted = entry.results.admit(
+                &request,
+                sample_count,
+                displaced.into_iter().flatten(),
+                || {
+                    if entry.context.is_stale() {
+                        rejection = Some(
+                            "contest data or Workspace route changed; reopen the contest and retry"
+                                .into(),
+                        );
+                        return false;
+                    }
+                    let RequestArrival::Accepted { cancel_active } =
+                        scheduler.request_arrived(request.clone())
+                    else {
+                        return false;
+                    };
+                    if cancel_active {
+                        active
+                            .expect("active attempt identity was verified")
+                            .request_cancel();
+                    }
+                    true
+                },
+            );
+            if !accepted {
+                entry.results.rejected(&request, rejection)?;
             }
             Ok(())
         }
@@ -1342,7 +1353,8 @@ mod tests {
             send_run(&sender, stale.clone());
             let events = messages_until(&a_rx, |message| {
                 matches!(message,
-                    Message::RunFailed { target, run_id, .. } if stale.matches(target, *run_id)
+                    Message::RunFailed { target, run_id, .. }
+                    | Message::RunRejected { target, run_id, error: Some(_) } if stale.matches(target, *run_id)
                 )
             });
             assert!(
@@ -2057,6 +2069,109 @@ mod tests {
         active.unwrap().join().unwrap();
         assert!(!scheduler.retire_active().unwrap().is_latest());
         assert!(scheduler.start_next().is_none());
+    }
+
+    #[test]
+    fn source_removal_and_worker_admission_commit_in_either_order() {
+        use crate::source_name::SourceName;
+
+        for remove_first in [true, false] {
+            let scope = RunScope::new("abc123");
+            let (message_tx, _message_rx) = mpsc::channel();
+            let mut contexts = RunWorker::fixture_contexts(scope.clone(), message_tx);
+            let entry = contexts.get_mut(&scope).unwrap();
+            let generation = &entry.context.generation;
+            entry.results = RunResultStore::default().register(&scope, RunResultRetention::Contest);
+            let mut scheduler = RunScheduler::default();
+            let waiting = generation.request(
+                "task_1",
+                SourceName::primary_fixture("B", Language::Cpp),
+                false,
+                RunKind::Samples,
+            );
+            let stress = generation.request(
+                "task_0",
+                SourceName::primary_fixture("A", Language::Python),
+                false,
+                RunKind::Stress {
+                    base_seed: 1,
+                    count: None,
+                },
+            );
+            let removed = generation.request(
+                "task_1",
+                SourceName::primary_fixture("B", Language::Python),
+                false,
+                RunKind::Samples,
+            );
+            for request in [&waiting, &stress] {
+                process_command(
+                    &contexts,
+                    &mut scheduler,
+                    None,
+                    RunWorkerCommand::Run(request.clone()),
+                )
+                .unwrap();
+            }
+            assert_eq!(scheduler.start_next(), Some(stress));
+            let (cancel_tx, cancel_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let (completion_tx, _completion_rx) = mpsc::channel();
+            let physical = spawn_with(
+                scheduler.active_request().unwrap(),
+                completion_tx,
+                move |cancellation| {
+                    cancel_tx.send(cancellation).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    AttemptOutcome::Completed
+                },
+            )
+            .unwrap();
+            let cancellation = cancel_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let entry = &contexts[&scope];
+            let retire = || {
+                entry.results.source_removed(
+                    &entry.context.generation,
+                    &removed.target,
+                    &removed.source,
+                )
+            };
+            if remove_first {
+                assert!(retire());
+            }
+            process_command(
+                &contexts,
+                &mut scheduler,
+                Some(&physical),
+                RunWorkerCommand::Run(removed.clone()),
+            )
+            .unwrap();
+            assert_eq!(cancellation.is_requested(), !remove_first);
+            assert_eq!(
+                scheduler.foreground_request(),
+                (!remove_first).then_some(&removed)
+            );
+            if !remove_first {
+                assert!(retire());
+            }
+            process_command(
+                &contexts,
+                &mut scheduler,
+                Some(&physical),
+                RunWorkerCommand::SourceRemoved {
+                    target: removed.target.clone(),
+                    source: removed.source.clone(),
+                    retired_before: None,
+                },
+            )
+            .unwrap();
+            assert!(scheduler.foreground_request().is_none());
+            assert!(scheduler.start_next().is_none());
+            release_tx.send(()).unwrap();
+            physical.join().unwrap();
+            scheduler.retire_active().unwrap();
+            assert_eq!(scheduler.start_next(), remove_first.then_some(waiting));
+        }
     }
 
     #[test]
@@ -3283,5 +3398,288 @@ mod tests {
                 )
             }));
         }
+    }
+
+    #[test]
+    fn m2_stale_context_rejection_preserves_accepted_execution() {
+        use crate::source_name::SourceName;
+        use crate::tui::app::{RunPhase, UserInputState, WatchApp};
+        use crate::{model::Contest, workspace};
+        let dir = tempfile::tempdir().unwrap();
+        let contest = Contest {
+            contest_id: "abc483".into(),
+            problems: ["A", "B"]
+                .into_iter()
+                .map(|index| {
+                    let task_id = format!("abc483_{}", index.to_ascii_lowercase());
+                    Problem {
+                        index: index.into(),
+                        title: index.into(),
+                        url: format!("https://atcoder.jp/contests/abc483/tasks/{task_id}"),
+                        task_id,
+                        sample_count: 1,
+                    }
+                })
+                .collect(),
+        };
+        workspace::save_metadata(dir.path(), &contest).unwrap();
+        let context = Arc::new(
+            RunContext::new(
+                dir.path().to_path_buf(),
+                &contest,
+                RunnerConfig::default(),
+                None,
+            )
+            .unwrap(),
+        );
+        let generation = context.generation.clone();
+        let scope = generation.scope().clone();
+        let results = RunResultStore::default().register(&scope, RunResultRetention::Contest);
+        let mut app = WatchApp::new_with_run_generation(
+            &contest,
+            generation.clone(),
+            vec![1, 1],
+            vec![None, None],
+            vec![UserInputState::default(); 2],
+        )
+        .unwrap();
+        let (tx, rx) = mpsc::channel();
+        app.attach_run_view(results.attach(tx).unwrap()).unwrap();
+        let mut contexts = HashMap::from([(
+            scope,
+            RegisteredRun {
+                context: context.clone(),
+                results: results.clone(),
+            },
+        )]);
+        let kept = generation.request(
+            "abc483_a",
+            SourceName::primary_fixture("A", Language::Cpp),
+            false,
+            RunKind::Samples,
+        );
+        let physical_request = generation.request(
+            "abc483_b",
+            SourceName::primary_fixture("B", Language::Python),
+            false,
+            RunKind::Samples,
+        );
+        let rejected = generation.request(
+            "abc483_a",
+            SourceName::primary_fixture("A", Language::Python),
+            false,
+            RunKind::Samples,
+        );
+        let mut scheduler = RunScheduler::default();
+        for request in [&kept, &physical_request] {
+            process_command(
+                &contexts,
+                &mut scheduler,
+                None,
+                RunWorkerCommand::Run(request.clone()),
+            )
+            .unwrap();
+        }
+        app.apply_execution_updates();
+        assert_eq!(app.problems()[0].run.id, Some(kept.run_id));
+        assert_eq!(app.problems()[0].run.phase, RunPhase::Queued);
+        assert_eq!(scheduler.start_next(), Some(physical_request.clone()));
+        std::fs::write(dir.path().join(".atc/contest.toml"), "changed").unwrap();
+        let (completion_tx, completion_rx) = mpsc::channel();
+        let active = AttemptExecutor::spawn(
+            context.clone(),
+            results.clone(),
+            physical_request.clone(),
+            completion_tx,
+        )
+        .unwrap();
+        completion_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(context.is_stale());
+        // A drain can process a command while physical completion is waiting to be joined.
+        process_command(
+            &contexts,
+            &mut scheduler,
+            Some(&active),
+            RunWorkerCommand::Run(rejected.clone()),
+        )
+        .unwrap();
+        assert_eq!(scheduler.active_request(), Some(physical_request));
+        assert!(rx.try_iter().any(|message| matches!(message,
+            Message::RunRejected { target, run_id, error: Some(_) } if rejected.matches(&target, run_id))));
+        results
+            .send(Message::RunCompleted {
+                target: rejected.target.clone(),
+                run_id: rejected.run_id,
+            })
+            .unwrap();
+        assert!(matches!(active.join().unwrap(), AttemptOutcome::Failed(_)));
+        scheduler.retire_active().unwrap();
+        assert_eq!(scheduler.start_next(), Some(kept.clone()));
+        app.apply_execution_updates();
+        assert_eq!(
+            app.problems()[0].run.id,
+            Some(kept.run_id),
+            "the scheduler still holds the accepted queue entry but the store projects the rejected RunId"
+        );
+        assert_eq!(app.problems()[0].run.phase, RunPhase::Queued);
+
+        scheduler.retire_active().unwrap();
+        scheduler.discard_scope(generation.scope());
+        contexts
+            .remove(generation.scope())
+            .unwrap()
+            .results
+            .invalidate();
+        workspace::save_metadata(dir.path(), &contest).unwrap();
+        let reopened = RunContext::new(
+            dir.path().to_path_buf(),
+            &contest,
+            RunnerConfig::default(),
+            None,
+        )
+        .unwrap();
+        let next = reopened
+            .generation
+            .request("abc483_a", kept.source, false, RunKind::Samples);
+        let results =
+            RunResultStore::default().register(&next.target.scope, RunResultRetention::Contest);
+        contexts.insert(
+            next.target.scope.clone(),
+            RegisteredRun {
+                context: Arc::new(reopened),
+                results,
+            },
+        );
+        process_command(
+            &contexts,
+            &mut scheduler,
+            None,
+            RunWorkerCommand::Run(next.clone()),
+        )
+        .unwrap();
+        assert_eq!(scheduler.start_next(), Some(next));
+    }
+
+    #[test]
+    fn m2_admission_rejections_preserve_the_queue_and_active_cancellation_flag() {
+        use crate::source_name::SourceName;
+        use crate::tui::message::{UserInputRunSnapshot, UserInputRunTarget};
+        let scope = RunScope::new("abc123");
+        let results = RunResultStore::default().register(&scope, RunResultRetention::Contest);
+        let context = RunContext::fixture(
+            PathBuf::new(),
+            scope.clone(),
+            vec![
+                Problem {
+                    task_id: "task_a".into(),
+                    index: "A".into(),
+                    title: "A".into(),
+                    url: String::new(),
+                    sample_count: 1,
+                },
+                Problem {
+                    task_id: "task_b".into(),
+                    index: "B".into(),
+                    title: "B".into(),
+                    url: String::new(),
+                    sample_count: 1,
+                },
+            ],
+            RunnerConfig::default(),
+        );
+        let generation = context.generation.clone();
+        let contexts = HashMap::from([(
+            scope,
+            RegisteredRun {
+                context: Arc::new(context),
+                results: results.clone(),
+            },
+        )]);
+        let a = SourceName::primary_fixture("A", Language::Cpp);
+        let old = generation.request("task_a", a.clone(), false, RunKind::Samples);
+        let waiting = generation.request("task_a", a.clone(), false, RunKind::Samples);
+        let stress = generation.request(
+            "task_b",
+            SourceName::primary_fixture("B", Language::Python),
+            false,
+            RunKind::Stress {
+                base_seed: 1,
+                count: None,
+            },
+        );
+        let next = generation.request("task_a", a.clone(), false, RunKind::Samples);
+        let gate = generation.source_gate("task_a");
+        let revision = gate.select_source(&a);
+        let mismatched = generation.request(
+            "task_a",
+            a.clone(),
+            false,
+            RunKind::UserInput(Arc::new(UserInputRunSnapshot {
+                problem_index: "A".into(),
+                target: UserInputRunTarget::Persisted(1),
+                input: Arc::from("one"),
+                source_revision: revision,
+                start_gate: gate.clone(),
+            })),
+        );
+        gate.select_source(&a);
+        let missing = generation.request("unknown", a.clone(), false, RunKind::Samples);
+        let other_generation =
+            RunGeneration::new("abc123").request("task_a", a, false, RunKind::Samples);
+        let retired = generation.request(
+            "task_a",
+            SourceName::primary_fixture("A", Language::Python),
+            false,
+            RunKind::Samples,
+        );
+        assert!(results.source_removed(&generation, &retired.target, &retired.source));
+
+        let mut scheduler = RunScheduler::default();
+        for request in [&waiting, &stress] {
+            process_command(
+                &contexts,
+                &mut scheduler,
+                None,
+                RunWorkerCommand::Run(request.clone()),
+            )
+            .unwrap();
+        }
+        assert_eq!(scheduler.start_next(), Some(stress.clone()));
+        let (token_tx, token_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (completion_tx, _completion_rx) = mpsc::channel();
+        let active = spawn_with(stress.clone(), completion_tx, move |cancellation| {
+            token_tx.send(cancellation).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            AttemptOutcome::Completed
+        })
+        .unwrap();
+        let token = token_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        for request in [old, mismatched, missing, other_generation, retired] {
+            process_command(
+                &contexts,
+                &mut scheduler,
+                Some(&active),
+                RunWorkerCommand::Run(request),
+            )
+            .unwrap();
+            assert_eq!(scheduler.active_request().as_ref(), Some(&stress));
+            assert!(scheduler.foreground_request().is_none());
+            assert!(!token.is_requested());
+        }
+        release_tx.send(()).unwrap();
+        active.join().unwrap();
+        scheduler.retire_active().unwrap();
+        assert_eq!(scheduler.start_next(), Some(waiting));
+        scheduler.retire_active().unwrap();
+        // This valid request was issued before the rejected requests of higher RunId.
+        process_command(
+            &contexts,
+            &mut scheduler,
+            None,
+            RunWorkerCommand::Run(next.clone()),
+        )
+        .unwrap();
+        assert_eq!(scheduler.start_next(), Some(next));
     }
 }
