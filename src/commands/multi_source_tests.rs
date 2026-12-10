@@ -2,10 +2,12 @@
 //! production executor runs exactly that file for Sample Test, User Input, and
 //! Stress, after reading the name again under the registered problem labels.
 
+use std::fmt;
 use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use super::attempt_executor::TestAttemptExecutor;
 use crate::attempt::AttemptOutcome;
@@ -21,6 +23,14 @@ use crate::workspace::{self, SourceFileCheck};
 
 const EXPECTED: &str = "expected output that no candidate prints\n";
 
+/// The run time limit of the Python programs in these tests, in seconds.
+///
+/// These tests check which file runs, not the limit itself, which `RunnerConfig::default`
+/// sets to 2 seconds. On Windows CI the interpreter launch alone can take longer while
+/// other tests run in parallel; the program then times out, and the stdout the tests
+/// compare is never reported.
+const RUN_TIMEOUT_SECONDS: f64 = 10.0;
+
 fn python() -> RunnerConfig {
     let python = ["python3", "python"]
         .into_iter()
@@ -33,6 +43,7 @@ fn python() -> RunnerConfig {
         .expect("multi-source executor tests require Python");
     RunnerConfig {
         python: python.into(),
+        timeout_seconds: RUN_TIMEOUT_SECONDS,
         ..RunnerConfig::default()
     }
 }
@@ -115,6 +126,61 @@ fn execute(
     (outcome, rx.try_iter().collect())
 }
 
+/// One attempt from `execute_traced`, with what a failed assertion needs to tell a timeout,
+/// a runtime error, or a launch failure apart from running the wrong file.
+struct Execution {
+    file: String,
+    python: String,
+    timeout_seconds: f64,
+    wall_time: Duration,
+    outcome: AttemptOutcome,
+    messages: Vec<Message>,
+}
+
+impl fmt::Display for Execution {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "source file: {}", self.file)?;
+        writeln!(
+            f,
+            "runner: python={:?} timeout_seconds={}",
+            self.python, self.timeout_seconds
+        )?;
+        writeln!(f, "attempt wall time: {:?}", self.wall_time)?;
+        writeln!(f, "outcome: {:?}", self.outcome)?;
+        write!(f, "messages ({}):", self.messages.len())?;
+        for message in &self.messages {
+            // Test and Stress events carry the verdict, the elapsed time, stdout, and stderr.
+            match message {
+                Message::RunEvent { event, .. } => write!(f, "\n  TestEvent::{event:?}")?,
+                Message::StressEvent { event, .. } => write!(f, "\n  StressEvent::{event:?}")?,
+                other => write!(f, "\n  {other:?}")?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `execute`, keeping the requested file, the runner settings, and the attempt's wall time
+/// for failure messages.
+fn execute_traced(
+    destination: &Path,
+    problems: &[Problem],
+    config: &RunnerConfig,
+    request: RunRequest,
+) -> Execution {
+    let file = request.source.file_name().to_owned();
+    let started = Instant::now();
+    let (outcome, messages) = execute(destination, problems, config, request);
+    Execution {
+        file,
+        python: config.python.clone(),
+        timeout_seconds: config.timeout_seconds,
+        wall_time: started.elapsed(),
+        outcome,
+        messages,
+    }
+}
+
 /// The stdout of the single sample case, which no candidate gets right, with Windows
 /// line endings normalized.
 fn sample_output(messages: &[Message]) -> Option<String> {
@@ -159,17 +225,17 @@ fn each_requested_python_source_runs_its_own_file() {
         ("A.2.py", "numbered"),
     ] {
         let name = SourceName::fixture(&["A", "B"], file);
-        let (outcome, messages) = execute(
+        let run = execute_traced(
             temp.path(),
             &problems,
             &config,
             request(&problems, name, RunKind::Samples),
         );
-        assert!(matches!(outcome, AttemptOutcome::Completed), "{file}");
+        assert!(matches!(run.outcome, AttemptOutcome::Completed), "{run}");
         assert_eq!(
-            sample_output(&messages).as_deref(),
+            sample_output(&run.messages).as_deref(),
             Some(format!("{output}\n").as_str()),
-            "{file}"
+            "{run}"
         );
     }
 }
@@ -344,7 +410,7 @@ fn a_linked_primary_source_keeps_running_as_before() {
         eprintln!("skipped: {error}");
         return;
     }
-    let (outcome, messages) = execute(
+    let run = execute_traced(
         temp.path(),
         &problems,
         &config,
@@ -354,10 +420,11 @@ fn a_linked_primary_source_keeps_running_as_before() {
             RunKind::Samples,
         ),
     );
-    assert!(matches!(outcome, AttemptOutcome::Completed));
+    assert!(matches!(run.outcome, AttemptOutcome::Completed), "{run}");
     assert_eq!(
-        sample_output(&messages).as_deref(),
-        Some("linked primary\n")
+        sample_output(&run.messages).as_deref(),
+        Some("linked primary\n"),
+        "{run}"
     );
 }
 
@@ -477,7 +544,7 @@ fn stress_uses_the_requested_candidate_and_the_problem_helpers() {
         count: NonZeroU64::new(1),
     };
 
-    let (outcome, messages) = execute(
+    let run = execute_traced(
         temp.path(),
         &problems,
         &config,
@@ -487,16 +554,19 @@ fn stress_uses_the_requested_candidate_and_the_problem_helpers() {
             stress.clone(),
         ),
     );
-    assert!(matches!(outcome, AttemptOutcome::Completed));
-    assert!(messages.iter().any(|message| matches!(
-        message,
-        Message::StressEvent {
-            event: StressEvent::Finished { cases: 1, .. },
-            ..
-        }
-    )));
+    assert!(matches!(run.outcome, AttemptOutcome::Completed), "{run}");
+    assert!(
+        run.messages.iter().any(|message| matches!(
+            message,
+            Message::StressEvent {
+                event: StressEvent::Finished { cases: 1, .. },
+                ..
+            }
+        )),
+        "{run}"
+    );
 
-    let (outcome, messages) = execute(
+    let run = execute_traced(
         temp.path(),
         &problems,
         &config,
@@ -506,15 +576,15 @@ fn stress_uses_the_requested_candidate_and_the_problem_helpers() {
             stress,
         ),
     );
-    assert!(matches!(outcome, AttemptOutcome::Completed));
-    let actual = messages.iter().find_map(|message| match message {
+    assert!(matches!(run.outcome, AttemptOutcome::Completed), "{run}");
+    let actual = run.messages.iter().find_map(|message| match message {
         Message::StressEvent {
             event: StressEvent::Failed { actual, .. },
             ..
         } => Some(actual.replace("\r\n", "\n")),
         _ => None,
     });
-    assert_eq!(actual.as_deref(), Some("wrong\n"));
+    assert_eq!(actual.as_deref(), Some("wrong\n"), "{run}");
 }
 
 /// Manual measurement of `check_source_file` for a Python alternate, the only part of a
