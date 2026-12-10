@@ -1,20 +1,27 @@
 name: CI
 
 on:
+  # "**" matches every branch, including names with slashes such as feat/x.
+  # Only branches are listed, so tag pushes do not start CI; release.yml
+  # verifies tags.
   push:
     branches:
-      - master
+      - "**"
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# Cancel superseded runs for pull requests only. Every master push and manual
-# run keeps its own result, because any of them can be a release candidate.
+# Cancel superseded runs only for pull requests and for pushes to branches
+# other than master. The group includes the event name and ref, so runs of
+# different branches or pull requests never cancel each other, and a push run
+# never cancels a pull request run. Every master push and manual run gets a
+# group of its own (the run ID) and keeps its result, because any of them can
+# be a release candidate.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/master')) && format('{0}-{1}', github.event_name, github.ref) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/master') }}
 
 jobs:
   verify:

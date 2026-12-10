@@ -5,7 +5,7 @@
 | ファイル | 役割 |
 | --- | --- |
 | [verify.yml](../../.github/workflows/verify.yml) | CI と Release で共通の検証（Reusable Workflow） |
-| [ci.yml](../../.github/workflows/ci.yml) | タグを作らない検証。`master` への push、Pull Request、手動実行 |
+| [ci.yml](../../.github/workflows/ci.yml) | タグを作らない検証。全ブランチへの push、Pull Request、手動実行 |
 | [release.yml](../../.github/workflows/release.yml) | タグの push で検証、パッケージ作成、GitHub Release の作成 |
 | [check_license_inventory.py](../../.github/scripts/check_license_inventory.py) | 依存ライセンス一覧の照合 |
 
@@ -91,7 +91,7 @@ git rev-parse HEAD
 
 | 方法 | 検証されるコミット |
 | --- | --- |
-| `master` への push | push した先頭のコミット |
+| ブランチへの push（`master` と開発ブランチ） | push した先頭のコミット |
 | Pull Request | Pull Request を base に統合した一時的なマージコミット |
 | 手動実行 | 選んだブランチまたはタグの先頭 |
 
@@ -103,7 +103,13 @@ gh workflow run ci.yml --ref <ブランチ>
 
 手動実行は、`ci.yml` が既定ブランチ（`master`）にあり、選ぶ ref にも含まれる場合に使えます。任意のコミットを検証するには、そのコミットを指すブランチを push してから実行します。
 
-実行中の CI を後から打ち切るのは、同じ Pull Request の更新だけです。`master` への push と手動実行は、それぞれ最後まで実行します。
+タグの push では CI は動きません。タグは Release Workflow が検証します。
+
+実行中の CI を後から打ち切るのは、同じ Pull Request の更新と、`master` 以外の同じブランチへの新しい push だけです。別のブランチや別の Pull Request の実行は打ち切りません。`master` への push と手動実行は、それぞれ最後まで実行します。
+
+GitHub Actions の concurrency group は大文字・小文字を区別しません。`feat/Foo` と `feat/foo` のように大文字・小文字だけが違うブランチは同じ group になり、一方の push が他方の実行を打ち切ります。ブランチ名は小文字で統一してください。
+
+同じリポジトリのブランチから Pull Request を出すと、push と Pull Request の両方で CI が動きます。push はブランチの先頭、Pull Request は base との一時的なマージコミットを検証するので、どちらも残します。
 
 ### 検証内容
 
