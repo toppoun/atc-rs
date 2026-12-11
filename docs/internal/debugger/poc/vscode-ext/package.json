@@ -1,0 +1,14 @@
+{
+  "name": "atc-dbg0-poc",
+  "displayName": "atc DBG0 PoC (temporary)",
+  "publisher": "atcpoc",
+  "version": "0.0.1",
+  "engines": { "vscode": "^1.90.0" },
+  "activationEvents": ["onStartupFinished"],
+  "main": "./extension.js",
+  "contributes": {
+    "debuggers": [
+      { "type": "atc-gdb", "label": "atc GDB DAP (PoC)", "languages": ["cpp"] }
+    ]
+  }
+}

@@ -1,0 +1,82 @@
+# DBG0: 将来の独自可視化への拡張経路
+
+開発者向け。MVP には含めません。可視化エンジン、変数の履歴、独自描画、プラグイン機構は実装していません。表記は [OVERVIEW.md](OVERVIEW.md) と同じです。
+
+## 1. 対象
+
+一次元配列、二次元配列・DP テーブル、グラフ・隣接リスト、BFS・DFS の訪問状態、Union-Find、セグメント木、Fenwick Tree、変数の変化履歴。
+
+## 2. DAP で取得できる情報（GDB DAP、Windows）
+
+| 情報 | 結果 |
+| --- | --- |
+| `stopped` イベント | reason（`breakpoint`・`step`・`function call`・`stopped`）、`threadId`、`hitBreakpointIds` [実機] |
+| `stackTrace` | フレーム名、行、ソースのパス、命令アドレス。`levels` で範囲を指定 [実機] |
+| `scopes` | Locals と Registers。`namedVariables` で件数がわかる [実機] |
+| `variables` | 名前・型・値・子の参照（`variablesReference`）、`indexedVariables`。`start`・`count` で部分取得できる [実機] |
+| `evaluate`（`watch`） | 式の値と子の参照。関数呼び出しを伴う式は被デバッグプロセスを一時的に動かす（`continued` → `stopped(function call)`）[実機] |
+| 参照の寿命 | Continue 後に古い `variablesReference` は `invalid variablesReference` [実機]。DAP の規定でも、参照は停止中だけ有効で、再開で無効になる [公式] |
+| 二次元 vector | 外側 6 行の参照、各行 3 要素を取得 [実機] |
+
+拡張機能の `DebugSession.customRequest` から、VS Code 本体と同じセッションに対して上の要求を送れました [実機]。
+
+## 3. アクセス経路の比較
+
+| 経路 | 内容 | 評価 |
+| --- | --- | --- |
+| VS Code 拡張機能経由 | Tracker で `stopped` を受け、`customRequest` で取得し、atc-rs に送る | MVP の構成 B の延長。VS Code 専用 |
+| DAP プロキシ経由（構成 C） | atc-rs がエディタとアダプタの間で `stopped` を見て、自分の要求を挿入する | エディタに依存しない。`seq` の付け替えと応答の振り分けが必要 |
+| 独立した DAP クライアント | 別のクライアントが同じアダプタに接続する | 不可。GDB DAP は stdio の 1 接続で、DAP は 1 セッション 1 クライアントの前提で書かれている [公式（明文の規定はない）] |
+| デバッガの API を直接使う（構成 D） | GDB の Python、LLDB の SB API | DAP にない情報（型の詳細、メモリの一括取得）が必要になった場合だけ |
+
+同じセッションを複数のクライアントが独立して操作することは前提にしません。
+
+## 4. アダプタ非依存のスナップショット（案）
+
+```text
+StopEpoch { session, generation, stop_seq }     // 停止ごとに増える
+Frame { epoch, index, function, source, line }
+Value { epoch, path: ["dp", "[2]", "[1]"], type_name, display, child_count: Option<u64>, handle: Option<ChildHandle> }
+ChildHandle { epoch, adapter_reference }        // epoch が古ければ使わない
+```
+
+- 取得はすべて StopEpoch に結び付け、再開（`continued`・`continue` の要求）を観測したら、その世代の取得を打ち切って結果を捨てる。遅れて届いた応答も世代で捨てる。
+- 子は遅延取得する。件数（`indexedVariables`）を先に取り、表示する範囲だけ `start`・`count` で取る。1 回の停止あたりの要求数・要素数の予算を設ける。
+- 値の表示は文字列のまま保持し、数値として扱う場合だけ解析する。GDB では参照を返す式が `@0x…` になる [実機] ので、可視化は式の評価より変数の木をたどる方を優先する。
+- 関数呼び出しを伴う `evaluate` は被デバッグプロセスを動かす [実機] ので、可視化からは使わない（`a.size()` ではなく `indexedVariables` を使う）。
+- 可視化層は GDB・LLDB のメッセージを直接見ず、このスナップショットだけを扱う。アダプタごとの差（GDB の `std::vector of length N`、LLDB の表示）は変換層で吸収する。
+
+## 5. 利用者による指定
+
+`vector<vector<int>>` が DP テーブルか隣接リストかは型だけで判断できません。利用者が対象の変数と表示方式を指定する形を想定します。
+
+```toml
+# 例（未確定）
+[[view]]
+expr = "dp"
+kind = "table2d"
+
+[[view]]
+expr = "g"
+kind = "adjacency"
+visited = "seen"
+```
+
+指定の置き場所（ソースのコメント、Contest ごとの設定、TUI での一時指定）は未定です。ソースのコメントを読む場合も、利用者のソースは変更しません。
+
+## 6. コストとリスク
+
+| 項目 | 内容 |
+| --- | --- |
+| 巨大なコンテナ | 2×10^5 要素の vector を毎回すべて取ると遅い。部分取得と予算で抑える。GDB の部分取得は動作した [実機]。LLDB は能力表に記載がない [公式]（NOT RUN） |
+| VS Code 本体の要求との競合 | 停止ごとに VS Code も `threads`・`stackTrace`・`scopes`・`variables` を送る [実機]。追加の要求は順に処理されるが、遅延が増える |
+| プリティプリンタの失敗 | 1 つの変数の失敗で一括の要求が失敗する（GDB DAP）[実機]。1 件ずつの取得に切り替える |
+| 変数の履歴 | 停止ごとにスナップショットを保存すると、件数とサイズが増える。指定した変数だけ、上限付きで保持する |
+| 再開後の遅延応答 | 世代で捨てる |
+| `invalidated` イベント | 対応するアダプタでは再取得の合図に使える [公式] |
+
+## 7. 推奨する経路
+
+1. MVP（構成 B）の拡張機能に、停止ごとのスナップショットの取得を足し、atc-rs へ送る経路を作る。送る経路はファイルでは遅いので、このとき初めてトークン付きのローカル IPC を検討する。
+2. VS Code 以外のエディタでも可視化が必要になったら、取得部分を DAP プロキシ（構成 C）に移す。スナップショットの型と可視化層はそのまま使う。
+3. DAP で取れない情報が必須になった場合だけ、デバッガの API（構成 D の一部）を検討する。

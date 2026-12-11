@@ -1,0 +1,176 @@
+# DBG0: 状態の所有権・依存方向・既存基盤との接続
+
+開発者向け。設計案の比較で、確定した設計ではありません。表記は [OVERVIEW.md](OVERVIEW.md) と同じです。コードの行番号は `1f76599` の時点です。
+
+## 1. 既存実装で確認した部品
+
+| 部品 | 場所 | デバッガでの扱い |
+| --- | --- | --- |
+| C++ のコンパイル | [src/runner.rs:90](../../../src/runner.rs) `compile_cpp_with_cancel_in`、[src/runner.rs:112](../../../src/runner.rs) `cpp_arguments` | 再利用できる。フラグは呼び出し側が渡す。`BuildOptions` は `debug.hpp` の include 用（`-DLOCAL`、`-D_GLIBCXX_ASSERTIONS`、`-I`）で、`-g` の指定はない |
+| プロセス木の管理・タイムアウト・取消 | [src/runner.rs:198](../../../src/runner.rs)、`ChildGuard`（[src/runner.rs:413](../../../src/runner.rs)）、Job Object（[src/runner.rs:555](../../../src/runner.rs)） | コンパイルに再利用できる。被デバッグプロセスはデバッガの子なので対象外 |
+| 取消の観測 | [src/attempt.rs:15](../../../src/attempt.rs) `AttemptCancellation`、[src/attempt.rs:47](../../../src/attempt.rs) `run_attempt` | 準備（コンパイル）の取消に同じ考え方を使える |
+| 実行直前の再検証 | [src/commands/attempt_executor.rs:161](../../../src/commands/attempt_executor.rs) `RunContext::revalidate`、[src/commands/attempt_executor.rs:249](../../../src/commands/attempt_executor.rs) `resolve_source` | 準備の直前に同じ検証（世代のラベルでソース名を読み直し、`check_source_file`）を行う。`RunContext` は `pub(super)` なので、共有には可視性の調整が必要 |
+| ソース名 | [src/source_name.rs:50](../../../src/source_name.rs) `SourceName`、[src/source_name.rs:190](../../../src/source_name.rs) `parse_source_name` | 対象の識別にそのまま使う |
+| ソースの確認 | [src/workspace.rs:2304](../../../src/workspace.rs) `check_source_file`（`Runnable`・`Missing`・`StressHelper`） | 準備の直前に使う。別のソースへのフォールバックはしない |
+| サンプルの読込 | [src/workspace.rs:2014](../../../src/workspace.rs) `load_test_samples`（2 回読んで一致を確認） | 入力スナップショットの元。`Sample.input` は UTF-8 の `String` で、ファイルのバイト列と同じ |
+| User Input | [src/user_input.rs:97](../../../src/user_input.rs) `load_user_inputs`、実行要求の `UserInputRunSnapshot`（[src/tui/message.rs:495](../../../src/tui/message.rs)、`input: Arc<str>`） | 保存済みの入力または編集中のバッファをスナップショットにする（DBG5） |
+| Stress の反例 | [src/stress.rs:1474](../../../src/stress.rs) `load_saved_case_for_task`、`SavedCaseLoad`（[src/stress.rs:1598](../../../src/stress.rs)） | 反例の `failed.in` をスナップショットにする（DBG5）。所有の確認は既存の束縛を使う |
+| 既存の Debug | [src/debug.rs:8](../../../src/debug.rs) `materialize_debug_header`、[src/commands/test.rs:358](../../../src/commands/test.rs)、[docs/testing.md](../../testing.md) | 別機能として残す。新機能のビルドに `-DLOCAL` を含めるかは判断事項 |
+| 実行の受付と世代 | [src/tui/message.rs:80](../../../src/tui/message.rs) `RunScope`、[src/tui/message.rs:245](../../../src/tui/message.rs) `RunKind`、[src/tui/message.rs:261](../../../src/tui/message.rs) `RunRequest`、[src/commands/run_scheduler.rs:50](../../../src/commands/run_scheduler.rs) `RunScheduler`、[src/commands/watch_worker.rs:30](../../../src/commands/watch_worker.rs) `RunWorker` | 変更しない方針（5 章） |
+| Workspace の実行時間 | [src/commands/watch_tui.rs:545](../../../src/commands/watch_tui.rs) `WorkspaceRuntime`、[src/commands/watch_tui.rs:555](../../../src/commands/watch_tui.rs) `WorkspaceRuns` | デバッグ基盤の寿命をここに結び付ける案（8 章） |
+| エディタの判定と起動 | [src/editor.rs:171](../../../src/editor.rs) `resolve`、[src/editor.rs:394](../../../src/editor.rs) `detect_integrated_editor`、[src/editor.rs:416](../../../src/editor.rs) `launch`、[src/tui/mod.rs:1012](../../../src/tui/mod.rs) | VS Code の判定（Windows はプロセスの祖先、macOS は `TERM_PROGRAM` と環境変数）を再利用し、拡張機能が応答しないときに `code <Workspace>` を開く |
+| 設定 | [src/config.rs:168](../../../src/config.rs) `RunnerConfig`（`deny_unknown_fields`） | 新しい設定項目は Config・Settings・Doctor・利用者向け文書の変更を伴う |
+
+## 2. 状態の所有者
+
+| 対象 | 正本 | 備考 |
+| --- | --- | --- |
+| デバッグ対象ソース | atc-rs（要求時に確定した `SourceName` とそのパス） | M2 と同じく要求時に固定し、準備の直前に再検証する |
+| Contest と task の識別 | atc-rs（`RunScope` の Contest ID・世代、task ID） | 準備時のメタデータに束縛する。セッション中の Refresh で失効扱いにする |
+| 入力スナップショット | atc-rs（セッションのディレクトリにバイト列で保存） | 開始後は元のサンプル・User Input の変更に追従しない |
+| デバッグ用バイナリ | atc-rs（セッションのディレクトリにビルド） | 通常実行の一時ビルド（attempt ごとの `tempdir`）とは別 |
+| セッション ID | atc-rs（推測できない乱数） | パイプ名・ファイル名・要求に使う |
+| 起動要求 | atc-rs（要求ファイル） | 拡張機能は読むだけ |
+| 起動完了 | 拡張機能が報告し、atc-rs が記録する | `startDebugging` の結果、アダプタの生成、`process` イベントの PID |
+| デバッガの稼働状態 | アダプタ（とエディタ） | atc-rs は推測・確定しない。拡張機能が中継した場合も「エディタからの報告」として表示するだけ |
+| デバッグ対象プロセス | デバッガ（GDB・LLDB） | atc-rs の子ではないので Job Object に入らない |
+| 出力 | atc-rs（名前付きパイプ・FIFO の読み手、またはファイル） | 1 接続（1 ファイル）を 1 回の実行の世代として扱う |
+| 終了状態 | 拡張機能が中継する `exited` の終了コード、パイプの切断 | 両者が食い違う場合は「不明」と表示する |
+| 資源の回収 | atc-rs | セッションのディレクトリ、パイプ、ロック |
+
+デバッグ対象の Running・Stopped はアダプタが持つ状態です。atc-rs の状態遷移（7 章）には含めません。
+
+## 3. 依存方向とモジュール
+
+```text
+tui/ ──購読・操作──▶ debugger::service ◀──操作── commands/（CLI、将来）
+                        │   ▲
+                        │   └── debugger::bridge（エディタ連携のファイルプロトコル）◀── VS Code 拡張機能
+                        ├──▶ debugger::prepare（ソースの再検証、ビルド、入力スナップショット）
+                        │        └──▶ runner / workspace / source_name / user_input / stress / safe_file
+                        ├──▶ debugger::launch（LaunchSpec → GDB DAP・lldb-dap・cppdbg・CodeLLDB の設定）
+                        └──▶ debugger::output（パイプ・FIFO の読み手、上限、世代）
+```
+
+- `debugger` は `tui` に依存しない。TUI はサービスのイベントを購読する（`RunView` と同じ形）。
+- アダプタ固有の型（GDB の文字列の `args`、lldb-dap の `stdio`）は `debugger::launch` の中に閉じ込める。サービスは `LaunchSpec` だけを扱う。
+- エディタ固有の通信は `debugger::bridge` に閉じ込める。サービスの状態とファイルの書式を混同しない。
+- DAP のメッセージの型は MVP の atc-rs には不要（DAP を話すのは拡張機能とアダプタ）。可視化で必要になったら、アダプタ非依存のスナップショット型として別モジュールにする（[VISUALIZATION_EXTENSION.md](VISUALIZATION_EXTENSION.md)）。
+
+## 4. 公開操作の境界（案）
+
+| 種類 | 名前（案） | 内容 |
+| --- | --- | --- |
+| Command | `PrepareSession { scope, task_id, source: SourceName, input: InputSelector }` | 対象の再検証、入力スナップショット、ビルド。結果は `SessionId` |
+| Command | `RequestStart { session, editor: EditorTarget }` | 要求ファイルを置く。エディタの起動は別の Command |
+| Command | `OpenEditor { session }` | 要求を受け取るウィンドウがないときに `code <Workspace>` を実行する |
+| Command | `EndSession { session }` | 拡張機能に終了を依頼し、回収まで進める |
+| Command | `CancelPreparation { session }` | ビルド中の取消 |
+| Query | `session(id) -> SessionSnapshot` | 準備の段階、エラー、エディタの受付、世代、終了コード、ソースの失効 |
+| Query | `output(id, stream, range) -> OutputChunk` | 出力の取得。世代と切り詰めを含む |
+| Event | `Prepared`・`PreparationFailed`（コンパイルエラーを含む）・`Claimed`・`DebuggeeStarted { generation, pid }`・`Output { generation, stream }`・`DebuggeeEnded { generation, exit }`・`Ended`・`Released`・`SourceInvalidated` | TUI と将来の API の通知 |
+
+`InputSelector` は `Sample(n)`（MVP）、`UserInput(id) | UserInputDraft(snapshot)`、`StressCase`（DBG5）です。状態遷移は純粋な関数（状態 × 入力 → 状態 × 副作用の指示）にし、ファイル・プロセス・パイプの操作は実行器が行います（既存の `ExecutionState` と同じ分け方）。
+
+## 5. 実行基盤との関係: RunKind か独立したセッションか
+
+| 観点 | `RunKind::Debug` として RunScheduler に入れる | 独立した `DebugSession` |
+| --- | --- | --- |
+| 物理 attempt の上限（Workspace で最大 1 件） | 停止中も枠を占有し、Sample・Stress・User Input をすべて止める | 枠を使わない。デバッグは別枠で最大 1 件 |
+| 最新要求が勝つ規則 | 同じ問題の保存（新しい要求）がデバッグを取り消してしまう | 影響しない |
+| 再キュー | 中断した Samples の再キューの規則がデバッグに合わない | 不要 |
+| 取消 | `AttemptCancellation` は atc-rs の子プロセスを止める前提。被デバッグプロセスは GDB の子 | エディタ経由で終了を依頼する |
+| 世代の失効（Home、Refresh、Contest の手動切り替え） | 失効の join がデバッグを強制終了する | 寿命を別に決められる |
+| 結果の表示 | `RunResultStore` の保持上限・R1 に乗る | 出力は別の表示にする |
+| 既存契約への影響 | M2 の受付・失効・帰属の契約と INVARIANTS 5 章の多くに手を入れる | 変更なし（INVARIANTS に別枠の追記が必要） |
+
+**独立した `DebugSession` を推奨します。** RunScheduler と RunResultStore は変更しません。M2 の原則（要求時のソース名の固定、直前の再検証、フォールバックなし）は準備に適用します。デバッグの出力は RunResultStore に書かないので、Sample の結果と取り違えません。
+
+INVARIANTS の「Workspace の物理 attempt は最大 1 件」は通常実行の契約として残し、デバッグ用のビルドと被デバッグプロセスは別枠であることを明記する必要があります。CPU の競合（Stress 実行中のデバッグ）は許容し、ビルドだけは通常実行と同時に走り得ることを利用者向けに説明します。
+
+## 6. Watch との共存
+
+| ケース | 推奨する扱い |
+| --- | --- |
+| Sample の実行中にデバッグを開始 | 実行は続ける。デバッグのビルドは別スレッドで行う |
+| Stress の実行中にデバッグを開始 | 同上。CPU を取り合う |
+| デバッグ中に同じソースを保存 | 通常の Watch はそのまま Sample Test を実行する。デバッグ中のバイナリは古いままなので、TUI に「ソースが変わった（再ビルドが必要）」と表示する。行番号がずれる |
+| デバッグ中に別の問題を保存 | 通常どおり |
+| デバッグ対象ソースの削除・同名の再作成 | セッションは続ける（バイナリとソースは独立）。M2 の削除の失効は通常実行の要求・結果に適用され、デバッグには「ソースが削除された」とだけ表示する。再作成されたファイルは別のものとして扱い、自動で関連付けない |
+| Contest を切り替える | Cross-Contest Watch 有効時の通常の切り替えでは続ける（Workspace の実行時間に属する）。単一 Contest モードの手動切り替えは判断事項 |
+| Refresh | 対象 Contest のメタデータが変わり得るので、セッションを「Contest のデータが更新された」と表示する。継続するか終了するかは判断事項 |
+| Home に戻る | 判断事項。案は「終了の確認を出して終了」。提出と同じく Workspace の寿命で続ける案もある |
+| atc-rs の終了 | 終了を拡張機能に依頼し、一定時間待って回収する。エディタが応答しない場合、デバッグはエディタ側に残り、資源は次回起動時に回収する（9 章） |
+
+デバッグ終了時の保存の扱い:
+
+| 案 | 内容 | 評価 |
+| --- | --- | --- |
+| 通常実行を続ける（推奨） | デバッグ中も保存ごとに通常どおり実行する。終了時に追加の実行はしない | Watch・Cross-Contest Watch の基準指紋・受付順・通知の集約・世代管理に手を入れない |
+| 停止中の保存をすべて実行 | 受付を保留し、終了後に順に実行 | 受付の保留は Home の吸収と似た新しい境界が必要で、契約の変更が大きい |
+| 最新の保存だけ実行 | 同上で最新だけ | 同上 |
+| 明示的な再実行を待つ | 終了後に利用者が `r` | 自動実行の契約に例外を作る |
+
+## 7. セッションの状態遷移（atc-rs が持つ部分）
+
+```text
+Preparing ──(ビルド失敗)──▶ PreparationFailed ──▶ Released
+    │(取消)──▶ Ending
+    ▼
+Prepared ──RequestStart──▶ Requested ──(拡張機能が受付)──▶ Claimed
+    │                         │(時間切れ: 受け手なし)──▶ Unclaimed ──OpenEditor──▶ Requested
+    ▼                         ▼
+  Ending ◀──EndSession── Claimed ⇄ DebuggeeActive(generation n)
+    │                                   │(DebuggeeEnded: 終了コード)
+    ▼                                   ▼
+  Ended ◀──(エディタがセッション終了を報告／依頼の期限)── Claimed
+    │
+    ▼
+ Released（パイプを閉じ、ディレクトリを削除、ロックを解放）
+```
+
+- `DebuggeeActive` の中の Running・Stopped は持たない（2 章）。
+- Restart は `DebuggeeActive(n)` → `Claimed` → `DebuggeeActive(n+1)`。VS Code は同じ `DebugSession.id` のままアダプタを作り直す [実機] ので、世代はアダプタの生成（拡張機能の報告）またはパイプの新しい接続で数える。
+- 古い世代の出力・終了通知は世代で拒否する（`RunId` と同じ考え方）。
+
+## 8. エディタ連携（ファイルプロトコル案）
+
+| 項目 | 案 |
+| --- | --- |
+| 置き場所 | ユーザー単位の状態ディレクトリの `debug/sessions/<id>/`（Workspace には書かない。Workspace 監視の通知と利用者のファイルを避ける）。Windows で非 ASCII のパスになる場合の扱いは判断事項 |
+| 要求 | `request.json` を no-clobber で置く。内容は session ID、Workspace のルート、Contest、ソースのパス、バイナリのパス、入力、出力の受け口、アダプタの種類。**コマンドやアダプタの実行ファイルのパスは含めない** |
+| 受付 | 拡張機能は、自分の Workspace フォルダが Contest を含む場合だけ `claim` を no-clobber で作る。先に作れたウィンドウが受け持つ |
+| 状態 | 拡張機能が `status` に追記する（受付、`startDebugging` の結果、アダプタの生成、`process` の PID、`exited` の終了コード、セッション終了）。atc-rs は内容を表示と状態遷移の入力にだけ使い、実行しない |
+| 終了依頼 | atc-rs が `control` を置き、拡張機能が `vscode.debug.stopDebugging(session)` を呼ぶ |
+| ロック | atc-rs がセッションのロックを保持する。保持されていないセッションは次回起動時に回収候補になる |
+| 安全性 | ネットワークのポートを開かない。拡張機能はアダプタの実行ファイルを自分の設定から決め、バイナリはセッションのディレクトリ内に限る。Workspace Trust を要求する |
+
+URI ハンドラは最前面のウィンドウが処理し [公式]、ウィンドウを選べないので MVP では使いません。常駐の HTTP サーバーは不要です。可視化でイベントの遅延が問題になったら、トークン付きの名前付きパイプ・Unix ドメインソケットを検討します。
+
+エディタ側から開始する代替（拡張機能のコマンドが `atc debug prepare --json` のような CLI を呼ぶ）も成立します。TUI が開いていない場合に有用ですが、TUI と CLI の 2 つのプロセスがセッションを持つことになるので、所有者の規則（CLI で作ったセッションは拡張機能が終了時に回収を依頼する）を決める必要があります。
+
+## 9. 障害条件
+
+| 条件 | 扱い（案） |
+| --- | --- |
+| コンパイル失敗 | `PreparationFailed` にし、診断を表示する。要求ファイルは置かない |
+| デバッグアダプタの起動失敗 | 拡張機能が `startDebugging` の失敗・アダプタの終了を報告し、`Ended` にする。GDB の場所は Doctor でも確認する |
+| エディタが存在しない・受け手がない | 時間切れで `Unclaimed`。`OpenEditor` を提示する |
+| エディタとの通信切断 | 状態ファイルの更新が止まる。GDB は DAP の接続が切れると終了し、停止中の被デバッグプロセスも回収された [実機]。パイプの切断で検出する |
+| デバッグ対象の異常終了 | `exited` の終了コードとパイプの切断。セッションはエディタが終えるまで続く |
+| エディタの強制終了 | GDB の強制終了と同じく、被デバッグプロセスは消えた [実機（GDB の強制終了で確認）]。VS Code 自体の強制終了は未確認 |
+| atc-rs の終了 | 終了依頼を出して待つ。応答がなければエディタ側に残す。次回起動時に回収 |
+| 停止中のデバッグ対象の強制終了 | TUI → `EndSession` → 拡張機能 → `stopDebugging`。`terminate`（GDB は `kill`）で回収を確認 [実機] |
+| 古い終了通知の遅着 | session ID と世代で照合し、終了済みのセッション・古い世代の通知を捨てる |
+| セッションの再起動 | 新しい世代。入力は同じスナップショットを先頭から読む [実機] |
+
+Windows では、被デバッグプロセスが残っている間はバイナリを削除できない可能性があります（未検証）。回収は「終了の確認 → 削除の試行 → 失敗なら次回起動時」とします。
+
+## 10. 大規模改修での変更箇所と再利用箇所
+
+| 区分 | 内容 |
+| --- | --- |
+| 再利用 | `debugger::service` の Command・Query・Event、`prepare`、`launch`、`output`、状態遷移の純粋関数 |
+| 接続の移し替え | TUI の購読（チャネルから公開 API のイベントへ）、`bridge`（ファイルプロトコルから API の通知へ置き換えるか併存） |
+| 変更しない | アダプタ（既存のものを使う）、拡張機能のデバッグ部分（`startDebugging` と Tracker） |
+| 先行しない | 常駐サーバー化、Cargo workspace 化、全体の API 化 |

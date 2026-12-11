@@ -1,0 +1,88 @@
+# DBG0: デバッガとエディタ連携の比較
+
+開発者向け。表記（[公式]・[実機]・[推定]・NOT RUN）は [OVERVIEW.md](OVERVIEW.md) と同じです。実機は Windows 11（MSYS2 UCRT64、GDB 17.2、VS Code 1.150.0、cpptools 1.35.6）だけです。環境の詳細は [POC_RESULTS.md](POC_RESULTS.md) 1 章を参照してください。
+
+## 1. 参照した公式資料
+
+| 対象 | URL |
+| --- | --- |
+| GDB の DAP | <https://sourceware.org/gdb/current/onlinedocs/gdb.html/Debug-Adapter-Protocol.html> |
+| GDB のインタプリタ（`-i`） | <https://sourceware.org/gdb/current/onlinedocs/gdb.html/Interpreters.html> |
+| GDB の入出力・起動 | <https://sourceware.org/gdb/current/onlinedocs/gdb.html/Input_002fOutput.html>、<https://sourceware.org/gdb/current/onlinedocs/gdb.html/Starting.html> |
+| GDB/MI | <https://sourceware.org/gdb/current/onlinedocs/gdb.html/GDB_002fMI.html>（今回は個別の記述を確認していない） |
+| lldb-dap | <https://lldb.llvm.org/use/lldbdap.html>、<https://github.com/llvm/llvm-project/blob/main/lldb/tools/lldb-dap/README.md>、<https://marketplace.visualstudio.com/items?itemName=llvm-vs-code-extensions.lldb-dap> |
+| CodeLLDB | <https://github.com/vadimcn/codelldb/blob/master/MANUAL.md>、<https://github.com/vadimcn/codelldb> |
+| VS Code C/C++（cppdbg） | <https://code.visualstudio.com/docs/cpp/launch-json-reference>（ページの日付は 2021-06-10 で、古い可能性がある） |
+| VS Code 拡張機能 API | <https://code.visualstudio.com/api/references/vscode-api>、<https://code.visualstudio.com/api/extension-guides/debugger-extension> |
+| VS Code のデバッグ設定・CLI | <https://code.visualstudio.com/docs/debugtest/debugging-configuration>、<https://code.visualstudio.com/docs/editor/command-line> |
+| DAP | <https://microsoft.github.io/debug-adapter-protocol/overview>、<https://microsoft.github.io/debug-adapter-protocol/specification> |
+| nvim-dap | <https://github.com/mfussenegger/nvim-dap/blob/master/doc/dap.txt>、<https://codeberg.org/mfussenegger/nvim-dap/wiki/Debug-Adapter-installation> |
+| Vimspector | <https://puremourning.github.io/vimspector/configuration.html>、<https://github.com/puremourning/vimspector> |
+
+GDB の NEWS（<https://sourceware.org/git/?p=binutils-gdb.git;a=blob_plain;f=gdb/NEWS;hb=HEAD>）は取得を拒否されたため、DAP の各機能が入った GDB の版は公式資料で確認できていません。nvim-dap の wiki は GDB 14.0 以上を要件としています。
+
+## 2. デバッガ
+
+| 項目 | GDB DAP（`gdb -i=dap`） | GDB/MI（cppdbg 経由） | lldb-dap | CodeLLDB | cpptools（cppdbg） |
+| --- | --- | --- | --- | --- | --- |
+| 起動 | GDB の DAP インタプリタ。Python 付きのビルドが必要 [公式] | MI は GDB の機械向けインタフェース。DAP への変換は OpenDebugAD7 が行う | LLVM の DAP 実装。VS Code 拡張「LLDB DAP」は lldb-dap を同梱せず、`PATH` または `lldb-dap.executable-path` を使う [公式] | VS Code 拡張。LLDB と Python を同梱 [公式（要約から）] | VS Code 拡張。アダプタは OpenDebugAD7、デバッガは GDB（Windows・Linux）または LLDB（macOS） |
+| 入力ファイルの指定 | `launch` に専用の項目はない [公式]。Windows では `args` を 1 つの文字列で渡すとリダイレクトが効く。配列では効かない [実機] | `args` に `"<", "file"` を並べる。Windows で成立 [実機]。リダイレクトの書式は公式の reference に記載なし | `stdio` 配列 `[stdin, stdout, stderr]`、要素はファイル・名前付きパイプ・TTY、`null` はターミナル。lldb-dap 22.0 から [公式] | `stdio` 配列（同様の意味、`null` はターミナル） [公式] | cppdbg の `args`（上と同じ） |
+| 被デバッグプロセスの出力 | stdin は `NUL`、stdout と stderr は 1 本のパイプに合流し、`output`（category `stdout`）で送る。GDB のメッセージも混ざる [実機・実装] | Windows では `runInTerminal` で `WindowsDebugLauncher.exe` を統合ターミナルに起動する [実機] | `console`: internalConsole・integratedTerminal・externalTerminal（21.0 から）。`runInTerminal` は非推奨 [公式] | `terminal`: console・integrated（既定）・external [公式] | `externalConsole` が false なら統合ターミナル（Windows・Linux）、macOS では Debug Console [公式] |
+| Restart | `supportsRestartRequest` なし。VS Code は終了と再起動で代替する [実機] | 未確認 | `supportsRestartRequest` あり（launch のみ）[公式] | 未確認 | 未確認 |
+| 変数の部分取得 | `variables` の `start`・`count` が動く [実機] | VS Code 経由は未確認 | 能力表に記載なし [公式] | 未確認 | 同左 |
+| プリティプリンタ | libstdc++ の Python プリンタを使う。vector は `std::vector of length 5, capacity 5` と子要素 [実機] | 同じ GDB のプリンタ（`-enable-pretty-printing`）[実機] | LLDB のデータフォーマッタ [公式] | vector・string・map などの可視化を内蔵 [公式] | 同左 |
+| 既知の問題 | 非 ASCII のパス、Locals 全体の失敗、`a[2]` が `@0x…` と参照の表示になる [実機] | 同じ GDB を使うので非 ASCII のパスは同様の可能性が高い [推定] | NOT RUN | NOT RUN（Windows の MinGW バイナリへの対応は資料に記載なし） | Locals は取得でき、`a[2]` は `4` [実機] |
+| 対応 OS | Windows（MSYS2）で実機確認。Linux は NOT RUN。Apple Silicon の macOS では GDB を使えない前提 | Windows・Linux | macOS（Xcode の `xcrun -f lldb-dap` または LLVM の配布物）、Linux、Windows [公式]。NOT RUN | Windows 10/11 x86_64、macOS 11+ arm64、Linux [公式] | Windows・macOS・Linux |
+
+補足:
+
+- GDB DAP の能力（GDB 17.2、`initialize` の応答）[実機]: `supportsTerminateRequest`、`supportTerminateDebuggee`、`supportsCancelRequest`、`supportsConditionalBreakpoints`、`supportsHitConditionalBreakpoints`、`supportsLogPoints`、`supportsFunctionBreakpoints`、`supportsInstructionBreakpoints`、`supportsEvaluateForHovers`、`supportsSetVariable`、`supportsSetExpression`、`supportsValueFormattingOptions`、`supportsReadMemoryRequest`、`supportsWriteMemoryRequest`、`supportsDisassembleRequest`、`supportsSteppingGranularity`、`supportsSingleThreadExecutionRequests`、`supportsCompletionsRequest`、`supportsModulesRequest`、`supportsLoadedSourcesRequest`、`supportsDelayedStackTraceLoading`、`supportsBreakpointLocationsRequest`、`supportsExceptionFilterOptions`、`supportsConfigurationDoneRequest`。`supportsRestartRequest` はありません。
+- GDB DAP の実装は `C:\msys64\ucrt64\share\gdb\python\gdb\dap\` の Python です。`launch.py` の `launch` は `program`・`cwd`・`args`・`env`・`stopAtBeginningOfMainSubprogram`・`stopOnEntry` を受け取り、`args` を `inferior.arguments` に代入します。`__init__.py` の `run` は GDB の stdin を `os.devnull` に、stdout と stderr を同じパイプに付け替えます。`server.py` の `_read_inferior_output` がそのパイプを読み、category `stdout` の `output` イベントにします。`terminate` は `kill`、`disconnect` は `terminateDebuggee` が真なら `kill` してから終了します。
+- `evaluate` の `context: "repl"` は GDB の CLI コマンドを実行し、被デバッグプロセスを再開させる場合があります [公式]。関数呼び出しを含む式（`a.size()`）でも `stopped`（reason `function call`）と `continued` のイベントが出ます [実機]。
+
+## 3. エディタ連携の手段
+
+| 手段 | できること | 制約 |
+| --- | --- | --- |
+| launch.json の生成 | 既存アダプタの設定を書けば、利用者が F5 で開始できる | 利用者の `.vscode` を書き換える必要がある。TUI から開始できない。サンプルの切り替えは固定パスの入力ファイルを差し替える形になる |
+| `vscode.debug.startDebugging(folder, config, options)` | launch.json にないインライン設定を渡せる [公式]。拡張機能からの呼び出しで実機確認。設定に追加した独自の項目（`atcSessionId`）は Restart 後も保たれた [実機] | 拡張機能が必要 |
+| `DebugConfigurationProvider` | `resolveDebugConfiguration`（変数置換前）と `resolveDebugConfigurationWithSubstitutedVariables`（置換後）で設定を補う [公式] | 他の拡張の型（`cppdbg` など）に登録できるかは文書に明記がない [公式・未確認] |
+| `DebugAdapterDescriptorFactory` | `DebugAdapterExecutable`（stdio）、`DebugAdapterServer`（ソケット）、`DebugAdapterNamedPipeServer`、`DebugAdapterInlineImplementation`（拡張内の実装）を返せる [公式]。`gdb -i=dap` を返す形を実機確認 | 自分の拡張が登録した型にだけ使える [公式（要約から）] |
+| `DebugAdapterTracker` | `onWillReceiveMessage`・`onDidSendMessage` などで DAP の送受信を観察できる [公式]。`stopped`・`output` などを観察できた [実機] | メッセージは変更できない（観察のみ）[公式（要約から）] |
+| `DebugSession.customRequest` | 拡張機能から任意の DAP 要求を送れる。停止中の `stackTrace`・`scopes`・`variables`・`evaluate` を取得できた [実機] | VS Code 本体の要求と同じ接続を共有する |
+| URI ハンドラ（`window.registerUriHandler`） | `vscode://<publisher>.<name>/...` で拡張機能を起動する。`onUri` で活性化 [公式] | 複数ウィンドウでは最前面のウィンドウが処理する [公式]。特定のウィンドウを指定する方法は文書にない |
+| CLI | `-r`/`--reuse-window` は最後に使ったウィンドウ [公式] | `--open-url` は CLI の頁の表に記載がない（URL での起動は別の節）[公式] |
+| ファイル監視（`workspace.createFileSystemWatcher`） | 要求ファイルの作成で拡張機能が開始する形を実機確認 | 監視は拡張機能の活性化後。ウィンドウの特定は要求の内容（Workspace のパス）で行う必要がある |
+| nvim-dap | `dap.adapters` に `gdb --interpreter=dap`、lldb-dap、codelldb を定義でき、`dap.run(config)` で動的な設定を実行できる。`dap.listeners` でイベントを観察できる [公式] | NOT RUN（Neovim 0.11.6 はあるが nvim-dap は未導入） |
+| Vimspector | `.vimspector.json`、`vimspector#LaunchWithConfigurations` で設定を直接渡せる。cpptools・CodeLLDB をガジェットとして扱う [公式] | NOT RUN。GDB DAP の設定例は文書にない |
+| 独自 DAP プロキシ | エディタとアダプタの間で要求・応答・イベントを中継し、書き換えや追加の要求ができる | 実装・保守の負担。シーケンス番号の付け替え、逆方向の要求、取消への対応が必要 |
+| 独自 DAP アダプタ | GDB/MI や LLDB API を直接使い、DAP を自前で実装する | 実装規模が最も大きい |
+
+lldb-dap と CodeLLDB は、拡張機能が `vscode://` の URL での起動を持ちます [公式]。CodeLLDB はさらに RPC サーバー（`lldb.rpcServer`、任意のトークン）を持ちますが、開発者自身がトークンを「rudimentary security」と表現しています。URL の起動はどちらも最後に使ったウィンドウ（最前面）で動き、リモート接続では使えません [公式]。
+
+## 4. 構成の比較
+
+- **A**: atc-rs が起動設定と入出力ファイルを生成し、既存アダプタを使う（拡張機能なし）。
+- **B**: 薄い VS Code 拡張機能と atc-rs の共通サービスを接続する（アダプタは既存のもの）。
+- **C**: atc-rs が既存アダプタへのプロキシになる。
+- **D**: atc-rs が独自の DAP アダプタを提供する。
+
+| 観点 | A | B | C | D |
+| --- | --- | --- | --- | --- |
+| MVP の要件 | 入力の自動供給と出力の分離は可（リダイレクト）。TUI からの開始は不可（cppdbg）。lldb-dap・CodeLLDB は URL 起動で可だが、最前面ウィンドウに依存 | 満たす。開始・ブレークポイント・ステップ・終了を実機確認 | 満たせる。エディタ側の開始操作は別途必要（VS Code では型の登録に拡張機能が要る） | 満たせるが過大 |
+| Windows・macOS | アダプタごとに設定を変える | 拡張機能は共通、アダプタの設定は atc-rs が変換 | 共通のプロキシで差を吸収できる | 自前で両方に対応 |
+| エディタ依存 | VS Code の launch.json 形式 | VS Code 用の拡張機能。他のエディタは別の薄い連携 | 低い（DAP クライアントなら接続できる） | 低い |
+| 実装規模 | 小（生成のみ）。ただし `.vscode` の安全な更新が必要 | 小〜中（拡張機能は数百行、atc-rs のサービスとファイルプロトコル） | 中（Rust で DAP の中継と書き換え） | 大（GDB/MI と LLDB の両方、変数参照、ステップの意味論） |
+| 追加の依存 | なし | 拡張機能の開発環境（Node.js、`vsce`）。atc-rs の Rust 依存は不要（`serde_json` は既存） | Rust 依存は不要の見込み | 同左 |
+| セットアップ | launch.json の生成先を決める必要 | 拡張機能を 1 回入れる | エディタごとにアダプタとして登録 | 同左 |
+| 配布 | atc-rs のみ | atc-rs と拡張機能（Marketplace または VSIX） | atc-rs のみ（VS Code は型を登録する拡張機能が必要） | 同左 |
+| セッション管理 | atc-rs は開始・終了を観測できない（パイプの接続・切断で推測するしかない） | 拡張機能が開始・終了・Restart・アダプタの終了を通知できる | atc-rs が全メッセージを観測できる | 完全に管理できる |
+| 将来の可視化 | 不可 | `customRequest` で可（実機確認） | 中継に要求を挿入して可 | 可 |
+| GDB の不具合の回避 | 不可 | 拡張機能内のインライン実装（プロキシ）で可能 | 可 | 可 |
+| 大規模改修時の移行 | 生成部分のみ | 拡張機能との境界（ファイルプロトコル）を API に置き換える | プロキシを Backend の一部に移す | 同左 |
+
+### 推奨と移行コスト
+
+- MVP は **B** を推奨します。拡張機能は「要求の受け取り、`startDebugging`、状態の通知、終了要求の実行」だけを持ち、デバッグ状態の正本はアダプタ、準備と資源は atc-rs が持ちます。
+- GDB DAP の不具合（Locals の失敗、非 ASCII のパス）を DAP の層で回避する必要が出た場合は、拡張機能の `DebugAdapterInlineImplementation` で `gdb -i=dap` を包む薄いプロキシ（B の拡張）か、atc-rs 側のプロキシ（C）に進みます。C は VS Code 以外の DAP クライアント（nvim-dap）にも効きますが、Rust での中継の実装と、`seq` の付け替えを伴う要求の挿入が必要です。
+- D は、可視化のために GDB/LLDB 固有の情報（DAP にない型情報、メモリの一括取得）が必須になった場合だけ検討します。移行コストは、変数参照の管理、ステップの意味論、2 種類のデバッガのテストの作り直しです。MVP の時点では理由がありません。
