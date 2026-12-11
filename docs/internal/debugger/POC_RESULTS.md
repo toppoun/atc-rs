@@ -1,6 +1,6 @@
 # DBG0: 実機検証の結果と再現手順
 
-開発者向け。2026-12-11 に Windows 実機で行った PoC の記録です。PoC は製品コードから独立し、作業ツリーの外（セッションの一時ディレクトリ）に作りました。表記は [OVERVIEW.md](OVERVIEW.md) と同じです。
+開発者向け。2026-12-11 に Windows 実機で行った PoC の記録です。PoC は製品コードから独立し、作業ツリーの外（セッションの一時ディレクトリ）に作りました。表記は [OVERVIEW.md](OVERVIEW.md) と同じです。 この文書は DBG0 の記録で、その後の追加調査（DBG0-W2）の結果は [WINDOWS_FOLLOWUP.md](WINDOWS_FOLLOWUP.md) にあります。W2 で結論が変わった点は、該当箇所に注記しました。
 
 ## 1. 環境
 
@@ -93,7 +93,7 @@ int main() {
 | 4 | ブレークポイントで停止 | 成立（pending → verified → `stopped` reason `breakpoint`） | 成立 | 成立（拡張機能の `addBreakpoints`） |
 | 5 | ステップ実行 | `next` 3 回で 21→22→23 行。`stepIn` は `std::vector::operator[]`（libstdc++ のヘッダー 1253 行）に入り、`stepOut` で 20 行に戻った。最外のフレームでの `stepOut` はエラー | 未実施 | UI コマンド `workbench.action.debug.stepOver` で 21 行 |
 | 6 | 現在行の取得 | `stackTrace` の先頭フレーム（`main`、20 行、ソースのフルパス） | 成立 | 成立（パスは小文字のドライブ文字 `c:\…`） |
-| 7 | ローカル変数 | Locals 全体の要求は `Invalid length.` で失敗。1 件ずつ（`start`・`count`）なら `rest` 以外を取得 | 成立（`rest` は `""`） | 同じ失敗を `customRequest` で確認 |
+| 7 | ローカル変数 | Locals 全体の要求は `Invalid length.` で失敗（未構築の `std::string`。W2 で、GCC 16.1 の libstdc++ の map・set のプリンタの不具合でも失敗することと、保護スクリプトで回避できることを確認。[WINDOWS_FOLLOWUP.md](WINDOWS_FOLLOWUP.md) 2 章）。1 件ずつ（`start`・`count`）なら `rest` 以外を取得 | 成立（`rest` は `""`） | 同じ失敗を `customRequest` で確認 |
 | 8 | vector の要素 | `indexedVariables: 5`、`start: 1, count: 2` で `[1]=1, [2]=4` | 成立 | 成立 |
 | 9 | 二次元 vector | 6 行、各行 3 要素を取得 | 未実施 | 成立 |
 | 10 | Watch 式 | `sum`・`i`・`n * 2`・`a.size()` は値。`a[2]` は `@0x70efc0`（型は参照、展開すると値）。関数呼び出しで `continued`・`stopped(function call)` が出る | `a[2]` は `4` | `sum + n` は `5` |
@@ -188,8 +188,8 @@ const st = await session.customRequest("stackTrace", { threadId, startFrame: 0, 
 
 ## 8. 制限事項
 
-- 画面の目視確認（現在行の矢印、Variables・Watch・Call Stack の表示）は行っていません。VS Code の検証は、拡張機能の API と DAP の送受信による確認です。
-- Locals 全体の失敗が VS Code の Variables ビューでどう表示されるかは未確認です（同じ要求が失敗することは確認済み）。
+- 画面の目視確認（現在行の矢印、Variables・Watch・Call Stack の表示）は行っていません。VS Code の検証は、拡張機能の API と DAP の送受信による確認です。（W2 で、現在行の矢印・Call Stack・Variables ビューの Locals を画面で確認した）
+- Locals 全体の失敗の表示は、W2 で確認した（Locals の下に赤字のエラー行が 1 行だけ表示され、ほかの変数は表示されない）。
 - `cppdbg` の VS Code 上での起動（統合ターミナルのタブの表示）は、隔離したプロファイルに cpptools を入れていないため未実施です。
 - 1 回ずつの実施で、反復による安定性の評価はしていません。
 
@@ -199,11 +199,11 @@ const st = await session.customRequest("stackTrace", { threadId, startFrame: 0, 
 | --- | --- |
 | macOS の lldb-dap の版、`stdio`、FIFO、Restart、変数の部分取得、Xcode の有無 | Apple Silicon の実機で同じ PoC（DAP クライアントは共通）を実施 |
 | Linux の GDB DAP の文字列の `args` | Linux の実機または CI で実施 |
-| GDB DAP の Locals の失敗を、プリティプリンタの例外の包み込み（GDB の Python API）で避けられるか | `-x` で読み込むスクリプトで検証 |
-| 非 ASCII のパスの回避策（ASCII の作業場所、`-fdebug-prefix-map`、パスの写像） | DBG1 |
+| GDB DAP の Locals の失敗を、プリティプリンタの例外の包み込み（GDB の Python API）で避けられるか | W2 で確認済み（保護スクリプトで回避） |
+| 非 ASCII のパスの回避策（ASCII の作業場所、`-fdebug-prefix-map`、パスの写像） | W2 で方針を比較（[WINDOWS_FOLLOWUP.md](WINDOWS_FOLLOWUP.md) 8 章）。写像は未検証 |
 | cppdbg での非 ASCII のパス | DBG1 |
-| 名前付きパイプの既定のセキュリティ、パイプが開けないときの GDB の挙動、Restart での再接続 | DBG1 |
-| 拡張機能の活性化前に置かれた要求の処理、複数ウィンドウでの要求の取り合い | DBG3 |
-| VS Code の Variables ビューの表示、ブレークポイントの UI 操作 | 手動の画面確認 |
+| 名前付きパイプの既定のセキュリティ、パイプが開けないときの GDB の挙動、Restart での再接続 | W2 で確認済み（[WINDOWS_FOLLOWUP.md](WINDOWS_FOLLOWUP.md) 6 章） |
+| 拡張機能の活性化前に置かれた要求の処理、複数ウィンドウでの要求の取り合い | W2 で確認済み（[WINDOWS_FOLLOWUP.md](WINDOWS_FOLLOWUP.md) 11 章） |
+| VS Code の Variables ビューの表示、ブレークポイントの UI 操作 | Variables ビューは W2 で確認。ブレークポイントの UI 操作は未確認 |
 | CodeLLDB の Windows（MinGW のバイナリ）対応 | 導入して確認（無断では導入しない） |
 | nvim-dap・Vimspector からの起動 | MVP 後 |

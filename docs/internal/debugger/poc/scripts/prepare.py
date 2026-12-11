@@ -38,7 +38,7 @@ def main():
     poc = os.path.join(root, "dbg0 poc")
     sub = os.path.join(poc, UNICODE_DIR)
     os.makedirs(sub, exist_ok=True)
-    for name in ("poc.cpp", "bytes.cpp", "fastio.cpp", "spin.cpp", "flood.cpp"):
+    for name in ("poc.cpp", "bytes.cpp", "fastio.cpp", "spin.cpp", "flood.cpp", "w2_locals.cpp"):
         shutil.copyfile(os.path.join(CPP, name), os.path.join(poc, name))
     shutil.copyfile(os.path.join(CPP, "poc.cpp"), os.path.join(sub, "poc.cpp"))
     for name, data in INPUTS.items():
@@ -46,7 +46,7 @@ def main():
             f.write(data)
     with open(os.path.join(sub, "sample 1.in"), "wb") as f:
         f.write(UNICODE_INPUT)
-    for name in ("poc", "bytes", "fastio", "spin", "flood"):
+    for name in ("poc", "bytes", "fastio", "spin", "flood", "w2_locals"):
         build(name + ".cpp", name + ".exe", poc)
     # Program in a non-ASCII directory (debug info names <poc>/poc.cpp). MinGW ld cannot
     # open a non-ASCII output path when started this way, so build under an ASCII name and move it.

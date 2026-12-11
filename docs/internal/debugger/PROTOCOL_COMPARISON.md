@@ -31,8 +31,9 @@ GDB の NEWS（<https://sourceware.org/git/?p=binutils-gdb.git;a=blob_plain;f=gd
 | Restart | `supportsRestartRequest` なし。VS Code は終了と再起動で代替する [実機] | 未確認 | `supportsRestartRequest` あり（launch のみ）[公式] | 未確認 | 未確認 |
 | 変数の部分取得 | `variables` の `start`・`count` が動く [実機] | VS Code 経由は未確認 | 能力表に記載なし [公式] | 未確認 | 同左 |
 | プリティプリンタ | libstdc++ の Python プリンタを使う。vector は `std::vector of length 5, capacity 5` と子要素 [実機] | 同じ GDB のプリンタ（`-enable-pretty-printing`）[実機] | LLDB のデータフォーマッタ [公式] | vector・string・map などの可視化を内蔵 [公式] | 同左 |
-| 既知の問題 | 非 ASCII のパス、Locals 全体の失敗、`a[2]` が `@0x…` と参照の表示になる [実機] | 同じ GDB を使うので非 ASCII のパスは同様の可能性が高い [推定] | NOT RUN | NOT RUN（Windows の MinGW バイナリへの対応は資料に記載なし） | Locals は取得でき、`a[2]` は `4` [実機] |
+| 既知の問題 | 非 ASCII のパス、Locals 全体の失敗（W2 で原因を特定: GCC 16.1 の libstdc++ の map・set の `num_children` の不具合と未構築の値。保護スクリプトで解消）、`a[2]` が `@0x…` と参照の表示になる [実機] | 同じ GDB を使うので非 ASCII のパスは同様の可能性が高い [推定] | NOT RUN | NOT RUN（Windows の MinGW バイナリへの対応は資料に記載なし） | Locals は取得でき、`a[2]` は `4` [実機] |
 | 対応 OS | Windows（MSYS2）で実機確認。Linux は NOT RUN。Apple Silicon の macOS では GDB を使えない前提 | Windows・Linux | macOS（Xcode の `xcrun -f lldb-dap` または LLVM の配布物）、Linux、Windows [公式]。NOT RUN | Windows 10/11 x86_64、macOS 11+ arm64、Linux [公式] | Windows・macOS・Linux |
+| Windows での入手（W2） | MSYS2 UCRT64 に GDB 18.1 がある（導入済みは 17.2）[公式] | — | MSYS2 UCRT64 の `mingw-w64-ucrt-x86_64-lldb` 23.1.7 が `lldb-dap.exe` を含む [公式]。未導入 | Windows は GNU（DWARF）・MSVC（PDB）の両方に対応し DWARF を推奨（wiki）[公式]。libstdc++ の表示は記載なし。未導入 | — |
 
 補足:
 
@@ -48,7 +49,7 @@ GDB の NEWS（<https://sourceware.org/git/?p=binutils-gdb.git;a=blob_plain;f=gd
 | `vscode.debug.startDebugging(folder, config, options)` | launch.json にないインライン設定を渡せる [公式]。拡張機能からの呼び出しで実機確認。設定に追加した独自の項目（`atcSessionId`）は Restart 後も保たれた [実機] | 拡張機能が必要 |
 | `DebugConfigurationProvider` | `resolveDebugConfiguration`（変数置換前）と `resolveDebugConfigurationWithSubstitutedVariables`（置換後）で設定を補う [公式] | 他の拡張の型（`cppdbg` など）に登録できるかは文書に明記がない [公式・未確認] |
 | `DebugAdapterDescriptorFactory` | `DebugAdapterExecutable`（stdio）、`DebugAdapterServer`（ソケット）、`DebugAdapterNamedPipeServer`、`DebugAdapterInlineImplementation`（拡張内の実装）を返せる [公式]。`gdb -i=dap` を返す形を実機確認 | 自分の拡張が登録した型にだけ使える [公式（要約から）] |
-| `DebugAdapterTracker` | `onWillReceiveMessage`・`onDidSendMessage` などで DAP の送受信を観察できる [公式]。`stopped`・`output` などを観察できた [実機] | メッセージは変更できない（観察のみ）[公式（要約から）] |
+| `DebugAdapterTracker` | `onWillReceiveMessage`・`onDidSendMessage` などで DAP の送受信を観察できる [公式]。`stopped`・`output` などを観察できた [実機] | メッセージは変更できない（観察のみ）[公式（要約から）]。アダプタの起動ごとに作られる（Restart でも作り直される）[公式・W2 実機] |
 | `DebugSession.customRequest` | 拡張機能から任意の DAP 要求を送れる。停止中の `stackTrace`・`scopes`・`variables`・`evaluate` を取得できた [実機] | VS Code 本体の要求と同じ接続を共有する |
 | URI ハンドラ（`window.registerUriHandler`） | `vscode://<publisher>.<name>/...` で拡張機能を起動する。`onUri` で活性化 [公式] | 複数ウィンドウでは最前面のウィンドウが処理する [公式]。特定のウィンドウを指定する方法は文書にない |
 | CLI | `-r`/`--reuse-window` は最後に使ったウィンドウ [公式] | `--open-url` は CLI の頁の表に記載がない（URL での起動は別の節）[公式] |
@@ -80,6 +81,12 @@ lldb-dap と CodeLLDB は、拡張機能が `vscode://` の URL での起動を�
 | 将来の可視化 | 不可 | `customRequest` で可（実機確認） | 中継に要求を挿入して可 | 可 |
 | GDB の不具合の回避 | 不可 | 拡張機能内のインライン実装（プロキシ）で可能 | 可 | 可 |
 | 大規模改修時の移行 | 生成部分のみ | 拡張機能との境界（ファイルプロトコル）を API に置き換える | プロキシを Backend の一部に移す | 同左 |
+
+### Windows のアダプタの再比較（W2）
+
+レビュー後の優先順位（変数表示、自動入力、ターミナルなし、出力の分離、回収、パス、セットアップ、可視化）で、GDB DAP・cppdbg・lldb-dap・CodeLLDB を比較しました（[WINDOWS_FOLLOWUP.md](WINDOWS_FOLLOWUP.md) 3 章）。Windows の第一候補は GDB DAP＋保護スクリプト＋アダプタホスト、代替は cppdbg です。cppdbg は統合ターミナルのタブを開き、アダプタを他の拡張機能が起動するのでアダプタホストで包めません。lldb-dap は macOS と同じ LLDB 系にそろえられる可能性があるため、macOS の調査の後の優先比較候補にし、両 OS で成立すれば LLDB 系への統一も検討します（導入は利用者の了承後）。
+
+VS Code の挙動（W2 で確認）: Restart は、`supportsRestartRequest` がないアダプタでは同じ `DebugSession.id` のままアダプタを作り直し、インラインの設定は再解決しない。ある場合は同じアダプタに `restart` を送る。Variables ビューは名前付きの変数を部分取得しない（[WINDOWS_FOLLOWUP.md](WINDOWS_FOLLOWUP.md) 2.3、5.1）。
 
 ### 推奨と移行コスト
 

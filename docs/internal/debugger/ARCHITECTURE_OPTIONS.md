@@ -1,6 +1,6 @@
 # DBG0: 状態の所有権・依存方向・既存基盤との接続
 
-開発者向け。設計案の比較で、確定した設計ではありません。表記は [OVERVIEW.md](OVERVIEW.md) と同じです。コードの行番号は `1f76599` の時点です。
+開発者向け。設計案の比較で、確定した設計ではありません。2026-12-11 の DBG0-W2 で、UI 非依存性（2〜4 章）、実行世代（2・7 章）、終了・回収（9 章）、エディタ連携プロトコル（8 章）の案を修正しました。修正の根拠は [WINDOWS_FOLLOWUP.md](WINDOWS_FOLLOWUP.md) です。表記は [OVERVIEW.md](OVERVIEW.md) と同じです。コードの行番号は `1f76599` の時点です。
 
 ## 1. 既存実装で確認した部品
 
@@ -26,15 +26,17 @@
 | 対象 | 正本 | 備考 |
 | --- | --- | --- |
 | デバッグ対象ソース | atc-rs（要求時に確定した `SourceName` とそのパス） | M2 と同じく要求時に固定し、準備の直前に再検証する |
-| Contest と task の識別 | atc-rs（`RunScope` の Contest ID・世代、task ID） | 準備時のメタデータに束縛する。セッション中の Refresh で失効扱いにする |
+| Contest と task の識別 | atc-rs（サービス独自の `DebugTarget`: Contest のディレクトリ・ID、task ID、問題のラベル、`ContestTaskSnapshot` の束縛） | TUI の `RunScope` には依存しない（W2 で修正）。準備時のメタデータに束縛し、Refresh では「データが更新された」と表示する |
 | 入力スナップショット | atc-rs（セッションのディレクトリにバイト列で保存） | 開始後は元のサンプル・User Input の変更に追従しない |
 | デバッグ用バイナリ | atc-rs（セッションのディレクトリにビルド） | 通常実行の一時ビルド（attempt ごとの `tempdir`）とは別 |
 | セッション ID | atc-rs（推測できない乱数） | パイプ名・ファイル名・要求に使う |
 | 起動要求 | atc-rs（要求ファイル） | 拡張機能は読むだけ |
-| 起動完了 | 拡張機能が報告し、atc-rs が記録する | `startDebugging` の結果、アダプタの生成、`process` イベントの PID |
+| 実行世代 | atc-rs（拡張機能の `createDebugAdapterDescriptor` での要求に対して、受け口を用意してから確定する） | 入力・stdout・stderr・アダプタの起動・デバッグ対象プロセス・終了通知を同じ世代に結び付ける。出力の接続から推測しない（W2） |
+| 起動完了 | 拡張機能が報告し、atc-rs が記録する | `startDebugging` の結果、アダプタの生成、`process` イベントの PID（PID は表示と記録だけに使う） |
 | デバッガの稼働状態 | アダプタ（とエディタ） | atc-rs は推測・確定しない。拡張機能が中継した場合も「エディタからの報告」として表示するだけ |
-| デバッグ対象プロセス | デバッガ（GDB・LLDB） | atc-rs の子ではないので Job Object に入らない |
-| 出力 | atc-rs（名前付きパイプ・FIFO の読み手、またはファイル） | 1 接続（1 ファイル）を 1 回の実行の世代として扱う |
+| デバッグ対象プロセス | デバッガ（GDB・LLDB） | atc-rs の子ではない。アダプタホスト（W2）の Job に入るので、ホストの終了で子まで終わる |
+| アダプタの生存 | アダプタホストが保持する世代ごとのロック | 所有者のロックの解放はデバッグ対象の終了を意味しない（W2） |
+| 出力 | atc-rs（名前付きパイプ・FIFO の読み手、またはファイル） | 世代ごとに受け口のインスタンスを作り、前の世代を閉じてから次を作る。読み続けて 8 MiB まで保持し、超過分を捨てる（W2） |
 | 終了状態 | 拡張機能が中継する `exited` の終了コード、パイプの切断 | 両者が食い違う場合は「不明」と表示する |
 | 資源の回収 | atc-rs | セッションのディレクトリ、パイプ、ロック |
 
@@ -50,9 +52,12 @@ tui/ ──購読・操作──▶ debugger::service ◀──操作── comm
                         │        └──▶ runner / workspace / source_name / user_input / stress / safe_file
                         ├──▶ debugger::launch（LaunchSpec → GDB DAP・lldb-dap・cppdbg・CodeLLDB の設定）
                         └──▶ debugger::output（パイプ・FIFO の読み手、上限、世代）
+
+atc debugger adapter-host（案。拡張機能がアダプタとして起動する薄いプロセス）
+    Job Object に自分を入れてから GDB 等を標準入出力の継承で起動し、世代のロックを保持する。DAP は読まない。
 ```
 
-- `debugger` は `tui` に依存しない。TUI はサービスのイベントを購読する（`RunView` と同じ形）。
+- `debugger` は `tui` に依存しない。`src/tui/message.rs` の `RunScope`・`RunGeneration`・`RunId` も使わない。TUI の接続層が、`RunScope`・選択中のソース・サンプルの番号を `DebugTarget` と `InputSelector` に変換して Command を送り、サービスの Event を TUI の `Message` に変換する（W2）。TUI はサービスのイベントを購読する（`RunView` と同じ形）。既存の型の全面移動はしない。
 - アダプタ固有の型（GDB の文字列の `args`、lldb-dap の `stdio`）は `debugger::launch` の中に閉じ込める。サービスは `LaunchSpec` だけを扱う。
 - エディタ固有の通信は `debugger::bridge` に閉じ込める。サービスの状態とファイルの書式を混同しない。
 - DAP のメッセージの型は MVP の atc-rs には不要（DAP を話すのは拡張機能とアダプタ）。可視化で必要になったら、アダプタ非依存のスナップショット型として別モジュールにする（[VISUALIZATION_EXTENSION.md](VISUALIZATION_EXTENSION.md)）。
@@ -61,14 +66,14 @@ tui/ ──購読・操作──▶ debugger::service ◀──操作── comm
 
 | 種類 | 名前（案） | 内容 |
 | --- | --- | --- |
-| Command | `PrepareSession { scope, task_id, source: SourceName, input: InputSelector }` | 対象の再検証、入力スナップショット、ビルド。結果は `SessionId` |
+| Command | `PrepareSession { target: DebugTarget, input: InputSelector }` | 対象の再検証、パスの検査（Windows の非 ASCII は開始時だけ拒否）、入力スナップショット、ビルド。結果は `SessionId` |
 | Command | `RequestStart { session, editor: EditorTarget }` | 要求ファイルを置く。エディタの起動は別の Command |
 | Command | `OpenEditor { session }` | 要求を受け取るウィンドウがないときに `code <Workspace>` を実行する |
 | Command | `EndSession { session }` | 拡張機能に終了を依頼し、回収まで進める |
 | Command | `CancelPreparation { session }` | ビルド中の取消 |
 | Query | `session(id) -> SessionSnapshot` | 準備の段階、エラー、エディタの受付、世代、終了コード、ソースの失効 |
 | Query | `output(id, stream, range) -> OutputChunk` | 出力の取得。世代と切り詰めを含む |
-| Event | `Prepared`・`PreparationFailed`（コンパイルエラーを含む）・`Claimed`・`DebuggeeStarted { generation, pid }`・`Output { generation, stream }`・`DebuggeeEnded { generation, exit }`・`Ended`・`Released`・`SourceInvalidated` | TUI と将来の API の通知 |
+| Event | `Prepared`・`PreparationFailed`（コンパイルエラー、非 ASCII のパスを含む）・`Claimed`・`GenerationArmed { generation }`・`DebuggeeStarted { generation, pid }`・`Output { generation, stream, truncated }`・`RedirectFailed { generation }`・`DebuggeeEnded { generation, exit }`・`Ended`・`Released`・`SourceChanged`・`SourceRemoved`・`ContestDataChanged` | TUI と将来の API の通知 |
 
 `InputSelector` は `Sample(n)`（MVP）、`UserInput(id) | UserInputDraft(snapshot)`、`StressCase`（DBG5）です。状態遷移は純粋な関数（状態 × 入力 → 状態 × 副作用の指示）にし、ファイル・プロセス・パイプの操作は実行器が行います（既存の `ExecutionState` と同じ分け方）。
 
@@ -102,6 +107,8 @@ INVARIANTS の「Workspace の物理 attempt は最大 1 件」は通常実行�
 | Home に戻る | 判断事項。案は「終了の確認を出して終了」。提出と同じく Workspace の寿命で続ける案もある |
 | atc-rs の終了 | 終了を拡張機能に依頼し、一定時間待って回収する。エディタが応答しない場合、デバッグはエディタ側に残り、資源は次回起動時に回収する（9 章） |
 
+共存の条件（バイナリの分離、取消しない、ソースの変化の通知、出力の非混入、物理 attempt の契約、CPU 競合の実測）は [WINDOWS_FOLLOWUP.md](WINDOWS_FOLLOWUP.md) 10 章にまとめました。
+
 デバッグ終了時の保存の扱い:
 
 | 案 | 内容 | 評価 |
@@ -120,29 +127,34 @@ Preparing ──(ビルド失敗)──▶ PreparationFailed ──▶ Released
 Prepared ──RequestStart──▶ Requested ──(拡張機能が受付)──▶ Claimed
     │                         │(時間切れ: 受け手なし)──▶ Unclaimed ──OpenEditor──▶ Requested
     ▼                         ▼
-  Ending ◀──EndSession── Claimed ⇄ DebuggeeActive(generation n)
-    │                                   │(DebuggeeEnded: 終了コード)
+  Ending ◀──EndSession── Claimed ──(gen n の要求→受け口を用意→ready)──▶ Armed(n)
+    │                                   │(process イベント＋stdout・stderr の接続)
+    │                                   ▼
+    │                             DebuggeeActive(n) ──(接続が欠ける)──▶ RedirectFailed(n) ──▶ Ending
+    │                                   │(DebuggeeEnded(n)／アダプタのロック解放)
     ▼                                   ▼
-  Ended ◀──(エディタがセッション終了を報告／依頼の期限)── Claimed
+  Ended ◀──(エディタがセッション終了を報告／依頼の期限)── Claimed（次の gen n+1 の要求を待つ）
     │
     ▼
  Released（パイプを閉じ、ディレクトリを削除、ロックを解放）
 ```
 
 - `DebuggeeActive` の中の Running・Stopped は持たない（2 章）。
-- Restart は `DebuggeeActive(n)` → `Claimed` → `DebuggeeActive(n+1)`。VS Code は同じ `DebugSession.id` のままアダプタを作り直す [実機] ので、世代はアダプタの生成（拡張機能の報告）またはパイプの新しい接続で数える。
+- Restart は `DebuggeeActive(n)` → `Claimed` → `Armed(n+1)` → `DebuggeeActive(n+1)`。VS Code は同じ `DebugSession.id` のままアダプタを作り直す [実機]。世代は、拡張機能の `createDebugAdapterDescriptor` での要求と所有者の `ready` のハンドシェイクで一か所で確定する。パイプの接続から推測しない（W2 で修正。DBG0 の「パイプの新しい接続で数える」案は撤回）。アダプタが `restart` を自分で処理する場合（lldb-dap）の扱いは未解決（[WINDOWS_FOLLOWUP.md](WINDOWS_FOLLOWUP.md) 5.2）。
 - 古い世代の出力・終了通知は世代で拒否する（`RunId` と同じ考え方）。
 
 ## 8. エディタ連携（ファイルプロトコル案）
 
 | 項目 | 案 |
 | --- | --- |
-| 置き場所 | ユーザー単位の状態ディレクトリの `debug/sessions/<id>/`（Workspace には書かない。Workspace 監視の通知と利用者のファイルを避ける）。Windows で非 ASCII のパスになる場合の扱いは判断事項 |
+| 置き場所 | ユーザー単位の状態ディレクトリの `debug/sessions/<id>/`（Workspace には書かない。Workspace 監視の通知と利用者のファイルを避ける）。Windows では ASCII のパスが必要（[WINDOWS_FOLLOWUP.md](WINDOWS_FOLLOWUP.md) 8.4）。成果物の保存先と被デバッグプロセスの cwd は区別し、cwd は原則として通常実行と同じ Contest のディレクトリにする |
 | 要求 | `request.json` を no-clobber で置く。内容は session ID、Workspace のルート、Contest、ソースのパス、バイナリのパス、入力、出力の受け口、アダプタの種類。**コマンドやアダプタの実行ファイルのパスは含めない** |
 | 受付 | 拡張機能は、自分の Workspace フォルダが Contest を含む場合だけ `claim` を no-clobber で作る。先に作れたウィンドウが受け持つ |
-| 状態 | 拡張機能が `status` に追記する（受付、`startDebugging` の結果、アダプタの生成、`process` の PID、`exited` の終了コード、セッション終了）。atc-rs は内容を表示と状態遷移の入力にだけ使い、実行しない |
+| 世代 | 拡張機能が `gen/<n>.request` を排他作成し、所有者が受け口を用意して `gen/<n>.ready` を書く（W2） |
+| 状態 | 拡張機能が `status/` に 1 事象 1 ファイルを一時名から rename で書く（部分書き込みを読まない。W2 で追記方式から変更）。受付、`startDebugging` の結果、アダプタの生成、`process` の PID、`exited` の終了コード、セッション終了。各事象に世代を付ける。atc-rs は内容を表示と状態遷移の入力にだけ使い、実行しない |
 | 終了依頼 | atc-rs が `control` を置き、拡張機能が `vscode.debug.stopDebugging(session)` を呼ぶ |
-| ロック | atc-rs がセッションのロックを保持する。保持されていないセッションは次回起動時に回収候補になる |
+| ロック | atc-rs が `owner.lock`、アダプタホストが世代ごとの `adapter-<n>.lock` を保持する。所有者のロックが取れる要求は古い要求として拒否する。回収の条件は 9 章 |
+| 版と照合 | `protocol: 1`（未知の版は拒否）、`workspaceRoot` と自分の Workspace フォルダの一致、プログラムと入力はセッションのディレクトリ内の通常ファイル、パイプ名は形式を照合、`args` は拡張機能が組み立てる（W2 で実機確認） |
 | 安全性 | ネットワークのポートを開かない。拡張機能はアダプタの実行ファイルを自分の設定から決め、バイナリはセッションのディレクトリ内に限る。Workspace Trust を要求する |
 
 URI ハンドラは最前面のウィンドウが処理し [公式]、ウィンドウを選べないので MVP では使いません。常駐の HTTP サーバーは不要です。可視化でイベントの遅延が問題になったら、トークン付きの名前付きパイプ・Unix ドメインソケットを検討します。
@@ -156,15 +168,17 @@ URI ハンドラは最前面のウィンドウが処理し [公式]、ウィン�
 | コンパイル失敗 | `PreparationFailed` にし、診断を表示する。要求ファイルは置かない |
 | デバッグアダプタの起動失敗 | 拡張機能が `startDebugging` の失敗・アダプタの終了を報告し、`Ended` にする。GDB の場所は Doctor でも確認する |
 | エディタが存在しない・受け手がない | 時間切れで `Unclaimed`。`OpenEditor` を提示する |
-| エディタとの通信切断 | 状態ファイルの更新が止まる。GDB は DAP の接続が切れると終了し、停止中の被デバッグプロセスも回収された [実機]。パイプの切断で検出する |
+| エディタとの通信切断・Extension Host の終了 | 状態ファイルの更新が止まり、終了通知は来ない。GDB は DAP の接続が切れると終了し、被デバッグプロセスも消える [実機]。孫プロセスはアダプタホストがなければ残る [W2 実機]。アダプタのロックの解放とパイプの切断で検出する |
 | デバッグ対象の異常終了 | `exited` の終了コードとパイプの切断。セッションはエディタが終えるまで続く |
-| エディタの強制終了 | GDB の強制終了と同じく、被デバッグプロセスは消えた [実機（GDB の強制終了で確認）]。VS Code 自体の強制終了は未確認 |
-| atc-rs の終了 | 終了依頼を出して待つ。応答がなければエディタ側に残す。次回起動時に回収 |
+| エディタの強制終了 | 隔離した VS Code の本体を強制終了すると、アダプタホスト経由の GDB・被デバッグプロセス・孫プロセスがすべて消えた [W2 実機] |
+| デバッグアダプタの起動途中の取消 | `configurationDone` の前後での `disconnect`、VS Code の開始直後の `stopDebugging` で、残存なし [W2 実機] |
+| リダイレクトの失敗 | GDB は報告せず、全リダイレクトなしで実行する [W2 実機]。所有者が世代の stdout・stderr の接続を確かめ、欠けていれば終了を依頼する |
+| atc-rs の終了 | 終了依頼を出して待つ。応答がなければエディタ側に残す。所有者のロックは解放されるが、デバッグ対象は動き続ける [W2 実機]。次回起動時に回収 |
 | 停止中のデバッグ対象の強制終了 | TUI → `EndSession` → 拡張機能 → `stopDebugging`。`terminate`（GDB は `kill`）で回収を確認 [実機] |
 | 古い終了通知の遅着 | session ID と世代で照合し、終了済みのセッション・古い世代の通知を捨てる |
 | セッションの再起動 | 新しい世代。入力は同じスナップショットを先頭から読む [実機] |
 
-Windows では、被デバッグプロセスが残っている間はバイナリを削除できない可能性があります（未検証）。回収は「終了の確認 → 削除の試行 → 失敗なら次回起動時」とします。
+Windows では、被デバッグプロセスが実行中の間はバイナリを削除できません（`ERROR_ACCESS_DENIED`）[W2 実機]。回収は、所有者のロック・すべての世代のアダプタのロックが取れ、バイナリを削除できる場合だけ行い、そろわなければ次回起動時に再試行します。保存した PID を根拠にプロセスを終了しません（PID は再利用され得る）。詳細は [WINDOWS_FOLLOWUP.md](WINDOWS_FOLLOWUP.md) 4 章です。所有者の消失をアダプタホストが検知する方式、起動途中のアダプタとの競合、リダイレクト失敗の判定での到着順序と切断、status ファイルの回収・順序・重複・件数の上限は未確定です（同 15 章）。
 
 ## 10. 大規模改修での変更箇所と再利用箇所
 

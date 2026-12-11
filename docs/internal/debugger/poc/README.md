@@ -67,3 +67,45 @@ python -I scripts\gdb_poc.py "<poc>" redirect
 各スクリプトは結果を JSON で標準出力に書き、DAP の送受信を `<poc>\dap-*.log` に残します。`poc_usrc.exe`（日本語のパスのソース）は、`prepare.py` から g++ を起動した場合と Git Bash から起動した場合で、デバッグ情報のパスの文字コードが異なる可能性があります。DBG0 の記録は Git Bash からのビルドです。
 
 2026-12-11 の再確認では、Python から起動した MinGW の `ld` が日本語を含む出力パス（`入力 テスト\poc 2.exe`）を開けませんでした。`prepare.py` は ASCII の名前でビルドしてから移動します。atc-rs から g++ を起動する場合も同じ制約を受ける可能性があります（未検証）。同じ再確認で、`gdb_poc.py redirect`・`kill_kill_gdb`、`gdb_variants.py`、`gdb_unicode.py`、`gdb_misc.py`（`bytes`・`usrc`・`restart`）、`gdb_named_pipe.py`、`cppdbg_poc.py nort`、`vscode_driver.py`（`basic`）が [POC_RESULTS.md](../POC_RESULTS.md) と同じ結果になりました。
+
+## DBG0-W2 の追加資料
+
+結果は [WINDOWS_FOLLOWUP.md](../WINDOWS_FOLLOWUP.md) にあります。Python は `-I -B` で実行してください（`-B` は `__pycache__` を作らない）。
+
+| 場所 | 内容 |
+| --- | --- |
+| `cpp/w2_locals.cpp` | 未構築・構築中・構築済みの locals（string、pair、map、set、vector<string>、構築中の struct）。引数の 16 進数でスタックを埋めてから関数に入る。`prepare.py` がビルドする |
+| `cpp/w2_bigout.cpp` | stdout と stderr に 2 スレッドで同時に大量出力（既定は各 20 MiB） |
+| `cpp/w2_spawnchild.cpp` | 子プロセス（孫）を起動して待つデバッグ対象 |
+| `scripts/w2_safe_printers.py` | GDB の公開 Python API でプリティプリンタの例外を値に変える保護スクリプト（`gdb -x … -i=dap`） |
+| `scripts/w2_locals.py` | Locals の取得を、回避策なし・保護スクリプト・string だけ無効化・libstdc++ 無効化で比較 |
+| `scripts/w2_pipe_server.py` | 読み続けて上限で捨てる名前付きパイプの読み手（明示的な DACL、最初のインスタンスだけ、リモート拒否、重なり I/O と取消） |
+| `scripts/w2_pipes.py` | 権限、有限・無限の大量出力、接続前の取消、片方だけ開けない、入力がない、読み取り待ちの解除、Restart の再接続 |
+| `scripts/w2_args.py` | 文字列の `args` で、特殊文字・日本語を含むリダイレクト先 |
+| `scripts/w2_nonascii.py`、`rust/w2_spawn.rs` | 非 ASCII のソース・cwd・出力でのコンパイル（Python、Rust の `std::process::Command`、Git Bash） |
+| `scripts/w2_runner_check.py` | 既存の `atc test` を、日本語の Contest・`TEMP` で実行（ビルド済みの `atc.exe` が必要） |
+| `scripts/w2_adapter_host.py` | 自分を Job Object に入れてからアダプタを起動する薄いホスト（DAP は読まない） |
+| `scripts/w2_owner.py`、`scripts/w2_termination.py` | 終了・回収（直接起動とホスト経由、孫プロセス、起動途中の取消、所有者の強制終了） |
+| `vscode-ext-w2/`、`scripts/w2_vscode.py` | ファイルプロトコル（atomic publish、排他 claim、起動前の要求、拒否条件）、世代のハンドシェイクと Restart、取消、Extension Host・本体の強制終了、Variables ビューの表示 |
+
+```powershell
+python -I -B scripts\prepare.py <work>
+```
+
+```powershell
+python -I -B scripts\w2_locals.py "<poc>" baseline safe nostring nolibstdcxx
+```
+
+```powershell
+python -I -B scripts\w2_pipes.py "<poc>"
+```
+
+```powershell
+python -I -B scripts\w2_vscode.py <work> claim restart cancel kill_exthost_host kill_exthost_direct kill_main
+```
+
+- `w2_pipes.py` の `finite` は `w2_bigout.exe`、`w2_termination.py` は `w2_spawnchild.exe` と `w2_grandchild.exe`（`spin.cpp` のビルドを別名にしたもの）を `<poc>` に必要とします。`g++ -std=c++23 -g -O0 w2_bigout.cpp -o w2_bigout.exe` などでビルドしてください。
+- `rust/w2_spawn.rs` は `rustc --edition 2021 -O w2_spawn.rs -o <work>\w2_spawn.exe` でリポジトリの外にビルドし、`python -I -B scripts\w2_nonascii.py <work> <work>\w2_spawn.exe` に渡します。
+- `w2_runner_check.py` は `cargo build --locked` でできた `target\debug\atc.exe` を使います。設定とキャッシュは作業ディレクトリに隔離します。
+- `w2_vscode.py` の `hold_locals_baseline`・`hold_locals_safe` は、隔離した VS Code を `ATC_W2_HOLD` 秒（既定 45）停止させたままにし、拡張機能が VS Code 自身のコマンドで Locals を展開します。画面の確認は手動です（W2 では画面のキャプチャで確認し、画像は保存していません）。
+- `w2_vscode.py` は、自分のプロファイルのディレクトリをコマンドラインに含む Code.exe と、作業ディレクトリにコピーした実行ファイルだけを終了させます。`ATC_DBG0_BASH` で Git Bash の場所を変更できます。
