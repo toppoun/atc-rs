@@ -498,6 +498,10 @@ mod tests {
         }
     }
 
+    // Windows does not rename a directory while a file in it is open, so a writer can stop the
+    // removal there. What has to hold instead is decided and tested with the Windows debugger
+    // (DBG1-W).
+    #[cfg(unix)]
     #[test]
     fn writers_that_still_know_the_old_path_do_not_stop_a_removal() {
         let (_temp, store) = store();
