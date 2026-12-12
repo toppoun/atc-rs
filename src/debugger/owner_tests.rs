@@ -13,12 +13,14 @@ use std::process::{Child, Command as Program};
 const WAIT: Duration = Duration::from_secs(20);
 
 struct Fixture {
-    _temp: tempfile::TempDir,
     base: PathBuf,
     id: SessionId,
     files: SessionDir,
     handle: SessionHandle,
     notices: u32,
+    /// The last field, because fields are dropped in this order: dropping `handle` waits for the
+    /// owner, which makes the directory again if it finds its records gone.
+    _temp: tempfile::TempDir,
 }
 
 fn limits() -> Limits {
