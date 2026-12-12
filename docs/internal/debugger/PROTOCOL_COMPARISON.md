@@ -1,6 +1,6 @@
 # DBG0: デバッガとエディタ連携の比較
 
-開発者向け。表記（[公式]・[実機]・[推定]・NOT RUN）は [OVERVIEW.md](OVERVIEW.md) と同じです。実機は Windows 11（MSYS2 UCRT64、GDB 17.2、VS Code 1.150.0、cpptools 1.35.6）だけです。環境の詳細は [POC_RESULTS.md](POC_RESULTS.md) 1 章を参照してください。
+開発者向け。表記（[公式]・[実機]・[推定]・NOT RUN）は [OVERVIEW.md](OVERVIEW.md) と同じです。2 章の表の [実機] は Windows 11（MSYS2 UCRT64、GDB 17.2、VS Code 1.150.0、cpptools 1.35.6）の結果です。環境の詳細は [POC_RESULTS.md](POC_RESULTS.md) 1 章を参照してください。macOS（DBG0-M）の Apple 版 lldb-dap の実機結果は、4 章の「macOS のアダプタの比較（DBG0-M）」と [MACOS_POC_RESULTS.md](MACOS_POC_RESULTS.md) にあります。
 
 ## 1. 参照した公式資料
 
@@ -87,6 +87,23 @@ lldb-dap と CodeLLDB は、拡張機能が `vscode://` の URL での起動を�
 レビュー後の優先順位（変数表示、自動入力、ターミナルなし、出力の分離、回収、パス、セットアップ、可視化）で、GDB DAP・cppdbg・lldb-dap・CodeLLDB を比較しました（[WINDOWS_FOLLOWUP.md](WINDOWS_FOLLOWUP.md) 3 章）。Windows の第一候補は GDB DAP＋保護スクリプト＋アダプタホスト、代替は cppdbg です。cppdbg は統合ターミナルのタブを開き、アダプタを他の拡張機能が起動するのでアダプタホストで包めません。lldb-dap は macOS と同じ LLDB 系にそろえられる可能性があるため、macOS の調査の後の優先比較候補にし、両 OS で成立すれば LLDB 系への統一も検討します（導入は利用者の了承後）。
 
 VS Code の挙動（W2 で確認）: Restart は、`supportsRestartRequest` がないアダプタでは同じ `DebugSession.id` のままアダプタを作り直し、インラインの設定は再解決しない。ある場合は同じアダプタに `restart` を送る。Variables ビューは名前付きの変数を部分取得しない（[WINDOWS_FOLLOWUP.md](WINDOWS_FOLLOWUP.md) 2.3、5.1）。
+
+### macOS のアダプタの比較（DBG0-M）
+
+macOS では、Command Line Tools 付属の Apple 版 lldb-dap（lldb-1703.0.234.3、LLVM 17 相当）を実機で評価しました。Homebrew LLVM の lldb-dap、CodeLLDB、LLVM の「LLDB DAP」拡張は未導入で NOT RUN です（[MACOS_POC_RESULTS.md](MACOS_POC_RESULTS.md) 3 章）。
+
+| 項目 | Apple 版 lldb-dap [macOS実機] |
+| --- | --- |
+| 入出力の指定 | `stdio` は無視される（22.0 からの機能 [公式]）。`launchCommands` で LLDB の Python の起動フックを呼び、`SBLaunchInfo.AddOpenFileAction` で入力ファイル・FIFO を開く |
+| 被デバッグプロセスの出力 | `output` イベントには来ない（LLDB のコマンドの表示だけ）。統合ターミナルは作られない |
+| Restart | `supportsRestartRequest` あり。アダプタ内で処理し、`launchCommands` を再実行する。`preRunCommands`・`initCommands` は再実行しない |
+| 終了 | `supportsTerminateRequest` なし（`terminate` に応答しない）。`disconnect` の `terminateDebuggee` を使う |
+| 変数の部分取得 | `start`・`count` が動く（能力表には項目がない） |
+| データフォーマッタ | libc++ の未構築の値は変数ごとの表示にとどまり、Locals 全体は失敗しない。未構築の `unordered_map`・`map` を件数指定なしで展開すると 60 秒以上応答しない |
+| 既知の問題 | ブレークポイントが起動直後に `verified: false` へ変わる（実際には止まる）、Pause が `reason: exception` になる、大文字・小文字やシンボリックリンクの違うパスのブレークポイントは未検証のまま |
+| 優先順位 1〜5 | 満たす（変数表示、自動入力、ターミナルなし、出力の分離、回収） |
+
+VS Code の挙動（DBG0-M で確認）: lldb-dap では Restart で `restart` が同じアダプタに送られ、`createDebugAdapterDescriptor`・Tracker・`DebugConfigurationProvider` は再実行されません。`initialize` の応答から `supportsRestartRequest` を外すと、Windows の GDB DAP と同じく同じ `DebugSession.id` でアダプタを作り直します（[MACOS_POC_RESULTS.md](MACOS_POC_RESULTS.md) 8.2）。
 
 ### 推奨と移行コスト
 

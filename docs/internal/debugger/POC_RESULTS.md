@@ -18,6 +18,8 @@
 
 ツールの導入は行っていません。macOS で必要になる見込みの準備は [DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md) 2 章を参照してください。
 
+上の表の macOS の列は DBG0 の時点の記録です。2026-12-12 の macOS 実機調査（DBG0-M）の環境と結果は [MACOS_POC_RESULTS.md](MACOS_POC_RESULTS.md) にあります。この文書の Windows の結果は変更していません。
+
 ## 2. PoC の構成
 
 再現に必要なスクリプト・拡張機能・C++ は [poc/](poc/README.md) に保存しました（調査用の資料で、製品コード・テスト基盤ではありません）。PoC の実施時は作業ツリーの外の一時ディレクトリで動かしました。実行ログ、バイナリ、VS Code の一時プロファイルはコミットしていません。
@@ -197,7 +199,7 @@ const st = await session.customRequest("stackTrace", { threadId, startFrame: 0, 
 
 | 事項 | 確認方法の案 |
 | --- | --- |
-| macOS の lldb-dap の版、`stdio`、FIFO、Restart、変数の部分取得、Xcode の有無 | Apple Silicon の実機で同じ PoC（DAP クライアントは共通）を実施 |
+| macOS の lldb-dap の版、`stdio`、FIFO、Restart、変数の部分取得、Xcode の有無 | DBG0-M で確認済み（[MACOS_POC_RESULTS.md](MACOS_POC_RESULTS.md)。DAP クライアントは共通） |
 | Linux の GDB DAP の文字列の `args` | Linux の実機または CI で実施 |
 | GDB DAP の Locals の失敗を、プリティプリンタの例外の包み込み（GDB の Python API）で避けられるか | W2 で確認済み（保護スクリプトで回避） |
 | 非 ASCII のパスの回避策（ASCII の作業場所、`-fdebug-prefix-map`、パスの写像） | W2 で方針を比較（[WINDOWS_FOLLOWUP.md](WINDOWS_FOLLOWUP.md) 8 章）。写像は未検証 |

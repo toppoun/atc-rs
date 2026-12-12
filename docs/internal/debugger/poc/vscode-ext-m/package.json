@@ -1,0 +1,17 @@
+{
+  "name": "atc-dbgm-poc",
+  "displayName": "atc DBG0-M PoC (temporary)",
+  "publisher": "atcpoc",
+  "version": "0.0.3",
+  "engines": { "vscode": "^1.90.0" },
+  "activationEvents": ["onStartupFinished"],
+  "main": "./extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": { "supported": false, "description": "Starts a debugger for files in the workspace." }
+  },
+  "contributes": {
+    "debuggers": [
+      { "type": "atc-lldb", "label": "atc lldb-dap (DBG0-M PoC)", "languages": ["cpp"] }
+    ]
+  }
+}

@@ -1,6 +1,6 @@
 # DBG0 PoC の再現資料
 
-開発者向け。[POC_RESULTS.md](../POC_RESULTS.md) の検証を再現するための調査用の資料です。製品コード・テスト基盤ではありません。`cargo` のビルドやテスト、CI からは使いません。実行ログ・バイナリ・VS Code の一時プロファイルは、リポジトリの外の作業ディレクトリにだけ書きます（`prepare.py` と `vscode_driver.py` はリポジトリの中を作業ディレクトリにすると停止します）。
+開発者向け。[POC_RESULTS.md](../POC_RESULTS.md) の検証（Windows）と、[MACOS_POC_RESULTS.md](../MACOS_POC_RESULTS.md) の検証（macOS、下の「DBG0-M（macOS）」）を再現するための調査用の資料です。製品コード・テスト基盤ではありません。`cargo` のビルドやテスト、CI からは使いません。実行ログ・バイナリ・VS Code の一時プロファイルは、リポジトリの外の作業ディレクトリにだけ書きます（`prepare.py` と `vscode_driver.py` はリポジトリの中を作業ディレクトリにすると停止します）。
 
 ## 内容
 
@@ -109,3 +109,64 @@ python -I -B scripts\w2_vscode.py <work> claim restart cancel kill_exthost_host 
 - `w2_runner_check.py` は `cargo build --locked` でできた `target\debug\atc.exe` を使います。設定とキャッシュは作業ディレクトリに隔離します。
 - `w2_vscode.py` の `hold_locals_baseline`・`hold_locals_safe` は、隔離した VS Code を `ATC_W2_HOLD` 秒（既定 45）停止させたままにし、拡張機能が VS Code 自身のコマンドで Locals を展開します。画面の確認は手動です（W2 では画面のキャプチャで確認し、画像は保存していません）。
 - `w2_vscode.py` は、自分のプロファイルのディレクトリをコマンドラインに含む Code.exe と、作業ディレクトリにコピーした実行ファイルだけを終了させます。`ATC_DBG0_BASH` で Git Bash の場所を変更できます。
+
+## DBG0-M（macOS）
+
+結果は [MACOS_POC_RESULTS.md](../MACOS_POC_RESULTS.md) にあります。Windows の資料（上の各章）とは別のファイルで、Windows の PoC の意味は変えていません。共通に使うのは `scripts/dap_client.py` だけです。C++ は `bits/stdc++.h` を使わず、標準のヘッダーだけで書いています。
+
+| 場所 | 内容 |
+| --- | --- |
+| `cpp/m_poc.cpp` | `poc.cpp` の macOS 版。24 行目（`sum = add(sum, a[i]);`）にブレークポイントを置く。`add` でステップインを確かめる |
+| `cpp/m_io.cpp` | `cout`・`endl`・`cerr`・`printf`・`fprintf(stderr)` の混在。引数 `sync`・`fast`（`sync_with_stdio(false)` と `cin.tie(nullptr)`） |
+| `cpp/m_bigout.cpp` | stdout と stderr に 2 スレッドで各 N MiB（既定 20）、`inf` で無限 |
+| `cpp/m_spawn.cpp` | 子と孫を `posix_spawn` で起動する。`setsid` で子がグループを離れる。引数のタグでプロセスを特定する |
+| `cpp/m_locals.cpp` | 宣言前・一部構築・構築途中・構築済みの locals（libc++ の各コンテナ、利用者の struct・class、2×10^5 要素の vector）。`// BP:<名前>` の印でブレークポイントを置く |
+| `cpp/m_misc.cpp` | `spin`・`flood`・`abort`・`segv`・`exit7`・`sleep`・`bytes`・`cwd` |
+| `scripts/m_env.py` | lldb-dap・lldb（`xcrun -f`）、clang++、VS Code の場所。`ATC_DBGM_LLDB_DAP`・`ATC_DBGM_LLDB`・`ATC_DBGM_CXX`・`ATC_DBGM_GXX`（libstdc++ の比較用。空なら省略）・`ATC_DBGM_CODE` で変更できる |
+| `scripts/m_prepare.py` | 作業ディレクトリ（空白入りの `dbgm poc`、日本語と空白を含む `入力 テスト`）、入力、`-std=c++23 -g -O0` のビルド |
+| `scripts/m_fifo.py` | セッションのディレクトリ（0700）、FIFO（0600）、読み続けて 8 MiB で捨てる読み手（`select` と取消用パイプ）。`selftest` は FIFO の性質をデバッガなしで確かめる |
+| `scripts/m_owner.py` | 所有者（atc-rs の代わり）。`owner.lock`（`flock`）、入力スナップショット、世代の要求に応じた FIFO の用意と `gen/<n>.ready` |
+| `scripts/m_lldb_gen.py` | lldb-dap の `launchCommands` で読み込む起動フック（`atc-gen-launch <session>`）。世代の要求、`SBLaunchInfo` による起動、グループガードの起動 |
+| `scripts/m_group_guard.py` | 被デバッグプロセスのグループに入り、被デバッグプロセス・lldb-dap・debugserver の終了または所有者の消失で `killpg` する |
+| `scripts/m_adapter_host.py` | lldb-dap を新しいグループで起動し、所有者のロックの解放でそのグループを終了する薄いホスト（DAP は読まない） |
+| `scripts/m_dap.py` | 能力、リダイレクトの方式、基本操作、Restart（設定・`launchCommands`・起動フック・拒否） |
+| `scripts/m_stdio.py` | バイト列、バッファリング、cwd、シグナル・終了コード、大量出力、無限出力、受け口がない、読み手の終了 |
+| `scripts/m_locals.py`、`scripts/m_garbage.py` | 状態別の Locals（`states`、引数 `m_locals_gcc` で libstdc++）、Watch 式（`watch`）、部分取得（`partial`）。未構築のコンテナの展開での応答停止 |
+| `scripts/m_reap.py` | プロセス木（PID・PPID・PGID・SID）と回収（ガードなし、起動フック＋ガード、アダプタホスト） |
+| `scripts/m_paths.py`、`scripts/m_flags.py` | パスの条件（NFC・NFD・大文字小文字・シンボリックリンク、日本語のセッション・FIFO）、ビルドのフラグと dSYM |
+| `vscode-ext-m/`、`scripts/m_vscode.py` | 隔離した VS Code（一時の `--user-data-dir`・`--extensions-dir`）での、ファイルプロトコル、ステップ実行、Restart の 3 案、取消、Stop、Extension Host・本体の強制終了、所有者の消失、画面確認 |
+| `scripts/m_cdp.js` | `m_vscode.py screen` が使う。隔離したインスタンスの CDP（127.0.0.1）で、そのウィンドウの画面と DOM だけを取得する |
+
+### 前提
+
+- Apple Silicon の macOS、Command Line Tools（`xcrun -f lldb-dap` が成功すること）。Xcode.app と Homebrew LLVM は不要。
+- デバッグの権限: Developer mode（`DevToolsSecurity -status` が enabled）か、初回の認証。無効のままだと起動が認証ダイアログで止まる。
+- Python 3（標準ライブラリだけ）。起動フックは LLDB の埋め込み Python（3.9）、グループガードは `/usr/bin/python3` で動く（`ATC_DBGM_GUARD_PYTHON` で変更）。
+- `m_vscode.py` は VS Code（`/Applications/Visual Studio Code.app`）と Node.js（`screen` だけ）を使う。
+
+### 手順
+
+`<work>` はリポジトリの外のディレクトリ、`<poc>` は `<work>/dbgm poc` です。Python は `-I -B` で実行してください。スクリプトはリポジトリの中を作業ディレクトリにすると停止します。
+
+```sh
+python3 -I -B scripts/m_prepare.py <work>
+```
+
+```sh
+python3 -I -B scripts/m_fifo.py <work> selftest
+```
+
+| 検証 | コマンドの引数 |
+| --- | --- |
+| 能力・リダイレクト・基本操作・Restart | `m_dap.py "<poc>" caps variants basic restart restart_lc restart_gen restart_refuse` |
+| 入出力 | `m_stdio.py "<poc>" bytes buffering cwd signals bigout flood missing reader_gone` |
+| 変数表示 | `m_locals.py "<poc>" states`、`m_locals.py "<poc>" watch`、`m_locals.py "<poc>" partial`（1 回に 1 つ）。libstdc++ は `ATC_DBGM_GXX=g++-16` で `m_prepare.py` を実行した後に `m_locals.py "<poc>" states m_locals_gcc` |
+| 応答停止 | `m_garbage.py "<poc>" um 60` |
+| 回収 | `m_reap.py "<poc>" disconnect kill_adapter kill_debugserver close_stdin exit_parent guard_disconnect guard_kill_adapter guard_owner_gone guard_host_owner_gone guard_host_kill_host` |
+| パス・ビルド | `m_paths.py "<poc>"`、`m_flags.py "<poc>"` |
+| VS Code | `m_vscode.py <work> claim steps restart restart_refuse restart_stop restart_recreate cancel stop kill_exthost_direct kill_exthost_host kill_main owner_gone owner_gone_host screen` |
+
+- 各スクリプトは結果を JSON で標準出力に書き、DAP の送受信を `<poc>/dap-m-*.log` に残します。
+- `m_vscode.py` は、シナリオごとに隔離した VS Code のウィンドウを一時的に開き、結果を書いた後にそのインスタンスだけ終了します。利用者の VS Code の設定・拡張機能・ウィンドウは使いません。プロセスを終了させるのは、自分が起動した VS Code の子孫か、実行ごとのタグ・状態ディレクトリをコマンドラインに含むプロセスで、開始時刻が記録と一致するものだけです。
+- `m_vscode.py screen` は、隔離したインスタンスを `--remote-debugging-port`（既定 9339、`ATC_DBGM_CDP_PORT`）付きで起動し、`<work>/vsc/` に画面を保存します。実行中は 127.0.0.1 でそのポートが開くので、共有の環境では使わないでください。画像はリポジトリに入れないでください。`ATC_DBGM_HOLD` 秒だけ止めたままにできます。
+- `m_reap.py` の `*_setsid` は、グループを離れた子孫が残ることを確かめるシナリオです。残ったプロセスは実行ごとのタグで特定して終了します。

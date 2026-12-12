@@ -20,6 +20,22 @@
 
 拡張機能の `DebugSession.customRequest` から、VS Code 本体と同じセッションに対して上の要求を送れました [実機]。
 
+### 2.1 macOS の Apple 版 lldb-dap（DBG0-M）
+
+2026-12-12 の macOS 実機の結果です（[MACOS_POC_RESULTS.md](MACOS_POC_RESULTS.md) 5〜7 章）。表記は同文書の [macOS実機] にあたります。
+
+| 情報 | 結果 |
+| --- | --- |
+| `stopped` イベント | reason（`breakpoint`・`step`・`exception`）、`threadId`、`hitBreakpointIds`。Pause も `exception`（`signal SIGSTOP`）になる |
+| `stackTrace`・`scopes`・`variables` | 名前・型・値・`indexedVariables`。コンテナは `size=N` の要約と子 |
+| 部分取得 | 2×10^5 要素の vector で `start: 150000, count: 3` が 0.3 ms、先頭 100 件が 6.7 ms、件数指定なしの全件は 10.9 s |
+| 参照の寿命 | 停止ごとに新しい番号（増え続ける）。**古い `variablesReference` は Continue 後もエラーにならず、空の一覧を返す**ので、失効をアダプタの応答で判定できない |
+| `evaluate`（`watch`） | `a[i]`・`dp[i][j]`・`a.size()`・`sum + a[i]` が動作。関数呼び出しは被デバッグプロセスの中で実行されるが、`continued`・`stopped` は出ない。副作用のある呼び出し（`fw.add(0, 100)`）の後は値が変わる |
+| `evaluate`（`hover`） | 変数のパスだけで、関数を呼ばない。自動取得に使える候補 |
+| 未構築のコンテナ | 件数指定なしで展開すると 60 秒以上応答しない（`supportsCancelRequest` なし）。自動取得は件数を必ず指定する |
+
+macOS の結果から、可視化の取得では (1) 停止の世代（StopEpoch）を atc-rs 側で持ち、古い停止の応答を捨てる、(2) 件数を必ず指定し、取得予算を決める、(3) 関数呼び出しを伴う `evaluate` を使わず、`hover` 相当か `variables` だけを使う、の 3 点が両アダプタで必要です。
+
 ## 3. アクセス経路の比較
 
 | 経路 | 内容 | 評価 |
@@ -68,7 +84,7 @@ visited = "seen"
 
 | 項目 | 内容 |
 | --- | --- |
-| 巨大なコンテナ | 2×10^5 要素の vector を毎回すべて取ると遅い。部分取得と予算で抑える。GDB の部分取得は動作した [実機]。LLDB は能力表に記載がない [公式]（NOT RUN） |
+| 巨大なコンテナ | 2×10^5 要素の vector を毎回すべて取ると遅い。部分取得と予算で抑える。GDB の部分取得は動作した [実機]。LLDB は能力表に記載がないが、macOS の Apple 版 lldb-dap で `start`・`count` が動作し、全件は 10.9 s かかった（DBG0-M） |
 | VS Code 本体の要求との競合 | 停止ごとに VS Code も `threads`・`stackTrace`・`scopes`・`variables` を送る [実機]。追加の要求は順に処理されるが、遅延が増える |
 | プリティプリンタの失敗 | 1 つの変数の失敗で一括の要求が失敗する（GDB DAP）[実機]。1 件ずつの取得に切り替える |
 | 変数の履歴 | 停止ごとにスナップショットを保存すると、件数とサイズが増える。指定した変数だけ、上限付きで保持する |

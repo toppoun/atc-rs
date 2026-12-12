@@ -18,10 +18,10 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | 一時ファイル（リダイレクト） | 正確なバイト列、EOF あり [実機] | 可 [実機] | ファイルを読めば取得できる（プログラム側のバッファリングによる）[実機] | ファイルは無制限に伸びる。atc-rs が監視して停止を要求する必要がある | 同じパスを開き直し、先頭から読む [実機]。`>` は切り詰めるので古い出力は残らない [実機] | stdin は第一候補 |
 | 匿名パイプ | デバッガ経由では渡せない | — | — | — | — | 不採用。GDB DAP は自身の stdin・stdout を DAP 用に付け替えるので、継承もできない [実装] |
-| 名前付きパイプ（Windows）・FIFO（macOS） | 可能だが、Restart のたびに書き手が必要 | 可 [実機] | 書いた時点で受け取れる [実機] | 読み続けて保持分だけ残し、超過分を捨てる（W2 で確認。読むのをやめると書き手が `WriteFile` で待つので採用しない） | 世代ごとに新しいインスタンスを用意して受ける（W2） | stdout・stderr の第一候補。macOS は NOT RUN |
+| 名前付きパイプ（Windows）・FIFO（macOS） | 可能だが、Restart のたびに書き手が必要 | 可 [実機] | 書いた時点で受け取れる [実機] | 読み続けて保持分だけ残し、超過分を捨てる（W2 で確認。読むのをやめると書き手が `WriteFile` で待つので採用しない） | 世代ごとに新しいインスタンスを用意して受ける（W2）。macOS は世代ごとに新しい FIFO を作る（DBG0-M） | stdout・stderr の第一候補。macOS でも成立（DBG0-M） |
 | PTY・ConPTY | 端末入力として与える | PTY は stdout と stderr が同じ端末に混ざる | 可 | 要実装 | 要実装 | 不採用。プログラムが端末を検出するとバッファリングが変わり、通常実行（パイプ）と挙動が分かれる。ConPTY は制御シーケンスが混ざる [推定] |
 | DAP の `output` イベント | — | GDB DAP は stdout と stderr を合流し、category `stdout` で送る。GDB 自身のメッセージも同じ category で混ざる [実機] | 可 | なし | — | 不採用（分離できない） |
-| アダプタ固有の設定 | lldb-dap・CodeLLDB の `stdio`、cppdbg の `args` のリダイレクト、GDB DAP の文字列の `args`（Windows）| — | — | — | — | 上のファイル・パイプを指定する手段として使う |
+| アダプタ固有の設定 | lldb-dap・CodeLLDB の `stdio`、cppdbg の `args` のリダイレクト、GDB DAP の文字列の `args`（Windows）、lldb-dap の `launchCommands` の起動フック（macOS。Apple 版は `stdio` を無視する）| — | — | — | — | 上のファイル・パイプを指定する手段として使う |
 
 ## 3. Windows の実測（GDB 17.2、MSYS2 UCRT64）
 
@@ -105,16 +105,20 @@ DBG0 で未確認だった既定のセキュリティ記述子、リダイレク
 | 古いセッションの出力の混入 | ファイルは `>` で切り詰められ、1 回分だけ残った。パイプは接続ごとに区別できる。読み手が古い内容を読みかけている競合は未検証 |
 | 一時ファイルの回収 | atc-rs がセッションの終了を知れば消せる。デバッグ対象が残っている間は Windows でファイルを消せない場合がある（未検証）。atc-rs の異常終了後は次回起動時の掃除が必要 |
 
-## 5. macOS（NOT RUN）
+## 5. macOS（DBG0-M で実施）
 
-- lldb-dap は `stdio` で stdin・stdout・stderr にファイル・名前付きパイプ・TTY を指定でき、lldb-dap 22.0 からの機能です [公式]。Xcode 付属の lldb-dap（`xcrun -f lldb-dap`）の版と、この機能の有無は未確認です。
-- CodeLLDB も `stdio` を持ちます [公式]。
-- FIFO は書き手の `open` が読み手を待つので、atc-rs は起動前に読み手を開いておく必要があります [推定]。
-- macOS の UCRT 相当の変換はなく、入力は無変換のバイト列になります。通常実行も同じパイプなので一致する見込みです [推定]。
+DBG0 の時点では NOT RUN でした。2026-12-12 の macOS 実機の結果は [MACOS_POC_RESULTS.md](MACOS_POC_RESULTS.md) 4 章にあります。要点:
+
+- Command Line Tools 付属の Apple 版 lldb-dap（lldb-1703.0.234.3、LLVM 17 相当）は `stdio` を無視します。lldb-dap 22.0 からの機能なので [公式]、この版にはありません。`launchCommands` で LLDB の Python の起動フックを呼び、SB API でファイル・FIFO を開いて起動しました。`target.input-path` などの設定でも初回は動きますが、Restart で同じパスを使い続けるので世代を分けられません。
+- 入力のバイト列（CRLF、Ctrl-Z、NUL、空）は通常実行と一致し、EOF は 1 回でした。CRLF の変換はありません。
+- FIFO は、読み手を `O_NONBLOCK` で先に開いておけば書き手（被デバッグプロセス）が待たずに済みます。`select` と取消用のパイプで、接続前・接続後の待ちを 1 ms 未満で取り消せました。`poll`・`kqueue` は FIFO の EOF を通知しませんでした。
+- 各 20 MiB の同時出力・無限出力でも、8 MiB を保持して残りを読み捨て、プログラムは止まりませんでした。読み手が先に終わると、被デバッグプロセスは `SIGPIPE` で終了します。
+- stdout の FIFO がないと、LLDB は同じパスに通常のファイルを作って成功を返します。所有者が FIFO を作ってから応答し、起動フックが開く前に種類を確かめる必要があります。
+- バッファリングは Windows と同じ傾向で、`endl`・`flush` のない `cout`・`printf` は停止中に見えません（仕様上の制限）。libc++ では `sync_with_stdio(false)` でも順序は変わりませんでした。
 
 ## 6. 推奨
 
 - stdin: セッションごとの入力ファイル。サンプル、User Input、Stress の反例を、開始時点のバイト列でスナップショットにする。
-- stdout・stderr: Windows は atc-rs が読み手の名前付きパイプ、macOS は FIFO を第一候補とし、macOS の実機確認後に確定する。ファイルは代替。実行世代は接続やファイルから推測せず、拡張機能のアダプタ生成時の要求と所有者の応答（世代のハンドシェイク）で確定する。所有者は世代 `n` を確定してから、その世代だけの受け口（パイプのインスタンス）を用意する（[WINDOWS_FOLLOWUP.md](WINDOWS_FOLLOWUP.md) 5.2。DBG0 の「1 回の接続を 1 回の実行世代とする」案は撤回）。
+- stdout・stderr: Windows は atc-rs が読み手の名前付きパイプ、macOS は FIFO（DBG0-M で成立を確認）。ファイルは代替。実行世代は接続やファイルから推測せず、世代の要求（GDB DAP は拡張機能のアダプタ生成時、lldb-dap は起動フック）と所有者の応答（世代のハンドシェイク）で確定する。所有者は世代 `n` を確定してから、その世代だけの受け口（パイプのインスタンス）を用意する（[WINDOWS_FOLLOWUP.md](WINDOWS_FOLLOWUP.md) 5.2。DBG0 の「1 回の接続を 1 回の実行世代とする」案は撤回）。
 - stdout と stderr を別々に読み続け、既存の通常実行の上限（8 MiB）まで保持し、超過分は読み捨てて、切り詰め（捨てたバイト数）を記録する。上限に達しただけではプログラムを止めない（W2 で修正。DBG0 の「読むのをやめる」案は撤回）。
 - リダイレクトの失敗は GDB が報告しないので、所有者が世代の stdout・stderr の両方への接続を確かめる（[WINDOWS_FOLLOWUP.md](WINDOWS_FOLLOWUP.md) 6.3）。

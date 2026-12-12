@@ -1,6 +1,6 @@
 # DBG0: 状態の所有権・依存方向・既存基盤との接続
 
-開発者向け。設計案の比較で、確定した設計ではありません。2026-12-11 の DBG0-W2 で、UI 非依存性（2〜4 章）、実行世代（2・7 章）、終了・回収（9 章）、エディタ連携プロトコル（8 章）の案を修正しました。修正の根拠は [WINDOWS_FOLLOWUP.md](WINDOWS_FOLLOWUP.md) です。表記は [OVERVIEW.md](OVERVIEW.md) と同じです。コードの行番号は `1f76599` の時点です。
+開発者向け。設計案の比較で、確定した設計ではありません。2026-12-11 の DBG0-W2 で、UI 非依存性（2〜4 章）、実行世代（2・7 章）、終了・回収（9 章）、エディタ連携プロトコル（8 章）の案を修正しました。修正の根拠は [WINDOWS_FOLLOWUP.md](WINDOWS_FOLLOWUP.md) です。2026-12-12 の DBG0-M（macOS 実機）の結果と、アーキテクチャ改善 総合調査報告書との照合を 11 章に追記しました。1〜10 章の Windows 前提の設計と 11 章は、最終仕様の確定時に統合します（[DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md) の「DBG0-M のレビュー後の申し送り」）。表記は [OVERVIEW.md](OVERVIEW.md) と同じです。コードの行番号は `1f76599` の時点です。
 
 ## 1. 既存実装で確認した部品
 
@@ -188,3 +188,41 @@ Windows では、被デバッグプロセスが実行中の間はバイナリを
 | 接続の移し替え | TUI の購読（チャネルから公開 API のイベントへ）、`bridge`（ファイルプロトコルから API の通知へ置き換えるか併存） |
 | 変更しない | アダプタ（既存のものを使う）、拡張機能のデバッグ部分（`startDebugging` と Tracker） |
 | 先行しない | 常駐サーバー化、Cargo workspace 化、全体の API 化 |
+
+## 11. DBG0-M: macOS の結果と総合調査報告書との照合
+
+2026-12-12 に追記。macOS の実機結果は [MACOS_POC_RESULTS.md](MACOS_POC_RESULTS.md) です。照合した報告書は「atc-rs アーキテクチャ改善 総合調査報告書」（M2 完了時点の `d30aec7` を対象とした調査。リポジトリには含まれていない）で、特に 3 章（現行アーキテクチャと責務）、6 章（実行要求のライフサイクル）、7 章（並行処理・同期・Watch）、12 章（設計案の比較と移行リスク）、13 章（公開 API による Frontend／Backend 分離）、14 章（移行ロードマップ）を見ました。報告書と現在のコードが違う場合はコードを正とし、`86a88ff` で次の部品が報告書の記述どおり存在することを確認しました: `src/tui/message.rs` の `RunScope`・`RunGeneration`・`RunId`、`runner::compile_cpp_with_cancel_in`、`workspace::load_test_samples`・`check_source_file`・`ContestTaskSnapshot`、`user_input::load_user_inputs`、`stress::load_saved_case_for_task`。報告書の開発順序（M3〜M6・U1/U2 の後にフェーズ 0 から）よりも、今回のデバッガ優先の指示を優先しています。既存アーキテクチャの改善と、報告書の既知の不具合（F13 など）の修正には着手していません。
+
+### 11.1 macOS の結果による設計案の修正
+
+| 項目 | 修正 |
+| --- | --- |
+| 起動仕様の変換（`debugger::launch`） | lldb-dap 向けに「起動フック」（`launchCommands` で LLDB の Python を読み込み、世代の要求・FIFO を開いた起動・ガードの起動を行う）を追加する。Apple 版 lldb-dap では `stdio` が使えない。GDB DAP の文字列の `args` と同じく、アダプタ固有の部品として変換層に閉じ込める |
+| 世代の確定点 | 所有者の側（要求を受けて受け口を作り、`ready` を書く）は共通。要求を出す側はアダプタで違う: GDB DAP は拡張機能の `createDebugAdapterDescriptor`（Restart でアダプタを作り直す）、lldb-dap は起動フック（Restart のたびに `launchCommands` を再実行する）。どちらも FIFO・パイプの接続から世代を推測しない |
+| 回収（`atc debugger adapter-host` 案） | Windows は Job Object。macOS はアダプタホスト（所有者のロックを待って lldb-dap のグループを終了）とグループガード（被デバッグプロセスのグループに入り、関係するプロセスの終了・所有者の消失で `killpg`）の 2 つ。OS ごとの別モジュールにし、9 章の状態の区別（[MACOS_POC_RESULTS.md](MACOS_POC_RESULTS.md) 9.6）を共通の契約にする |
+| 回収の判定 | Unix では実行中のバイナリを unlink できるので、削除の成功をプロセスの終了の根拠にしない（Windows の 9 章の規則は使えない）。ロック・ガードの終了・`NOTE_EXIT` で判断する |
+| 出力の受け口（`debugger::output`） | macOS は FIFO（0700 のディレクトリ、0600、`O_NOFOLLOW`、`fstat` の照合、`select` と取消用パイプ）。保持上限・読み捨て・切り詰めの記録は共通 |
+| エディタ連携（`debugger::bridge`） | 同じファイル方式が成立した。拡張機能の所有者の生存確認には、Node に `flock` がないので補助（atc-rs のサブコマンドなど）が必要 |
+
+### 11.2 報告書の目標との対応
+
+| 報告書の観点 | デバッガの設計 |
+| --- | --- |
+| Backend は UI に依存しない（13.1） | `debugger` は `tui` に依存せず、`RunScope`・`RunGeneration`・`RunId` も使わない（3 章）。Ratatui の型、キー、モーダルを参照しない |
+| 状態の所有（13.2） | Backend: セッション ID、世代、入力スナップショット、出力のバッファと切り詰め、アダプタ・ガードの生存、資源の回収。Frontend: 選択中の Sample、出力の表示位置、終了確認のモーダル。エディタ（VS Code）が持つ状態（ブレークポイント、表示中の変数）を atc-rs に複製しない |
+| Command・Query・Event（13.3） | 4 章の案のとおり。要求ファイルを置いたこと（Published）と拡張機能の受付（Claimed）を区別し、`Submitted` と `Accepted` を混同しない報告書の考え方と合わせる |
+| 受付・停止・起動・終了の契約（13.4） | 準備の拒否は状態を変えない。`EndSession` は session ID と世代で対象を固定する。長い I/O（ビルド、FIFO の読み取り、ガードの待機）は状態のロックの外で行う。出力・状態通知の容量を決める（各 8 MiB、通知の件数の上限は DBG1 以降） |
+| 並行処理（7 章） | デバッグは RunScheduler の物理 attempt（最大 1 件）に入らない別枠（5 章）。FIFO の読み手と要求の監視は専用のスレッドで、Watch のワーカー・RunWorker とロックを共有しない |
+| プロセス・crate 構成（13.5） | 常駐サーバーを作らない。エディタとはファイル、アダプタとは既存のアダプタ（DAP は拡張機能と lldb-dap の間）。アダプタホスト・ガードは短命の OS 用プロセスで、13.5 の IPC サーバーとは別物 |
+| 最小プロトタイプ（13.7） | DBG1 の縦切り（TUI なしの CLI からサンプル 1 件をデバッグ）は、報告書の「Sample Test の 1 経路を公開境界から使う headless の試作」と同じ形で、Service の境界の検証を兼ねられる |
+| 移行ロードマップ（14 章） | フェーズ 1・2 が触る `watch_worker`・`run_scheduler`・`run_results`・`message` の受付境界に、デバッガは手を入れない。デバッガの追加が後のフェーズの比較・切り戻しの妨げにならない |
+
+### 11.3 将来の大規模改修での扱い
+
+| 区分 | 内容 |
+| --- | --- |
+| 将来も変更せず再利用できる部分 | 状態遷移の純粋関数、`LaunchSpec` とアダプタごとの変換（起動フック、GDB DAP の設定）、出力の読み手（FIFO・名前付きパイプ、上限と切り詰め）、回収の OS 別モジュール（グループガード・アダプタホスト・Job Object）、世代のハンドシェイク、ファイルプロトコルの書式と VS Code 拡張機能、準備（ソースの再検証、デバッグ用ビルド、入力スナップショット） |
+| 接続先だけを変更すればよい部分 | TUI の購読（TUI のチャネル → 公開 API の Event）、TUI の操作（キー → Command）、TUI の型（`RunScope`・選択中のソース・Sample の番号）から `DebugTarget`・`InputSelector` への変換、出力の表示（Query）、CLI の隠しサブコマンドからの利用 |
+| 現在の構造への依存が残る部分 | `runner` のコンパイル関数と `RunnerConfig`（フラグの組み立て）、`workspace`・`user_input`・`stress` の読み込み関数、`ContestTaskSnapshot`・`SourceName`・`safe_file`。これらは報告書の Backend の領域にあり、Engine の内部に移っても意味は変わらない見込み。TUI の `App` が DebugService のハンドルを持つ点（Watch のワーカーと同じ形） |
+| 将来の大規模改修時に移行が必要な部分 | DebugService の所有者を TUI の `App` から Engine へ移すこと、Event の配送を公開 API の購読に置き換えること、`[debugger]` 相当の設定の置き場所（報告書 13.2 の設定の所有）、Home・終了時のセッションの寿命の規則（報告書 13.5 の常駐化をしない前提の Quit／Home の契約に合わせる） |
+| 先行しない | Cargo workspace 化、Backend 全体の API 化、常駐サーバー化、全体の状態管理の刷新、大規模リファクタリング |

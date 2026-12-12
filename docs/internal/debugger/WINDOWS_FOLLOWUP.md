@@ -134,7 +134,7 @@ Extension Development Host では、Extension Host を強制終了するとイ�
 - **結び付け**: 入力（同じスナップショットを先頭から読む）、stdout・stderr（世代 `n` のインスタンスだけが存在する）、アダプタの起動（ホストのロック `adapter-<n>.lock`）、デバッグ対象プロセス（`process` イベントの PID は表示用）、終了通知（世代 `n` の Tracker が `gen: n` を付ける）を、すべてこの `n` に結び付ける。
 - **推測しない**: stdout・stderr の個々の接続から世代を推測しない。名前付きパイプのクライアントは GDB 自身で、被デバッグプロセスではない（`GetNamedPipeClientProcessId` が GDB の PID を返した）[実機] ので、接続元からも世代を判別できない。
 - **混入の防止**: 同じ名前のパイプでも、前の世代のインスタンスは閉じてから次を作る（`FILE_FLAG_FIRST_PIPE_INSTANCE`）。古い世代の終了通知は `gen` で捨てる。W2 の Restart で、世代 1（停止中に終了、出力なし）と世代 2（全出力）が混ざらないことを確認した [実機]。
-- **未解決**: アダプタが `restart` を自分で処理する場合（lldb-dap）は、`createDebugAdapterDescriptor` が呼ばれず、Tracker は `restart` 要求を観察できても待てない。macOS で、(a) `restart` の前後で受け口を切り替える方法、(b) `initialize` の応答から `supportsRestartRequest` を外す最小の層（拡張機能の `DebugAdapterInlineImplementation`）、(c) Restart を MVP で無効にする方法を比べる。
+- **未解決**: アダプタが `restart` を自分で処理する場合（lldb-dap）は、`createDebugAdapterDescriptor` が呼ばれず、Tracker は `restart` 要求を観察できても待てない。macOS で、(a) `restart` の前後で受け口を切り替える方法、(b) `initialize` の応答から `supportsRestartRequest` を外す最小の層（拡張機能の `DebugAdapterInlineImplementation`）、(c) Restart を MVP で無効にする方法を比べる。→ DBG0-M（2026-12-12）で、lldb-dap は Restart のたびに `launchCommands` を再実行するので、起動フックで世代を要求すれば (a) が DAP プロキシなしで成立した。(b)・(c) も VS Code で確認した（[MACOS_POC_RESULTS.md](MACOS_POC_RESULTS.md) 8 章）。
 
 ## 6. 出力の上限と名前付きパイプ
 
@@ -282,6 +282,8 @@ Cross-Contest Watch の受付・基準指紋・保存順序・通知集約・世
 [VISUALIZATION_EXTENSION.md](VISUALIZATION_EXTENSION.md) の方向性（StopEpoch、停止中だけ有効な参照、部分取得、取得予算、アダプタ非依存のスナップショット、可視化層との分離）を維持します。W2 で加わった点は、スナップショットの取得でも 1 変数の失敗を全体に広げないこと（GDB DAP では保護スクリプトが前提）と、VS Code は名前付きの変数を部分取得しないことです。MVP で可視化エンジンや未使用の API は実装しません。
 
 ## 13. macOS へ引き継ぐ事項
+
+各項目の結果は DBG0-M（2026-12-12）の [MACOS_POC_RESULTS.md](MACOS_POC_RESULTS.md) にあります（1: 3〜4 章、2: 8 章、3: 6 章、4: 9 章、5: 4.5 節、6: 10 章、7: 12 章）。
 
 1. lldb-dap の版（Xcode 付属と LLVM）、`stdio`（22.0 から）、`console`、FIFO を使った stdout・stderr の分離と、読み続けて捨てる方式。
 2. lldb-dap の `restart`（`supportsRestartRequest`）と世代の確定方法（5.2 の未解決）。
