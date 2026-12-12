@@ -1,6 +1,6 @@
 # DBG1-W: Windows のインタラクティブデバッガの実装契約
 
-開発者向け。DBG1-WA（2026-12-12、基準は `feat/interactive-debugger` の `0accad9`）で、既存の PoC と現在の GDB・VS Code を使って測った結果と、それに基づく実装前の契約です。WA の時点では製品コードを変えていません。共通部分は DBG1-WB で実装し、独立レビュー R1・R2 の指摘と、R2 の後の確認で見つかった要求の番号の不整合に対応しました（14 章、[DBG1_WB_REVIEW_R1.md](DBG1_WB_REVIEW_R1.md)、[DBG1_WB_REVIEW_R2.md](DBG1_WB_REVIEW_R2.md)）。**WB の正式な完了はまだ承認されていません。**macOS の現行の動作は [DBG1_SPEC.md](DBG1_SPEC.md) が正本です。
+開発者向け。DBG1-WA（2026-12-12、基準は `feat/interactive-debugger` の `0accad9`）で、既存の PoC と現在の GDB・VS Code を使って測った結果と、それに基づく実装前の契約です。WA の時点では製品コードを変えていません。共通部分は DBG1-WB で実装し、独立レビュー R1・R2 の指摘と、R2 の後の確認で見つかった要求の番号の不整合に対応しました（14 章、[DBG1_WB_REVIEW_R1.md](DBG1_WB_REVIEW_R1.md)、[DBG1_WB_REVIEW_R2.md](DBG1_WB_REVIEW_R2.md)）。macOS 実機の回帰検証と両 OS の CI も成功しました（[DBG1_WB_MACOS_RESULTS.md](DBG1_WB_MACOS_RESULTS.md)）。**WB は 2026-12-13 に正式に完了しました。** WC 以降は未着手です。macOS の現行の動作は [DBG1_SPEC.md](DBG1_SPEC.md) が正本です。
 
 表記: **[実測]** は今回この環境で測った結果、**[W2]**・**[W3]** は以前の調査の結果、**[コード]** は現行コード・GDB・VS Code の読解、**[推定]** は未確認の推論、**[契約]** は DBG1-WB 以降で守る決定、**[提案]** は実装時に変えてよい手段です。再現手順は [poc/README.md](poc/README.md) の「DBG1-WA」にあります。
 
@@ -489,7 +489,7 @@ Windows 用には WC で次を加えます。
 
 | フェーズ | 順番 | 完了条件 |
 | --- | --- | --- |
-| **DBG1-WB** 共通の状態管理 | 1. `protocol: 2` と `start`（Rust と拡張機能を同時に）　2. `Restarts`・`Between`・`disconnect_by`　3. 作成の順番　4. 終わり方の判定の差し込み口（macOS はそのまま返す）　5. 期限付きの削除　6. 文言の分離 | `session.rs` に `NewAdapter` のテストがあり、`WithinAdapter` の既存テストは変更なしで通る。両 OS の CI が成功。Windows の動作はまだ変わらない（未対応と表示）。**macOS 実機の `check.py`・`vscode.py`（ゾンビを残さないもの）を、WC へ進む前に 1 回通す** |
+| **DBG1-WB** 共通の状態管理 | 1. `protocol: 2` と `start`（Rust と拡張機能を同時に）　2. `Restarts`・`Between`・`disconnect_by`　3. 作成の順番　4. 終わり方の判定の差し込み口（macOS はそのまま返す）　5. 期限付きの削除　6. 文言の分離 | `session.rs` に `NewAdapter` のテストがあり、`WithinAdapter` の既存テストは変更なしで通る。両 OS の CI が成功。Windows の動作はまだ変わらない（未対応と表示）。**macOS 実機の `check.py`・`vscode.py`（ゾンビを残さないもの）を、WC へ進む前に 1 回通す**（2026-12-12 に成功。[DBG1_WB_MACOS_RESULTS.md](DBG1_WB_MACOS_RESULTS.md)） |
 | **DBG1-WC** Windows の資源 | 1. `access`・保存先　2. `lock`・`process`　3. `job` と確認の手順　4. `pipe`　5. `host`（偽のアダプタで）　6. `reclaim` と 3.4 の判定　7. `owner.rs` を Windows で有効にする | 6.5 のテストと、`owner_tests.rs` の契約が Windows で通る。所有者・ホスト・両方の強制終了の各点で、残るプロセスが 0。GDB・VS Code は使わない |
 | **DBG1-WD** GDB | 1. GDB の発見と確認　2. ツール用のパスと拒否　3. デバッグ用ビルド　4. フック（設置の失敗を含む）　5. DAP の代役を通した起動・Restart・終了 | 2 章と 5 章の表が、製品のバイナリで再現する。非 ASCII・UNC・長いパスは、何も作らずに拒否する。フックを壊すとプログラムが動かない |
 | **DBG1-WE** 拡張機能 | 1. 8.1 の変更　2. テストの移植と追加　3. CI に Node.js のテストを追加（両 OS） | 両 OS で全件成功（飛ばしたものがない）。今の製品の問題を戻すと失敗する |
@@ -542,7 +542,7 @@ WB は macOS の実機で確かめられない環境（Windows）で書くこと
 | 削除の差し込み口 | `store::Retry`（段階は `Step::Leave`・`Step::Erase`）。macOS の既定（`store::retries`）は以前と同じ |
 | 文言 | `wording.rs`。macOS の表示は変えていない。Windows の案内は「Restart, not Shut down」を付ける（WC 以降で使う） |
 | 拡張機能 | 4.5 のとおり。`start` は `createDebugAdapterDescriptor` のたびに 1 増やす |
-| 検証の道具 | `tools/debugger-check` を版 2 と `--start` に合わせた（macOS 実機では NOT RUN） |
+| 検証の道具 | `tools/debugger-check` を版 2 と `--start` に合わせた。macOS 実機で、ゾンビを残さない全件が成功（[DBG1_WB_MACOS_RESULTS.md](DBG1_WB_MACOS_RESULTS.md) 4 章） |
 
 ### 14.2 WA の契約から詳しくした点
 
@@ -586,4 +586,4 @@ WB では次を実装していません。停止を確認できない状態を�
 | DBG3 | 非 ASCII のユーザー名への対応（12 章） |
 | 変更なし | R3-1〜R3-4 の期限（[DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md)） |
 
-WC に進む前に、WB の R2 の対応と番号管理の修正の独立レビュー、コミット、push、両 OS の CI、macOS 実機の検証（[DBG1_WB_REVIEW_R2.md](DBG1_WB_REVIEW_R2.md) 6 章）を終えます。WB の正式な完了は、macOS 実機の検証と CI の後です。
+WC に進む前に終えると決めていた、番号管理の修正の独立レビュー、コミット、push、両 OS の CI、macOS 実機の検証（[DBG1_WB_REVIEW_R2.md](DBG1_WB_REVIEW_R2.md) 6 章、[DBG1_WB_MACOS_RESULTS.md](DBG1_WB_MACOS_RESULTS.md)）は、すべて終わりました。検証したコードは `a1416b9` です。**2026-12-13 に、利用者が WB の正式な完了を承認しました。** WC は未着手で、Windows の環境で始めます。上の申し送りは変えていません。

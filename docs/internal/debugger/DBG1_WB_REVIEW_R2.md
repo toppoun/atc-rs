@@ -2,7 +2,7 @@
 
 開発者向け。2026-12-12 に、DBG1-WB の R1 の対応（[DBG1_WB_REVIEW_R1.md](DBG1_WB_REVIEW_R1.md)）を確かめた独立レビュー R2 の結果と、R2 で見つかった N-1 の対応の記録です。対象は `feat/interactive-debugger` の `0accad9` に WA・WB・R1 の対応を加えた未コミットの作業ツリーです。現在の動作は [DBG1_SPEC.md](DBG1_SPEC.md) と [DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) 14 章が正本です。
 
-**実装・レビュー・指摘の修正を終え、macOS 実機の検証を待っています。** 2.4 の番号の管理は、独立レビューで必須の修正がないことを確かめました。WB の正式な完了は、macOS 実機の検証と CI の後で、まだ承認されていません（6 章）。
+**実装・レビュー・指摘の修正と、macOS 実機・両 OS の CI の検証を終えました。** 2.4 の番号の管理は、独立レビューで必須の修正がないことを確かめました。対応は `6dd9b52`・`a1416b9` としてコミットし、検証の結果は 6 章と [DBG1_WB_MACOS_RESULTS.md](DBG1_WB_MACOS_RESULTS.md) にあります。**2026-12-13 に、利用者が WB の正式な完了を承認しました。** 2〜5 章は R2 の対応の時点（コミット前、Windows）の記録です。
 
 根拠は **[実測]**（動かして確認）、**[コード]**（読解）、**[契約テスト]**（テストが確かめている）で区別します。
 
@@ -159,7 +159,7 @@ N-1 の修正をコミットする前の確認で、拒否した要求が番号�
 
 `an_adapter_without_an_announced_restart_does_not_become_the_current_one` は、予告を待つ間は拒否しないように期待値を直しました。ほかの既存のテストは、期待値を変えずに成功しました。
 
-`owner_tests.rs`（macOS だけ）には、本物の `Owner` を通す 3 件（`a_request_waits_until_its_host_is_seen`、`replaced_adapters_get_the_runs_of_their_own_requests`、`a_late_request_of_a_replaced_adapter_does_not_stop_the_next_one`）を加え、`another_generation_number_or_adapter_is_refused_or_ignored` を `a_request_that_cannot_be_right_ends_the_session` に置き換えました。**型検査だけで、実行していません**（6 章）。
+`owner_tests.rs`（macOS だけ）には、本物の `Owner` を通す 3 件（`a_request_waits_until_its_host_is_seen`、`replaced_adapters_get_the_runs_of_their_own_requests`、`a_late_request_of_a_replaced_adapter_does_not_stop_the_next_one`）を加え、`another_generation_number_or_adapter_is_refused_or_ignored` を `a_request_that_cannot_be_right_ends_the_session` に置き換えました。この対応の時点では型検査だけでしたが、その後、macOS 実機と CI で実行して成功しました（6 章）。
 
 **テストの検出力** [実測]: 作業ツリー外の写しで、本番コードを 1 か所ずつ壊して実行しました。拒否で番号を使わない、登録・予告を待たない、待つ期限をなくす、拒否で Restart の期限を消す、nonce・番号・セッションを照合しない、古いアダプタの停止を待たない、読み取りエラーを不正とみなす、など 23 通りのすべてで、1 件以上のテストが失敗しました。うち 20 通りは `requests_tests.rs` が、残る 3 通り（期限の境界）は `session.rs` のテストが検出しました。
 
@@ -204,7 +204,7 @@ N-1 の修正をコミットする前の確認で、拒否した要求が番号�
 | 2.4 の番号の管理の後（Windows） | `cargo fmt --check`・`cargo check`・`cargo clippy`・`cargo test --locked --all-features --no-fail-fast`・`git diff --check` がすべて成功。テストは成功 2686、失敗 0、無視 16（上の行と同じ数え方で、子プロセスとして動くテストの結果 3 件を含む）。デバッガ関連 100 件（状態遷移 54 件、`requests_tests.rs` 14 件）。デバッガのファイルに clippy の警告はない |
 | 2.4 の後の macOS 向けの型検査と clippy（`aarch64-apple-darwin`、すべてのターゲット） | 成功。デバッガのファイルに警告はない。`settings_store.rs:223` などの警告は以前からのもの |
 
-無視の 16 件は、以前からある手動の計測と、テストが子プロセスとして起動する補助です。macOS 向けは、Windows から `aarch64-apple-darwin` を指定した型検査だけで、テストの実行ではありません。
+無視の 16 件は、以前からある手動の計測と、テストが子プロセスとして起動する補助です。この表の macOS 向けは、Windows から `aarch64-apple-darwin` を指定した型検査だけです。macOS でのテストの実行は 6 章にあります。
 
 ## 5. R1 の指摘番号の訂正
 
@@ -220,23 +220,25 @@ R1 の記録では、`NoticeReader` の件を L-5 としていました。正し
 | L-5 | 文書の古い記述 | R1 の対応で文書を更新 |
 | 番号なし | `NoticeReader` が一時的な読み取りエラーでも通知を消す | WC に持ち越し |
 
-## 6. 残る検証と申し送り
+## 6. 残っていた検証の結果と申し送り
 
-WB の正式な完了の前に、macOS 実機と CI で次を確かめます。いずれも未実施です（NOT RUN）。
+R2 の時点で未実施だった macOS 実機と CI の検証は、`a1416b9` に対して終えました。どれも成功し、回帰は見つかっていません。記録は [DBG1_WB_MACOS_RESULTS.md](DBG1_WB_MACOS_RESULTS.md) にあります（下の「記録」はその章）。この結果を受けて、2026-12-13 に WB の正式な完了が承認されました。
 
-- Rust 全体のテスト。とくに `owner_tests.rs` で WB に加えた 3 件と、Unix だけの `store.rs` の 4 件。
-- 拡張機能の 25 件。
-- ゾンビを残さない `check.py`・`vscode.py`。
-- 書式の版 2 と拡張機能 0.0.2 の組み合わせ。実 VS Code で `start=1` の通知が届くこと。
-- Restart・Stop・終了コードの表示。
-- ビルド中の所有者の消失と、セッションの公開。
-- **2.4 で加わった項目**:
-  - `owner_tests.rs` の Restart のテスト（`WithinAdapter` の世代の番号が以前と同じこと）と、2.4 の 4 件（3.1）。本物の `Owner` が、ロック・FIFO と一緒に新しい順番で動くこと。
-  - `requests_tests.rs` の 13 件（Windows だけの 1 件を除く）。
-  - 実 VS Code と lldb-dap で、Restart を続けて 10 回程度。世代の番号が 1 ずつ進み、終了コード・出力が正しい世代に付き、`was refused` が一度も出ないこと。
-  - 実機で、`gen/<n>.request.json`（次の番号）に違う nonce の要求を置いた場合。理由が表示され、プログラムと lldb-dap が終わり、回収を確かめてからディレクトリが消え、終了コードが 1 になること。
-  - 起動の直後に負荷が高い場合（登録と要求が同じ確認の間に書かれる場合）でも、最初の起動が成功すること。
-- 両 OS の CI。
+| R2 で残した検証 | 結果 | 記録 |
+| --- | --- | --- |
+| 両 OS の CI | 成功。Windows 2686 件、macOS 2711 件 | 2 章 |
+| Rust 全体のテスト。WB で `owner_tests.rs` に加えた 3 件、Unix だけの `store.rs` の 4 件 | macOS 実機で成功 2711、失敗 0、無視 18 | 3 章 |
+| `owner_tests.rs` の Restart のテストと 2.4 の 4 件、`requests_tests.rs` の 13 件 | すべて成功 | 3 章 |
+| 拡張機能の 25 件 | すべて成功 | 4.1 |
+| ゾンビを残さない `check.py`・`vscode.py` | 43 件・13 件すべて成功。ゾンビを残す 6 件は NOT RUN のまま（DBG6） | 4.2、4.3 |
+| 書式の版 2 と拡張機能 0.0.2 の組み合わせ。実 VS Code で `start=1` の通知が届くこと | 成功 | 5.1 |
+| Restart・Stop・終了コードの表示 | 成功 | 5 章 |
+| 実 VS Code と `lldb-dap` で、Restart を続けて 10 回程度 | 12 回。世代は 1 ずつ進み、出力・終了コードは正しい世代に付き、`was refused` は出ない | 5.2 |
+| 起動の直後に負荷が高い場合の最初の起動 | 負荷の下の 20 回すべて成功。登録と要求を同じ確認で見る場合、要求を先に見る場合も成功 | 6 章 |
+| 次の番号に違う nonce の要求を置いた場合 | 理由を表示し、プログラムと `lldb-dap` が終わった後にディレクトリが消え、終了コードは 1 | 7 章 |
+| ビルド中の所有者の消失と、セッションの公開 | 成功 | 8 章 |
+
+拡張機能のテストは CI では動かしていないので、確認は macOS 実機の実行だけです。検証で見つかったテストの後始末（W-1）は `d20c6a5` で直しました。製品コードは `a1416b9` から変わっていません。
 
 WC への申し送りに、次を加えました（[DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) 14.3）。
 

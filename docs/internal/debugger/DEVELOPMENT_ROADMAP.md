@@ -1,6 +1,6 @@
 # DBG0: MVP の開発ロードマップ（提案）
 
-開発者向け。暫定のロードマップ（DBG0〜DBG6）を、DBG0 の結果に合わせて調整した提案です。2026-12-12 に DBG0-M（macOS 実機）と DBG0-W3（Windows の lldb-dap）の結果を反映しました。DBG0 の主要な技術調査は終了しました。アダプタと進め方の決定事項は「DBG0 の終了と DBG1 以降の決定事項」にあります。それ以外の仕様は確定していません。DBG1-M（macOS の最小縦切り）は、同日に実装とレビューを終えました。DBG1-W は、WA（実装契約）と WB（共通の状態管理。独立レビュー R1・R2 の指摘に対応済み、正式な完了は macOS 実機の検証と CI の後）まで進み、WC 以降は未着手です。Windows のアダプタは GDB DAP に確定しました（下の「Windows のアダプタの確定」）。DBG2 以降は予定です。M3〜M6、U1・U2 は保留のままです。
+開発者向け。暫定のロードマップ（DBG0〜DBG6）を、DBG0 の結果に合わせて調整した提案です。2026-12-12 に DBG0-M（macOS 実機）と DBG0-W3（Windows の lldb-dap）の結果を反映しました。DBG0 の主要な技術調査は終了しました。アダプタと進め方の決定事項は「DBG0 の終了と DBG1 以降の決定事項」にあります。それ以外の仕様は確定していません。DBG1-M（macOS の最小縦切り）は、同日に実装とレビューを終えました。DBG1-W は、WA（実装契約）と WB（共通の状態管理。独立レビュー R1・R2 の指摘に対応済み。2026-12-13 に正式に完了。[DBG1_WB_MACOS_RESULTS.md](DBG1_WB_MACOS_RESULTS.md)）まで終え、WC 以降は未着手です。Windows のアダプタは GDB DAP に確定しました（下の「Windows のアダプタの確定」）。DBG2 以降は予定です。M3〜M6、U1・U2 は保留のままです。
 
 ## 1. フェーズ
 
@@ -12,7 +12,7 @@
 | DBG0-W3（済） | Windows の lldb-dap（MSYS2 の LLDB）の比較 | [WINDOWS_LLDB_COMPARISON.md](WINDOWS_LLDB_COMPARISON.md)、`poc/` の `w3_*` の資料 | [MACOS_POC_RESULTS.md](MACOS_POC_RESULTS.md) 12.4 の 7 項目に結論が出た。Windows は GDB DAP を推奨 |
 | MVP の仕様・アダプタ選定（提案） | 両 OS のアダプタ、Restart の方式、起動フック・ガードの製品形、ビルドのフラグを決める | 仕様のメモ（OVERVIEW の更新） | 下の「DBG1 で結論を出す課題」のうち、仕様で決める事項が決まっている |
 | DBG1-M（済。実装・レビュー完了） | MVP の最小縦切りの macOS 部分 | 隠しサブコマンドでサンプル 1 件をスナップショットにし、デバッグ用ビルドを作り、開発用の拡張機能から VS Code で開始し、FIFO で出力を受ける。仕様は [DBG1_SPEC.md](DBG1_SPEC.md)、検証は [DBG1_MACOS_RESULTS.md](DBG1_MACOS_RESULTS.md)、レビューは [R1](DBG1_REVIEW_R1.md)・[R2](DBG1_REVIEW_R2.md)・[R3](DBG1_REVIEW_R3.md) | TUI なしで、サンプルの入力・停止・ステップ・出力・終了・回収が一通り動く。R3 の後に完了を承認 |
-| DBG1-W（WA: 契約。WB: 共通部分を実装し、R1・R2 の指摘に対応。正式な完了は macOS 実機の検証と CI の後。WC 以降は未着手） | 同じ縦切りの Windows 部分。WA（終了・Restart の実測と契約）、WB（共通の状態管理）、WC（Windows の資源管理）、WD（GDB とビルド）、WE（拡張機能）、WF（通しの検証とレビュー）に分ける | 同じ契約を満たす Windows の実装（名前付きパイプ、Job Object、GDB DAP）。契約・順序・各段階の完了条件は [DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md)。申し送りは [DBG1_MACOS_RESULTS.md](DBG1_MACOS_RESULTS.md) 8 章 | Windows で同じ範囲が一通り動く。下の課題 1〜3 の結論が出ている |
+| DBG1-W（WA: 契約と WB: 共通部分は済。WC 以降は未着手で、次は WC） | 同じ縦切りの Windows 部分。WA（終了・Restart の実測と契約）、WB（共通の状態管理）、WC（Windows の資源管理）、WD（GDB とビルド）、WE（拡張機能）、WF（通しの検証とレビュー）に分ける | 同じ契約を満たす Windows の実装（名前付きパイプ、Job Object、GDB DAP）。契約・順序・各段階の完了条件は [DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md)。申し送りは [DBG1_MACOS_RESULTS.md](DBG1_MACOS_RESULTS.md) 8 章 | Windows で同じ範囲が一通り動く。下の課題 1〜3 の結論が出ている |
 | DBG2 | UI 非依存の Debugger Service | `debugger` モジュール（Command・Query・Event、状態遷移の純粋関数、準備・起動仕様・出力・回収）と単体テスト | 実際のアダプタなしで状態遷移・失効・回収をテストできる。アダプタありの統合テストは環境依存として分ける |
 | DBG3 | VS Code 連携 | 拡張機能（要求の受付、`startDebugging`、状態の通知、終了依頼）、ファイルプロトコル、配布方法 | 複数ウィンドウ、受け手なし、エディタの終了、Restart の各場合が仕様どおり。**R3-1 の修正と検証が、正式配布の前に終わっている（必須）** |
 | DBG4 | TUI 統合 | Start Debugger の操作、状態と出力の表示、終了操作 | Sample を選んで開始し、デバッグ後に通常の Watch に戻る |
@@ -86,6 +86,22 @@
 | R3-4: 既存の runner のコンパイルの取消の競合 | デバッガとは独立した既知の問題（4 章） |
 | 共通部分のエラーメッセージにある macOS 固有の表現の分離 | DBG1-W |
 | ゾンビを残す 6 件の最終のコードでの確認、Developer mode が無効な実機の確認 | DBG6 |
+
+### DBG1-WB の完了と持ち越し
+
+DBG1-WB（共通の状態管理）は、独立レビュー（[R1](DBG1_WB_REVIEW_R1.md)・[R2](DBG1_WB_REVIEW_R2.md)）、指摘の修正、両 OS の CI、macOS 実機の回帰検証（[DBG1_WB_MACOS_RESULTS.md](DBG1_WB_MACOS_RESULTS.md)。対象は `a1416b9`）を終え、2026-12-13 に正式な完了を承認しました。製品の新しい不具合は見つかっていません。持ち越す事項は次のとおりで、詳しくは [DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) 14.3 にあります。
+
+| 事項 | 段階 |
+| --- | --- |
+| L-3: 終了判定の契約（`judge_end` と `EndEvidence`） | WC |
+| L-4: アダプタの登録の欠番 | WC |
+| `NoticeReader` が、一時的に読めない通知も消す | WC |
+| 所有者の 1 回の確認の間に Restart が 4 回以上重なると、予告が失われる（`NewAdapter` だけ） | WC |
+| Windows 固有の資源管理 | WC |
+| L-2: `describe` の例外の後に登録が残る | WE |
+| 異常終了の後の `disconnecting` の抑制、Windows の拡張機能の問題 | WE |
+
+R3-1〜R3-4 と DBG6 の確認の期限は、上の表のまま変えていません。
 
 ### 順序の理由
 
