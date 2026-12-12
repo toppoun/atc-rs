@@ -1,6 +1,6 @@
 # DBG0: MVP の開発ロードマップ（提案）
 
-開発者向け。暫定のロードマップ（DBG0〜DBG6）を、DBG0 の結果に合わせて調整した提案です。2026-12-12 に DBG0-M（macOS 実機）と DBG0-W3（Windows の lldb-dap）の結果を反映しました。DBG0 の主要な技術調査は終了しました。アダプタと進め方の決定事項は「DBG0 の終了と DBG1 以降の決定事項」にあります。それ以外の仕様は確定していません。M3〜M6、U1・U2 は保留のままです。
+開発者向け。暫定のロードマップ（DBG0〜DBG6）を、DBG0 の結果に合わせて調整した提案です。2026-12-12 に DBG0-M（macOS 実機）と DBG0-W3（Windows の lldb-dap）の結果を反映しました。DBG0 の主要な技術調査は終了しました。アダプタと進め方の決定事項は「DBG0 の終了と DBG1 以降の決定事項」にあります。それ以外の仕様は確定していません。DBG1-M（macOS の最小縦切り）は、同日に実装とレビューを終えました。DBG1-W は未着手で、DBG2 以降は予定です。M3〜M6、U1・U2 は保留のままです。
 
 ## 1. フェーズ
 
@@ -11,12 +11,13 @@
 | DBG0-M（済） | macOS 実機で DBG0 の残りを確認 | [MACOS_POC_RESULTS.md](MACOS_POC_RESULTS.md)、`poc/` の `m_*` の資料 | Apple 版 lldb-dap＋起動フックで MVP の要件が成立（CodeLLDB・Homebrew LLVM は NOT RUN） |
 | DBG0-W3（済） | Windows の lldb-dap（MSYS2 の LLDB）の比較 | [WINDOWS_LLDB_COMPARISON.md](WINDOWS_LLDB_COMPARISON.md)、`poc/` の `w3_*` の資料 | [MACOS_POC_RESULTS.md](MACOS_POC_RESULTS.md) 12.4 の 7 項目に結論が出た。Windows は GDB DAP を推奨 |
 | MVP の仕様・アダプタ選定（提案） | 両 OS のアダプタ、Restart の方式、起動フック・ガードの製品形、ビルドのフラグを決める | 仕様のメモ（OVERVIEW の更新） | 下の「DBG1 で結論を出す課題」のうち、仕様で決める事項が決まっている |
-| DBG1 | MVP の最小縦切り（macOS から始める。決定） | CLI だけの試作（例: 隠しサブコマンド）でサンプル 1 件をスナップショットにし、デバッグ用ビルドを作り、開発用の拡張機能から VS Code で開始し、名前付きパイプ（Windows）・FIFO（macOS）で出力を受ける | TUI なしで、サンプルの入力・停止・ステップ・出力・終了・回収が一通り動く。下の 3 つの課題の結論が出ている |
+| DBG1-M（済。実装・レビュー完了） | MVP の最小縦切りの macOS 部分 | 隠しサブコマンドでサンプル 1 件をスナップショットにし、デバッグ用ビルドを作り、開発用の拡張機能から VS Code で開始し、FIFO で出力を受ける。仕様は [DBG1_SPEC.md](DBG1_SPEC.md)、検証は [DBG1_MACOS_RESULTS.md](DBG1_MACOS_RESULTS.md)、レビューは [R1](DBG1_REVIEW_R1.md)・[R2](DBG1_REVIEW_R2.md)・[R3](DBG1_REVIEW_R3.md) | TUI なしで、サンプルの入力・停止・ステップ・出力・終了・回収が一通り動く。R3 の後に完了を承認 |
+| DBG1-W（未着手） | 同じ縦切りの Windows 部分 | 同じ契約を満たす Windows の実装（名前付きパイプ、Job Object、GDB DAP）。申し送りは [DBG1_MACOS_RESULTS.md](DBG1_MACOS_RESULTS.md) 8 章 | Windows で同じ範囲が一通り動く。下の課題 1〜3 の結論が出ている |
 | DBG2 | UI 非依存の Debugger Service | `debugger` モジュール（Command・Query・Event、状態遷移の純粋関数、準備・起動仕様・出力・回収）と単体テスト | 実際のアダプタなしで状態遷移・失効・回収をテストできる。アダプタありの統合テストは環境依存として分ける |
-| DBG3 | VS Code 連携 | 拡張機能（要求の受付、`startDebugging`、状態の通知、終了依頼）、ファイルプロトコル、配布方法 | 複数ウィンドウ、受け手なし、エディタの終了、Restart の各場合が仕様どおり |
+| DBG3 | VS Code 連携 | 拡張機能（要求の受付、`startDebugging`、状態の通知、終了依頼）、ファイルプロトコル、配布方法 | 複数ウィンドウ、受け手なし、エディタの終了、Restart の各場合が仕様どおり。**R3-1 の修正と検証が、正式配布の前に終わっている（必須）** |
 | DBG4 | TUI 統合 | Start Debugger の操作、状態と出力の表示、終了操作 | Sample を選んで開始し、デバッグ後に通常の Watch に戻る |
 | DBG5 | User Input・Stress 反例・Watch との共存 | 入力の種類の追加、6 章（[ARCHITECTURE_OPTIONS.md](ARCHITECTURE_OPTIONS.md)）の各ケースの実装とテスト | 保存・削除・Contest 切り替え・Refresh・Home・終了の各ケース |
-| DBG6 | Windows・macOS の総合検証 | 両 OS の検証記録、利用者向け文書、INVARIANTS・ARCHITECTURE の更新 | 両 OS の回帰と手動の画面確認 |
+| DBG6 | Windows・macOS の総合検証 | 両 OS の検証記録、利用者向け文書、INVARIANTS・ARCHITECTURE の更新 | 両 OS の回帰と手動の画面確認。macOS は、ゾンビを残す 6 件と、Developer mode が無効な実機の確認を含む |
 
 ### DBG1 で結論を出す課題
 
@@ -69,6 +70,19 @@
 6. **Restart で使うもの**: 同じセッションの Restart では、同じ入力スナップショットと**同じバイナリ**を使う。再ビルドは別のセッションの開始として扱う。
 7. **PID・PPID だけで終了対象を決めない**: PID は再利用される（W3 の調査中に、無関係な常駐プロセスが PoC のプロセス木に混ざった）。保存した PID・PPID だけを根拠に終了させず、Job Object・プロセスグループ、開いたままのハンドル、生成時刻の照合を使う。
 
+### DBG1-M の完了と持ち越し
+
+2026-12-12 の独立レビュー R3（[DBG1_REVIEW_R3.md](DBG1_REVIEW_R3.md)）の後、DBG1-M の完了を承認しました。R3 の指摘 4 件は直さずに持ち越し、期限を次のように決めました。
+
+| 事項 | 期限 |
+| --- | --- |
+| **R3-1**: 起動の途中で終了を求めると、何も動いていなくても OS の再起動までデバッガを使えなくなることがある | **DBG3 の正式配布の前までの必須修正**（検証を含む）。DBG2 での修正を推奨 |
+| R3-2: 実行中にディレクトリが消されると、`lost.json` ができるまで次が始まることがある | DBG2 |
+| R3-3: `files.lock` の保持期間を確かめる回帰テスト | DBG2 |
+| R3-4: 既存の runner のコンパイルの取消の競合 | デバッガとは独立した既知の問題（4 章） |
+| 共通部分のエラーメッセージにある macOS 固有の表現の分離 | DBG1-W |
+| ゾンビを残す 6 件の最終のコードでの確認、Developer mode が無効な実機の確認 | DBG6 |
+
 ### 順序の理由
 
 - macOS は lldb-dap の `stdio` の対応状況で起動仕様の形が変わり得るので、Service（DBG2）の型を固める前に確認する（DBG0-M で確認済み。Apple 版は `stdio` なしで、起動フックを使う）。
@@ -111,4 +125,5 @@
 | 名前付きパイプの安全性 | 既定のセキュリティ記述子、明示的な DACL の要否 |
 | GDB の版の要件 | DAP は 14.1 で導入、16.1 で `launch` を書き直し、18.1 が最新（公開告知）。18.1 の `launch` は文字列の `args` の扱いが 17.2 と同じ（ソースで確認。実機は NOT RUN）。14〜16 は未確認 |
 | 既存の runner の `TEMP` の問題 | デバッガとは別の不具合として扱うか（[WINDOWS_FOLLOWUP.md](WINDOWS_FOLLOWUP.md) 8.2） |
+| 既存の runner のコンパイルの取消の競合 | デバッガとは別の既知の問題。取消のとき、作られた直後の子プロセスを取り逃すことがある（並列で 288 回中 2 回、単独で 150 回中 0 回）。DBG1-M で入ったものではない（[R3-4](DBG1_REVIEW_R3.md)）。対応の時期は未定 |
 | lldb-dap の Restart と世代 | macOS は 3 案とも VS Code で成立し、案A（起動フック）を推奨（[MACOS_POC_RESULTS.md](MACOS_POC_RESULTS.md) 8 章）。`launchCommands` の再実行は、Windows の 22.1.8・23.1.7-1 でも確認した |

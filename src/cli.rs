@@ -2,7 +2,7 @@ use crate::branding::ASCII_LOGO;
 use crate::language::{Language, PythonRuntime};
 use clap::{Args, Command as ClapCommand, CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::io::IsTerminal;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
 
 const GRAY: &str = "\x1b[90m";
@@ -55,6 +55,13 @@ pub enum Command {
 
     #[command(flatten)]
     Diagnostics(DiagnosticsCommand),
+
+    /// Debug a source in an editor (provisional; not part of the documented commands yet)
+    #[command(hide = true, disable_help_subcommand = true)]
+    Debugger {
+        #[command(subcommand)]
+        command: DebuggerCommand,
+    },
 }
 
 // ============================================================
@@ -333,6 +340,75 @@ pub enum AccountCommand {
 pub enum DiagnosticsCommand {
     /// Diagnose the local atc environment
     Doctor,
+}
+
+// ============================================================
+// Debugger (provisional)
+// ============================================================
+
+#[derive(Subcommand, Debug)]
+pub enum DebuggerCommand {
+    /// Debug one source with the input of one sample in VS Code
+    Start(DebuggerStartArgs),
+
+    /// Run the debug adapter of a session (started by the editor extension)
+    #[command(hide = true)]
+    AdapterHost {
+        #[arg(long)]
+        session: String,
+
+        /// The editor window that claimed the session
+        #[arg(long)]
+        instance: String,
+    },
+
+    /// Guard the process group of a debugged program (started by the debug adapter)
+    #[command(hide = true)]
+    GroupGuard(GroupGuardArgs),
+
+    /// Report as JSON whether a session can be debugged (used by the editor extension)
+    #[command(hide = true)]
+    Check {
+        #[arg(long)]
+        session: String,
+    },
+}
+
+#[derive(Args, Debug)]
+pub struct DebuggerStartArgs {
+    pub problem: String,
+
+    /// Number of the sample whose input is used, counted from 1
+    #[arg(long, value_name = "N")]
+    pub sample: NonZeroUsize,
+
+    /// File name of the source in the contest directory (defaults to the primary C++ source)
+    #[arg(long, value_name = "FILE")]
+    pub source: Option<String>,
+
+    #[arg(short = 'c', long)]
+    pub contest: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct GroupGuardArgs {
+    #[arg(long)]
+    pub session: String,
+
+    #[arg(long)]
+    pub generation: u32,
+
+    #[arg(long)]
+    pub nonce: String,
+
+    #[arg(long)]
+    pub pid: i32,
+
+    #[arg(long)]
+    pub start_seconds: u64,
+
+    #[arg(long)]
+    pub start_microseconds: u64,
 }
 
 fn render_category<T: Subcommand>(title: &str, command_tree: &ClapCommand) -> String {
@@ -1270,5 +1346,43 @@ mod tests {
         ));
 
         assert!(Cli::try_parse_from(["atc-rs", "login", "extra"]).is_err());
+    }
+
+    #[test]
+    fn the_provisional_debugger_is_hidden_and_names_a_sample_explicitly() {
+        let mut command_tree = <Cli as CommandFactory>::command();
+        command_tree.build();
+        assert!(!render_help(&command_tree, false).contains("debugger"));
+
+        let cli = Cli::try_parse_from([
+            "atc",
+            "debugger",
+            "start",
+            "D",
+            "--source",
+            "D.retry.cpp",
+            "--sample",
+            "2",
+        ])
+        .unwrap();
+        let Some(Command::Debugger {
+            command: DebuggerCommand::Start(args),
+        }) = cli.command
+        else {
+            panic!("expected the debugger command");
+        };
+        assert_eq!(args.problem, "D");
+        assert_eq!(args.source.as_deref(), Some("D.retry.cpp"));
+        assert_eq!(args.sample.get(), 2);
+        assert_eq!(args.contest, None);
+
+        for args in [
+            &["atc", "debugger"][..],
+            &["atc", "debugger", "start", "D"][..],
+            &["atc", "debugger", "start", "D", "--sample", "0"][..],
+            &["atc", "debugger", "start", "--sample", "1"][..],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
+        }
     }
 }

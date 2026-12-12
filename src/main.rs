@@ -13,6 +13,9 @@ mod commands;
 mod comparator;
 mod config;
 mod debug;
+// Only macOS has a debugger so far; its shared parts are compiled and tested everywhere.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod debugger;
 mod doctor;
 // This slice establishes the boundary for later frontend actions; no production caller exists yet.
 #[allow(dead_code)]
@@ -247,6 +250,8 @@ fn run() -> Result<ExitCode, AppError> {
                 return Ok(ExitCode::FAILURE);
             }
         }
+
+        Some(cli::Command::Debugger { command }) => return commands::debugger(command),
     }
 
     Ok(ExitCode::SUCCESS)

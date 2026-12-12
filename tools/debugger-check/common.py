@@ -1,0 +1,483 @@
+"""Shared parts of the debugger checks: an isolated Contest, the `atc` command under test,
+processes, and a stand-in for the editor that speaks the debug protocol.
+
+Everything lives in one new temporary directory. The state and configuration of the user's
+atc and VS Code are not used. A process is only signalled when it was started by this run
+and its start time still matches.
+"""
+import contextlib
+import json
+import os
+import queue
+import re
+import shutil
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPOSITORY = os.path.normpath(os.path.join(HERE, "..", ".."))
+EXTENSION = os.path.join(REPOSITORY, "extensions", "vscode")
+LIMIT = 40
+
+
+class CheckError(Exception):
+    pass
+
+
+def expect(condition, message, *details):
+    if not condition:
+        raise CheckError(" ".join([message, *map(repr, details)]))
+
+
+def until(what, poll, limit=LIMIT, interval=0.02):
+    deadline = time.monotonic() + limit
+    while True:
+        value = poll()
+        if value:
+            return value
+        if time.monotonic() > deadline:
+            raise CheckError("timed out after %ds: %s" % (limit, what))
+        time.sleep(interval)
+
+
+# ---------------------------------------------------------------- processes
+
+def processes():
+    """{(pid, start time): (parent, command, whether it has ended)} of the process table."""
+    output = subprocess.run(["/bin/ps", "-axww", "-o", "pid=,ppid=,stat=,lstart=,command="],
+                            capture_output=True, text=True, errors="replace", env={"LC_ALL": "C"}).stdout
+    table = {}
+    for line in output.splitlines():
+        fields = line.split(None, 8)
+        if len(fields) == 9:
+            table[int(fields[0]), " ".join(fields[3:8])] = (int(fields[1]), fields[8], fields[2].startswith("Z"))
+    return table
+
+
+class Watcher:
+    """Remembers every descendant of the processes this run started. A process that has ended
+    but is still in the process table (a zombie) is not running, and is counted apart."""
+
+    def __init__(self):
+        self.roots = set()
+        self.seen = {}
+        self.lock = threading.Lock()
+        self.stopped = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def add(self, pid):
+        with self.lock:
+            self.roots.add(pid)
+
+    def look(self):
+        table = processes()
+        with self.lock:
+            known = {pid for pid, _ in self.seen} | self.roots
+            found = True
+            while found:
+                found = False
+                for (pid, start), (parent, command, _) in table.items():
+                    if (parent in known or pid in self.roots) and (pid, start) not in self.seen:
+                        self.seen[pid, start] = command
+                        known.add(pid)
+                        found = True
+        return table
+
+    def _run(self):
+        while not self.stopped.wait(0.1):
+            self.look()
+
+    def alive(self, pattern=""):
+        table = self.look()
+        with self.lock:
+            return {key: table[key][1] for key in self.seen
+                    if key in table and not table[key][2] and re.search(pattern, table[key][1])}
+
+    def zombies(self):
+        """Ended processes of this run that nobody will wait for any more."""
+        table = self.look()
+        with self.lock:
+            return {key: self.seen[key] for key in self.seen if key in table and table[key][2] and table[key][0] == 1}
+
+    def pid(self, pattern):
+        """The only running process of this run whose command matches."""
+        found = until("a process that matches %r" % pattern, lambda: self.alive(pattern))
+        expect(len(found) == 1, "expected one process", pattern, found)
+        return next(iter(found))[0]
+
+    def kill_all(self):
+        self.kill_all_but()
+
+    def kill_all_but(self, *spared):
+        for pid, _ in self.alive():
+            if pid not in spared:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
+
+    def close(self):
+        self.stopped.set()
+        self.thread.join()
+
+
+# ---------------------------------------------------------------- the place
+
+PROBLEMS = {"A": "sum.cpp", "B": "spawn.cpp", "C": "flood.cpp"}
+SAMPLES = {
+    "A": ["3\n10 20 30\nrest of it\n", "2\r\n1 2"],
+    "B": ["stay\n", "leave\n", "exit\n"],
+    "C": ["forever\n", "once\n"],
+}
+
+
+class Place:
+    """A Workspace with one Contest, and the state and configuration directories of one run."""
+
+    def __init__(self, atc, flags=None, compiler=None):
+        self.atc = os.path.realpath(atc)
+        self.root = os.path.realpath(tempfile.mkdtemp(prefix="adc-"))
+        self.workspace = os.path.join(self.root, "work 日本語")
+        self.contest = os.path.join(self.workspace, "abc001")
+        self.state = os.path.join(self.root, "state", "atc", "debugger")
+        self.watcher = Watcher()
+        self.closers = []
+        os.makedirs(os.path.join(self.contest, ".atc"))
+        os.makedirs(os.path.join(self.root, "home"))
+        lines = ['version = 1', 'contest_id = "abc001"']
+        for index, source in PROBLEMS.items():
+            task = "abc001_" + index.lower()
+            lines += ["[[problems]]", 'index = "%s"' % index, 'title = "%s"' % index, 'task_id = "%s"' % task,
+                      'url = "https://atcoder.jp/contests/abc001/tasks/%s"' % task,
+                      "sample_count = %d" % len(SAMPLES[index])]
+            self.write_source(index + ".cpp", source)
+            tests = os.path.join(self.contest, "tests", index)
+            os.makedirs(tests)
+            for number, text in enumerate(SAMPLES[index], 1):
+                self.write(os.path.join(tests, "sample-%d.in" % number), text)
+                self.write(os.path.join(tests, "sample-%d.out" % number), "0\n")
+        self.write(os.path.join(self.contest, ".atc", "contest.toml"), "\n".join(lines) + "\n")
+        self.configure(flags, compiler)
+
+    def write(self, path, text):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="") as file:
+            file.write(text)
+
+    def write_source(self, name, source="sum.cpp"):
+        with open(os.path.join(HERE, "sources", source), encoding="utf-8") as file:
+            text = file.read().replace("SOURCE_NAME", json.dumps(name))
+        self.write(os.path.join(self.contest, name), text)
+        return os.path.join(self.contest, name)
+
+    def configure(self, flags=None, compiler=None):
+        lines = ["[runner]"]
+        if flags is not None:
+            lines.append("cpp_flags = %s" % json.dumps(flags))
+        if compiler is not None:
+            lines.append("cpp_compiler = %s" % json.dumps(compiler))
+        self.write(os.path.join(self.root, "config", "atc", "config.toml"), "\n".join(lines) + "\n")
+
+    def environment(self, **extra):
+        kept = {name: value for name, value in os.environ.items() if not name.startswith(("XDG_", "ATC_"))}
+        return {**kept, "XDG_STATE_HOME": os.path.join(self.root, "state"),
+                "XDG_CONFIG_HOME": os.path.join(self.root, "config"),
+                "XDG_CACHE_HOME": os.path.join(self.root, "cache"), **extra}
+
+    def start(self, problem="A", sample=1, source=None, read=True, **environment):
+        arguments = ["debugger", "start", problem, "--sample", str(sample)]
+        if source:
+            arguments += ["--source", source]
+        return Cli(self, arguments, read, environment)
+
+    def sessions(self):
+        path = os.path.join(self.state, "sessions")
+        return sorted(os.listdir(path)) if os.path.isdir(path) else []
+
+    def expect_nothing_left(self, files=True, pattern="", zombies=0):
+        """No process runs, and exactly `zombies` ended ones stay in the process table."""
+        until("every process of the run to end (left: %s)" % list(self.watcher.alive(pattern).values()),
+              lambda: not self.watcher.alive(pattern), 15)
+        with contextlib.suppress(CheckError):  # launchd takes a moment for the ordinary ones.
+            until("the zombies", lambda: len(self.watcher.zombies()) == zombies, 3)
+        expect(len(self.watcher.zombies()) == zombies, "zombies", zombies, self.watcher.zombies())
+        if files:
+            expect(self.sessions() == [], "session files were left", self.sessions())
+            partial = os.path.join(self.state, "partial")
+            expect(not os.path.isdir(partial) or os.listdir(partial) == [], "a removal was not finished")
+            expect(os.listdir(os.path.join(self.state, "requests")) == [], "a request was left")
+
+    def close(self):
+        for close in reversed(self.closers):
+            with contextlib.suppress(Exception):
+                close()
+        self.watcher.kill_all()
+        self.watcher.close()
+        shutil.rmtree(self.root, ignore_errors=True)
+
+
+def marker(path, name):
+    with open(path, encoding="utf-8") as file:
+        for number, line in enumerate(file, 1):
+            if "BP:" + name in line:
+                return number
+    raise CheckError("no marker " + name)
+
+
+class Cli:
+    """`atc debugger start` with what it printed."""
+
+    def __init__(self, place, arguments, read=True, environment=None):
+        self.process = subprocess.Popen([place.atc, *arguments], cwd=place.contest, stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        env=place.environment(**(environment or {})))
+        place.watcher.add(self.process.pid)
+        self.out, self.err = bytearray(), bytearray()
+        self.readers = [threading.Thread(target=self._read, args=item, daemon=True) for item in
+                        ((self.process.stdout, self.out), (self.process.stderr, self.err))]
+        if read:
+            self.read()
+
+    def read(self):
+        for reader in self.readers:
+            reader.start()
+
+    @staticmethod
+    def _read(stream, into):
+        while chunk := os.read(stream.fileno(), 65536):
+            into.extend(chunk)
+
+    def stdout(self):
+        return bytes(self.out).decode("utf-8")
+
+    def stderr(self):
+        return bytes(self.err).decode("utf-8")
+
+    def wait_for(self, text, limit=LIMIT):
+        def poll():
+            if text in self.stderr() or text in self.stdout():
+                return True
+            if self.process.poll() is not None and not any(reader.is_alive() for reader in self.readers):
+                raise CheckError("atc ended without %r: %s" % (text, self.stderr()))
+            return False
+
+        until("output %r (got %r)" % (text, self.stderr()[-400:]), poll, limit)
+
+    def signal(self, number=signal.SIGINT):
+        self.process.send_signal(number)
+
+    def finish(self, limit=LIMIT):
+        try:
+            code = self.process.wait(limit)
+        except subprocess.TimeoutExpired:
+            raise CheckError("atc did not end: " + self.stderr()) from None
+        for reader in self.readers:
+            if reader.is_alive():
+                reader.join(10)
+        return code
+
+
+# ---------------------------------------------------------------- the editor stand-in
+
+class Window:
+    """Plays the editor for one session: the same files, adapter host, and configuration as
+    the extension, and debug protocol requests in the order VS Code sends them."""
+
+    def __init__(self, place, cli, obeys_stop=True, start=True, instance="check-1"):
+        self.place, self.cli, self.instance = place, cli, instance
+        self.notices = 0
+        self.restarts = 0
+        self.obeys_stop = obeys_stop
+        register(place, instance)
+        self.session = self.directory = self.adapter = None
+        self.breakpoints = {}
+        self.messages = []
+        self.responses = {}
+        self.changed = threading.Condition()
+        self.sequence = 0
+        self.ended = False
+        self.disconnected = False
+        place.closers.append(self.close)
+        if start:
+            self.receive()
+
+    def receive(self):
+        requests = os.path.join(self.place.state, "requests")
+        name = until("the request", lambda: [n for n in os.listdir(requests) if n.endswith(".json") and n[0] != "."]
+                     or self._atc_failed())[0]
+        self.session = name[:-5]
+        self.directory = os.path.join(self.place.state, "sessions", self.session)
+        with open(os.path.join(requests, name), encoding="utf-8") as file:
+            self.request_file = json.load(file)
+
+    def _atc_failed(self):
+        if self.cli and self.cli.process.poll() is not None:
+            raise CheckError("atc ended: " + self.cli.stderr())
+
+    def check(self):
+        result = subprocess.run([self.place.atc, "debugger", "check", "--session", self.session], timeout=20,
+                                capture_output=True, text=True, env=self.place.environment())
+        return json.loads(result.stdout)
+
+    def claim(self):
+        publish(os.path.join(self.directory, "claim.json"), {"session": self.session, "instance": self.instance})
+
+    def notice(self, event, **details):
+        self.notices += 1
+        with contextlib.suppress(FileNotFoundError):  # The session is over.
+            publish(os.path.join(self.directory, "status", "%d.json" % self.notices), {"event": event, **details})
+
+    def configuration(self):
+        script = ("const [extension, request, directory] = process.argv.slice(1); const value = JSON.parse(request);"
+                  "const place = { sessionDirectory: directory, contestDirectory: value.contestDirectory,"
+                  " shownDirectory: value.contestDirectory };"
+                  "console.log(JSON.stringify(require(extension + '/lib/adapters.js').configuration(value, place)));")
+        result = subprocess.run(["node", "-e", script, EXTENSION, json.dumps(self.request_file), self.directory],
+                                capture_output=True, text=True, check=True, timeout=20)
+        return json.loads(result.stdout)
+
+    def start_host(self, atc=None, **environment):
+        self.adapter = subprocess.Popen(
+            [atc or self.place.atc, "debugger", "adapter-host", "--session", self.session, "--instance", self.instance],
+            cwd=self.directory, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=self.place.environment(**environment))
+        self.place.watcher.add(self.adapter.pid)
+        threading.Thread(target=self._read_messages, daemon=True).start()
+        threading.Thread(target=self._obey, daemon=True).start()
+
+    def launch(self, breakpoints=()):
+        """Claims the request and starts the program. `breakpoints`: (path, line) pairs."""
+        self.claim()
+        self.start_host()
+        self.launch_program(breakpoints)
+
+    def launch_program(self, breakpoints=()):
+        self.request("initialize", {"clientID": "vscode", "adapterID": "atc", "pathFormat": "path",
+                                    "linesStartAt1": True, "columnsStartAt1": True, "supportsVariableType": True,
+                                    "supportsRunInTerminalRequest": True, "supportsMemoryReferences": True})
+        self.launch_sequence = self.send("launch", self.configuration())
+        until("the initialized event", lambda: self.events("initialized") or self.ended, 70)
+        for path, line in breakpoints:
+            answer = self.request("setBreakpoints", {"source": {"path": path}, "breakpoints": [{"line": line}]})
+            self.breakpoints[path, line] = answer["body"]["breakpoints"][0]
+        self.send("configurationDone", {})
+
+    # debug protocol
+
+    def send(self, command, arguments):
+        with self.changed:
+            self.sequence += 1
+            data = json.dumps({"seq": self.sequence, "type": "request", "command": command,
+                               "arguments": arguments}).encode("utf-8")
+            with contextlib.suppress(BrokenPipeError, ValueError):
+                self.adapter.stdin.write(b"Content-Length: %d\r\n\r\n" % len(data) + data)
+                self.adapter.stdin.flush()
+            return self.sequence
+
+    def answer(self, sequence, limit=LIMIT):
+        until("the answer to request %d" % sequence, lambda: sequence in self.responses or self.ended, limit)
+        expect(sequence in self.responses, "the adapter ended without an answer")
+        return self.responses[sequence]
+
+    def request(self, command, arguments, limit=LIMIT):
+        answer = self.answer(self.send(command, arguments), limit)
+        expect(answer["success"], "request failed", command, answer.get("message"))
+        return answer
+
+    def _read_messages(self):
+        stream = self.adapter.stdout
+        with contextlib.suppress(OSError, ValueError):
+            while header := stream.readline():
+                length = int(header.split(b":")[1])
+                stream.readline()
+                message = json.loads(stream.read(length))
+                if message["type"] == "response":
+                    self.responses[message["request_seq"]] = message
+                else:
+                    if message.get("event") == "exited":
+                        self.notice("exited", restarts=self.restarts, exitCode=message["body"]["exitCode"])
+                    self.messages.append(message)
+                    if message.get("event") == "terminated":
+                        threading.Thread(target=self.disconnect, daemon=True).start()
+        self.ended = True
+        if not self.disconnected:
+            self.disconnected = True
+            self.notice("ended")
+
+    def _obey(self):
+        while not self.ended:
+            if self.obeys_stop and os.path.exists(os.path.join(self.directory, "stop.json")):
+                self.disconnect()
+                return
+            time.sleep(0.2)
+
+    def disconnect(self):
+        if not self.disconnected:
+            self.disconnected = True
+            self.notice("disconnecting")
+            self.send("disconnect", {"restart": False, "terminateDebuggee": True})
+
+    def events(self, name):
+        return [message["body"] if "body" in message else {} for message in self.messages
+                if message.get("event") == name]
+
+    def wait_stop(self, count, limit=LIMIT):
+        until("stop %d" % count, lambda: len(self.events("stopped")) >= count or self.ended, limit)
+        stops = self.events("stopped")
+        expect(len(stops) >= count, "the adapter ended first", self.output())
+        return stops[count - 1]["threadId"]
+
+    def output(self):
+        return "".join(event.get("output", "") for event in self.events("output"))
+
+    def top_frame(self, thread):
+        answer = self.request("stackTrace", {"threadId": thread, "startFrame": 0, "levels": 1})
+        return answer["body"]["stackFrames"][0]
+
+    def line(self, thread):
+        return self.top_frame(thread)["line"]
+
+    def locals(self, thread):
+        scopes = self.request("scopes", {"frameId": self.top_frame(thread)["id"]})["body"]["scopes"]
+        return self.children(scopes[0]["variablesReference"])
+
+    def children(self, reference):
+        answer = self.request("variables", {"variablesReference": reference})
+        return {variable["name"]: variable for variable in answer["body"]["variables"]}
+
+    def restart(self, wait=True):
+        self.restarts += 1
+        self.notice("restartRequested", restarts=self.restarts)
+        sequence = self.send("restart", {"arguments": self.configuration()})
+        return self.answer(sequence) if wait else sequence
+
+    def close(self):
+        if self.adapter:
+            with contextlib.suppress(OSError):
+                self.adapter.stdin.close()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                self.adapter.wait(10)
+
+
+def publish(path, value):
+    temporary = "%s.%s.tmp" % (path, os.urandom(8).hex())
+    with open(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as file:
+        json.dump(value, file)
+    try:
+        os.link(temporary, path)
+    finally:
+        os.unlink(temporary)
+
+
+def register(place, instance="check-1", protocol=1, folders=None, pid=None):
+    for name in ("editors", "requests", "sessions"):
+        os.makedirs(os.path.join(place.state, name), exist_ok=True)
+    for name in ("", "debugger", "debugger/editors", "debugger/requests", "debugger/sessions"):
+        os.chmod(os.path.join(place.root, "state", "atc", name), 0o700)
+    path = os.path.join(place.state, "editors", instance + ".json")
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(path)
+    publish(path, {"protocol": protocol, "instance": instance, "version": "0.0.1", "pid": pid or os.getpid(),
+                   "workspaceFolders": [place.workspace] if folders is None else folders})

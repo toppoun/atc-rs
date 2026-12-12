@@ -9,7 +9,7 @@ use wait_timeout::ChildExt;
 use crate::attempt::{clean_cancellation_io_error, io_error_is_clean_cancellation};
 
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(20);
-const MAX_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExecutionCheckpoint {
@@ -109,6 +109,36 @@ pub fn compile_cpp_with_cancel_in(
     )
 }
 
+/// Like [`compile_cpp_with_cancel_in`] without build options, but the compiler keeps its
+/// intermediate files in `temp_dir`. A compiler that is cancelled or times out is killed and
+/// leaves them there.
+// Only the macOS debugger builds this way so far.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_cpp_with_temp_dir_in(
+    source: &Path,
+    output: &Path,
+    compiler: &str,
+    cpp_flags: &[String],
+    timeout: Duration,
+    temp_dir: &Path,
+    is_cancelled: &dyn Fn() -> bool,
+    working_directory: &Path,
+) -> Result<ExecutionResult, io::Error> {
+    let args = cpp_arguments(source, output, cpp_flags, &BuildOptions::default());
+
+    execute_with_cancel_observer_in(
+        Path::new(compiler),
+        &args,
+        &["TMPDIR", "TMP", "TEMP"].map(|name| (name, temp_dir)),
+        "",
+        timeout,
+        is_cancelled,
+        &|_| {},
+        Some(working_directory),
+    )
+}
+
 fn cpp_arguments(
     source: &Path,
     output: &Path,
@@ -174,6 +204,7 @@ pub fn execute_with_cancel_in(
     execute_with_cancel_observer_in(
         program,
         args,
+        &[],
         input,
         timeout,
         is_cancelled,
@@ -191,13 +222,23 @@ pub(crate) fn execute_with_cancel_observer(
     is_cancelled: &dyn Fn() -> bool,
     observer: &dyn Fn(ExecutionCheckpoint),
 ) -> Result<ExecutionResult, io::Error> {
-    execute_with_cancel_observer_in(program, args, input, timeout, is_cancelled, observer, None)
+    execute_with_cancel_observer_in(
+        program,
+        args,
+        &[],
+        input,
+        timeout,
+        is_cancelled,
+        observer,
+        None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn execute_with_cancel_observer_in(
     program: &Path,
     args: &[OsString],
+    environment: &[(&str, &Path)],
     input: &str,
     timeout: Duration,
     is_cancelled: &dyn Fn() -> bool,
@@ -214,6 +255,7 @@ fn execute_with_cancel_observer_in(
     }
     command
         .args(args)
+        .envs(environment.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -874,6 +916,7 @@ mod tests {
         let result = execute_with_cancel_observer_in(
             &std::env::current_exe().unwrap(),
             &helper_args("spawn_descendant_and_sleep_helper"),
+            &[],
             "",
             Duration::ZERO,
             &|| false,

@@ -1,0 +1,11 @@
+{
+  "name": "atc-debugger-check-driver",
+  "displayName": "atc debugger check driver",
+  "description": "Presses buttons for tools/debugger-check/vscode.py. Not part of atc.",
+  "publisher": "atc-check",
+  "version": "0.0.1",
+  "private": true,
+  "engines": { "vscode": "^1.90.0" },
+  "activationEvents": ["onStartupFinished"],
+  "main": "./extension.js"
+}

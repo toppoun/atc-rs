@@ -32,6 +32,7 @@ CLI の進捗と Test・Stress の実行結果は `ui::Event` / `Reporter` で�
 | [src/runner.rs](../../src/runner.rs)、[src/comparator.rs](../../src/comparator.rs) | Test・Stress・User Input が使う C++ コンパイル、Python・実行ファイルの起動、出力取得、タイムアウト・中断。出力比較は `comparator` が担当 | 同ファイル、[tests/verdict_exit_cli.rs](../../tests/verdict_exit_cli.rs) |
 | [src/stress.rs](../../src/stress.rs)、[src/user_input.rs](../../src/user_input.rs) | Stress の比較ループと反例の保存・再読込。User Input の永続化は `user_input`、実行はコマンド側 | 同ファイル、[src/commands/user_input_run.rs](../../src/commands/user_input_run.rs) |
 | [src/source_name.rs](../../src/source_name.rs) | 同じ問題の複数ソース（`D.cpp`、`D.2.cpp`、`D.retry.cpp`）のファイル名の解析と、次に作る名前の計算。ファイルシステムに触れない純粋関数で、複数ソース対応の M1 として追加した。M2 から、通常 Watch・Plain Watch の保存の認識と、実行直前のソース名の再検証が解析を使う。名前の生成は未接続（M4）。規則と境界は [M1 の記録](multi-source-m1-source-name.md)、実行と Watch への接続は [M2 の記録](multi-source-m2-execution-and-watch.md) | [同モジュールのテスト](../../src/source_name/tests.rs) |
+| [src/debugger.rs](../../src/debugger.rs)、[src/debugger/](../../src/debugger/)、[src/commands/debugger.rs](../../src/commands/debugger.rs)、[extensions/vscode/](../../extensions/vscode/) | macOS のインタラクティブデバッガ（DBG1 の暫定実装。ヘルプに出ない `atc debugger start`）。`debugger` は TUI・CLI・表示・DAP に依存しない。`owner.rs` が 1 セッションの正本で、状態遷移は I/O のない `session.rs`、言語ごとの準備は `prepare/`、アダプタは `adapter/`、OS 固有の処理は `platform/`、エディタの確認は `editor.rs` に分かれる。通常の実行・`RunScheduler`・`RunResultStore` とは独立。仕様と構成は [DBG1_SPEC.md](debugger/DBG1_SPEC.md) | 同ファイル、[owner_tests.rs](../../src/debugger/owner_tests.rs)、[tests/debugger_cli.rs](../../tests/debugger_cli.rs)、[拡張機能のテスト](../../extensions/vscode/test/)。実機は [tools/debugger-check/](../../tools/debugger-check/README.md) |
 | [src/watcher.rs](../../src/watcher.rs)、[src/commands/watch_source.rs](../../src/commands/watch_source.rs) | ファイルイベントの集約と、変更パスから問題・ソース名への対応付け。`ContestSources` は Contest 直下のファイル名を命名規則で解析し、ファイルを `workspace::check_source_file` で確認する（Plain Watch と Cross-Contest 無効時の TUI Watch が共有）。`build_watched_sources` は Cross-Contest Watch の索引用の正規ソース一覧 | 同ファイル、[src/commands/watch.rs](../../src/commands/watch.rs)、[src/commands/watch_tui.rs](../../src/commands/watch_tui.rs) |
 | [src/tui/](../../src/tui/)、[src/commands/watch_tui.rs](../../src/commands/watch_tui.rs) | `watch_tui` は画面間の遷移と Contest セッションの開始・終了を管理。`tui/mod.rs` は Contest のイベントループ、`app.rs` は状態遷移、`view.rs` は描画。Home と提出履歴は別モジュール | `watch_tui.rs`、`tui/mod.rs`、`tui/app.rs`、[src/tui/tests/](../../src/tui/tests/) |
 | [src/tui/folder_selection.rs](../../src/tui/folder_selection.rs)、[src/tui/terminal.rs](../../src/tui/terminal.rs) | `FolderPicker` は同期で OS ダイアログの結果を返す。`select_folder` は端末の退避・復帰を介して、候補パス、キャンセル、Explorer への遷移、ダイアログの失敗を呼び出し側へ返す。`TerminaSession` は入力リーダーと端末モードを管理する | 同ファイルの模擬アダプターと端末ライフサイクルのテスト |
@@ -124,6 +125,13 @@ CLI の進捗と Test・Stress の実行結果は `ui::Event` / `Reporter` で�
 - User Input の編集を開いている間、提出・切替・Refresh・ソース操作などのモーダル、コマンドパレットと詳細スクロールのドラッグ中は、自動切り替えを保留する。手動切り替えが確定した時点までの受付を表示候補から除外する。保留や候補失効の間も実行と提出追跡を続ける。
 - Refresh は対象を一時停止し、旧世代の取消・join を終えてから適用する。再開時に新しい世代を登録する。外部操作による所有経路・メタデータの失効も同じ選択的な取消経路を使う。部分的な登録エラーはほかの登録を保ちながら状態行に表示する。
 
+### インタラクティブデバッガ（暫定）
+
+- `atc debugger start` → `commands/debugger.rs` が Contest・問題・ソース・Sample を解決 → `debugger::start` が環境とエディタを確認し、入力を固定し、デバッグ用バイナリを状態ディレクトリに作り、要求を公開する。以後は所有者のスレッドが、ファイルを約 20 ms ごとに見て `session.rs` に渡し、返された処理を実行する。
+- 拡張機能が要求を受け付けて `startDebugging` を呼ぶ → VS Code が `atc debugger adapter-host` をアダプタとして起動する → ホストが `lldb-dap` を起動する（DAP は読まない）→ `lldb-dap` の中の起動フック（`adapter/lldb_launch.py`）が所有者から実行世代の許可と出力の FIFO を受け取り、プログラムを起動する。Restart ではフックだけがもう一度動く。
+- 終了はエディタ経由の依頼と、所有者のロックの解放（エディタに依存しない）の 2 段階。ホストとグループガード（`atc debugger group-guard`。互いを見張る 2 プロセス）がプロセスを終わらせ、ホストの結果を所有者が確かめてからセッションのディレクトリを消す。終了理由（`EndReason`）と回収の結果（`Reclaim`）は別の値として返す。
+- 開始時は `owner.rs` の `begin` が状態ディレクトリを掃除し、以前のセッションを `classify` で分類する。実行が止まったと確認できないものがあれば始めない。分類は通常の Test・Watch・TUI からは参照しない。
+
 ### AtCoder への提出と結果追跡
 
 - CLI の `atc submit` は `resolve_submit_plan` で問題・ソース・ランタイムを決める。TUI は選択中のソースから計画を作り、`SubmissionHub::start` で提出時点のソースを `prepare_submit` で読み取って、提出専用ワーカーを起動する。両経路は `execute_prepared_with_client` に合流する。
@@ -152,6 +160,7 @@ Workspace の `paths` に Contest ID と一致する規則があれば、指定�
 | Stress 保存の復旧データ | `<contest>/.atc/stress/` 内の `.stress-staging-*`、`.stress-recovery-*`、`.stress-aborted-*`。新旧の反例を作業領域の `new` / `previous` に置く | `stress::persist_failure_inner` / `complete_stress_recovery` |
 | グローバル設定 | Windows は `%APPDATA%\atc\config.toml`。macOS / Linux は `XDG_CONFIG_HOME` 配下の `atc/config.toml`（既定 `~/.config/atc/config.toml`） | `paths::config_file` |
 | Cookie | Windows は `%APPDATA%\atc\state\cookie`。macOS / Linux は `XDG_STATE_HOME` 配下の `atc/cookie`（既定 `~/.local/state/atc/cookie`） | `paths::cookie_location` |
+| デバッグセッション（macOS） | `XDG_STATE_HOME` 配下の `atc/debugger/`（既定 `~/.local/state/atc/debugger/`）。回収を確認したセッションのディレクトリは消える。内訳は [DBG1_SPEC.md](debugger/DBG1_SPEC.md) 5 章 | `paths::debugger_state_location`、`debugger/store.rs` |
 
 Contest 更新と Stress 保存の作業領域では、`safe_file` が `recovery-intent.toml` と `recovery-complete.toml` を扱います。
 グローバルな保存先を追うときは `paths.rs` と、依存ライブラリ `etcetera` の固定バージョンを確認してください。[Cargo.lock](../../Cargo.lock)
@@ -173,6 +182,7 @@ macOS / Linux の XDG ベースは、環境変数が絶対パスの場合に採�
 | Submit・結果追跡 | [commands/submit.rs](../../src/commands/submit.rs) の `execute_prepared_with_client` → [atcoder/submit.rs](../../src/atcoder/submit.rs) と [atcoder/submission_tracking.rs](../../src/atcoder/submission_tracking.rs) | [submit_cli.rs](../../tests/submit_cli.rs)、`commands/submit.rs` の `baseline_failure_disables_tracking_but_still_submits_once`、`submission_tracking.rs` の `polling_emits_only_changes_and_stops_at_final_verdict` |
 | Auth | [auth.rs](../../src/auth.rs) の `AuthSnapshot` / `SessionAuth` / `AuthStore`、[atcoder.rs](../../src/atcoder.rs) の `SessionCookieProvider`、[tui/authentication_modal.rs](../../src/tui/authentication_modal.rs) | `auth.rs` の `cross_process_change_wins_disk_cas_while_runtime_follows_server`、`authentication_modal.rs` の `write_verify_and_reset_follow_the_shared_controller_flow` |
 | Settings | [config.rs](../../src/config.rs) の `Config::load`、[tui/settings_screen.rs](../../src/tui/settings_screen.rs) の `SettingsPage` → [settings.rs](../../src/settings.rs) と [settings_store.rs](../../src/settings_store.rs) | `settings_store.rs` の `exact_external_modification_is_a_conflict`、[macOS の保存テスト](../../src/settings_store/tests/macos_tests.rs)、[config_init_cli.rs](../../tests/config_init_cli.rs) |
+| インタラクティブデバッガ（暫定） | [commands/debugger.rs](../../src/commands/debugger.rs) の `start` → [debugger/owner.rs](../../src/debugger/owner.rs) → [debugger/session.rs](../../src/debugger/session.rs)。ファイルの書式は [debugger/bridge.rs](../../src/debugger/bridge.rs) | [debugger/owner_tests.rs](../../src/debugger/owner_tests.rs)、[tools/debugger-check/](../../tools/debugger-check/README.md) |
 | TUI 状態・描画 | [tui/mod.rs](../../src/tui/mod.rs) のイベント処理、[tui/app.rs](../../src/tui/app.rs) の `WatchApp`、[tui/view.rs](../../src/tui/view.rs)。Home の操作は [tui/global_home.rs](../../src/tui/global_home.rs) と [tui/home.rs](../../src/tui/home.rs)、提出の状態は [tui/submission.rs](../../src/tui/submission.rs) | `tui/app.rs` の `stale_run_messages_are_ignored`、`tui/mod.rs` の `old_session_messages_cannot_modify_a_new_session_app`、`tui/submission.rs` の `problem_and_contest_view_changes_keep_records_and_tracking_alive` |
 
 ## 6. 文書の保守方針

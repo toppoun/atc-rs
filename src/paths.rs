@@ -100,6 +100,18 @@ pub fn debug_include_dir() -> Result<PathBuf, etcetera::HomeDirError> {
     Ok(cache_dir()?.join("include"))
 }
 
+/// The platform's state base and the components below it that hold debugger sessions.
+/// The editor extension derives the same location (`extensions/vscode/lib/protocol.js`).
+pub(crate) fn debugger_state_location()
+-> Result<(PathBuf, &'static [&'static str]), etcetera::HomeDirError> {
+    let location = cookie_location()?;
+    #[cfg(windows)]
+    let components: &[&str] = &["atc", "state", "debugger"];
+    #[cfg(not(windows))]
+    let components: &[&str] = &["atc", "debugger"];
+    Ok((location.platform_base, components))
+}
+
 pub(crate) fn submission_tracking_dir() -> Result<PathBuf, etcetera::HomeDirError> {
     Ok(cache_dir()?.join("submission-tracking"))
 }

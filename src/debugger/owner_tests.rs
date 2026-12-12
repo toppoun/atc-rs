@@ -1,0 +1,1557 @@
+//! The owner against a scripted editor, host, and launch hook: the real files, locks, and
+//! FIFOs, but no editor and no debugger.
+
+use super::*;
+use crate::debugger::bridge::{AdapterEnd, ProcessId, adapter_lock, numbered};
+use serde_json::json;
+use std::fs::{File, OpenOptions};
+use std::io::Write as _;
+use std::os::unix::process::CommandExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command as Program};
+
+const WAIT: Duration = Duration::from_secs(20);
+
+struct Fixture {
+    _temp: tempfile::TempDir,
+    base: PathBuf,
+    id: SessionId,
+    files: SessionDir,
+    handle: SessionHandle,
+    notices: u32,
+}
+
+fn limits() -> Limits {
+    Limits {
+        claim: WAIT,
+        other_window: Duration::from_millis(50),
+        stop: Duration::from_millis(100),
+        ..Limits::default()
+    }
+}
+
+fn store(base: &Path) -> Store {
+    Store::open_at(base, &["atc", "debugger"]).unwrap()
+}
+
+impl Fixture {
+    fn new(limits: Limits) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("state");
+        let store = self::store(&base);
+        let (id, directory, locks) = create(&store).unwrap();
+        directory
+            .root
+            .create_file(SessionDir::INPUT, b"1 2\n")
+            .unwrap();
+        let contest = temp.path().join("contest");
+        std::fs::create_dir(&contest).unwrap();
+        std::fs::write(contest.join("A.cpp"), "int main() {}\n").unwrap();
+        let request = Request {
+            protocol: PROTOCOL,
+            session: id.clone(),
+            name: "A.cpp".into(),
+            language: "cpp".into(),
+            adapter: "lldb-dap".into(),
+            contest_directory: contest.clone(),
+            source: contest.join("A.cpp"),
+            // Of "int main() {}\n".
+            source_sha256: "bc8bb8e433bf65214540115414c821c904b2a30d60a3ac0424bf9b77a00024b7"
+                .into(),
+        };
+        directory.root.publish(REQUEST, &request).unwrap();
+        store
+            .requests
+            .publish(&format!("{id}.json"), &request)
+            .unwrap();
+        let files = SessionDir::open(&store.sessions, &id).unwrap();
+        let launch = Launch {
+            adapter: adapter::AdapterKind::LldbDap,
+            input: reference(&directory.root.file(SessionDir::INPUT)).unwrap(),
+            cwd: "/contest".into(),
+        };
+        let handle = Owner::spawn(store, id.clone(), directory, locks, launch, limits).unwrap();
+        Self {
+            _temp: temp,
+            base,
+            id,
+            files,
+            handle,
+            notices: 0,
+        }
+    }
+
+    fn claim(&self) {
+        let instance = "window-1".to_owned().try_into().unwrap();
+        self.files
+            .root
+            .publish(
+                CLAIM,
+                &Claim {
+                    session: self.id.clone(),
+                    instance,
+                },
+            )
+            .unwrap();
+    }
+
+    fn notice(&mut self, notice: &EditorNotice) {
+        self.notices += 1;
+        self.files
+            .status
+            .publish(&format!("{}.json", self.notices), notice)
+            .unwrap();
+    }
+
+    fn host(&self, number: u32) -> Host {
+        let adapter = AdapterInstanceId(number);
+        let lock = FileLock::create(&self.files.adapters.file(&adapter_lock(adapter))).unwrap();
+        let nonce = Nonce::random().unwrap();
+        let started = AdapterStarted {
+            protocol: PROTOCOL,
+            adapter,
+            nonce: nonce.clone(),
+        };
+        self.files
+            .adapters
+            .publish(&numbered(number, "started"), &started)
+            .unwrap();
+        Host {
+            adapter,
+            nonce,
+            _lock: lock,
+        }
+    }
+
+    fn request(&self, host: &Host, number: u32) -> Nonce {
+        let nonce = Nonce::random().unwrap();
+        let request = GenerationRequest {
+            session: self.id.clone(),
+            adapter: host.adapter,
+            adapter_nonce: host.nonce.clone(),
+            generation: ExecutionGeneration(number),
+            nonce: nonce.clone(),
+        };
+        self.files
+            .generations
+            .publish(&numbered(number, "request"), &request)
+            .unwrap();
+        nonce
+    }
+
+    fn read<T: serde::de::DeserializeOwned>(&self, number: u32, kind: &str) -> T {
+        let name = numbered(number, kind);
+        until(&name, || self.files.generations.read(&name).unwrap())
+    }
+
+    /// The host is done: the adapter ended in order.
+    fn report(&self, host: Host, left: Left) {
+        self.report_end(host, AdapterEnd::Exited { code: 0 }, left);
+    }
+
+    fn report_end(&self, host: Host, end: AdapterEnd, left: Left) {
+        let result = AdapterResult {
+            nonce: host.nonce.clone(),
+            end,
+            left,
+        };
+        self.files
+            .adapters
+            .publish(&numbered(host.adapter.0, "result"), &result)
+            .unwrap();
+    }
+
+    fn fail(&self, number: u32, nonce: Nonce, message: &str) {
+        let failed = Failed {
+            nonce,
+            message: message.into(),
+            launched: true,
+            process: Some(GONE),
+            pid: Some(GONE.pid),
+        };
+        self.files
+            .generations
+            .publish(&numbered(number, "failed"), &failed)
+            .unwrap();
+    }
+
+    fn guard(&self, number: u32, nonce: Nonce) {
+        let record = GuardRecord {
+            nonce,
+            debug_server: GONE,
+        };
+        self.files
+            .generations
+            .publish(&numbered(number, "guard"), &record)
+            .unwrap();
+    }
+
+    /// Plays one start of the program up to the permission to run.
+    fn run(&self, host: &Host, number: u32, process: ProcessId) -> (File, File) {
+        let nonce = self.request(host, number);
+        let ready = self.read::<Ready>(number, "ready");
+        assert_eq!(
+            (&ready.session, ready.adapter, ready.generation.0),
+            (&self.id, host.adapter, number)
+        );
+        assert_eq!(ready.nonce, nonce);
+        let ReadyAnswer::Launch { stdout, stderr, .. } = ready.answer else {
+            panic!("the generation was refused");
+        };
+        let streams = (writer(&stdout.path), writer(&stderr.path));
+        let launched = Launched {
+            nonce: nonce.clone(),
+            process,
+        };
+        self.files
+            .generations
+            .publish(&numbered(number, "launched"), &launched)
+            .unwrap();
+        self.guard(number, nonce.clone());
+        let go = self.read::<Go>(number, "go");
+        assert!(go.proceed && go.nonce == nonce);
+        assert!(
+            !stdout.path.exists() && !stderr.path.exists(),
+            "nobody can connect to the streams any more"
+        );
+        streams
+    }
+
+    fn event(&self) -> Event {
+        until("an event", || {
+            self.handle.next_event(Duration::from_millis(10))
+        })
+    }
+
+    fn completion(&self) -> Completion {
+        until("the end", || {
+            match self.handle.next_event(Duration::from_millis(10)) {
+                Some(Event::Completed(completion)) => Some(completion),
+                _ => None,
+            }
+        })
+    }
+
+    fn output(&self, number: u32, stream: Stream) -> Option<Vec<u8>> {
+        self.handle
+            .output(ExecutionGeneration(number), stream, 0, 1 << 20)
+            .map(|chunk| chunk.bytes)
+    }
+
+    fn owner_lock_is_free(&self) -> bool {
+        !is_locked(&self.files.owner_lock()).unwrap()
+    }
+
+    fn assert_everything_is_removed(&self) {
+        let store = store(&self.base);
+        assert!(store.sessions.names().unwrap().is_empty());
+        assert!(store.partial.names().unwrap().is_empty());
+        assert!(store.requests.names().unwrap().is_empty());
+    }
+}
+
+struct Host {
+    adapter: AdapterInstanceId,
+    nonce: Nonce,
+    _lock: FileLock,
+}
+
+fn until<T>(what: &str, mut poll: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if let Some(value) = poll() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn writer(path: &Path) -> File {
+    OpenOptions::new().write(true).open(path).unwrap()
+}
+
+/// No process has this identity: process 1 was not started at time zero.
+const GONE: ProcessId = ProcessId {
+    pid: i32::MAX,
+    start_seconds: 0,
+    start_microseconds: 0,
+};
+
+fn nothing() -> Left {
+    Left {
+        reclaimed: true,
+        ..Left::default()
+    }
+}
+
+fn running_program() -> (Child, ProcessId) {
+    let child = Program::new("/bin/sleep")
+        .arg("60")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let process = platform::identify(child.id() as i32).unwrap().unwrap();
+    (child, process)
+}
+
+#[test]
+fn restart_gets_the_same_input_but_new_streams_and_the_session_is_removed_at_the_end() {
+    let mut fixture = Fixture::new(limits());
+    assert_eq!(fixture.event(), Event::Published);
+    fixture.claim();
+    assert_eq!(fixture.event(), Event::Claimed);
+    assert!(store(&fixture.base).requests.names().unwrap().is_empty());
+    let host = fixture.host(1);
+
+    let (mut out, mut err) = fixture.run(&host, 1, GONE);
+    let first = ExecutionGeneration::FIRST;
+    assert_eq!(
+        fixture.event(),
+        Event::Started {
+            generation: first,
+            pid: GONE.pid
+        }
+    );
+    out.write_all(b"old out").unwrap();
+    err.write_all(b"old err").unwrap();
+    until("output of a program that still runs", || {
+        (fixture.output(1, Stream::Stdout)? == b"old out").then_some(())
+    });
+
+    fixture.notice(&EditorNotice::RestartRequested { restarts: 1 });
+    let first_input = fixture.read::<Ready>(1, "ready");
+    let (mut new_out, _new_err) = fixture.run(&host, 2, GONE);
+    assert_eq!(fixture.event(), Event::Expired { generation: first });
+    // The old program is still writing. Nothing of it reaches the new run.
+    let _ = out.write_all(b"late");
+    new_out.write_all(b"new out").unwrap();
+    until("output of the new run", || {
+        (fixture.output(2, Stream::Stdout)? == b"new out").then_some(())
+    });
+    assert_eq!(fixture.output(1, Stream::Stdout).unwrap(), b"old out");
+    assert_eq!(fixture.output(1, Stream::Stderr).unwrap(), b"old err");
+    assert_eq!(fixture.output(2, Stream::Stderr).unwrap(), b"");
+    let input = |ready: Ready| match ready.answer {
+        ReadyAnswer::Launch { stdin, cwd, .. } => (stdin, cwd),
+        ReadyAnswer::Refused { message } => panic!("{message}"),
+    };
+    assert_eq!(input(first_input), input(fixture.read::<Ready>(2, "ready")));
+
+    // An exit code of the expired run is not shown as one of the current run.
+    fixture.notice(&EditorNotice::Exited {
+        restarts: 0,
+        exit_code: 9,
+    });
+    fixture.notice(&EditorNotice::Exited {
+        restarts: 1,
+        exit_code: 3,
+    });
+    assert!(matches!(fixture.event(), Event::Started { .. }));
+    assert_eq!(
+        fixture.event(),
+        Event::Exited {
+            generation: ExecutionGeneration(2),
+            exit_code: 3
+        }
+    );
+    fixture.notice(&EditorNotice::Disconnecting);
+    fixture.report(host, nothing());
+    assert_eq!(
+        fixture.completion(),
+        Completion {
+            reason: EndReason::Finished,
+            reclaim: Reclaim::Reclaimed
+        }
+    );
+    fixture.assert_everything_is_removed();
+}
+
+#[test]
+fn a_request_that_nobody_takes_leaves_nothing() {
+    let fixture = Fixture::new(Limits {
+        claim: Duration::from_millis(50),
+        ..limits()
+    });
+    let completion = fixture.completion();
+    assert_eq!(completion.reason, EndReason::NotClaimed);
+    assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+    fixture.assert_everything_is_removed();
+}
+
+#[test]
+fn the_reason_of_a_window_that_refuses_is_passed_on() {
+    let fixture = Fixture::new(limits());
+    let reply = Reply {
+        message: "the workspace is not trusted".into(),
+    };
+    fixture
+        .files
+        .replies
+        .publish("window-1.json", &reply)
+        .unwrap();
+    assert_eq!(
+        fixture.completion().reason,
+        EndReason::Rejected("the workspace is not trusted".into())
+    );
+}
+
+#[test]
+fn answers_left_by_an_earlier_request_are_never_used() {
+    let fixture = Fixture::new(Limits {
+        launch: Duration::from_millis(300),
+        ..limits()
+    });
+    fixture.claim();
+    let host = fixture.host(1);
+    // As if an earlier start had succeeded under the same number.
+    let old = Nonce::random().unwrap();
+    fixture
+        .files
+        .generations
+        .publish(
+            &numbered(1, "launched"),
+            &Launched {
+                nonce: old,
+                process: GONE,
+            },
+        )
+        .unwrap();
+    fixture.request(&host, 1);
+    let ready = fixture.read::<Ready>(1, "ready");
+    let ReadyAnswer::Launch { stdout, stderr, .. } = ready.answer else {
+        panic!("the generation was refused");
+    };
+    let _streams = (writer(&stdout.path), writer(&stderr.path));
+    until("the failure", || {
+        matches!(fixture.handle.next_event(POLL), Some(Event::Stopping)).then_some(())
+    });
+    let go = fixture
+        .files
+        .generations
+        .read::<Go>(&numbered(1, "go"))
+        .unwrap();
+    assert!(go.is_none(), "the program was never allowed to run");
+    fixture.report(host, nothing());
+    assert!(matches!(
+        fixture.completion().reason,
+        EndReason::LaunchFailed(_)
+    ));
+}
+
+#[test]
+fn a_program_with_only_one_connected_stream_may_not_run() {
+    let fixture = Fixture::new(Limits {
+        connect: Duration::from_millis(200),
+        ..limits()
+    });
+    fixture.claim();
+    let host = fixture.host(1);
+    let nonce = fixture.request(&host, 1);
+    let ReadyAnswer::Launch { stdout, .. } = fixture.read::<Ready>(1, "ready").answer else {
+        panic!("the generation was refused");
+    };
+    let _stdout = writer(&stdout.path);
+    let launched = Launched {
+        nonce,
+        process: GONE,
+    };
+    fixture
+        .files
+        .generations
+        .publish(&numbered(1, "launched"), &launched)
+        .unwrap();
+    let go = fixture.read::<Go>(1, "go");
+    assert!(!go.proceed);
+    assert!(go.message.contains("output"));
+    fixture.report(host, nothing());
+    assert!(matches!(
+        fixture.completion().reason,
+        EndReason::LaunchFailed(message) if message.contains("output")
+    ));
+}
+
+#[test]
+fn another_generation_number_or_adapter_is_refused_or_ignored() {
+    let fixture = Fixture::new(limits());
+    fixture.claim();
+    let host = fixture.host(1);
+    let other = Host {
+        adapter: AdapterInstanceId(1),
+        nonce: Nonce::random().unwrap(),
+        _lock: FileLock::create(&fixture.base.join("unused.lock")).unwrap(),
+    };
+    fixture.request(&other, 1);
+    assert!(matches!(
+        fixture.read::<Ready>(1, "ready").answer,
+        ReadyAnswer::Refused { .. }
+    ));
+    fixture.handle.end_handle().end();
+    fixture.report(host, nothing());
+    assert_eq!(fixture.completion().reason, EndReason::Requested);
+}
+
+#[test]
+fn an_editor_that_ignores_the_request_to_stop_is_not_needed() {
+    let fixture = Fixture::new(limits());
+    fixture.claim();
+    let host = fixture.host(1);
+    until("the claim", || {
+        (fixture.event() == Event::Claimed).then_some(())
+    });
+    fixture.handle.end_handle().end();
+    until("the request to stop", || {
+        fixture.files.root.contains(STOP).unwrap().then_some(())
+    });
+    until("the released lock", || {
+        fixture.owner_lock_is_free().then_some(())
+    });
+    fixture.report(host, nothing());
+    assert_eq!(
+        fixture.completion(),
+        Completion {
+            reason: EndReason::Requested,
+            reclaim: Reclaim::Reclaimed
+        }
+    );
+    fixture.assert_everything_is_removed();
+}
+
+#[test]
+fn a_forced_end_does_not_wait_for_the_editor() {
+    let fixture = Fixture::new(Limits {
+        stop: Duration::from_secs(3600),
+        ..limits()
+    });
+    fixture.claim();
+    let host = fixture.host(1);
+    until("the claim", || {
+        (fixture.event() == Event::Claimed).then_some(())
+    });
+    fixture.handle.end_handle().force();
+    until("the released lock", || {
+        fixture.owner_lock_is_free().then_some(())
+    });
+    fixture.report(host, nothing());
+    assert_eq!(fixture.completion().reason, EndReason::Requested);
+}
+
+/// The editor disconnected, but its adapter stays, so atc gives the owner lock up. That is all
+/// that the host can tell about the end.
+#[test]
+fn an_adapter_that_stays_after_the_editor_disconnected_is_ended_without_a_failure() {
+    let complete = |failure: Option<&str>, end: Option<AdapterEnd>| {
+        let mut fixture = Fixture::new(Limits {
+            disconnect: Duration::from_millis(200),
+            ..limits()
+        });
+        fixture.claim();
+        let host = fixture.host(1);
+        let _streams = fixture.run(&host, 1, GONE);
+        let nonce = fixture.read::<Go>(1, "go").nonce;
+        fixture.notice(&EditorNotice::Disconnecting);
+        fixture.notice(&EditorNotice::Ended);
+        until("the released lock", || {
+            fixture.owner_lock_is_free().then_some(())
+        });
+        if let Some(message) = failure {
+            fixture.fail(1, nonce, message);
+        }
+        let end = end.unwrap_or(AdapterEnd::Stopped {
+            cause: bridge::StopCause::OwnerGone,
+        });
+        fixture.report_end(host, end, nothing());
+        let completion = fixture.completion();
+        assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+        completion.reason
+    };
+    assert_eq!(complete(None, None), EndReason::Finished);
+    assert_eq!(
+        complete(Some("no answer in time"), None),
+        EndReason::LaunchFailed("no answer in time".into())
+    );
+    assert!(matches!(
+        complete(None, Some(AdapterEnd::Signalled { signal: 6 })),
+        EndReason::AdapterFailed(_)
+    ));
+}
+
+/// `lldb-dap` ends in order after its debug server crashed. Only the exit code tells.
+#[test]
+fn a_program_that_the_debugger_lost_is_a_failure() {
+    for (exit_code, is_failure) in [(-1, true), (255, false), (1, false)] {
+        let mut fixture = Fixture::new(limits());
+        fixture.claim();
+        let host = fixture.host(1);
+        let _streams = fixture.run(&host, 1, GONE);
+        fixture.notice(&EditorNotice::Exited {
+            restarts: 0,
+            exit_code,
+        });
+        fixture.notice(&EditorNotice::Disconnecting);
+        let shown = until("what happened", || match fixture.handle.next_event(POLL) {
+            Some(event @ (Event::Exited { .. } | Event::Stopping)) => Some(event),
+            _ => None,
+        });
+        assert_eq!(shown == Event::Stopping, is_failure, "{shown:?}");
+        fixture.report(host, nothing());
+        let completion = fixture.completion();
+        assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+        assert_eq!(
+            completion.reason,
+            if is_failure {
+                EndReason::AdapterFailed("it lost the connection to the program".into())
+            } else {
+                EndReason::Finished
+            }
+        );
+    }
+}
+
+/// One half of the guard disappeared, so the other half ended the program and wrote this down.
+#[test]
+fn a_program_that_its_guard_ended_is_a_failure() {
+    let mut fixture = Fixture::new(limits());
+    fixture.claim();
+    let host = fixture.host(1);
+    let _first = fixture.run(&host, 1, GONE);
+    let first = fixture.read::<Go>(1, "go").nonce;
+    let _second = fixture.run(&host, 2, GONE);
+    let second = fixture.read::<Go>(2, "go").nonce;
+    let write = |number, nonce: &Nonce| {
+        let record = Unguarded {
+            nonce: nonce.clone(),
+        };
+        let name = numbered(number, "unguarded");
+        fixture.files.generations.publish(&name, &record).unwrap();
+        name
+    };
+    // Records of the expired run, or with its nonce, are about nothing that still matters.
+    write(1, &first);
+    let stale = write(2, &first);
+    std::thread::sleep(10 * POLL);
+    assert!(!fixture.files.root.contains(STOP).unwrap());
+    fixture.files.generations.remove_file(&stale).unwrap();
+    write(2, &second);
+    until("the end", || {
+        fixture.files.root.contains(STOP).unwrap().then_some(())
+    });
+    fixture.notice(&EditorNotice::Exited {
+        restarts: 1,
+        exit_code: 9,
+    });
+    fixture.notice(&EditorNotice::Disconnecting);
+    fixture.report(host, nothing());
+    let completion = fixture.completion();
+    assert!(
+        matches!(&completion.reason, EndReason::Failed(message) if message.contains("guard")),
+        "{completion:?}"
+    );
+    assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+}
+
+#[test]
+fn the_reason_of_the_end_and_what_is_left_do_not_change_each_other() {
+    let complete = |end: AdapterEnd, left: Left, run: bool| {
+        let mut fixture = Fixture::new(limits());
+        fixture.claim();
+        let host = fixture.host(1);
+        let _streams = run.then(|| fixture.run(&host, 1, GONE));
+        // The editor reports the same in every case.
+        fixture.notice(&EditorNotice::Disconnecting);
+        fixture.notice(&EditorNotice::Ended);
+        fixture.report_end(host, end, left);
+        fixture.completion()
+    };
+    let unclear = || Left {
+        unclear: vec!["the records are gone".into()],
+        ..Left::default()
+    };
+    let zombies = || Left {
+        zombies: vec![GONE],
+        ..nothing()
+    };
+    let crash = || AdapterEnd::Signalled { signal: 9 };
+    let in_order = || AdapterEnd::Exited { code: 0 };
+    let crashed = EndReason::AdapterFailed("it ended unexpectedly (signal 9)".into());
+    let warning = Reclaim::ReclaimedWithWarning {
+        zombies: 1,
+        files: None,
+    };
+
+    let found = complete(crash(), nothing(), true);
+    assert_eq!(
+        (found.reason, found.reclaim),
+        (crashed.clone(), Reclaim::Reclaimed)
+    );
+    let found = complete(crash(), zombies(), true);
+    assert_eq!(
+        (found.reason, found.reclaim),
+        (crashed.clone(), warning.clone())
+    );
+    let found = complete(in_order(), zombies(), true);
+    assert_eq!(
+        (found.reason, found.reclaim),
+        (EndReason::Finished, warning)
+    );
+    let found = complete(crash(), unclear(), true);
+    assert_eq!(found.reason, crashed);
+    assert!(matches!(found.reclaim, Reclaim::Unconfirmed { .. }));
+    let found = complete(in_order(), unclear(), true);
+    assert_eq!(found.reason, EndReason::Finished);
+    assert!(matches!(found.reclaim, Reclaim::Unconfirmed { detail, .. }
+        if detail == "the records are gone"));
+    let found = complete(in_order(), nothing(), false);
+    assert!(matches!(found.reason, EndReason::LaunchFailed(_)));
+    assert_eq!(found.reclaim, Reclaim::Reclaimed);
+    let message = "`lldb-dap` was not found".to_owned();
+    let end = AdapterEnd::NotStarted {
+        message: message.clone(),
+    };
+    let found = complete(end, nothing(), false);
+    assert_eq!(found.reason, EndReason::AdapterNotStarted(Some(message)));
+    assert_eq!(found.reclaim, Reclaim::Reclaimed);
+}
+
+#[test]
+fn a_failure_of_the_hook_is_noticed_before_and_after_the_permission() {
+    // The guard does not start. Both streams are connected, but the program may not run.
+    let mut fixture = Fixture::new(limits());
+    fixture.claim();
+    let host = fixture.host(1);
+    let nonce = fixture.request(&host, 1);
+    let ReadyAnswer::Launch { stdout, stderr, .. } = fixture.read::<Ready>(1, "ready").answer
+    else {
+        panic!("the generation was refused");
+    };
+    let _streams = (writer(&stdout.path), writer(&stderr.path));
+    let launched = Launched {
+        nonce: nonce.clone(),
+        process: GONE,
+    };
+    fixture
+        .files
+        .generations
+        .publish(&numbered(1, "launched"), &launched)
+        .unwrap();
+    std::thread::sleep(10 * POLL);
+    assert!(!fixture.files.generations.contains("1.go.json").unwrap());
+    fixture.fail(1, nonce, "the process guard did not start");
+    fixture.notice(&EditorNotice::Disconnecting);
+    fixture.report(host, nothing());
+    let mut events = Vec::new();
+    let completion = until("the end", || {
+        match fixture.handle.next_event(Duration::from_millis(10)) {
+            Some(Event::Completed(completion)) => Some(completion),
+            event => {
+                events.extend(event);
+                None
+            }
+        }
+    });
+    let expected = EndReason::LaunchFailed("the process guard did not start".into());
+    assert_eq!(completion.reason, expected);
+    let started = |event: &Event| matches!(event, Event::Started { .. });
+    assert!(!events.iter().any(started), "{events:?}");
+
+    // The hook gives up just when the permission arrives, and everything ends at once.
+    let fixture = Fixture::new(limits());
+    fixture.claim();
+    let host = fixture.host(1);
+    let _streams = fixture.run(&host, 1, GONE);
+    let nonce = fixture.read::<Go>(1, "go").nonce;
+    fixture.fail(1, nonce, "atc did not answer in time");
+    fixture.report(host, nothing());
+    assert_eq!(
+        fixture.completion().reason,
+        EndReason::LaunchFailed("atc did not answer in time".into())
+    );
+}
+
+#[test]
+fn files_are_kept_while_a_process_runs_and_removed_once_it_is_gone() {
+    let fixture = Fixture::new(limits());
+    fixture.claim();
+    let host = fixture.host(1);
+    let adapter = bridge::AdapterProcess { process: GONE };
+    fixture
+        .files
+        .adapters
+        .publish(&numbered(1, "process"), &adapter)
+        .unwrap();
+    let (mut program, process) = running_program();
+    let (mut other, seen) = running_program();
+    let _streams = fixture.run(&host, 1, process);
+    // `seen` is in no other record.
+    let left = Left {
+        running: vec![process, seen],
+        ..Left::default()
+    };
+    fixture.report(host, left);
+    let completion = fixture.completion();
+    let Reclaim::Unconfirmed {
+        directory: Some(directory),
+        detail,
+    } = completion.reclaim
+    else {
+        panic!("two processes still run");
+    };
+    assert!(detail.contains(&process.pid.to_string()), "{detail}");
+    assert!(directory.join(SESSION).exists());
+
+    // A sweep does not trust the free locks either, and it ends nothing.
+    let store = store(&fixture.base);
+    for (child, rest) in [(&mut program, process), (&mut other, seen)] {
+        let obstacle = sweep(&store).unwrap().obstacle.unwrap();
+        assert!(obstacle.may_pass);
+        let reason = obstacle.reason;
+        assert!(reason.contains(&rest.pid.to_string()), "{reason}");
+        assert!(child.try_wait().unwrap().is_none());
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+    assert_eq!(sweep(&store).unwrap(), Survey::default());
+    fixture.assert_everything_is_removed();
+}
+
+#[test]
+fn a_host_that_disappears_is_checked_against_its_records() {
+    let fixture = Fixture::new(limits());
+    fixture.claim();
+    let host = fixture.host(1);
+    let (mut adapter, process) = running_program();
+    fixture
+        .files
+        .adapters
+        .publish(&numbered(1, "process"), &bridge::AdapterProcess { process })
+        .unwrap();
+    let _streams = fixture.run(&host, 1, GONE);
+    drop(host);
+    until("the owner to notice", || {
+        fixture.owner_lock_is_free().then_some(())
+    });
+    assert!(
+        !fixture
+            .handle
+            .events
+            .try_iter()
+            .any(|event| matches!(event, Event::Completed(_))),
+        "the adapter still runs"
+    );
+    adapter.kill().unwrap();
+    adapter.wait().unwrap();
+    assert_eq!(
+        fixture.completion(),
+        Completion {
+            reason: EndReason::HostLost,
+            reclaim: Reclaim::Reclaimed
+        }
+    );
+    fixture.assert_everything_is_removed();
+}
+
+/// The program ends because its host did, and the editor reports that as an exit code.
+#[test]
+fn a_program_that_ends_with_its_host_shows_no_exit_code() {
+    for _ in 0..10 {
+        let mut fixture = Fixture::new(limits());
+        fixture.claim();
+        let host = fixture.host(1);
+        let adapter = bridge::AdapterProcess { process: GONE };
+        let files = &fixture.files.adapters;
+        files.publish(&numbered(1, "process"), &adapter).unwrap();
+        let _streams = fixture.run(&host, 1, GONE);
+        drop(host);
+        fixture.notice(&EditorNotice::Exited {
+            restarts: 0,
+            exit_code: 9,
+        });
+        fixture.notice(&EditorNotice::Disconnecting);
+        let completion = until("the end", || {
+            match fixture.handle.next_event(Duration::from_millis(10)) {
+                Some(Event::Completed(completion)) => Some(completion),
+                Some(Event::Exited { .. }) => panic!("it did not end by itself"),
+                _ => None,
+            }
+        });
+        assert_eq!(completion.reason, EndReason::HostLost);
+        assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+    }
+}
+
+/// A session without an owner. Returns its ID and its open directory.
+fn abandoned(store: &Store) -> (SessionId, SessionDir) {
+    let (session, directory, lock) = create(store).unwrap();
+    drop(lock);
+    (session, directory)
+}
+
+fn rewrite_record(directory: &SessionDir, change: impl FnOnce(&mut serde_json::Value)) {
+    let mut record = directory
+        .root
+        .read::<serde_json::Value>(SESSION)
+        .unwrap()
+        .unwrap();
+    change(&mut record);
+    directory.root.remove_file(SESSION).unwrap();
+    directory.root.publish(SESSION, &record).unwrap();
+}
+
+fn start_adapter(directory: &SessionDir) -> FileLock {
+    let lock = FileLock::create(&directory.adapters.file("1.lock")).unwrap();
+    let started = AdapterStarted {
+        protocol: PROTOCOL,
+        adapter: AdapterInstanceId(1),
+        nonce: Nonce::random().unwrap(),
+    };
+    directory
+        .adapters
+        .publish(&numbered(1, "started"), &started)
+        .unwrap();
+    lock
+}
+
+fn classified(store: &Store, session: &SessionId) -> Earlier {
+    classify(store, session, &platform::boot_session().unwrap())
+}
+
+const OVER: Earlier = Earlier::Over { zombies: 0 };
+
+/// Tries to start a session. Returns the notes for the user as well.
+fn begin_within(store: &Store, limit: Duration) -> (Result<NewSession, String>, Vec<String>) {
+    let mut notes = Vec::new();
+    let result = begin(store, limit, &|| false, &mut |note| {
+        notes.push(note.to_owned());
+    });
+    (result.map_err(|error| error.to_string()), notes)
+}
+
+#[test]
+fn only_sessions_that_are_over_are_removed() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = store(temp.path());
+    let (live, _live_files, _live_lock) = create(&store).unwrap();
+    let (over, _) = abandoned(&store);
+    let (unknown, files) = abandoned(&store);
+    drop(start_adapter(&files));
+
+    // The system was restarted since then, whatever else the records say or lack.
+    let (restarted, files) = abandoned(&store);
+    drop(start_adapter(&files));
+    rewrite_record(&files, |record| record["boot"] = json!("another boot"));
+    let (incomplete, files) = abandoned(&store);
+    rewrite_record(&files, |record| record["boot"] = json!("another boot"));
+    files.root.remove_child("gen").unwrap();
+    files.root.remove_file(SessionDir::OWNER_LOCK).unwrap();
+
+    // Another version may mean something else by the same fields.
+    let (foreign, files) = abandoned(&store);
+    rewrite_record(&files, |record| {
+        record["protocol"] = json!(PROTOCOL + 1);
+        record["boot"] = json!("another boot");
+    });
+    // Nothing of this kind is ever made under this name, so nothing is known about it.
+    let empty = SessionId::random().unwrap();
+    store.sessions.create_child(empty.as_str()).unwrap();
+    store.sessions.create_child("not-a-session").unwrap();
+    store
+        .requests
+        .publish(&format!("{over}.json"), &json!({}))
+        .unwrap();
+
+    assert_eq!(classified(&store, &live), Earlier::Owned);
+    for session in [&over, &restarted, &incomplete] {
+        assert_eq!(classified(&store, session), OVER);
+    }
+    for (session, after) in [
+        (&unknown, AfterRestart::Removed),
+        (&foreign, AfterRestart::Kept),
+        (&empty, AfterRestart::Kept),
+    ] {
+        let found = classified(&store, session);
+        assert!(
+            matches!(&found, Earlier::Unconfirmed { may_pass: false, after_restart, .. }
+                if *after_restart == after),
+            "{found:?}"
+        );
+    }
+    let survey = sweep(&store).unwrap();
+    assert!(survey.obstacle.is_some());
+    assert!(survey.notes.is_empty(), "{:?}", survey.notes);
+    let mut kept = [&live, &unknown, &foreign, &empty]
+        .map(ToString::to_string)
+        .to_vec();
+    kept.push("not-a-session".into());
+    kept.sort();
+    assert_eq!(store.sessions.names().unwrap(), kept);
+    assert!(store.requests.names().unwrap().is_empty());
+}
+
+#[test]
+fn a_session_that_is_still_built_is_kept_until_the_compiler_has_ended() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = store(temp.path());
+    let (session, directory) = abandoned(&store);
+    let path = directory.root.file(SessionDir::BUILD_LOCK);
+    let build = FileLock::create_for_children(&path).unwrap();
+    let late = directory.program.file("main");
+    let go = temp.path().join("go");
+    // A compiler whose atc was killed: it still writes its result.
+    let mut compiler = Program::new("/bin/sh")
+        .args([
+            "-c",
+            "while [ ! -e \"$0\" ]; do /bin/sleep 0.02; done; : > \"$1\"",
+        ])
+        .args([&go, &late])
+        .spawn()
+        .unwrap();
+    drop(build);
+    assert_eq!(classified(&store, &session), Earlier::Building);
+    // It does not stop a new session.
+    let mut notes = Vec::new();
+    let (next, _, lock) = begin(&store, Duration::ZERO, &|| false, &mut |note| {
+        notes.push(note.to_owned());
+    })
+    .unwrap();
+    assert!(notes[0].contains("its build still runs"), "{notes:?}");
+    drop(lock);
+    std::fs::write(&go, "").unwrap();
+    assert!(compiler.wait().unwrap().success());
+    assert!(late.exists(), "its directory was still there");
+    assert_eq!(classified(&store, &session), OVER);
+    assert_eq!(sweep(&store).unwrap(), Survey::default());
+    assert!(!store.sessions.contains(next.as_str()).unwrap());
+    assert!(store.sessions.names().unwrap().is_empty());
+}
+
+#[test]
+fn a_second_session_is_refused_while_one_has_an_owner() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = store(temp.path());
+    let begin = || begin(&store, Duration::from_secs(30), &|| false, &mut |_| {});
+    let (_, _files, lock) = begin().unwrap();
+    let error = begin().unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("another debug session is running")
+    );
+    drop(lock);
+    begin().unwrap();
+    assert_eq!(store.sessions.names().unwrap().len(), 1);
+}
+
+#[test]
+fn a_session_waits_for_an_earlier_one_that_is_being_ended() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = store(temp.path());
+    let (earlier, files) = abandoned(&store);
+    let host = start_adapter(&files);
+    let begin = |limit, is_cancelled: &dyn Fn() -> bool| {
+        let mut notes = Vec::new();
+        let result = begin(&store, limit, is_cancelled, &mut |note| {
+            notes.push(note.to_owned());
+        });
+        (result, notes)
+    };
+    let waiting = "waiting for an earlier debug session to end";
+
+    let (result, notes) = begin(Duration::from_millis(250), &|| false);
+    let error = result.unwrap_err().to_string();
+    assert!(
+        error.contains("an earlier debug session has not ended yet"),
+        "{error}"
+    );
+    assert!(error.contains("adapter host"), "{error}");
+    assert_eq!(notes, [waiting]);
+
+    // It can be given up, and other users of the directory are not held up meanwhile.
+    let asked = std::cell::Cell::new(0);
+    let (result, _) = begin(Duration::from_secs(60), &|| {
+        asked.set(asked.get() + 1);
+        asked.get() > 2
+    });
+    assert!(matches!(result, Err(DebuggerError::Cancelled)));
+    assert_eq!(store.sessions.names().unwrap(), [earlier.to_string()]);
+
+    // The host reports that everything ended. What it found decides, not its free lock.
+    let nonce = files
+        .adapters
+        .read::<AdapterStarted>("1.started.json")
+        .unwrap()
+        .unwrap()
+        .nonce;
+    let host = std::cell::Cell::new(Some(host));
+    let (result, notes) = begin(Duration::from_secs(60), &|| {
+        if let Some(host) = host.take() {
+            let result = AdapterResult {
+                nonce: nonce.clone(),
+                end: AdapterEnd::Exited { code: 0 },
+                left: nothing(),
+            };
+            files.adapters.publish("1.result.json", &result).unwrap();
+            drop(host);
+        }
+        false
+    });
+    let (next, ..) = result.unwrap();
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(store.sessions.names().unwrap(), [next.to_string()]);
+}
+
+#[test]
+fn a_session_is_refused_while_a_program_of_an_earlier_one_runs() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = store(temp.path());
+    let (_, files) = abandoned(&store);
+    drop(start_adapter(&files));
+    let (mut adapter, process) = running_program();
+    files
+        .adapters
+        .publish("1.process.json", &bridge::AdapterProcess { process })
+        .unwrap();
+    let begin = || begin(&store, Duration::ZERO, &|| false, &mut |_| {});
+    let error = begin().unwrap_err().to_string();
+    assert!(
+        error.contains(&format!("still running: process {}", process.pid)),
+        "{error}"
+    );
+    assert!(adapter.try_wait().unwrap().is_none(), "it was not ended");
+    adapter.kill().unwrap();
+    adapter.wait().unwrap();
+    begin().unwrap();
+}
+
+/// The program ended and left its descendants in its group, and nobody ended them.
+#[test]
+fn a_session_is_refused_while_descendants_of_an_earlier_program_run() {
+    let fixture = Fixture::new(limits());
+    fixture.claim();
+    let host = fixture.host(1);
+    let mut program = Program::new("/bin/sh")
+        .args(["-c", "/bin/sleep 60 & echo $!; read line"])
+        .process_group(0)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(program.stdout.as_mut().unwrap()),
+        &mut line,
+    )
+    .unwrap();
+    let descendant = platform::identify(line.trim().parse().unwrap())
+        .unwrap()
+        .unwrap();
+    let process = platform::identify(program.id() as i32).unwrap().unwrap();
+    let _streams = fixture.run(&host, 1, process);
+    drop(program.stdin.take());
+    program.wait().unwrap();
+    // What the host of such a session finds and writes.
+    let left = Left {
+        running: vec![descendant],
+        ..Left::default()
+    };
+    let adapter = bridge::AdapterProcess { process: GONE };
+    let files = &fixture.files.adapters;
+    files.publish(&numbered(1, "process"), &adapter).unwrap();
+    fixture.report(host, left);
+    let completion = fixture.completion();
+    assert_eq!(completion.reason, EndReason::Finished);
+    assert!(matches!(completion.reclaim, Reclaim::Unconfirmed { .. }));
+
+    let store = store(&fixture.base);
+    let (result, notes) = begin_within(&store, Duration::from_millis(150));
+    let error = result.unwrap_err();
+    assert!(error.contains(&descendant.pid.to_string()), "{error}");
+    assert!(error.contains("has not ended yet"), "{error}");
+    assert_eq!(notes, ["waiting for an earlier debug session to end"]);
+    assert_eq!(
+        platform::identify(descendant.pid).unwrap(),
+        Some(descendant)
+    );
+    assert_eq!(store.sessions.names().unwrap(), [fixture.id.to_string()]);
+
+    // SAFETY: plain system call. The process was identified just above.
+    unsafe { libc::kill(descendant.pid, libc::SIGKILL) };
+    let (next, ..) = begin_within(&store, WAIT).0.unwrap();
+    assert_eq!(store.sessions.names().unwrap(), [next.to_string()]);
+}
+
+#[test]
+fn a_session_is_refused_while_the_end_of_an_earlier_one_is_not_confirmed() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = store(temp.path());
+    let refused = |limit| {
+        let (result, notes) = begin_within(&store, limit);
+        let error = result.unwrap_err();
+        assert!(error.contains("not confirmed to have ended"), "{error}");
+        assert!(error.contains("estart macOS"), "{error}");
+        (error, notes)
+    };
+    let forget = |session: &SessionId| store.sessions.remove_child(session.as_str()).unwrap();
+
+    // Another version of atc made it, whatever its files seem to say. Waiting is in vain. After
+    // a restart nothing of it can run, but this version does not recognize it then either.
+    let (foreign, files) = abandoned(&store);
+    let host = start_adapter(&files);
+    rewrite_record(&files, |record| record["protocol"] = json!(PROTOCOL + 1));
+    for host in [Some(host), None] {
+        let (error, notes) = refused(WAIT);
+        assert!(error.contains("another version of atc"), "{error}");
+        assert!(error.contains("after the restart, remove them yourself"));
+        assert!(error.contains(&foreign.to_string()), "{error}");
+        assert!(notes.is_empty(), "{notes:?}");
+        drop(host);
+    }
+    assert_eq!(store.sessions.names().unwrap(), [foreign.to_string()]);
+    forget(&foreign);
+
+    // The adapter disappeared while it was creating the program.
+    let (launching, files) = abandoned(&store);
+    drop(start_adapter(&files));
+    let nonce = Nonce::random().unwrap();
+    let request = GenerationRequest {
+        session: launching.clone(),
+        adapter: AdapterInstanceId(1),
+        adapter_nonce: nonce.clone(),
+        generation: ExecutionGeneration::FIRST,
+        nonce: nonce.clone(),
+    };
+    let file = reference(&files.owner_lock()).unwrap();
+    let ready = Ready {
+        session: launching.clone(),
+        adapter: AdapterInstanceId(1),
+        generation: ExecutionGeneration::FIRST,
+        nonce,
+        answer: ReadyAnswer::Launch {
+            stdin: file.clone(),
+            stdout: file.clone(),
+            stderr: file,
+            cwd: "/".into(),
+        },
+    };
+    files
+        .generations
+        .publish("1.request.json", &request)
+        .unwrap();
+    files.generations.publish("1.ready.json", &ready).unwrap();
+    let process = bridge::AdapterProcess { process: GONE };
+    files.adapters.publish("1.process.json", &process).unwrap();
+    let (error, notes) = refused(WAIT);
+    assert!(
+        error.contains("while it was starting the program"),
+        "{error}"
+    );
+    assert!(notes.is_empty(), "{notes:?}");
+    // The system was restarted.
+    rewrite_record(&files, |record| record["boot"] = json!("another boot"));
+    let (next, ..) = begin_within(&store, Duration::ZERO).0.unwrap();
+    assert_eq!(store.sessions.names().unwrap(), [next.to_string()]);
+    forget(&next);
+
+    // A lookup that fails can succeed later, so it is repeated. Process 1 belongs to another
+    // user.
+    let (_, files) = abandoned(&store);
+    drop(start_adapter(&files));
+    let process = bridge::AdapterProcess {
+        process: ProcessId { pid: 1, ..GONE },
+    };
+    files.adapters.publish("1.process.json", &process).unwrap();
+    let (error, notes) = refused(Duration::from_millis(150));
+    assert!(error.contains("cannot be looked up"), "{error}");
+    assert_eq!(notes, ["waiting for an earlier debug session to end"]);
+}
+
+#[test]
+fn what_does_not_run_does_not_stop_a_new_session() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = store(temp.path());
+    let (_, files) = abandoned(&store);
+    drop(start_adapter(&files));
+    let started = files.adapters.read::<AdapterStarted>("1.started.json");
+    let result = AdapterResult {
+        nonce: started.unwrap().unwrap().nonce,
+        end: AdapterEnd::Exited { code: 0 },
+        left: Left {
+            zombies: vec![GONE],
+            ..nothing()
+        },
+    };
+    files.adapters.publish("1.result.json", &result).unwrap();
+    // Its files cannot be removed.
+    files.io.create_file("1.out", b"").unwrap();
+    let io = files.io.path().to_path_buf();
+    let mode = |path: &Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(&io, 0o500);
+    let (result, notes) = begin_within(&store, Duration::ZERO);
+    let (next, _, locks) = result.unwrap();
+    assert!(notes[0].contains("1 ended process(es)"), "{notes:?}");
+    assert!(notes[1].contains("files of an earlier session are left"));
+    assert_eq!(store.sessions.names().unwrap(), [next.to_string()]);
+
+    drop(locks);
+    let left = store.partial.names().unwrap();
+    mode(&store.partial.file(&left[0]).join("io"), 0o700);
+    assert_eq!(sweep(&store).unwrap(), Survey::default());
+    assert!(store.partial.names().unwrap().is_empty());
+}
+
+/// The owner lock is given up to end the processes. The owner still needs the files then.
+#[test]
+fn files_are_not_removed_while_the_former_owner_uses_them() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = store(temp.path());
+    let (earlier, files, mut locks) = create(&store).unwrap();
+    locks.owner = None;
+    assert!(!is_locked(&files.owner_lock()).unwrap());
+    // Everything has ended, but the owner has not seen that yet.
+    let (result, _) = begin_within(&store, Duration::from_millis(150));
+    let error = result.unwrap_err();
+    assert!(
+        error.contains("its atc process has not finished"),
+        "{error}"
+    );
+    assert_eq!(store.sessions.names().unwrap(), [earlier.to_string()]);
+    assert!(remove_session(&store, &earlier, locks).is_ok());
+    let (next, ..) = begin_within(&store, Duration::ZERO).0.unwrap();
+
+    // It is killed instead.
+    assert_eq!(classified(&store, &next), OVER);
+}
+
+#[test]
+fn an_end_that_another_session_waits_for_is_not_disturbed() {
+    for _ in 0..20 {
+        let fixture = Fixture::new(limits());
+        fixture.claim();
+        let host = fixture.host(1);
+        let _streams = fixture.run(&host, 1, GONE);
+        let base = fixture.base.clone();
+        fixture.handle.end_handle().force();
+        until("the released lock", || {
+            fixture.owner_lock_is_free().then_some(())
+        });
+        let next = std::thread::spawn(move || begin_within(&store(&base), WAIT).0.map(|_| ()));
+        std::thread::sleep(Duration::from_millis(30));
+        let started = Instant::now();
+        fixture.report_end(
+            host,
+            AdapterEnd::Stopped {
+                cause: bridge::StopCause::OwnerGone,
+            },
+            nothing(),
+        );
+        assert_eq!(
+            fixture.completion(),
+            Completion {
+                reason: EndReason::Requested,
+                reclaim: Reclaim::Reclaimed
+            }
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        next.join().unwrap().unwrap();
+    }
+}
+
+/// Files that disappear tell nothing, and later sessions learn that too.
+#[test]
+fn lost_records_never_prove_that_the_processes_ended() {
+    type Lose = fn(&Fixture);
+    let remove = |fixture: &Fixture, name: &str| {
+        std::fs::remove_file(fixture.files.root.path().join(name)).unwrap();
+    };
+    let cases: [(&str, Lose, bool); 3] = [
+        (
+            "the session",
+            |fixture| std::fs::remove_dir_all(fixture.files.root.path()).unwrap(),
+            false,
+        ),
+        (
+            "the state directory",
+            |fixture| std::fs::remove_dir_all(&fixture.base).unwrap(),
+            false,
+        ),
+        (
+            "its adapters",
+            |fixture| std::fs::remove_dir_all(fixture.files.adapters.path()).unwrap(),
+            false,
+        ),
+    ];
+    let names = [
+        "session.json",
+        "adapters/1.lock",
+        "adapters/1.started.json",
+        "gen/1.request.json",
+        "gen/1.ready.json",
+        "gen/1.launched.json",
+        "gen/1.guard.json",
+    ];
+    let check = |what: &str, lose: &dyn Fn(&Fixture), reports: bool| {
+        let fixture = Fixture::new(Limits {
+            report: Duration::from_millis(100),
+            ..limits()
+        });
+        fixture.claim();
+        let host = fixture.host(1);
+        let _streams = fixture.run(&host, 1, GONE);
+        lose(&fixture);
+        if reports {
+            fixture.report(host, nothing());
+        } else {
+            drop(host);
+        }
+        let completion = fixture.completion();
+        let Reclaim::Unconfirmed {
+            directory: Some(directory),
+            detail,
+        } = completion.reclaim
+        else {
+            panic!("{what}: {completion:?}");
+        };
+        assert!(detail.contains("disappeared"), "{what}: {detail}");
+        let store = store(&fixture.base);
+        assert_eq!(directory, store.sessions.file(fixture.id.as_str()));
+        let error = begin_within(&store, Duration::ZERO).0.unwrap_err();
+        assert!(error.contains("not confirmed to have ended"), "{what}");
+        assert!(error.contains("disappeared"), "{what}: {error}");
+        // After a restart it is an ordinary old session.
+        let files = store.sessions.open_child(fixture.id.as_str()).unwrap();
+        let mut record = SessionRecord::read(&files).unwrap();
+        record.boot = "another boot".into();
+        files.remove_file(SESSION).unwrap();
+        files.publish(SESSION, &record).unwrap();
+        begin_within(&store, Duration::ZERO).0.unwrap();
+        assert!(!directory.exists());
+    };
+    for (what, lose, reports) in cases {
+        check(what, &lose, reports);
+    }
+    for name in names {
+        let reports = !name.starts_with("adapters/1.lock");
+        check(name, &|fixture| remove(fixture, name), reports);
+    }
+}
+
+#[test]
+fn a_busy_state_directory_does_not_hold_atc_forever() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = store(temp.path());
+    let held = FileLock::wait(&store.root.file(Store::LOCK), WAIT, &|| false).unwrap();
+    let result = begin(&store, Duration::ZERO, &|| true, &mut |_| {});
+    assert!(matches!(result, Err(DebuggerError::Cancelled)));
+    let result = begin(&store, Duration::ZERO, &|| false, &mut |_| {});
+    assert!(matches!(result, Err(DebuggerError::Busy(message)) if message.contains("busy")));
+    drop(held);
+}
+
+#[test]
+fn a_session_whose_files_cannot_be_removed_yet_has_still_ended() {
+    let fixture = Fixture::new(limits());
+    fixture.claim();
+    let host = fixture.host(1);
+    let _streams = fixture.run(&host, 1, GONE);
+    let store = store(&fixture.base);
+    let held = FileLock::wait(&store.root.file(Store::LOCK), WAIT, &|| false).unwrap();
+    fixture.report(host, nothing());
+    let completion = fixture.completion();
+    assert_eq!(completion.reason, EndReason::Finished);
+    assert!(matches!(
+        completion.reclaim,
+        Reclaim::ReclaimedWithWarning { zombies: 0, files: Some(message) } if message.contains("busy")
+    ));
+    drop(held);
+    assert_eq!(sweep(&store).unwrap(), Survey::default());
+    fixture.assert_everything_is_removed();
+}
+
+/// The editor reports the end of its debug session at any moment, also while the files are
+/// removed. It uses paths, as the extension does.
+#[test]
+fn a_late_notice_of_the_editor_does_not_disturb_the_end() {
+    for _ in 0..20 {
+        let fixture = Fixture::new(limits());
+        fixture.claim();
+        let host = fixture.host(1);
+        let _streams = fixture.run(&host, 1, GONE);
+        let status = fixture.files.status.path().to_path_buf();
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let is_finished = Arc::clone(&finished);
+        let editor = std::thread::spawn(move || {
+            while !is_finished.load(std::sync::atomic::Ordering::SeqCst) {
+                let temporary = status.join(".x.tmp");
+                if std::fs::write(&temporary, "{\"event\":\"ended\"}").is_ok() {
+                    let _ = std::fs::hard_link(&temporary, status.join("1.json"));
+                    let _ = std::fs::remove_file(&temporary);
+                }
+            }
+        });
+        fixture.report(host, nothing());
+        let completion = fixture.completion();
+        finished.store(true, std::sync::atomic::Ordering::SeqCst);
+        editor.join().unwrap();
+        assert_eq!(
+            completion,
+            Completion {
+                reason: EndReason::Finished,
+                reclaim: Reclaim::Reclaimed
+            }
+        );
+        fixture.assert_everything_is_removed();
+    }
+}
+
+#[test]
+fn only_a_live_session_with_a_request_can_be_claimed() {
+    let fixture = Fixture::new(limits());
+    let store = store(&fixture.base);
+    assert_eq!(claimable(&store, &fixture.id), Ok(()));
+    assert!(claimable(&store, &SessionId::random().unwrap()).is_err());
+    // The source was saved again after the build.
+    let source = fixture.base.with_file_name("contest").join("A.cpp");
+    let text = std::fs::read(&source).unwrap();
+    std::fs::write(&source, "\nint main() {}\n").unwrap();
+    let message = claimable(&store, &fixture.id).unwrap_err();
+    assert!(
+        message.contains("A.cpp was changed after it was built"),
+        "{message}"
+    );
+    std::fs::write(&source, text).unwrap();
+    let (abandoned, files, lock) = create(&store).unwrap();
+    files
+        .root
+        .publish(
+            REQUEST,
+            &Request {
+                session: abandoned.clone(),
+                ..fixture
+                    .files
+                    .root
+                    .read::<Request>(REQUEST)
+                    .unwrap()
+                    .unwrap()
+            },
+        )
+        .unwrap();
+    assert_eq!(claimable(&store, &abandoned), Ok(()));
+    drop(lock);
+    assert!(claimable(&store, &abandoned).unwrap_err().contains("ended"));
+}
+
+#[test]
+fn dropping_the_handle_ends_the_session() {
+    let fixture = Fixture::new(limits());
+    let Fixture {
+        _temp,
+        base,
+        handle,
+        ..
+    } = fixture;
+    drop(handle);
+    assert!(store(&base).sessions.names().unwrap().is_empty());
+}

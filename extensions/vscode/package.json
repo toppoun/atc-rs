@@ -1,0 +1,58 @@
+{
+  "name": "atc-debugger",
+  "displayName": "atc Debugger",
+  "description": "Runs debug sessions that are started with `atc debugger start` in VS Code's debug UI.",
+  "publisher": "toppoun",
+  "version": "0.0.1",
+  "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/toppoun/atc-rs.git",
+    "directory": "extensions/vscode"
+  },
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Debuggers"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "The extension runs the programs of the workspace."
+    },
+    "virtualWorkspaces": false
+  },
+  "contributes": {
+    "breakpoints": [
+      {
+        "language": "cpp"
+      }
+    ],
+    "debuggers": [
+      {
+        "type": "atc",
+        "label": "atc"
+      }
+    ],
+    "configuration": {
+      "title": "atc Debugger",
+      "properties": {
+        "atc.executablePath": {
+          "type": "string",
+          "default": "atc",
+          "scope": "machine",
+          "markdownDescription": "The `atc` command. Give an absolute path when `atc` is not in the `PATH` of VS Code."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "test": "node --test"
+  }
+}

@@ -3,6 +3,8 @@ mod batch;
 mod config;
 mod contest;
 mod create;
+#[cfg(target_os = "macos")]
+mod debugger;
 mod doctor;
 mod init;
 mod login;
@@ -31,6 +33,8 @@ pub(crate) use contest::contest;
 #[cfg(test)]
 pub(crate) use create::create_source_from_templates;
 pub(crate) use create::{create, create_source};
+#[cfg(target_os = "macos")]
+pub(crate) use debugger::debugger;
 pub(crate) use doctor::doctor;
 pub(crate) use init::init;
 pub(crate) use login::login;
@@ -77,6 +81,16 @@ use crate::runner::{self, ExecutionOutcome};
 use crate::template::{builtin_template, resolve_source_template_in};
 #[cfg(test)]
 use std::time::Duration;
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn debugger(
+    _command: crate::cli::DebuggerCommand,
+) -> Result<std::process::ExitCode, AppError> {
+    Err(crate::debugger::DebuggerError::Unsupported(
+        "the interactive debugger is available only on macOS for now".into(),
+    )
+    .into())
+}
 
 #[derive(Clone, Copy)]
 struct ContestUpdateChecks<'a> {
