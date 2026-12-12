@@ -1,6 +1,6 @@
 # DBG0 PoC の再現資料
 
-開発者向け。[POC_RESULTS.md](../POC_RESULTS.md) の検証（Windows）と、[MACOS_POC_RESULTS.md](../MACOS_POC_RESULTS.md) の検証（macOS、下の「DBG0-M（macOS）」）を再現するための調査用の資料です。製品コード・テスト基盤ではありません。`cargo` のビルドやテスト、CI からは使いません。実行ログ・バイナリ・VS Code の一時プロファイルは、リポジトリの外の作業ディレクトリにだけ書きます（`prepare.py` と `vscode_driver.py` はリポジトリの中を作業ディレクトリにすると停止します）。
+開発者向け。[POC_RESULTS.md](../POC_RESULTS.md) の検証（Windows）と、[MACOS_POC_RESULTS.md](../MACOS_POC_RESULTS.md) の検証（macOS、下の「DBG0-M（macOS）」）、[WINDOWS_LLDB_COMPARISON.md](../WINDOWS_LLDB_COMPARISON.md) の検証（Windows の lldb-dap、下の「DBG0-W3（Windows の lldb-dap）」）を再現するための調査用の資料です。製品コード・テスト基盤ではありません。`cargo` のビルドやテスト、CI からは使いません。実行ログ・バイナリ・VS Code の一時プロファイルは、リポジトリの外の作業ディレクトリにだけ書きます（`prepare.py` と `vscode_driver.py` はリポジトリの中を作業ディレクトリにすると停止します）。
 
 ## 内容
 
@@ -170,3 +170,64 @@ python3 -I -B scripts/m_fifo.py <work> selftest
 - `m_vscode.py` は、シナリオごとに隔離した VS Code のウィンドウを一時的に開き、結果を書いた後にそのインスタンスだけ終了します。利用者の VS Code の設定・拡張機能・ウィンドウは使いません。プロセスを終了させるのは、自分が起動した VS Code の子孫か、実行ごとのタグ・状態ディレクトリをコマンドラインに含むプロセスで、開始時刻が記録と一致するものだけです。
 - `m_vscode.py screen` は、隔離したインスタンスを `--remote-debugging-port`（既定 9339、`ATC_DBGM_CDP_PORT`）付きで起動し、`<work>/vsc/` に画面を保存します。実行中は 127.0.0.1 でそのポートが開くので、共有の環境では使わないでください。画像はリポジトリに入れないでください。`ATC_DBGM_HOLD` 秒だけ止めたままにできます。
 - `m_reap.py` の `*_setsid` は、グループを離れた子孫が残ることを確かめるシナリオです。残ったプロセスは実行ごとのタグで特定して終了します。
+
+## DBG0-W3（Windows の lldb-dap）
+
+結果は [WINDOWS_LLDB_COMPARISON.md](../WINDOWS_LLDB_COMPARISON.md) にあります。`dap_client.py`、`w2_pipe_server.py`、`w2_adapter_host.py` の定義、`w2_safe_printers.py`、`m_lldb_gen.py`、`m_cdp.js`、`cpp/m_*.cpp` は変更せずに再利用します。
+
+| 場所 | 内容 |
+| --- | --- |
+| `cpp/w3_acl.cpp` | `bits/stdc++.h`・C++23・ACL を使う、提出コードに近いプログラム。ACL がなければその部分を省く |
+| `cpp/w3_spawn.cpp` | 子と孫を起動する。`breakaway` で Job からの離脱を試みる |
+| `scripts/w3_env.py` | 2 つの LLDB とツールチェーンの場所、ビルド、プロセス木の列挙（親子の生成時刻を照合）。各スクリプトは最初に自分を Job に入れるので、途中で止まっても何も残らない |
+| `scripts/w3_prepare.py` | 作業ディレクトリ（空白入りの `dbgw3 poc`）、入力、ビルド |
+| `scripts/w3_dap.py` | lldb-dap のセッション。能力（`caps`）、起動方法（`variants`）、基本操作と Pause（`basic`） |
+| `scripts/w3_locals.py` | 変数表示（`states`）、未構築のコンテナの展開と応答停止（`garbage=<変数>[,秒[,raw またはインデックス[,停止位置]]]`）、登録された表示処理（`formatters`）、Watch 式（`watch`）、ビルドのフラグ（`flags`）、要約の設定（`summaries`）、部分取得（`partial`）、GDB での同じ測定（`gdb`） |
+| `scripts/w3_owner.py` | 所有者（atc-rs の代わり）。ロック、入力スナップショット、世代ごとの名前付きパイプ。`arm`・`check` は LLDB の `platform shell` から呼ぶ要求側、`serve` は強制終了の試験用 |
+| `scripts/w3_lldb_gen.py` | `m_lldb_gen.py` に Windows で必要な環境変数を加えた起動フック。Python ありの LLDB 専用 |
+| `scripts/w3_restart.py` | 再実行されるコマンド（`hooks`）、Restart・拒否・無応答・開けない受け口（`restart`・`refuse`・`silent`・`fault`）、`stdio` だけの場合、GDB の `main` の先頭での確認（`gdb_entry`。グローバル変数の初期化やコンストラクタより後） |
+| `scripts/w3_stdio.py` | バイト列、cwd、バッファリング、大量・無限の出力、異常終了、取消 |
+| `scripts/w3_adapter_host.py` | 所有者のロックの解放を待ち、Job が空になってからロックを放すアダプタホスト。LLDB と GDB で共通。正常回収の記録は残さないので、ロックだけではホストの異常終了と区別できない |
+| `scripts/w3_reap.py` | 終わり方ごとの残存プロセス。`=gdb` を付けると GDB で実行する |
+| `scripts/w3_paths.py` | 非 ASCII のパス、表記の違い、ジャンクション、DLL、環境変数 |
+| `scripts/w3_safe_printers.py` | `w2_safe_printers.py` に、GCC 16.1 の `unordered_map` の欠落の補正を加えたもの（GDB 用） |
+| `vscode-ext-w3/`、`scripts/w3_vscode.py` | 隔離した VS Code での確認。日本語と空白を含む Workspace を使う |
+
+### 前提
+
+- DBG0 と同じ MSYS2 UCRT64 の g++・GDB、VS Code、Python 3。画面の確認（`screen*`）には Node.js。
+- LLDB の場所は環境変数で指定します。版の違う DLL が混ざらないように、23.1.7-1 は MSYS2 に入れず、別のディレクトリに展開してください。
+
+| 環境変数 | 既定値 |
+| --- | --- |
+| `ATC_W3_UCRT` | `C:\msys64\ucrt64\bin` |
+| `ATC_W3_LLDB22`（Python ありの LLDB） | `ATC_W3_UCRT` と同じ |
+| `ATC_W3_LLDB23`（Python なしの LLDB） | なし（`23` を指定する場合は必須） |
+| `ATC_W3_NODE`・`ATC_W3_CDP_PORT` | `PATH` の `node`・9341 |
+
+引数の `22`・`23` は、それぞれ `ATC_W3_LLDB22`・`ATC_W3_LLDB23` を選ぶ名前です。新しい版を試す場合は、`ATC_W3_LLDB22` にその `bin` を指定して `22` で実行し、結果を 22.1.8 の記録と比べます。
+
+### 手順
+
+`<work>` はリポジトリの外のディレクトリ、`<poc>` は `<work>\dbgw3 poc` です。Python は `-I -B` で実行してください。
+
+```powershell
+python -I -B scripts\w3_prepare.py <work>
+```
+
+| 検証 | コマンドの引数 |
+| --- | --- |
+| 能力・起動方法・基本操作 | `w3_dap.py "<poc>" 22 caps variants basic` |
+| 変数表示 | `w3_locals.py "<poc>" 22 states formatters watch flags summaries partial` |
+| 応答停止 | `w3_locals.py "<poc>" 22 garbage=um,20 garbage=um,20,raw garbage=m,20,1900000000` |
+| GDB との比較 | `w3_locals.py "<poc>" 22 gdb gdb=w2_safe_printers.py` |
+| 起動・Restart・世代 | `w3_restart.py "<poc>" 22 hooks once=script restart=script refuse=script silent=script fault=script:no-stdin fault=script:no-stderr fault=script:no-stderr-2 stdio_fault stdio_restart gdb_entry` |
+| 入出力 | `w3_stdio.py "<poc>" 22 bytes cwd buffering bigout flood reader_gone crash not_started` |
+| 回収 | `w3_reap.py "<poc>" 22 direct_disconnect host_disconnect host_kill_host host_owner_killed host_hang host_cancel owner_stalled host_owner_killed=gdb` |
+| パス・DLL | `w3_paths.py "<poc>" 22 compiler nonascii source_map spelling dll environment` |
+| VS Code | `w3_vscode.py <work> 22 claim steps restart restart_refuse restart_silent cancel stop kill_adapter kill_host kill_exthost kill_main owner_killed` |
+| VS Code の画面 | `w3_vscode.py <work> 22 screen screen_summaries screen_garbage screen_pause` |
+
+- 各スクリプトは結果を JSON で標準出力に書き、DAP の送受信を `<poc>\dap-w3-*.log` に残します。
+- `garbage` の `raw`・大きいインデックスと `partial` は、CPU とメモリを使い続ける要求を出します。時間（既定 60 s）とメモリ（2 GiB）の上限で、アダプタを強制終了します。
+- `w3_vscode.py` は隔離した VS Code のウィンドウを一時的に開き、そのインスタンスだけを終了します。`screen*` の実行中は 127.0.0.1 でデバッグ用のポートが開きます。画像は `<work>\vscw3` に保存されるので、リポジトリに入れないでください。

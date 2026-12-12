@@ -1,0 +1,17 @@
+{
+  "name": "atc-dbgw3-poc",
+  "displayName": "atc DBG0-W3 PoC (temporary)",
+  "publisher": "atcpoc",
+  "version": "0.0.4",
+  "engines": { "vscode": "^1.90.0" },
+  "activationEvents": ["onStartupFinished"],
+  "main": "./extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": { "supported": false, "description": "Starts a debugger for files in the workspace." }
+  },
+  "contributes": {
+    "debuggers": [
+      { "type": "atc-lldb-w3", "label": "atc lldb-dap (DBG0-W3 PoC)", "languages": ["cpp"] }
+    ]
+  }
+}

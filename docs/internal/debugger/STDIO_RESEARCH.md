@@ -116,9 +116,17 @@ DBG0 の時点では NOT RUN でした。2026-12-12 の macOS 実機の結果は
 - stdout の FIFO がないと、LLDB は同じパスに通常のファイルを作って成功を返します。所有者が FIFO を作ってから応答し、起動フックが開く前に種類を確かめる必要があります。
 - バッファリングは Windows と同じ傾向で、`endl`・`flush` のない `cout`・`printf` は停止中に見えません（仕様上の制限）。libc++ では `sync_with_stdio(false)` でも順序は変わりませんでした。
 
+### 5.1 Windows の lldb-dap（DBG0-W3 で実施）
+
+LLDB 22.1.8 と 23.1.7-1 の結果です（[WINDOWS_LLDB_COMPARISON.md](WINDOWS_LLDB_COMPARISON.md) 6〜7 章）。
+
+- `stdio` でファイルと名前付きパイプを指定でき、入力のバイト列は通常実行と一致しました。名前が固定なので、Restart で世代を分けるには `launchCommands` を使います。
+- 開けないリダイレクト先はエラーになりません。`process launch -s` で入口に止め、両方のパイプの接続を所有者が確かめてから進めると、プログラムを続行する前に検出できました。
+- GDB でも、`stopAtBeginningOfMainSubprogram` で `main` の先頭に止めれば、同じ確認ができました。ただし、グローバル変数の初期化やコンストラクタはその前に実行されるので、利用者のコードが動く前の確認ではありません。
+
 ## 6. 推奨
 
 - stdin: セッションごとの入力ファイル。サンプル、User Input、Stress の反例を、開始時点のバイト列でスナップショットにする。
 - stdout・stderr: Windows は atc-rs が読み手の名前付きパイプ、macOS は FIFO（DBG0-M で成立を確認）。ファイルは代替。実行世代は接続やファイルから推測せず、世代の要求（GDB DAP は拡張機能のアダプタ生成時、lldb-dap は起動フック）と所有者の応答（世代のハンドシェイク）で確定する。所有者は世代 `n` を確定してから、その世代だけの受け口（パイプのインスタンス）を用意する（[WINDOWS_FOLLOWUP.md](WINDOWS_FOLLOWUP.md) 5.2。DBG0 の「1 回の接続を 1 回の実行世代とする」案は撤回）。
 - stdout と stderr を別々に読み続け、既存の通常実行の上限（8 MiB）まで保持し、超過分は読み捨てて、切り詰め（捨てたバイト数）を記録する。上限に達しただけではプログラムを止めない（W2 で修正。DBG0 の「読むのをやめる」案は撤回）。
-- リダイレクトの失敗は GDB が報告しないので、所有者が世代の stdout・stderr の両方への接続を確かめる（[WINDOWS_FOLLOWUP.md](WINDOWS_FOLLOWUP.md) 6.3）。
+- リダイレクトの失敗は GDB も LLDB も報告しないので、所有者が世代の stdout・stderr の両方への接続を確かめる（[WINDOWS_FOLLOWUP.md](WINDOWS_FOLLOWUP.md) 6.3）。確かめる時点は、起動時の停止（GDB は `main` の先頭、LLDB は入口）にし、続行するときは利用者自身のブレークポイントを飛ばさない（DBG0-W3）。

@@ -105,6 +105,23 @@ macOS では、Command Line Tools 付属の Apple 版 lldb-dap（lldb-1703.0.234
 
 VS Code の挙動（DBG0-M で確認）: lldb-dap では Restart で `restart` が同じアダプタに送られ、`createDebugAdapterDescriptor`・Tracker・`DebugConfigurationProvider` は再実行されません。`initialize` の応答から `supportsRestartRequest` を外すと、Windows の GDB DAP と同じく同じ `DebugSession.id` でアダプタを作り直します（[MACOS_POC_RESULTS.md](MACOS_POC_RESULTS.md) 8.2）。
 
+### Windows の lldb-dap の比較（DBG0-W3）
+
+2026-12-12 に、MSYS2 UCRT64 の LLDB 22.1.8（Python あり）と 23.1.7-1（Python なし。調査日の配布版）を実機で比較しました（[WINDOWS_LLDB_COMPARISON.md](WINDOWS_LLDB_COMPARISON.md)）。上の表の Windows の lldb-dap の NOT RUN は、この結果で置き換えます。
+
+| 項目 | LLDB 22.1.8 | LLDB 23.1.7-1 |
+| --- | --- | --- |
+| libstdc++ のコンテナ | 正しい（`unordered_*` を含む） | **要素があっても `size=0`**。表示の処理が Python のクラスのため |
+| 入出力の指定 | `stdio`、`launchCommands` とも名前付きパイプを使える | 同じ |
+| 開けないリダイレクト先 | エラーなしで、その系統だけ擬似コンソールになる | 同じ |
+| Restart | アダプタ内。`launchCommands` だけ再実行 | 同じ |
+| Python なしの世代の受け渡し | `platform shell`・`command source` で成立 | 同じ |
+| ブレークポイントの検証表示 | 正常（macOS の Apple 版の不具合なし） | 正常 |
+| 非 ASCII のパス | 制約なし | 制約なし |
+| プロセスの構成 | lldb-dap が直接デバッグ | `lldb-server.exe` が子として加わる |
+
+結論: Windows は GDB DAP を暫定採用します（レビューで決定）。現在の配布版の LLDB が変数表示の条件を満たさないためです。Windows の実装の直前に、Python を戻した版（23.1.7-2 以降）を 1 回だけ確認し、22.1.8 と同じ結果になれば切り替えを検討します。
+
 ### 推奨と移行コスト
 
 - MVP は **B** を推奨します。拡張機能は「要求の受け取り、`startDebugging`、状態の通知、終了要求の実行」だけを持ち、デバッグ状態の正本はアダプタ、準備と資源は atc-rs が持ちます。

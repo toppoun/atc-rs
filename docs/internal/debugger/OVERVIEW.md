@@ -1,6 +1,6 @@
 # インタラクティブデバッガ DBG0: 結論と推奨方式
 
-開発者向け。2026-12-11 に `master`（`1f76599`）から作成した `feat/interactive-debugger` で行った技術調査（DBG0、コミット `e9f7f6b`）と、そのレビュー後の Windows 追加調査（DBG0-W2）、2026-12-12 の macOS 実機調査（DBG0-M、`86a88ff`）の要約です。製品コード・テスト・CI・`Cargo.toml` は変更していません。設計案は確定していません。現行の仕様ではなく、DBG1 以降の判断材料です。
+開発者向け。2026-12-11 に `master`（`1f76599`）から作成した `feat/interactive-debugger` で行った技術調査（DBG0、コミット `e9f7f6b`）と、そのレビュー後の Windows 追加調査（DBG0-W2）、2026-12-12 の macOS 実機調査（DBG0-M、`86a88ff`）、同日の Windows の lldb-dap の比較検証（DBG0-W3、`8378706`）の要約です。DBG0 の主要な技術調査は終了しました。レビュー後の決定（macOS は Apple 版 lldb-dap、Windows は GDB DAP を暫定採用、DBG1 は macOS から）と、設計・実装の注意事項は [DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md) の「DBG0 の終了と DBG1 以降の決定事項」にあります。製品コード・テスト・CI・`Cargo.toml` は変更していません。設計案は確定していません。現行の仕様ではなく、DBG1 以降の判断材料です。
 
 ## 1. 文書の構成
 
@@ -12,7 +12,8 @@
 | [POC_RESULTS.md](POC_RESULTS.md) | DBG0 の実機検証の環境・手順・結果・実際の通信例 |
 | [MACOS_POC_RESULTS.md](MACOS_POC_RESULTS.md) | DBG0-M の macOS 実機調査（Apple 版 lldb-dap、起動フックによる入出力と世代、FIFO、libc++ の変数表示、Restart の 3 案、グループガードとアダプタホストによる回収、パスとビルド、VS Code の画面確認、Windows との比較） |
 | [WINDOWS_FOLLOWUP.md](WINDOWS_FOLLOWUP.md) | DBG0-W2 の追加調査（Locals の失敗の原因と回避、アダプタの再比較、終了・回収、Restart と世代、出力の上限と名前付きパイプ、文字列の `args`、非 ASCII のパス、UI 非依存性、Watch との共存、エディタ連携プロトコル、macOS への引き継ぎ） |
-| [ARCHITECTURE_OPTIONS.md](ARCHITECTURE_OPTIONS.md) | 状態の所有者、依存方向、公開操作の境界、既存の実行基盤・Watch との接続、障害時の扱い |
+| [WINDOWS_LLDB_COMPARISON.md](WINDOWS_LLDB_COMPARISON.md) | DBG0-W3 の Windows の lldb-dap の比較（LLDB 22.1.8 と 23.1.7-1 の変数表示、Python に依存しない Restart と世代の管理、所有者の消失時の回収、日本語のパス、DLL、GDB 方式の残課題への効果、両 OS の統一の判断） |
+| [ARCHITECTURE_OPTIONS.md](ARCHITECTURE_OPTIONS.md) | 状態の所有者、依存方向、公開操作の境界、既存の実行基盤・Watch との接続、障害時の扱い、初期の設計と追記の不整合の整理（12 章） |
 | [VISUALIZATION_EXTENSION.md](VISUALIZATION_EXTENSION.md) | 将来の独自可視化への拡張経路 |
 | [DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md) | MVP までの段階的な計画 |
 | [poc/README.md](poc/README.md) | 再現資料（スクリプト、C++、試作拡張機能）と手順 |
@@ -32,13 +33,20 @@
 6. **終了・回収**: GDB を直接起動すると、被デバッグプロセスが起動した孫プロセスが残ります。アダプタホスト（自分を `KILL_ON_JOB_CLOSE` の Job Object に入れてから GDB を起動する薄いプロセス）を挟むと、Extension Host や VS Code 本体を強制終了しても、孫まで含めて回収できました [実機]。所有者のロックの解放は、デバッグ対象の終了を意味しません。
 7. **macOS**（DBG0-M）: Command Line Tools 付属の Apple 版 lldb-dap だけで MVP が成立しました（[MACOS_POC_RESULTS.md](MACOS_POC_RESULTS.md)）。この版では `stdio` が使えないので、`launchCommands` で LLDB の Python の起動フックを呼び、FIFO を開いて起動します。自動入力・EOF・ターミナルなし・stdout と stderr の分離・停止中の出力、libc++ の Locals（未構築の値があっても全体は失敗しない）、Restart（lldb-dap が自分で処理し、起動フックで世代を確定）、子・孫の回収（グループガード＋アダプタホスト）、日本語のパスを確認し、VS Code の隔離したインスタンスで矢印・Locals・STL の展開・Call Stack を画面で確認しました。残る問題は、ブレークポイントの未検証の表示、未構築のコンテナの展開での応答停止、開発者ツールの権限の初回設定です。
 
+8. **Windows の lldb-dap**（DBG0-W3）: **Windows は GDB DAP を暫定採用し、両 OS の LLDB 系への統一は現時点では行いません**（[WINDOWS_LLDB_COMPARISON.md](WINDOWS_LLDB_COMPARISON.md)）。
+   - MSYS2 が現在配布している LLDB 23.1.7-1 は Python なしで、libstdc++ のコンテナを、要素があってもエラーなしで `size=0` と表示します [実機]。MVP の最優先の条件を満たしません。
+   - Python ありの LLDB 22.1.8 は必須条件をすべて満たし、日本語のパスの制約もありません [実機]。Python を戻した版が配布され、同じ結果になれば切り替えを検討します。
+   - 起動・Restart・世代の管理は、LLDB の Python を使わない方式で両版とも成立しました [実機]。
+   - 所有者（atc-rs）が異常終了しても、アダプタホストが検知して、孫プロセスまで 10〜30 ms で回収できました。GDB にも使えます [実機]。
+   - GDB 方式では、リダイレクトの失敗を `main` の先頭で検出でき（グローバル変数の初期化やコンストラクタよりは後）[実機]、文字列の `args` は GDB 18.1 のソースでも通ります [公式]。一方、GCC 16.1 の `unordered_map` は要素の半分が欠けて表示されるので、保護スクリプトに補正が必要です [実機]。
+
 ## 3. 推奨方式（暫定）
 
 | 層 | 推奨 | 理由 |
 | --- | --- | --- |
 | デバッグ基盤（atc-rs、UI 非依存） | 対象ソースの確定、デバッグ用ビルド、入力スナップショット、出力の受け口、セッション ID と世代、資源の回収を持つ `DebugService`。RunScheduler とは別の資源として管理し、`RunScope` など TUI の型に依存しない | デバッグ対象は長時間停止するので、物理 attempt 最大 1 件のスケジューラに入れると通常実行を止める |
 | 起動仕様 | アダプタに依存しない `LaunchSpec` を作り、アダプタごとの設定に変換する | GDB DAP は文字列の `args`、cppdbg は配列の `args`、lldb-dap・CodeLLDB は `stdio` |
-| Windows のアダプタ | GDB DAP＋保護スクリプト＋アダプタホスト。代替は cppdbg。lldb-dap（MSYS2 に 23.1.7 がある）を macOS 調査の後の優先比較候補にし、両 OS で成立すれば LLDB 系への統一も検討する | 優先順位 1〜5（変数表示、自動入力、ターミナルなし、出力の分離、回収）を実機で満たす（[WINDOWS_FOLLOWUP.md](WINDOWS_FOLLOWUP.md) 3 章） |
+| Windows のアダプタ | GDB DAP＋保護スクリプト（`unordered_map` の補正込み）＋所有者の消失を検知するアダプタホスト。`main` の先頭で出力の接続を確かめる（コンストラクタの実行よりは後）。暫定採用。lldb-dap は、Python ありの版が MSYS2 で配布された後の切り替え候補 | 優先順位 1〜5（変数表示、自動入力、ターミナルなし、出力の分離、回収）を実機で満たす（[WINDOWS_FOLLOWUP.md](WINDOWS_FOLLOWUP.md) 3 章）。現在の配布版の LLDB は 1 を満たさない（[WINDOWS_LLDB_COMPARISON.md](WINDOWS_LLDB_COMPARISON.md) 3 章） |
 | macOS のアダプタ | Apple 版 lldb-dap（`xcrun -f lldb-dap`）＋起動フック（`launchCommands`）。代替は Homebrew LLVM の lldb-dap・CodeLLDB（NOT RUN） | 優先順位 1〜5 を実機で満たす。導入が不要（[MACOS_POC_RESULTS.md](MACOS_POC_RESULTS.md) 3 章） |
 | エディタ連携 | 薄い VS Code 拡張機能とファイルプロトコル（要求の atomic publish、排他 claim、世代のハンドシェイク、1 事象 1 ファイルの状態通知）。常駐の HTTP サーバーは作らない | 2 ウィンドウでの排他、起動前の要求、古い要求・別 Workspace・未知の版・セッション外のプログラムの拒否を実機で確認 |
 | 実行世代 | 世代の要求（GDB DAP は拡張機能の `createDebugAdapterDescriptor`、lldb-dap は起動フック）に、所有者が受け口を用意してから応答する（一か所で確定） | Windows の GDB DAP は Restart でアダプタを作り直す [実機]。macOS の lldb-dap はアダプタ内で Restart し、そのたびに `launchCommands` を再実行する [macOS実機] |
@@ -65,19 +73,20 @@
 
 ## 7. 判断が必要な事項
 
-1. GDB の libstdc++ プリンタの不具合を保護スクリプトで回避するか、修正済みの GCC を要件にするか。
-2. GDB DAP の文字列の `args`（文書にない挙動）を受け入れるか。受け入れない場合の代替（cppdbg、LLDB 系）。
+0. （決定済み）アダプタと進め方。macOS は Apple 版 lldb-dap、Windows は GDB DAP を暫定採用する。DBG1 は macOS から始め、Windows の実装の直前に LLDB の Python を戻した版を 1 回だけ確認し、条件がそろわなければ GDB DAP で進める。
+1. GDB の libstdc++ プリンタの不具合を保護スクリプトで回避するか、修正済みの GCC（上流は 16.2.0）を要件にするか。未構築の値のための保護は、どちらでも必要。
+2. GDB DAP の文字列の `args`（文書にない挙動）を受け入れるか。17.2 は実機、18.1 はソースで確認済み。受け入れない場合の代替は cppdbg だけ（現在の LLDB は変数表示で不可）。
 3. 非 ASCII のパスの方針（推奨: 成果物を ASCII に置き、ソースが非 ASCII なら開始時に拒否）と、成果物の置き場所を設定可能にするか。
 4. 既存の runner の `TEMP` の問題を別の不具合として扱うか。
-5. MSYS2 の LLDB（lldb-dap）や GDB 18.1 を比較のために導入するか（利用者の了承が必要）。
+5. （決定済み）GDB 18.1・GCC 16.2.0 の確認のために、現在の環境を更新することは必須としない。必要な場合は、隔離した環境か、利用者の承認を得た環境で行う。
 6. VS Code 拡張機能の配布方法（Marketplace、Release に VSIX を添付、未配布で開発者向けのみ）。
 7. デバッグセッションの寿命（Home・終了で終了確認を出す案）。
 8. デバッグ用ビルドのフラグ（`-g -O0` を加え、`-O2` を外すか。`-DLOCAL` と `debug.hpp` を含めるか。Windows で静的リンクするか）。
 9. lldb-dap の Restart の方式。DBG0-M の推奨は、lldb-dap 自身の Restart と起動フックで世代を確定する案A（DAP プロキシ不要）。`launchCommands` を再実行しない版では Restart を終了に切り替える（[MACOS_POC_RESULTS.md](MACOS_POC_RESULTS.md) 8 章）。
-10. Windows の lldb-dap（MSYS2 の LLDB）を比較するために導入するか（利用者の了承が必要）。比較の観点は [MACOS_POC_RESULTS.md](MACOS_POC_RESULTS.md) 12.4。
-11. macOS の起動フック・グループガードの製品形（LLDB の Python を atc-rs が同梱するか、Python を避ける形にするか）と、Developer mode が無効な環境の扱い（Doctor の確認、開始時の表示）。
-12. Homebrew LLVM の lldb-dap・CodeLLDB を macOS で比較するか（導入が必要）。
+10. （DBG0-W3 で実施済み）Windows の lldb-dap の比較。LLDB 22.1.8 の 4 パッケージを導入したままにするか、取り除くか（[WINDOWS_LLDB_COMPARISON.md](WINDOWS_LLDB_COMPARISON.md) 2.1）。
+11. macOS の起動フック・グループガードの製品形（LLDB の Python を atc-rs が同梱するか、Python を避ける形にするか。Windows では Python を使わない `script` 方式が成立した。macOS では未確認）と、Developer mode が無効な環境の扱い（Doctor の確認、開始時の表示）。
+12. （決定済み）Homebrew LLVM の lldb-dap・CodeLLDB などの追加の比較は行わない。
 
 W2 のレビュー後に追記した未確定の設計上の注意点（所有者の消失の検知、起動途中のアダプタとの競合、リダイレクト失敗の判定、成果物の保存先と cwd の区別、status ファイルの管理など）は [WINDOWS_FOLLOWUP.md](WINDOWS_FOLLOWUP.md) 15 章にあります。
 
-未確認事項の一覧は [POC_RESULTS.md](POC_RESULTS.md) 9 章、[WINDOWS_FOLLOWUP.md](WINDOWS_FOLLOWUP.md) 14 章、[DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md) 4 章を参照してください。
+未確認事項の一覧は [POC_RESULTS.md](POC_RESULTS.md) 9 章、[WINDOWS_FOLLOWUP.md](WINDOWS_FOLLOWUP.md) 14 章、[WINDOWS_LLDB_COMPARISON.md](WINDOWS_LLDB_COMPARISON.md) 17 章、[DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md) 4 章を参照してください。
