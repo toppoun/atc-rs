@@ -154,8 +154,9 @@ mod macos {
             "1",
         ]);
         assert!(!error.is_empty());
-        // The editor counts the adapters of a session from 1.
-        let error = fixture.failure(&[
+        // The editor counts the adapters of a session from 1. Anything else is a usage error,
+        // which has its own exit code.
+        let output = fixture.debugger(&[
             "adapter-host",
             "--session",
             session,
@@ -164,8 +165,9 @@ mod macos {
             "--start",
             "0",
         ]);
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(2), "{error}");
         assert!(error.contains("--start"), "{error}");
-        assert!(!error.is_empty());
     }
 
     /// A program with a child, as the launch hook starts it: the leader of its own group.
