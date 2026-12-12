@@ -2,7 +2,7 @@
 //! FIFOs, but no editor and no debugger.
 
 use super::*;
-use crate::debugger::bridge::{AdapterEnd, ProcessId, adapter_lock, numbered};
+use crate::debugger::bridge::{AdapterEnd, ProcessId, Ready, adapter_lock, numbered};
 use serde_json::json;
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
@@ -36,6 +36,10 @@ fn store(base: &Path) -> Store {
 
 impl Fixture {
     fn new(limits: Limits) -> Self {
+        Self::with(limits, Restarts::WithinAdapter)
+    }
+
+    fn with(limits: Limits, restarts: Restarts) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path().join("state");
         let store = self::store(&base);
@@ -67,6 +71,7 @@ impl Fixture {
         let files = SessionDir::open(&store.sessions, &id).unwrap();
         let launch = Launch {
             adapter: adapter::AdapterKind::LldbDap,
+            restarts,
             input: reference(&directory.root.file(SessionDir::INPUT)).unwrap(),
             cwd: "/contest".into(),
         };
@@ -95,32 +100,50 @@ impl Fixture {
             .unwrap();
     }
 
-    fn notice(&mut self, notice: &EditorNotice) {
+    /// A notice about the first adapter.
+    fn notice(&mut self, event: EditorEvent) {
+        self.notice_about(1, event);
+    }
+
+    fn notice_about(&mut self, start: u32, event: EditorEvent) {
         self.notices += 1;
+        let notice = EditorNotice {
+            start: EditorStart(start),
+            event,
+        };
         self.files
             .status
-            .publish(&format!("{}.json", self.notices), notice)
+            .publish(&format!("{}.json", self.notices), &notice)
             .unwrap();
     }
 
     fn host(&self, number: u32) -> Host {
+        let host = self.unseen_host(number);
+        self.register(&host);
+        host
+    }
+
+    /// A host that holds its lock and has not written its record yet.
+    fn unseen_host(&self, number: u32) -> Host {
         let adapter = AdapterInstanceId(number);
-        let lock = FileLock::create(&self.files.adapters.file(&adapter_lock(adapter))).unwrap();
-        let nonce = Nonce::random().unwrap();
+        Host {
+            adapter,
+            nonce: Nonce::random().unwrap(),
+            _lock: FileLock::create(&self.files.adapters.file(&adapter_lock(adapter))).unwrap(),
+        }
+    }
+
+    fn register(&self, host: &Host) {
         let started = AdapterStarted {
             protocol: PROTOCOL,
-            adapter,
-            nonce: nonce.clone(),
+            adapter: host.adapter,
+            nonce: host.nonce.clone(),
+            start: EditorStart(host.adapter.0),
         };
         self.files
             .adapters
-            .publish(&numbered(number, "started"), &started)
+            .publish(&numbered(host.adapter.0, "started"), &started)
             .unwrap();
-        Host {
-            adapter,
-            nonce,
-            _lock: lock,
-        }
     }
 
     fn request(&self, host: &Host, number: u32) -> Nonce {
@@ -186,16 +209,46 @@ impl Fixture {
             .unwrap();
     }
 
+    fn refusal(&self, number: u32, nonce: &Nonce) -> String {
+        let ready = self.read::<Ready>(number, "ready");
+        assert_eq!((ready.generation.0, &ready.nonce), (number, nonce));
+        match ready.answer {
+            ReadyAnswer::Refused { message } => message,
+            ReadyAnswer::Launch { .. } => panic!("request {number} got a run"),
+        }
+    }
+
+    /// The owner looks several times and does not answer this request.
+    fn assert_unanswered(&self, number: u32) {
+        std::thread::sleep(10 * POLL);
+        let name = numbered(number, "ready");
+        assert!(!self.files.generations.contains(&name).unwrap());
+    }
+
     /// Plays one start of the program up to the permission to run.
     fn run(&self, host: &Host, number: u32, process: ProcessId) -> (File, File) {
         let nonce = self.request(host, number);
+        self.run_requested(host, number, nonce, process)
+    }
+
+    /// The same after the request.
+    fn run_requested(
+        &self,
+        host: &Host,
+        number: u32,
+        nonce: Nonce,
+        process: ProcessId,
+    ) -> (File, File) {
         let ready = self.read::<Ready>(number, "ready");
         assert_eq!(
             (&ready.session, ready.adapter, ready.generation.0),
             (&self.id, host.adapter, number)
         );
         assert_eq!(ready.nonce, nonce);
-        let ReadyAnswer::Launch { stdout, stderr, .. } = ready.answer else {
+        let ReadyAnswer::Launch {
+            grant: Grant::Files { stdout, stderr, .. },
+        } = ready.answer
+        else {
             panic!("the generation was refused");
         };
         let streams = (writer(&stdout.path), writer(&stderr.path));
@@ -319,7 +372,7 @@ fn restart_gets_the_same_input_but_new_streams_and_the_session_is_removed_at_the
         (fixture.output(1, Stream::Stdout)? == b"old out").then_some(())
     });
 
-    fixture.notice(&EditorNotice::RestartRequested { restarts: 1 });
+    fixture.notice(EditorEvent::RestartRequested { restarts: 1 });
     let first_input = fixture.read::<Ready>(1, "ready");
     let (mut new_out, _new_err) = fixture.run(&host, 2, GONE);
     assert_eq!(fixture.event(), Event::Expired { generation: first });
@@ -333,17 +386,19 @@ fn restart_gets_the_same_input_but_new_streams_and_the_session_is_removed_at_the
     assert_eq!(fixture.output(1, Stream::Stderr).unwrap(), b"old err");
     assert_eq!(fixture.output(2, Stream::Stderr).unwrap(), b"");
     let input = |ready: Ready| match ready.answer {
-        ReadyAnswer::Launch { stdin, cwd, .. } => (stdin, cwd),
+        ReadyAnswer::Launch {
+            grant: Grant::Files { stdin, cwd, .. },
+        } => (stdin, cwd),
         ReadyAnswer::Refused { message } => panic!("{message}"),
     };
     assert_eq!(input(first_input), input(fixture.read::<Ready>(2, "ready")));
 
     // An exit code of the expired run is not shown as one of the current run.
-    fixture.notice(&EditorNotice::Exited {
+    fixture.notice(EditorEvent::Exited {
         restarts: 0,
         exit_code: 9,
     });
-    fixture.notice(&EditorNotice::Exited {
+    fixture.notice(EditorEvent::Exited {
         restarts: 1,
         exit_code: 3,
     });
@@ -355,7 +410,7 @@ fn restart_gets_the_same_input_but_new_streams_and_the_session_is_removed_at_the
             exit_code: 3
         }
     );
-    fixture.notice(&EditorNotice::Disconnecting);
+    fixture.notice(EditorEvent::Disconnecting);
     fixture.report(host, nothing());
     assert_eq!(
         fixture.completion(),
@@ -419,7 +474,10 @@ fn answers_left_by_an_earlier_request_are_never_used() {
         .unwrap();
     fixture.request(&host, 1);
     let ready = fixture.read::<Ready>(1, "ready");
-    let ReadyAnswer::Launch { stdout, stderr, .. } = ready.answer else {
+    let ReadyAnswer::Launch {
+        grant: Grant::Files { stdout, stderr, .. },
+    } = ready.answer
+    else {
         panic!("the generation was refused");
     };
     let _streams = (writer(&stdout.path), writer(&stderr.path));
@@ -448,7 +506,10 @@ fn a_program_with_only_one_connected_stream_may_not_run() {
     fixture.claim();
     let host = fixture.host(1);
     let nonce = fixture.request(&host, 1);
-    let ReadyAnswer::Launch { stdout, .. } = fixture.read::<Ready>(1, "ready").answer else {
+    let ReadyAnswer::Launch {
+        grant: Grant::Files { stdout, .. },
+    } = fixture.read::<Ready>(1, "ready").answer
+    else {
         panic!("the generation was refused");
     };
     let _stdout = writer(&stdout.path);
@@ -471,24 +532,208 @@ fn a_program_with_only_one_connected_stream_may_not_run() {
     ));
 }
 
+/// The runs of an adapter that restarts itself are counted, so the session does not go on after
+/// a request that gets none. It ends and is reclaimed like any other.
 #[test]
-fn another_generation_number_or_adapter_is_refused_or_ignored() {
-    let fixture = Fixture::new(limits());
+fn a_request_that_cannot_be_right_ends_the_session() {
+    type Change = fn(&mut serde_json::Value);
+    let changes: [(Change, &str); 5] = [
+        (
+            |request| request["adapterNonce"] = json!(Nonce::random().unwrap()),
+            "key of its debug adapter",
+        ),
+        (
+            |request| request["adapter"] = json!(2),
+            "not come from the current debug adapter",
+        ),
+        (
+            |request| request["generation"] = json!(9),
+            "another run than its file",
+        ),
+        (
+            |request| request["session"] = json!(SessionId::random().unwrap()),
+            "another debug session",
+        ),
+        (|request| *request = json!({}), "cannot be read"),
+    ];
+    for (change, expected) in changes {
+        let fixture = Fixture::new(limits());
+        fixture.claim();
+        let host = fixture.host(1);
+        let _streams = fixture.run(&host, 1, GONE);
+        let nonce = Nonce::random().unwrap();
+        let mut request = json!({
+            "session": fixture.id,
+            "adapter": 1,
+            "adapterNonce": host.nonce,
+            "generation": 2,
+            "nonce": nonce,
+        });
+        change(&mut request);
+        let is_request = request.get("nonce").is_some();
+        fixture
+            .files
+            .generations
+            .publish(&numbered(2, "request"), &request)
+            .unwrap();
+        if is_request {
+            let message = fixture.refusal(2, &nonce);
+            assert!(message.contains(expected), "{message}");
+        }
+        until("the request to stop", || {
+            fixture.files.root.contains(STOP).unwrap().then_some(())
+        });
+        // Nothing is removed before the adapter has ended and said what is left.
+        until("the released lock", || {
+            fixture.owner_lock_is_free().then_some(())
+        });
+        assert!(
+            store(&fixture.base)
+                .sessions
+                .contains(fixture.id.as_str())
+                .unwrap()
+        );
+        fixture.report(host, nothing());
+        let completion = fixture.completion();
+        assert!(
+            matches!(&completion.reason, EndReason::Failed(message)
+                if message.contains("request 2") && message.contains(expected)),
+            "{completion:?}"
+        );
+        assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+        fixture.assert_everything_is_removed();
+    }
+}
+
+/// The owner sees the request before the record of the host that wrote it.
+#[test]
+fn a_request_waits_until_its_host_is_seen() {
+    for restarts in [Restarts::WithinAdapter, Restarts::NewAdapter] {
+        let mut fixture = Fixture::with(limits(), restarts);
+        fixture.claim();
+        let host = fixture.unseen_host(1);
+        let nonce = fixture.request(&host, 1);
+        fixture.assert_unanswered(1);
+        fixture.register(&host);
+        let _streams = fixture.run_requested(&host, 1, nonce, GONE);
+        fixture.notice(EditorEvent::Disconnecting);
+        fixture.report(host, nothing());
+        assert_eq!(fixture.completion().reason, EndReason::Finished);
+    }
+
+    // The record never comes.
+    let fixture = Fixture::new(Limits {
+        decide: Duration::from_millis(200),
+        ..limits()
+    });
     fixture.claim();
-    let host = fixture.host(1);
-    let other = Host {
-        adapter: AdapterInstanceId(1),
+    let host = fixture.unseen_host(1);
+    let nonce = fixture.request(&host, 1);
+    let message = fixture.refusal(1, &nonce);
+    assert!(message.contains("did not register in time"), "{message}");
+    drop(host);
+    let completion = fixture.completion();
+    assert!(matches!(completion.reason, EndReason::Failed(reason) if reason.contains(&message)));
+    assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+}
+
+/// The editor replaces the adapter for every Restart. Request 2 gets no run, because the user
+/// restarts once more. Run 3 starts when nothing of both adapters before it runs any more, and
+/// what is shown and kept under a number belongs to that run.
+#[test]
+fn replaced_adapters_get_the_runs_of_their_own_requests() {
+    let mut fixture = Fixture::with(limits(), Restarts::NewAdapter);
+    fixture.claim();
+    let first = fixture.host(1);
+    let (mut old_out, _old_err) = fixture.run(&first, 1, GONE);
+    old_out.write_all(b"one").unwrap();
+    until("output of the first run", || {
+        (fixture.output(1, Stream::Stdout)? == b"one").then_some(())
+    });
+
+    // The host and its request are there before the announcement of the Restart.
+    let second = fixture.host(2);
+    let refused = fixture.request(&second, 2);
+    fixture.assert_unanswered(2);
+    fixture.notice_about(1, EditorEvent::RestartRequested { restarts: 0 });
+    fixture.assert_unanswered(2);
+    fixture.notice_about(2, EditorEvent::RestartRequested { restarts: 0 });
+    assert_eq!(fixture.refusal(2, &refused), "the program is restarted");
+
+    let third = fixture.host(3);
+    let nonce = fixture.request(&third, 3);
+    fixture.report(first, nothing());
+    fixture.assert_unanswered(3);
+    fixture.report(second, nothing());
+    let (mut out, _err) = fixture.run_requested(&third, 3, nonce, GONE);
+    let _ = old_out.write_all(b" late");
+    out.write_all(b"three").unwrap();
+    until("output of the third run", || {
+        (fixture.output(3, Stream::Stdout)? == b"three").then_some(())
+    });
+    assert_eq!(fixture.output(1, Stream::Stdout).unwrap(), b"one");
+    assert_eq!(fixture.output(2, Stream::Stdout), None);
+
+    for (start, exit_code) in [(1, 7), (2, 8), (3, 9)] {
+        let event = EditorEvent::Exited {
+            restarts: 0,
+            exit_code,
+        };
+        fixture.notice_about(start, event);
+    }
+    fixture.notice_about(3, EditorEvent::Disconnecting);
+    fixture.report(third, nothing());
+    let mut runs = Vec::new();
+    let completion = until("the end", || {
+        match fixture.handle.next_event(Duration::from_millis(10)) {
+            Some(Event::Completed(completion)) => return Some(completion),
+            Some(Event::Started { generation, .. }) => runs.push((generation.0, None)),
+            Some(Event::Exited {
+                generation,
+                exit_code,
+            }) => runs.push((generation.0, Some(exit_code))),
+            _ => {}
+        }
+        None
+    });
+    assert_eq!(runs, [(1, None), (3, None), (3, Some(9))]);
+    assert_eq!(
+        completion,
+        Completion {
+            reason: EndReason::Finished,
+            reclaim: Reclaim::Reclaimed
+        }
+    );
+    fixture.assert_everything_is_removed();
+}
+
+/// The same request file of an adapter that was replaced, read only after the next one came.
+#[test]
+fn a_late_request_of_a_replaced_adapter_does_not_stop_the_next_one() {
+    let mut fixture = Fixture::with(limits(), Restarts::NewAdapter);
+    fixture.claim();
+    let first = fixture.host(1);
+    let _first = fixture.run(&first, 1, GONE);
+    fixture.notice_about(1, EditorEvent::RestartRequested { restarts: 0 });
+    let second = fixture.host(2);
+    std::thread::sleep(10 * POLL);
+    let late = fixture.request(&first, 2);
+    assert_eq!(fixture.refusal(2, &late), "the program is restarted");
+    // Nor does one with another nonce.
+    let foreign = Host {
+        adapter: AdapterInstanceId(2),
         nonce: Nonce::random().unwrap(),
         _lock: FileLock::create(&fixture.base.join("unused.lock")).unwrap(),
     };
-    fixture.request(&other, 1);
-    assert!(matches!(
-        fixture.read::<Ready>(1, "ready").answer,
-        ReadyAnswer::Refused { .. }
-    ));
-    fixture.handle.end_handle().end();
-    fixture.report(host, nothing());
-    assert_eq!(fixture.completion().reason, EndReason::Requested);
+    let wrong = fixture.request(&foreign, 3);
+    let message = fixture.refusal(3, &wrong);
+    assert!(message.contains("key of its debug adapter"), "{message}");
+    let nonce = fixture.request(&second, 4);
+    fixture.report(first, nothing());
+    let _second = fixture.run_requested(&second, 4, nonce, GONE);
+    fixture.notice_about(2, EditorEvent::Disconnecting);
+    fixture.report(second, nothing());
+    assert_eq!(fixture.completion().reason, EndReason::Finished);
 }
 
 #[test]
@@ -549,8 +794,8 @@ fn an_adapter_that_stays_after_the_editor_disconnected_is_ended_without_a_failur
         let host = fixture.host(1);
         let _streams = fixture.run(&host, 1, GONE);
         let nonce = fixture.read::<Go>(1, "go").nonce;
-        fixture.notice(&EditorNotice::Disconnecting);
-        fixture.notice(&EditorNotice::Ended);
+        fixture.notice(EditorEvent::Disconnecting);
+        fixture.notice(EditorEvent::Ended);
         until("the released lock", || {
             fixture.owner_lock_is_free().then_some(())
         });
@@ -584,11 +829,11 @@ fn a_program_that_the_debugger_lost_is_a_failure() {
         fixture.claim();
         let host = fixture.host(1);
         let _streams = fixture.run(&host, 1, GONE);
-        fixture.notice(&EditorNotice::Exited {
+        fixture.notice(EditorEvent::Exited {
             restarts: 0,
             exit_code,
         });
-        fixture.notice(&EditorNotice::Disconnecting);
+        fixture.notice(EditorEvent::Disconnecting);
         let shown = until("what happened", || match fixture.handle.next_event(POLL) {
             Some(event @ (Event::Exited { .. } | Event::Stopping)) => Some(event),
             _ => None,
@@ -636,11 +881,11 @@ fn a_program_that_its_guard_ended_is_a_failure() {
     until("the end", || {
         fixture.files.root.contains(STOP).unwrap().then_some(())
     });
-    fixture.notice(&EditorNotice::Exited {
+    fixture.notice(EditorEvent::Exited {
         restarts: 1,
         exit_code: 9,
     });
-    fixture.notice(&EditorNotice::Disconnecting);
+    fixture.notice(EditorEvent::Disconnecting);
     fixture.report(host, nothing());
     let completion = fixture.completion();
     assert!(
@@ -658,8 +903,8 @@ fn the_reason_of_the_end_and_what_is_left_do_not_change_each_other() {
         let host = fixture.host(1);
         let _streams = run.then(|| fixture.run(&host, 1, GONE));
         // The editor reports the same in every case.
-        fixture.notice(&EditorNotice::Disconnecting);
-        fixture.notice(&EditorNotice::Ended);
+        fixture.notice(EditorEvent::Disconnecting);
+        fixture.notice(EditorEvent::Ended);
         fixture.report_end(host, end, left);
         fixture.completion()
     };
@@ -720,7 +965,9 @@ fn a_failure_of_the_hook_is_noticed_before_and_after_the_permission() {
     fixture.claim();
     let host = fixture.host(1);
     let nonce = fixture.request(&host, 1);
-    let ReadyAnswer::Launch { stdout, stderr, .. } = fixture.read::<Ready>(1, "ready").answer
+    let ReadyAnswer::Launch {
+        grant: Grant::Files { stdout, stderr, .. },
+    } = fixture.read::<Ready>(1, "ready").answer
     else {
         panic!("the generation was refused");
     };
@@ -737,7 +984,7 @@ fn a_failure_of_the_hook_is_noticed_before_and_after_the_permission() {
     std::thread::sleep(10 * POLL);
     assert!(!fixture.files.generations.contains("1.go.json").unwrap());
     fixture.fail(1, nonce, "the process guard did not start");
-    fixture.notice(&EditorNotice::Disconnecting);
+    fixture.notice(EditorEvent::Disconnecting);
     fixture.report(host, nothing());
     let mut events = Vec::new();
     let completion = until("the end", || {
@@ -862,11 +1109,11 @@ fn a_program_that_ends_with_its_host_shows_no_exit_code() {
         files.publish(&numbered(1, "process"), &adapter).unwrap();
         let _streams = fixture.run(&host, 1, GONE);
         drop(host);
-        fixture.notice(&EditorNotice::Exited {
+        fixture.notice(EditorEvent::Exited {
             restarts: 0,
             exit_code: 9,
         });
-        fixture.notice(&EditorNotice::Disconnecting);
+        fixture.notice(EditorEvent::Disconnecting);
         let completion = until("the end", || {
             match fixture.handle.next_event(Duration::from_millis(10)) {
                 Some(Event::Completed(completion)) => Some(completion),
@@ -903,6 +1150,7 @@ fn start_adapter(directory: &SessionDir) -> FileLock {
         protocol: PROTOCOL,
         adapter: AdapterInstanceId(1),
         nonce: Nonce::random().unwrap(),
+        start: EditorStart(1),
     };
     directory
         .adapters
@@ -1022,6 +1270,102 @@ fn a_session_that_is_still_built_is_kept_until_the_compiler_has_ended() {
     assert_eq!(sweep(&store).unwrap(), Survey::default());
     assert!(!store.sessions.contains(next.as_str()).unwrap());
     assert!(store.sessions.names().unwrap().is_empty());
+}
+
+/// atc can end at every step of a creation. What it leaves never stops a later session, and
+/// nothing else takes it for a session to run.
+#[test]
+fn an_interrupted_creation_leaves_nothing_that_counts() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = store(temp.path());
+    // Before it was published.
+    let early = SessionId::random().unwrap();
+    drop(SessionDir::create(&store.partial, &early).unwrap());
+    // After it was published, before it was locked.
+    let late = SessionId::random().unwrap();
+    store
+        .publish_session(&late, SESSION, &session_record(&late).unwrap())
+        .unwrap();
+    assert!(claimable(&store, &late).is_err());
+    assert_eq!(classified(&store, &late), OVER);
+    // Between the two locks: the process has ended, so neither is held.
+    let between = SessionId::random().unwrap();
+    store
+        .publish_session(&between, SESSION, &session_record(&between).unwrap())
+        .unwrap();
+    let files = SessionDir::open(&store.sessions, &between).unwrap();
+    drop(FileLock::take(&files.owner_lock()).unwrap());
+    drop(files);
+    assert_eq!(classified(&store, &between), OVER);
+
+    let (result, notes) = begin_within(&store, Duration::ZERO);
+    let (next, ..) = result.unwrap();
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(store.sessions.names().unwrap(), [next.to_string()]);
+    assert!(store.partial.names().unwrap().is_empty());
+}
+
+/// A creation holds the store lock until the session is locked, so whoever looks at it in
+/// between only finds it locked.
+#[test]
+fn a_session_is_locked_before_anyone_else_sees_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().to_path_buf();
+    let store = store(&base);
+    let held = FileLock::wait(&store.root.file(Store::LOCK), WAIT, &|| false).unwrap();
+    let session = SessionId::random().unwrap();
+    store
+        .publish_session(&session, SESSION, &session_record(&session).unwrap())
+        .unwrap();
+    let other = std::thread::spawn(move || begin_within(&self::store(&base), WAIT).0.map(|_| ()));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!other.is_finished(), "it waits for the store lock");
+    let (_files, _locks) = lock_session(&store, &session).unwrap();
+    drop(held);
+    let error = other.join().unwrap().unwrap_err();
+    assert!(
+        error.contains("another debug session is running"),
+        "{error}"
+    );
+    assert_eq!(store.sessions.names().unwrap(), [session.to_string()]);
+}
+
+#[test]
+fn of_starts_at_the_same_time_one_makes_a_session() {
+    for _ in 0..10 {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().to_path_buf();
+        drop(store(&base));
+        let starts = (0..8)
+            .map(|_| {
+                let base = base.clone();
+                std::thread::spawn(move || {
+                    let store = store(&base);
+                    let result = begin(&store, Duration::ZERO, &|| false, &mut |_| {});
+                    result.map(|(session, _, locks)| (session, locks))
+                })
+            })
+            .collect::<Vec<_>>();
+        let results = starts
+            .into_iter()
+            .map(|start| start.join().unwrap())
+            .collect::<Vec<_>>();
+        let made = results.iter().filter_map(|result| result.as_ref().ok());
+        let made = made
+            .map(|(session, _)| session.to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(made.len(), 1, "{results:?}");
+        for error in results.iter().filter_map(|result| result.as_ref().err()) {
+            let error = error.to_string();
+            assert!(
+                error.contains("another debug session is running"),
+                "{error}"
+            );
+        }
+        let store = store(&base);
+        assert_eq!(store.sessions.names().unwrap(), made);
+        assert!(store.partial.names().unwrap().is_empty());
+    }
 }
 
 #[test]
@@ -1226,10 +1570,12 @@ fn a_session_is_refused_while_the_end_of_an_earlier_one_is_not_confirmed() {
         generation: ExecutionGeneration::FIRST,
         nonce,
         answer: ReadyAnswer::Launch {
-            stdin: file.clone(),
-            stdout: file.clone(),
-            stderr: file,
-            cwd: "/".into(),
+            grant: Grant::Files {
+                stdin: file.clone(),
+                stdout: file.clone(),
+                stderr: file,
+                cwd: "/".into(),
+            },
         },
     };
     files

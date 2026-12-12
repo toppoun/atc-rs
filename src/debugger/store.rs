@@ -154,27 +154,70 @@ impl PrivateDir {
 
     /// Removes a child directory and everything in it, without following links. Succeeds
     /// only when nothing has this name afterwards.
-    ///
+    pub(super) fn remove_child(&self, name: &str) -> io::Result<()> {
+        self.remove_child_with(name, &mut retries())
+    }
+
     /// An error on the way, also one that says that something was not found, can be about an
     /// entry that another process removed or added meanwhile, so it alone proves nothing.
-    pub(super) fn remove_child(&self, name: &str) -> io::Result<()> {
-        const ATTEMPTS: usize = 5;
-
+    fn remove_child_with(&self, name: &str, retry: &mut Retry<'_>) -> io::Result<()> {
         let mut last = None;
-        for _ in 0..ATTEMPTS {
+        loop {
             let removed = self.dir.remove_dir_all(name);
             if !self.contains(name)? {
                 return Ok(());
             }
             last = removed.err().or(last);
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            if !retry(Step::Erase, last.as_ref()) {
+                return Err(
+                    last.unwrap_or_else(|| io::Error::other("the directory was created again"))
+                );
+            }
         }
-        Err(last.unwrap_or_else(|| io::Error::other("the directory was created again")))
     }
 
     /// Moves a child directory into `other` in one step. Fails if `other` has that name.
     pub(super) fn move_child(&self, name: &str, other: &Self) -> io::Result<()> {
         safe_file::rename_noclobber_at(&self.dir, &self.file(name), &other.dir, &other.file(name))
+    }
+}
+
+/// The two steps that remove a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Step {
+    /// It leaves `sessions/`, all of it or nothing.
+    Leave,
+    /// What has left is erased, entry by entry.
+    Erase,
+}
+
+/// Asked after a step failed, with the error if there was one: whether to try it again. It
+/// waits before it says yes, and it has to say no at some time.
+///
+/// What can stop a removal for a while, and how long that is worth waiting for, differs
+/// between systems. What a removal means does not, and no answer changes it:
+///
+/// - It is done only when nothing has the name any more.
+/// - A session that could not leave is still there, complete, and a later sweep tries again.
+/// - Neither says anything about processes. Whether they are gone is established before, and a
+///   removal that fails does not take that back.
+pub(super) type Retry<'a> = dyn FnMut(Step, Option<&io::Error>) -> bool + 'a;
+
+/// On Unix, open files stop neither step. Only entries that others add while the directory is
+/// erased do, and that is soon over.
+///
+/// Windows needs more patience, for both steps. That comes with its debugger.
+pub(super) fn retries() -> impl FnMut(Step, Option<&io::Error>) -> bool {
+    const ATTEMPTS: usize = 5;
+
+    let mut failed = 0;
+    move |step, _| {
+        if step == Step::Leave {
+            return false;
+        }
+        failed += 1;
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        failed < ATTEMPTS
     }
 }
 
@@ -262,13 +305,45 @@ impl Store {
         Self::open_at(base, components)
     }
 
+    /// Puts a new session under its name, complete, with its lock files but not locked. The
+    /// caller holds the store lock until it has locked the session.
+    ///
+    /// Everything that is open in the directory is closed before it moves: Windows does not
+    /// move it otherwise. Until the caller releases the store lock, only it knows the session.
+    /// Whoever looks through `sessions/` holds that lock, and the ID is not published yet.
+    ///
+    /// An interruption leaves the session in `partial/`, or here without a holder and without
+    /// an adapter. The next sweep removes both: such a session never started anything.
+    pub(super) fn publish_session<T: Serialize>(
+        &self,
+        session: &Token,
+        record_name: &str,
+        record: &T,
+    ) -> io::Result<()> {
+        let directory = SessionDir::create(&self.partial, session)?;
+        for lock in [SessionDir::OWNER_LOCK, SessionDir::FILES_LOCK] {
+            directory.root.create_file(lock, b"")?;
+        }
+        directory.root.publish(record_name, record)?;
+        drop(directory);
+        self.partial.move_child(session.as_str(), &self.sessions)
+    }
+
     /// Removes a session. After the first step, no other process finds it any more; what an
     /// interruption leaves after that is removed by [`Self::clear_partial`].
     pub(super) fn discard(&self, session: &str) -> io::Result<()> {
-        if self.sessions.contains(session)? {
-            self.sessions.move_child(session, &self.partial)?;
+        self.discard_with(session, &mut retries())
+    }
+
+    fn discard_with(&self, session: &str, retry: &mut Retry<'_>) -> io::Result<()> {
+        while self.sessions.contains(session)? {
+            match self.sessions.move_child(session, &self.partial) {
+                Ok(()) => break,
+                Err(error) if retry(Step::Leave, Some(&error)) => {}
+                Err(error) => return Err(error),
+            }
         }
-        self.partial.remove_child(session)
+        self.partial.remove_child_with(session, retry)
     }
 
     /// Removes what interrupted creations and removals left. Returns what could not be
@@ -419,6 +494,100 @@ mod tests {
         store.sessions.remove_child(session.as_str()).unwrap();
         assert!(!store.sessions.contains(session.as_str()).unwrap());
         store.sessions.remove_child(session.as_str()).unwrap();
+    }
+
+    fn is_complete(store: &Store, session: &Token) -> bool {
+        let Ok(directory) = SessionDir::open(&store.sessions, session) else {
+            return false;
+        };
+        [
+            SessionDir::OWNER_LOCK,
+            SessionDir::FILES_LOCK,
+            "session.json",
+        ]
+        .iter()
+        .all(|name| directory.root.contains(name).unwrap())
+    }
+
+    #[test]
+    fn a_session_is_published_complete_and_never_over_another_one() {
+        let (_temp, store) = store();
+        let session = Token::random().unwrap();
+        store
+            .publish_session(&session, "session.json", &value("first"))
+            .unwrap();
+        assert!(is_complete(&store, &session));
+        assert!(store.partial.names().unwrap().is_empty());
+        let directory = SessionDir::open(&store.sessions, &session).unwrap();
+        assert_eq!(
+            directory.root.read::<Value>("session.json").unwrap(),
+            Some(value("first"))
+        );
+        drop(directory);
+
+        // The same name again: the session that has it stays as it is, and what was made for the
+        // other one is left where every sweep removes it.
+        let error = store
+            .publish_session(&session, "session.json", &value("second"))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        let directory = SessionDir::open(&store.sessions, &session).unwrap();
+        assert_eq!(
+            directory.root.read::<Value>("session.json").unwrap(),
+            Some(value("first"))
+        );
+        drop(directory);
+        assert!(store.clear_partial().unwrap().is_empty());
+        assert!(store.partial.names().unwrap().is_empty());
+        assert_eq!(store.sessions.names().unwrap(), [session.to_string()]);
+
+        // A creation that was interrupted before: nothing appears under its name.
+        let other = Token::random().unwrap();
+        store.partial.create_child(other.as_str()).unwrap();
+        assert!(
+            store
+                .publish_session(&other, "session.json", &value("x"))
+                .is_err()
+        );
+        assert!(!store.sessions.contains(other.as_str()).unwrap());
+    }
+
+    /// Whether a removal waits for a session that cannot leave is up to the system. What it
+    /// leaves when it gives up is not.
+    #[test]
+    fn a_session_that_cannot_leave_stays_complete_until_a_later_removal() {
+        let (_temp, store) = store();
+        let session = Token::random().unwrap();
+        store
+            .publish_session(&session, "session.json", &value("a"))
+            .unwrap();
+        // Something has its name in `partial/`, so it cannot move there.
+        store.partial.create_child(session.as_str()).unwrap();
+        assert!(store.discard(session.as_str()).is_err());
+        assert!(is_complete(&store, &session));
+
+        let mut asked = Vec::new();
+        let mut retry = |step, error: Option<&io::Error>| {
+            asked.push((step, error.is_some()));
+            store.partial.remove_child(session.as_str()).unwrap();
+            true
+        };
+        store.discard_with(session.as_str(), &mut retry).unwrap();
+        assert_eq!(asked, [(Step::Leave, true)]);
+        assert!(store.sessions.names().unwrap().is_empty());
+        assert!(store.partial.names().unwrap().is_empty());
+    }
+
+    /// What Unix has done before there were other systems: no patience for leaving, a little
+    /// for erasing.
+    #[test]
+    fn the_retries_of_unix_are_those_of_before() {
+        let mut retry = retries();
+        assert!(!retry(Step::Leave, None));
+        for _ in 0..4 {
+            assert!(retry(Step::Erase, None));
+        }
+        assert!(!retry(Step::Erase, None));
     }
 
     #[test]

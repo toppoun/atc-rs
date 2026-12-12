@@ -33,7 +33,7 @@
 6. **終了・回収**: GDB を直接起動すると、被デバッグプロセスが起動した孫プロセスが残ります。アダプタホスト（自分を `KILL_ON_JOB_CLOSE` の Job Object に入れてから GDB を起動する薄いプロセス）を挟むと、Extension Host や VS Code 本体を強制終了しても、孫まで含めて回収できました [実機]。所有者のロックの解放は、デバッグ対象の終了を意味しません。
 7. **macOS**（DBG0-M）: Command Line Tools 付属の Apple 版 lldb-dap だけで MVP が成立しました（[MACOS_POC_RESULTS.md](MACOS_POC_RESULTS.md)）。この版では `stdio` が使えないので、`launchCommands` で LLDB の Python の起動フックを呼び、FIFO を開いて起動します。自動入力・EOF・ターミナルなし・stdout と stderr の分離・停止中の出力、libc++ の Locals（未構築の値があっても全体は失敗しない）、Restart（lldb-dap が自分で処理し、起動フックで世代を確定）、子・孫の回収（グループガード＋アダプタホスト）、日本語のパスを確認し、VS Code の隔離したインスタンスで矢印・Locals・STL の展開・Call Stack を画面で確認しました。残る問題は、ブレークポイントの未検証の表示、未構築のコンテナの展開での応答停止、開発者ツールの権限の初回設定です。
 
-8. **Windows の lldb-dap**（DBG0-W3）: **Windows は GDB DAP を暫定採用し、両 OS の LLDB 系への統一は現時点では行いません**（[WINDOWS_LLDB_COMPARISON.md](WINDOWS_LLDB_COMPARISON.md)）。
+8. **Windows の lldb-dap**（DBG0-W3）: **Windows は GDB DAP を暫定採用し、両 OS の LLDB 系への統一は現時点では行いません**（[WINDOWS_LLDB_COMPARISON.md](WINDOWS_LLDB_COMPARISON.md)）。2026-12-12 に GDB DAP に確定しました（[DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) 1 章）。
    - MSYS2 が現在配布している LLDB 23.1.7-1 は Python なしで、libstdc++ のコンテナを、要素があってもエラーなしで `size=0` と表示します [実機]。MVP の最優先の条件を満たしません。
    - Python ありの LLDB 22.1.8 は必須条件をすべて満たし、日本語のパスの制約もありません [実機]。Python を戻した版が配布され、同じ結果になれば切り替えを検討します。
    - 起動・Restart・世代の管理は、LLDB の Python を使わない方式で両版とも成立しました [実機]。
@@ -73,7 +73,7 @@
 
 ## 7. 判断が必要な事項
 
-0. （決定済み）アダプタと進め方。macOS は Apple 版 lldb-dap、Windows は GDB DAP を暫定採用する。DBG1 は macOS から始め、Windows の実装の直前に LLDB の Python を戻した版を 1 回だけ確認し、条件がそろわなければ GDB DAP で進める。
+0. （決定済み）アダプタと進め方。macOS は Apple 版 lldb-dap、Windows は GDB DAP を暫定採用する。DBG1 は macOS から始め、Windows の実装の直前に LLDB の Python を戻した版を 1 回だけ確認し、条件がそろわなければ GDB DAP で進める。（2026-12-12 に確認を終え、GDB DAP に確定。）
 1. GDB の libstdc++ プリンタの不具合を保護スクリプトで回避するか、修正済みの GCC（上流は 16.2.0）を要件にするか。未構築の値のための保護は、どちらでも必要。
 2. GDB DAP の文字列の `args`（文書にない挙動）を受け入れるか。17.2 は実機、18.1 はソースで確認済み。受け入れない場合の代替は cppdbg だけ（現在の LLDB は変数表示で不可）。
 3. 非 ASCII のパスの方針（推奨: 成果物を ASCII に置き、ソースが非 ASCII なら開始時に拒否）と、成果物の置き場所を設定可能にするか。

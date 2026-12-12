@@ -10,8 +10,8 @@ use std::time::Duration;
 use crate::cli::{DebuggerCommand, DebuggerStartArgs, GroupGuardArgs};
 use crate::config::Config;
 use crate::debugger::{
-    self, Completion, DebugTarget, DebuggerError, Event, ExecutionGeneration, HOW_TO_RECOVER,
-    Reclaim, SessionHandle, StartRequest, Stream,
+    self, Completion, DebugTarget, DebuggerError, EditorStart, Event, ExecutionGeneration, Reclaim,
+    SYSTEM, SessionHandle, StartRequest, Stream,
 };
 use crate::error::AppError;
 use crate::language::Language;
@@ -27,9 +27,14 @@ const CHUNK: usize = 64 * 1024;
 pub(crate) fn debugger(command: DebuggerCommand) -> Result<ExitCode, AppError> {
     match command {
         DebuggerCommand::Start(args) => start(args),
-        DebuggerCommand::AdapterHost { session, instance } => Ok(debugger::adapter_host(
+        DebuggerCommand::AdapterHost {
+            session,
+            instance,
+            start,
+        } => Ok(debugger::adapter_host(
             &identifier(&session, "session")?,
             &identifier(&instance, "editor instance")?,
+            EditorStart(start.get()),
         )?
         .into()),
         DebuggerCommand::GroupGuard(args) => group_guard(args),
@@ -163,8 +168,9 @@ fn report(completion: &Completion, console: &mut Console<impl Write, impl Write>
             console.message("nothing of the session runs any more");
             if *zombies > 0 {
                 console.message(&format!(
-                    "warning: {zombies} ended process(es) stay in the process table until macOS \
-                     restarts, because the debugger did not release them"
+                    "warning: {zombies} ended process(es) {}, because the debugger did not release \
+                     them",
+                    SYSTEM.process_table()
                 ));
             }
             if let Some(error) = files {
@@ -182,12 +188,11 @@ fn report(completion: &Completion, console: &mut Console<impl Write, impl Write>
             console.message(&match directory {
                 Some(directory) => format!(
                     "Its files were kept in {}\n\
-                     No new debug session starts while its program may still run. {HOW_TO_RECOVER}",
-                    directory.display()
+                     No new debug session starts while its program may still run. {}",
+                    directory.display(),
+                    SYSTEM.how_to_recover()
                 ),
-                None => "A later debug session cannot notice this. Restart macOS before you start \
-                         one."
-                    .into(),
+                None => SYSTEM.how_to_be_safe(),
             });
             false
         }
@@ -486,7 +491,7 @@ mod tests {
             console.output(RUN, Stream::Stdout, b"c");
             console.output(RUN, Stream::Stderr, b"error\n");
             console.output(RUN, Stream::Stdout, b"d\n");
-            console.output(RUN.next(), Stream::Stdout, b"e");
+            console.output(ExecutionGeneration(2), Stream::Stdout, b"e");
             console.message("one\ntwo");
         });
         assert_eq!(

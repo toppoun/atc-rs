@@ -1,6 +1,6 @@
 # DBG0: MVP の開発ロードマップ（提案）
 
-開発者向け。暫定のロードマップ（DBG0〜DBG6）を、DBG0 の結果に合わせて調整した提案です。2026-12-12 に DBG0-M（macOS 実機）と DBG0-W3（Windows の lldb-dap）の結果を反映しました。DBG0 の主要な技術調査は終了しました。アダプタと進め方の決定事項は「DBG0 の終了と DBG1 以降の決定事項」にあります。それ以外の仕様は確定していません。DBG1-M（macOS の最小縦切り）は、同日に実装とレビューを終えました。DBG1-W は未着手で、DBG2 以降は予定です。M3〜M6、U1・U2 は保留のままです。
+開発者向け。暫定のロードマップ（DBG0〜DBG6）を、DBG0 の結果に合わせて調整した提案です。2026-12-12 に DBG0-M（macOS 実機）と DBG0-W3（Windows の lldb-dap）の結果を反映しました。DBG0 の主要な技術調査は終了しました。アダプタと進め方の決定事項は「DBG0 の終了と DBG1 以降の決定事項」にあります。それ以外の仕様は確定していません。DBG1-M（macOS の最小縦切り）は、同日に実装とレビューを終えました。DBG1-W は、WA（実装契約）と WB（共通の状態管理。独立レビュー R1・R2 の指摘に対応済み、正式な完了は macOS 実機の検証と CI の後）まで進み、WC 以降は未着手です。Windows のアダプタは GDB DAP に確定しました（下の「Windows のアダプタの確定」）。DBG2 以降は予定です。M3〜M6、U1・U2 は保留のままです。
 
 ## 1. フェーズ
 
@@ -12,7 +12,7 @@
 | DBG0-W3（済） | Windows の lldb-dap（MSYS2 の LLDB）の比較 | [WINDOWS_LLDB_COMPARISON.md](WINDOWS_LLDB_COMPARISON.md)、`poc/` の `w3_*` の資料 | [MACOS_POC_RESULTS.md](MACOS_POC_RESULTS.md) 12.4 の 7 項目に結論が出た。Windows は GDB DAP を推奨 |
 | MVP の仕様・アダプタ選定（提案） | 両 OS のアダプタ、Restart の方式、起動フック・ガードの製品形、ビルドのフラグを決める | 仕様のメモ（OVERVIEW の更新） | 下の「DBG1 で結論を出す課題」のうち、仕様で決める事項が決まっている |
 | DBG1-M（済。実装・レビュー完了） | MVP の最小縦切りの macOS 部分 | 隠しサブコマンドでサンプル 1 件をスナップショットにし、デバッグ用ビルドを作り、開発用の拡張機能から VS Code で開始し、FIFO で出力を受ける。仕様は [DBG1_SPEC.md](DBG1_SPEC.md)、検証は [DBG1_MACOS_RESULTS.md](DBG1_MACOS_RESULTS.md)、レビューは [R1](DBG1_REVIEW_R1.md)・[R2](DBG1_REVIEW_R2.md)・[R3](DBG1_REVIEW_R3.md) | TUI なしで、サンプルの入力・停止・ステップ・出力・終了・回収が一通り動く。R3 の後に完了を承認 |
-| DBG1-W（未着手） | 同じ縦切りの Windows 部分 | 同じ契約を満たす Windows の実装（名前付きパイプ、Job Object、GDB DAP）。申し送りは [DBG1_MACOS_RESULTS.md](DBG1_MACOS_RESULTS.md) 8 章 | Windows で同じ範囲が一通り動く。下の課題 1〜3 の結論が出ている |
+| DBG1-W（WA: 契約。WB: 共通部分を実装し、R1・R2 の指摘に対応。正式な完了は macOS 実機の検証と CI の後。WC 以降は未着手） | 同じ縦切りの Windows 部分。WA（終了・Restart の実測と契約）、WB（共通の状態管理）、WC（Windows の資源管理）、WD（GDB とビルド）、WE（拡張機能）、WF（通しの検証とレビュー）に分ける | 同じ契約を満たす Windows の実装（名前付きパイプ、Job Object、GDB DAP）。契約・順序・各段階の完了条件は [DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md)。申し送りは [DBG1_MACOS_RESULTS.md](DBG1_MACOS_RESULTS.md) 8 章 | Windows で同じ範囲が一通り動く。下の課題 1〜3 の結論が出ている |
 | DBG2 | UI 非依存の Debugger Service | `debugger` モジュール（Command・Query・Event、状態遷移の純粋関数、準備・起動仕様・出力・回収）と単体テスト | 実際のアダプタなしで状態遷移・失効・回収をテストできる。アダプタありの統合テストは環境依存として分ける |
 | DBG3 | VS Code 連携 | 拡張機能（要求の受付、`startDebugging`、状態の通知、終了依頼）、ファイルプロトコル、配布方法 | 複数ウィンドウ、受け手なし、エディタの終了、Restart の各場合が仕様どおり。**R3-1 の修正と検証が、正式配布の前に終わっている（必須）** |
 | DBG4 | TUI 統合 | Start Debugger の操作、状態と出力の表示、終了操作 | Sample を選んで開始し、デバッグ後に通常の Watch に戻る |
@@ -44,7 +44,7 @@
 2026-12-12 の DBG0-W3 の結果と提案です。レビュー後の決定は次の節にあり、食い違う場合は次の節を優先します。
 
 1. **Windows のアダプタ**: GDB DAP を推奨する。MSYS2 が現在配布している LLDB 23.1.7-1 は Python なしで、libstdc++ のコンテナを `size=0` と誤表示する。Python ありの 22.1.8 は MVP の条件を満たしたが、通常の導入手順では入手できない。
-2. **切り替えの確認は 1 回だけ**: DBG1 で Windows の部分に着手する直前に、Python を戻した版（23.1.7-2 以降）が配布されていれば、`w3_locals.py states`・`w3_restart.py`・`w3_vscode.py` を実行する。22.1.8 と同じ結果なら切り替えを判断し、そうでなければ GDB DAP で進める。新しいアダプタの比較は行わない。
+2. **切り替えの確認は 1 回だけ**（2026-12-12 に実施済み。Python を戻した版は未公開で、GDB DAP に確定した）: DBG1 で Windows の部分に着手する直前に、Python を戻した版（23.1.7-2 以降）が配布されていれば、`w3_locals.py states`・`w3_restart.py`・`w3_vscode.py` を実行する。22.1.8 と同じ結果なら切り替えを判断し、そうでなければ GDB DAP で進める。新しいアダプタの比較は行わない。
 3. **DBG1 は macOS の縦切りから始める**: 導入なしで成立していて、Windows のアダプタの判断を待たずに、共通部分（Service の境界、世代の確定、ファイルプロトコル）を作れる。
 4. **上の「課題」1〜5 の状態**: 1（非 ASCII）は W2 の方針のまま。2（Locals）は保護スクリプトに `unordered_map` の補正を加える。3（文字列の `args`）は GDB 18.1 のソースでも通ることを確認し、リダイレクトの失敗も `main` の先頭で検出できた（グローバル変数の初期化やコンストラクタよりは後）。5 の「所有者の消失の検知」「リダイレクト失敗の判定」は PoC で解決し、残りは製品実装時に決める。
 5. **機会があれば確かめること**: Windows は GDB 18.1 と GCC 16.2.0 の組み合わせ（現在の環境の更新は必須としない）、macOS は Python を使わない `script` 方式（[WINDOWS_LLDB_COMPARISON.md](WINDOWS_LLDB_COMPARISON.md) 7.2）。
@@ -54,9 +54,9 @@
 2026-12-12 の DBG0-W3 のレビューで、DBG0 の主要な技術調査を終了し、次を決定しました。
 
 1. macOS は Apple 版 lldb-dap を採用する。
-2. Windows は GDB DAP を**暫定採用**する。
+2. Windows は GDB DAP を**暫定採用**する（2026-12-12 に確定。下の「Windows のアダプタの確定」）。
 3. DBG1 は macOS から始める。
-4. Windows の実装の直前に、Python を戻した MSYS2 の LLDB を **1 回だけ**確認する。未配布の場合、または既存の検証条件（[WINDOWS_LLDB_COMPARISON.md](WINDOWS_LLDB_COMPARISON.md) 1 章の切り替えの条件）を満たさない場合は、GDB DAP で進める。
+4. Windows の実装の直前に、Python を戻した MSYS2 の LLDB を **1 回だけ**確認する（実施済み）。未配布の場合、または既存の検証条件（[WINDOWS_LLDB_COMPARISON.md](WINDOWS_LLDB_COMPARISON.md) 1 章の切り替えの条件）を満たさない場合は、GDB DAP で進める。
 5. Windows で GDB と LLDB の両方を正式に対応する必要はない。
 6. 追加の主要な技術調査は行わない。
 
@@ -69,6 +69,10 @@
 5. **開発環境の更新は必須としない**: GDB 18.1・GCC 16.2.0 の確認のために、現在の MSYS2 を更新することは求めない。必要になった場合は、隔離した環境か、利用者の承認を得た環境で行う。
 6. **Restart で使うもの**: 同じセッションの Restart では、同じ入力スナップショットと**同じバイナリ**を使う。再ビルドは別のセッションの開始として扱う。
 7. **PID・PPID だけで終了対象を決めない**: PID は再利用される（W3 の調査中に、無関係な常駐プロセスが PoC のプロセス木に混ざった）。保存した PID・PPID だけを根拠に終了させず、Job Object・プロセスグループ、開いたままのハンドル、生成時刻の照合を使う。
+
+### Windows のアダプタの確定
+
+2026-12-12 の DBG1-W の着手準備で、上の決定事項 4 の確認を行いました。Python を戻した MSYS2 の LLDB（23.1.7-2）は公式リポジトリに未公開だったので、**Windows は GDB DAP で確定**です。今後の公開は待たず、比較もやり直しません。GDB 18.1・GCC 16.2 の検証は着手の条件にしません。
 
 ### DBG1-M の完了と持ち越し
 
@@ -116,7 +120,7 @@
 | --- | --- |
 | macOS の実機結果 | DBG0-M で実施（[MACOS_POC_RESULTS.md](MACOS_POC_RESULTS.md)）。未検証事項は同 16 章 |
 | Windows の lldb-dap | DBG0-W3 で実施（[WINDOWS_LLDB_COMPARISON.md](WINDOWS_LLDB_COMPARISON.md)）。残りは Python を戻した版の確認 |
-| Windows の第一アダプタ | GDB DAP を暫定採用（決定）。実装の直前に LLDB を 1 回だけ確認する |
+| Windows の第一アダプタ | GDB DAP に確定（2026-12-12。LLDB の 1 回だけの確認は済み）。実装契約は [DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) |
 | 拡張機能の配布 | Marketplace の発行者を用意するか、Release に VSIX を添付するか |
 | セッションの寿命 | Contest 切り替え・Refresh・Home・終了での扱い（[ARCHITECTURE_OPTIONS.md](ARCHITECTURE_OPTIONS.md) 6 章） |
 | デバッグ用ビルドのフラグ | `-g -O0`、`-O2` の除去、`-DLOCAL`・`debug.hpp`、静的リンク |

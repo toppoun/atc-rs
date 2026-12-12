@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 use super::process::{self, Found};
 use crate::debugger::bridge::{
     self, AdapterProcess, Failed, GenerationRequest, GuardRecord, Launched, Left, ProcessId, Ready,
-    ReadyAnswer,
 };
 use crate::debugger::store::SessionDir;
 use crate::debugger::types::AdapterInstanceId;
@@ -207,9 +206,9 @@ fn inspect(
         return Ok(());
     }
     // Without a permission that matches the request, the hook creates no process.
-    let allowed = files.read::<Ready>(&name("ready"))?.is_some_and(|ready| {
-        ready.nonce == request.nonce && matches!(ready.answer, ReadyAnswer::Launch { .. })
-    });
+    let allowed = files
+        .read::<Ready>(&name("ready"))?
+        .is_some_and(|ready| ready.nonce == request.nonce && ready.answer.permits());
     if !allowed {
         return Ok(());
     }
@@ -319,7 +318,7 @@ pub(in crate::debugger) fn wait_until_gone(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::debugger::bridge::FileReference;
+    use crate::debugger::bridge::{FileReference, Grant, ReadyAnswer};
     use crate::debugger::store::Store;
     use crate::debugger::types::{ExecutionGeneration, Nonce, SessionId};
     use std::os::unix::process::CommandExt as _;
@@ -399,12 +398,13 @@ mod tests {
             device: 0,
             inode: 0,
         };
-        Some(ReadyAnswer::Launch {
+        let grant = Grant::Files {
             stdin: file.clone(),
             stdout: file.clone(),
             stderr: file,
             cwd: "/".into(),
-        })
+        };
+        Some(ReadyAnswer::Launch { grant })
     }
 
     fn leader() -> (Child, ProcessId) {

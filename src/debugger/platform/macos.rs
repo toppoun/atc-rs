@@ -11,6 +11,15 @@ mod wake;
 use std::io;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 
+use super::EndEvidence;
+use crate::debugger::bridge::AdapterEnd;
+
+/// A host outlives its adapter and the editor, and records every end, also that of the editor.
+/// So its record is the end, and without one the host itself was lost.
+pub(in crate::debugger) fn judge_end(evidence: EndEvidence) -> Option<AdapterEnd> {
+    evidence.recorded
+}
+
 /// Turns the `-1` of a system call into the error it left in `errno`.
 fn check(result: libc::c_int) -> io::Result<libc::c_int> {
     if result == -1 {

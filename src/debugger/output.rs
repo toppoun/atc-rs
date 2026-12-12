@@ -3,9 +3,13 @@
 //! A reader appends and never waits for a display: it only copies into the buffer. Displays
 //! take copies of ranges at their own speed.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use super::types::Stream;
+use super::types::{ExecutionGeneration, Stream};
+
+/// Generations whose output stays available: the current one and the one before it.
+const RETAINED_GENERATIONS: usize = 2;
 
 /// What is known about one stream of one generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,24 +110,48 @@ impl OutputBuffer {
 /// output of an old run can never appear in a new one.
 #[derive(Debug)]
 pub(crate) struct GenerationOutput {
-    stdout: std::sync::Arc<OutputBuffer>,
-    stderr: std::sync::Arc<OutputBuffer>,
+    stdout: Arc<OutputBuffer>,
+    stderr: Arc<OutputBuffer>,
 }
 
 impl GenerationOutput {
     pub(crate) fn new() -> Self {
-        let buffer = || std::sync::Arc::new(OutputBuffer::new(crate::runner::MAX_CAPTURE_BYTES));
+        let buffer = || Arc::new(OutputBuffer::new(crate::runner::MAX_CAPTURE_BYTES));
         Self {
             stdout: buffer(),
             stderr: buffer(),
         }
     }
 
-    pub(crate) fn stream(&self, stream: Stream) -> &std::sync::Arc<OutputBuffer> {
+    pub(crate) fn stream(&self, stream: Stream) -> &Arc<OutputBuffer> {
         match stream {
             Stream::Stdout => &self.stdout,
             Stream::Stderr => &self.stderr,
         }
+    }
+}
+
+/// The output of the runs of a session, each under its own number.
+#[derive(Debug, Default)]
+pub(super) struct Outputs(Mutex<BTreeMap<u32, Arc<GenerationOutput>>>);
+
+impl Outputs {
+    pub(super) fn add(&self, generation: ExecutionGeneration) -> Arc<GenerationOutput> {
+        let output = Arc::new(GenerationOutput::new());
+        let mut outputs = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        outputs.insert(generation.0, Arc::clone(&output));
+        while outputs.len() > RETAINED_GENERATIONS {
+            outputs.pop_first();
+        }
+        output
+    }
+
+    pub(super) fn get(&self, generation: ExecutionGeneration) -> Option<Arc<GenerationOutput>> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&generation.0)
+            .cloned()
     }
 }
 

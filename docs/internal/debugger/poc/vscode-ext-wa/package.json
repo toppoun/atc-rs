@@ -1,0 +1,16 @@
+{
+  "name": "atc-dbg1-wa-poc",
+  "displayName": "atc DBG1-WA PoC (temporary)",
+  "publisher": "atcpoc",
+  "version": "0.0.1",
+  "engines": { "vscode": "^1.90.0" },
+  "activationEvents": ["onStartupFinished"],
+  "main": "./extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": { "supported": false, "description": "Starts a debugger for files in the workspace." }
+  },
+  "contributes": {
+    "breakpoints": [{ "language": "cpp" }],
+    "debuggers": [{ "type": "atc-wa", "label": "atc GDB DAP (DBG1-WA PoC)", "languages": ["cpp"] }]
+  }
+}

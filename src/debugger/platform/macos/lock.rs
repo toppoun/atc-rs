@@ -39,6 +39,18 @@ impl FileLock {
         )
     }
 
+    /// Locks `path`, which exists and which nobody else locks. Does not wait.
+    pub(in crate::debugger) fn take(path: &Path) -> io::Result<Self> {
+        Self::acquire(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)?,
+            libc::LOCK_EX | libc::LOCK_NB,
+        )
+    }
+
     /// Like [`create`](Self::create), but every program that this process starts while it
     /// holds the lock holds it too. It is released when the last of them has ended.
     pub(in crate::debugger) fn create_for_children(path: &Path) -> io::Result<Self> {
@@ -148,6 +160,10 @@ mod tests {
         let lock = FileLock::create(&path).unwrap();
         assert!(is_locked(&path).unwrap());
         assert!(FileLock::create(&path).is_err());
+        assert_eq!(
+            FileLock::take(&path).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
 
         let waiting = open_for_wait(&path).unwrap();
         let (released_tx, released_rx) = std::sync::mpsc::channel();
@@ -163,6 +179,13 @@ mod tests {
         drop(lock);
         waiter.join().unwrap();
         assert!(!is_locked(&path).unwrap());
+
+        // A file that exists already is locked only on request, and never created by it.
+        assert!(FileLock::create(&path).is_err());
+        let lock = FileLock::take(&path).unwrap();
+        assert!(is_locked(&path).unwrap());
+        drop(lock);
+        assert!(FileLock::take(&temp.path().join("missing.lock")).is_err());
     }
 
     #[test]
@@ -189,6 +212,7 @@ mod tests {
         let link = temp.path().join("link.lock");
         std::os::unix::fs::symlink(&path, &link).unwrap();
         assert!(is_locked(&link).is_err());
+        assert!(FileLock::take(&link).is_err());
         assert!(FileLock::wait(&link, Duration::ZERO, &|| false).is_err());
     }
 

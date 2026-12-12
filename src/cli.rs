@@ -360,6 +360,10 @@ pub enum DebuggerCommand {
         /// The editor window that claimed the session
         #[arg(long)]
         instance: String,
+
+        /// How many adapters the window has started in this session, including this one
+        #[arg(long)]
+        start: std::num::NonZeroU32,
     },
 
     /// Guard the process group of a debugged program (started by the debug adapter)

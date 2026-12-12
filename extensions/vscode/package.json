@@ -3,7 +3,7 @@
   "displayName": "atc Debugger",
   "description": "Runs debug sessions that are started with `atc debugger start` in VS Code's debug UI.",
   "publisher": "toppoun",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "private": true,
   "license": "MIT",
   "repository": {

@@ -9,7 +9,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
-const PROTOCOL = 1;
+const PROTOCOL = 2;
 
 /** Longest file that is read. */
 const MAX_FILE_BYTES = 64 * 1024;
@@ -158,12 +158,17 @@ class Notices {
     this.next = 1;
   }
 
-  /** @param {string} event @param {object} [details] */
-  send(event, details = {}) {
+  /**
+   * @param {number} start The adapter that this is about: how many this window had started for the
+   *   session when it saw what it reports, 0 before the first one.
+   * @param {string} event
+   * @param {object} [details]
+   */
+  send(start, event, details = {}) {
     try {
       const pending = fs.readdirSync(this.directory).length;
       if (pending >= MAX_PENDING_NOTICES) return;
-      if (publish(path.join(this.directory, `${this.next}.json`), { event, ...details })) this.next += 1;
+      if (publish(path.join(this.directory, `${this.next}.json`), { start, event, ...details })) this.next += 1;
     } catch {
       // atc removes the directory when the session is over. Nobody is left to be told.
     }

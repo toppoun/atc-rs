@@ -21,6 +21,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPOSITORY = os.path.normpath(os.path.join(HERE, "..", ".."))
 EXTENSION = os.path.join(REPOSITORY, "extensions", "vscode")
 LIMIT = 40
+# The version of the files that atc and the extension exchange (`src/debugger/bridge.rs`).
+PROTOCOL = 2
 
 
 class CheckError(Exception):
@@ -288,6 +290,9 @@ class Window:
     def __init__(self, place, cli, obeys_stop=True, start=True, instance="check-1"):
         self.place, self.cli, self.instance = place, cli, instance
         self.notices = 0
+        # Adapters started for the session so far, as the extension counts them, and the
+        # Restarts that the current one handled itself.
+        self.starts = 0
         self.restarts = 0
         self.obeys_stop = obeys_stop
         register(place, instance)
@@ -327,7 +332,8 @@ class Window:
     def notice(self, event, **details):
         self.notices += 1
         with contextlib.suppress(FileNotFoundError):  # The session is over.
-            publish(os.path.join(self.directory, "status", "%d.json" % self.notices), {"event": event, **details})
+            publish(os.path.join(self.directory, "status", "%d.json" % self.notices),
+                    {"start": self.starts, "event": event, **details})
 
     def configuration(self):
         script = ("const [extension, request, directory] = process.argv.slice(1); const value = JSON.parse(request);"
@@ -339,8 +345,11 @@ class Window:
         return json.loads(result.stdout)
 
     def start_host(self, atc=None, **environment):
+        self.starts += 1
+        self.restarts = 0
         self.adapter = subprocess.Popen(
-            [atc or self.place.atc, "debugger", "adapter-host", "--session", self.session, "--instance", self.instance],
+            [atc or self.place.atc, "debugger", "adapter-host", "--session", self.session, "--instance", self.instance,
+             "--start", str(self.starts)],
             cwd=self.directory, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=self.place.environment(**environment))
         self.place.watcher.add(self.adapter.pid)
@@ -471,7 +480,7 @@ def publish(path, value):
         os.unlink(temporary)
 
 
-def register(place, instance="check-1", protocol=1, folders=None, pid=None):
+def register(place, instance="check-1", protocol=PROTOCOL, folders=None, pid=None):
     for name in ("editors", "requests", "sessions"):
         os.makedirs(os.path.join(place.state, name), exist_ok=True)
     for name in ("", "debugger", "debugger/editors", "debugger/requests", "debugger/sessions"):

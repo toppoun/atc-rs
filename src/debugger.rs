@@ -19,9 +19,11 @@ mod editor;
 mod output;
 mod platform;
 mod prepare;
+mod requests;
 mod session;
 mod store;
 mod types;
+mod wording;
 
 #[cfg(target_os = "macos")]
 mod owner;
@@ -33,6 +35,9 @@ pub(crate) use types::DebuggerError;
 pub(crate) use types::EndReason;
 #[cfg(target_os = "macos")]
 pub(crate) use types::{
-    Completion, DebugTarget, Event, ExecutionGeneration, HOW_TO_RECOVER, Reclaim, StartRequest,
-    Stream,
+    Completion, DebugTarget, EditorStart, Event, ExecutionGeneration, Reclaim, StartRequest, Stream,
 };
+#[cfg(target_os = "macos")]
+pub(crate) use wording::SYSTEM;
+#[cfg(not(target_os = "macos"))]
+pub(crate) use wording::UNAVAILABLE;

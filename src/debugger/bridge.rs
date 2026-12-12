@@ -10,11 +10,12 @@ use std::path::PathBuf;
 
 use super::store::{PrivateDir, SessionDir};
 use super::types::{
-    AdapterInstanceId, EditorInstanceId, ExecutionGeneration, Nonce, SessionId, Stream,
+    AdapterInstanceId, EditorInstanceId, EditorStart, ExecutionGeneration, Nonce, SessionId, Stream,
 };
 
-/// Version of every format in this module. A reader refuses any other version.
-pub(super) const PROTOCOL: u32 = 1;
+/// Version of every format in this module. A reader refuses any other version and does not
+/// convert it: the debugger was not released with version 1.
+pub(super) const PROTOCOL: u32 = 2;
 
 /// Notices of the editor that may wait unread; the extension stops writing beyond it.
 pub(super) const MAX_PENDING_STATUS: u32 = 64;
@@ -43,7 +44,10 @@ impl SessionRecord {
             .map_err(|error| error.to_string())?
             .ok_or("it has no record")?;
         if !is_this_protocol(&record) {
-            return Err("another version of atc made it".into());
+            return Err(format!(
+                "another version of atc made it (protocol {}; this atc uses {PROTOCOL})",
+                protocol_of(&record)
+            ));
         }
         serde_json::from_value(record).map_err(|error| format!("its record is invalid: {error}"))
     }
@@ -60,6 +64,14 @@ pub(super) struct Lost {
 /// Another version may have other fields, so this is looked at before anything else.
 fn is_this_protocol(value: &serde_json::Value) -> bool {
     value.get("protocol").and_then(serde_json::Value::as_u64) == Some(PROTOCOL.into())
+}
+
+/// The version that a file names, for the user.
+fn protocol_of(value: &serde_json::Value) -> String {
+    value
+        .get("protocol")
+        .and_then(serde_json::Value::as_u64)
+        .map_or_else(|| "unknown".into(), |version| version.to_string())
 }
 
 /// `request.json`: asks an editor window to debug the prepared session.
@@ -108,20 +120,31 @@ pub(super) struct Reply {
 
 /// `status/<sequence>.json`: one notice of the window that claimed the session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct EditorNotice {
+    /// The adapter that this is about. What the editor sends to or gets from an earlier
+    /// adapter keeps the number of that one, however late it is written.
+    pub(super) start: EditorStart,
+    #[serde(flatten)]
+    pub(super) event: EditorEvent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "event",
     rename_all = "camelCase",
     rename_all_fields = "camelCase"
 )]
-pub(super) enum EditorNotice {
+pub(super) enum EditorEvent {
     /// The editor could not start the debug session.
     StartFailed {
         #[serde(default)]
         message: String,
     },
-    /// The user restarted the program. `restarts` counts them within the adapter.
+    /// The user restarted the program. `restarts` counts the ones that this adapter handles
+    /// itself, including this one.
     RestartRequested { restarts: u32 },
-    /// The editor told the adapter to end.
+    /// The editor told the adapter to end, and not for a Restart.
     Disconnecting,
     /// The adapter reported an exit code after `restarts` restarts.
     Exited { restarts: u32, exit_code: i64 },
@@ -136,6 +159,8 @@ pub(super) struct AdapterStarted {
     pub(super) protocol: u32,
     pub(super) adapter: AdapterInstanceId,
     pub(super) nonce: Nonce,
+    /// What the editor calls this adapter.
+    pub(super) start: EditorStart,
 }
 
 /// A process told apart from later ones that reuse its number by its start time.
@@ -206,7 +231,8 @@ pub(super) struct Left {
     pub(super) unclear: Vec<String>,
 }
 
-/// `gen/<n>.request.json`: the launch hook asks for generation `n`.
+/// `gen/<n>.request.json`: generation `n` is asked for by whoever starts the program: the
+/// launch hook of an adapter that handles Restart itself, or else the host of a new adapter.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct GenerationRequest {
@@ -215,6 +241,14 @@ pub(super) struct GenerationRequest {
     pub(super) adapter_nonce: Nonce,
     pub(super) generation: ExecutionGeneration,
     pub(super) nonce: Nonce,
+}
+
+/// What was found under the name of a request. Files appear complete, so neither changes later.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum RequestFile {
+    Request(GenerationRequest),
+    /// The content is no request, with the details.
+    Malformed(String),
 }
 
 /// A file that the hook must find unchanged when it opens the path.
@@ -245,14 +279,35 @@ pub(super) struct Ready {
     rename_all_fields = "camelCase"
 )]
 pub(super) enum ReadyAnswer {
-    Launch {
+    Launch { grant: Grant },
+    Refused { message: String },
+}
+
+impl ReadyAnswer {
+    /// Whether a program may have been created after this answer, whatever it was given.
+    pub(super) fn permits(&self) -> bool {
+        match self {
+            Self::Launch { .. } => true,
+            Self::Refused { .. } => false,
+        }
+    }
+}
+
+/// What a permitted start is given. Which kind it is depends on the adapter, and a reader
+/// refuses one that it does not know.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(super) enum Grant {
+    /// The launch hook opens these files as the standard streams of the program.
+    Files {
         stdin: FileReference,
         stdout: FileReference,
         stderr: FileReference,
         cwd: PathBuf,
-    },
-    Refused {
-        message: String,
     },
 }
 
@@ -381,7 +436,8 @@ pub(super) fn checked_request(directory: &SessionDir) -> Result<Request, Refusal
     };
     if !is_this_protocol(&request) {
         return refuse(format!(
-            "the request uses another protocol version (this atc supports {PROTOCOL})"
+            "the request uses another protocol version ({}; this atc supports {PROTOCOL})",
+            protocol_of(&request)
         ));
     }
     let request = match serde_json::from_value::<Request>(request) {
@@ -517,25 +573,40 @@ mod tests {
                 .unwrap();
         };
         // A later notice waits for the missing one.
-        put(2, json!({"event": "exited", "restarts": 0, "exitCode": 7}));
+        put(
+            2,
+            json!({"start": 1, "event": "exited", "restarts": 0, "exitCode": 7}),
+        );
         assert!(reader.read(&directory).unwrap().is_empty());
-        put(1, json!({"event": "restartRequested", "restarts": 1}));
-        put(3, json!({"event": "somethingNew", "field": 1}));
-        put(4, json!({"event": "ended"}));
+        put(
+            1,
+            json!({"start": 1, "event": "restartRequested", "restarts": 1}),
+        );
+        put(3, json!({"start": 1, "event": "somethingNew", "field": 1}));
+        put(4, json!({"start": 2, "event": "ended"}));
+        // Nothing tells which adapter this one is about, as in version 1.
+        put(5, json!({"event": "ended"}));
+        let notice = |start, event| EditorNotice {
+            start: EditorStart(start),
+            event,
+        };
         assert_eq!(
             reader.read(&directory).unwrap(),
             [
-                EditorNotice::RestartRequested { restarts: 1 },
-                EditorNotice::Exited {
-                    restarts: 0,
-                    exit_code: 7
-                },
-                EditorNotice::Ended,
+                notice(1, EditorEvent::RestartRequested { restarts: 1 }),
+                notice(
+                    1,
+                    EditorEvent::Exited {
+                        restarts: 0,
+                        exit_code: 7
+                    }
+                ),
+                notice(2, EditorEvent::Ended),
             ]
         );
         assert!(directory.status.names().unwrap().is_empty());
         // A number that was already read is not read again.
-        put(1, json!({"event": "ended"}));
+        put(1, json!({"start": 1, "event": "ended"}));
         assert!(reader.read(&directory).unwrap().is_empty());
     }
 
@@ -570,5 +641,62 @@ mod tests {
         assert_eq!(value["answer"], "refused");
         assert_eq!(value["generation"], 2);
         assert_eq!(serde_json::from_value::<Ready>(value).unwrap(), ready);
+        assert!(!ready.answer.permits());
+
+        // What `lldb_launch.py` reads of a permission.
+        let file = |name: &str| FileReference {
+            path: name.into(),
+            device: 3,
+            inode: 4,
+        };
+        let grant = Grant::Files {
+            stdin: file("in"),
+            stdout: file("out"),
+            stderr: file("err"),
+            cwd: "/contest".into(),
+        };
+        let ready = Ready {
+            answer: ReadyAnswer::Launch { grant },
+            ..ready
+        };
+        assert!(ready.answer.permits());
+        let mut value = serde_json::to_value(&ready).unwrap();
+        assert_eq!(value["answer"], "launch");
+        assert_eq!(value["grant"]["kind"], "files");
+        assert_eq!(
+            value["grant"]["stdout"],
+            json!({"path": "out", "device": 3, "inode": 4})
+        );
+        assert_eq!(value["grant"]["cwd"], "/contest");
+        // Another kind is not taken for this one, nor for a refusal.
+        value["grant"] = json!({"kind": "somethingNew"});
+        assert!(serde_json::from_value::<Ready>(value).is_err());
+    }
+
+    /// Nothing is converted. The reason names both versions, because the way out depends on
+    /// which side is older.
+    #[test]
+    fn a_session_of_another_version_is_not_interpreted() {
+        let (_temp, id, directory) = session();
+        let record = json!({"protocol": PROTOCOL, "session": id, "boot": "b"});
+        for (version, named) in [
+            (json!(1), "1"),
+            (json!(PROTOCOL + 1), "3"),
+            (json!("2"), "unknown"),
+            (json!(null), "unknown"),
+        ] {
+            let mut other = record.clone();
+            other["protocol"] = version;
+            directory.root.publish(SESSION, &other).unwrap();
+            assert_eq!(
+                SessionRecord::read(&directory.root).unwrap_err(),
+                format!(
+                    "another version of atc made it (protocol {named}; this atc uses {PROTOCOL})"
+                )
+            );
+            directory.root.remove_file(SESSION).unwrap();
+        }
+        directory.root.publish(SESSION, &record).unwrap();
+        assert_eq!(SessionRecord::read(&directory.root).unwrap().boot, "b");
     }
 }

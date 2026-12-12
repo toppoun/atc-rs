@@ -285,7 +285,7 @@ W3 の PoC のホスト（`w3_adapter_host.py`）は正常回収の記録を残�
 | 起動設定の組み立て、世代の要求元、接続を確かめる時点、保護スクリプト・要約の設定、対応版の確認（LLDB では Python の有無） | アダプタ固有。`debugger::launch` と拡張機能のアダプタ別の部分 |
 | 非 ASCII のパスの拒否 | アダプタ固有（GDB だけ）。成果物とコンパイラの `TEMP` を ASCII に置く規則は Windows の MinGW 固有 |
 
-組み合わせは Windows が GDB DAP（暫定採用）、macOS が Apple 版 lldb-dap です。Windows を lldb-dap に替える場合に変わるのは、上の表の「アダプタ固有」の行だけです。
+組み合わせは Windows が GDB DAP（DBG0-W3 で暫定採用、2026-12-12 に確定）、macOS が Apple 版 lldb-dap です。Windows を lldb-dap に替える場合に変わるのは、上の表の「アダプタ固有」の行だけです。
 
 ### 12.4 報告書の方針との整合
 

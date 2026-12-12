@@ -21,11 +21,16 @@ const STOP_INTERVAL = 200;
 
 const CHECK_TIMEOUT = 10000;
 
+/** How long VS Code may take to start the next adapter of a Restart. atc waits as long. */
+const RESTART_LIMIT = 20000;
+
 /**
  * @typedef {object} Session
  * @property {protocol.Notices} notices
  * @property {string} directory
- * @property {number} restarts Counted from 0 for the first start.
+ * @property {number} starts Adapters that VS Code started for the session so far.
+ * @property {boolean} replacing VS Code ends the current adapter for a Restart and starts another one.
+ * @property {NodeJS.Timeout} [restartTimer] Ends the session if the next adapter does not come.
  * @property {import("vscode").DebugSession} [debugSession]
  * @property {NodeJS.Timeout} timer
  * @property {boolean} stopping
@@ -34,12 +39,13 @@ const CHECK_TIMEOUT = 10000;
 class Receiver {
   /**
    * @param {typeof import("vscode")} vscode
-   * @param {{ version: string, location?: ReturnType<typeof protocol.stateDirectory>, log?: (line: string) => void }} options
+   * @param {{ version: string, location?: ReturnType<typeof protocol.stateDirectory>, log?: (line: string) => void, restartLimit?: number }} options
    */
-  constructor(vscode, { version, location = protocol.stateDirectory(), log = () => {} }) {
+  constructor(vscode, { version, location = protocol.stateDirectory(), log = () => {}, restartLimit = RESTART_LIMIT }) {
     this.vscode = vscode;
     this.version = version;
     this.log = log;
+    this.restartLimit = restartLimit;
     this.instance = `${process.pid}-${crypto.randomBytes(8).toString("hex")}`;
     this.state = protocol.openState(location);
     /** @type {Map<string, Session>} Sessions that this window claimed and that have not ended. */
@@ -80,7 +86,10 @@ class Receiver {
 
   dispose() {
     for (const disposable of this.disposables.splice(0)) disposable.dispose();
-    for (const session of this.sessions.values()) clearInterval(session.timer);
+    for (const session of this.sessions.values()) {
+      clearInterval(session.timer);
+      clearTimeout(session.restartTimer);
+    }
     this.sessions.clear();
     fs.rmSync(this.registration(), { force: true });
   }
@@ -172,7 +181,8 @@ class Receiver {
     const session = {
       notices: new protocol.Notices(directory),
       directory,
-      restarts: 0,
+      starts: 0,
+      replacing: false,
       stopping: false,
       timer: setInterval(() => this.stopIfAsked(id), STOP_INTERVAL),
     };
@@ -191,7 +201,7 @@ class Receiver {
       message = String(error);
     }
     if (!started) {
-      session.notices.send("startFailed", { message });
+      session.notices.send(session.starts, "startFailed", { message });
       this.forget(id);
     }
   }
@@ -252,67 +262,110 @@ class Receiver {
     return undefined;
   }
 
-  /** @param {import("vscode").DebugSession} debugSession */
+  /**
+   * Starts the host of an adapter: for the debug session, and again for each Restart in which VS Code
+   * replaces the adapter.
+   * @param {import("vscode").DebugSession} debugSession
+   */
   describe(debugSession) {
     const id = debugSession.configuration.atcSession;
     const session = this.sessions.get(id);
     if (!session) throw new Error("this debug session was not started by atc");
+    clearTimeout(session.restartTimer);
+    session.replacing = false;
+    // VS Code ignores a Stop between two adapters, so atc's request to stop is carried out here.
+    if (session.stopping || this.isAskedToStop(session)) throw new Error("atc ended the debug session");
     session.debugSession = debugSession;
+    session.starts += 1;
     return new this.vscode.DebugAdapterExecutable(
       this.executable(),
-      ["debugger", "adapter-host", "--session", id, "--instance", this.instance],
+      ["debugger", "adapter-host", "--session", id, "--instance", this.instance, "--start", String(session.starts)],
       { cwd: session.directory },
     );
   }
 
   /**
-   * Reports what the editor asks of the adapter. The program itself is not judged by it.
+   * Reports what the editor asks of one adapter, and what it tells about the program. The program
+   * itself is not judged by it.
    * @param {import("vscode").DebugSession} debugSession
    * @returns {import("vscode").DebugAdapterTracker | undefined}
    */
   track(debugSession) {
     const session = this.sessions.get(debugSession.configuration.atcSession);
     if (!session) return undefined;
+    // VS Code makes the tracker of an adapter right after its descriptor.
+    const start = session.starts;
+    let restarts = 0;
     let disconnecting = false;
+    let replaced = false;
     return {
       onWillReceiveMessage: (message) => {
-        if (message.type !== "request") return;
+        if (message.type !== "request" || replaced) return;
         if (message.command === "restart") {
-          session.restarts += 1;
-          session.notices.send("restartRequested", { restarts: session.restarts });
+          // The adapter starts the program again itself.
+          restarts += 1;
+          session.notices.send(start, "restartRequested", { restarts });
+        } else if (["disconnect", "terminate"].includes(message.command) && message.arguments?.restart === true) {
+          // VS Code ends this adapter and starts another one. What it asks of this one afterwards is
+          // part of the Restart.
+          replaced = true;
+          session.replacing = true;
+          session.notices.send(start, "restartRequested", { restarts });
         } else if (["disconnect", "terminate"].includes(message.command) && !disconnecting) {
           disconnecting = true;
-          session.notices.send("disconnecting");
+          session.notices.send(start, "disconnecting");
         }
       },
       onDidSendMessage: (message) => {
         if (message.type === "event" && message.event === "exited") {
-          session.notices.send("exited", { restarts: session.restarts, exitCode: message.body?.exitCode ?? 0 });
+          session.notices.send(start, "exited", { restarts, exitCode: message.body?.exitCode ?? 0 });
         }
       },
     };
+  }
+
+  /** @param {Session} session */
+  isAskedToStop(session) {
+    return fs.existsSync(path.join(session.directory, "stop.json")) || !fs.existsSync(session.directory);
   }
 
   /** atc asks with a file, or by being gone together with the session. @param {string} id */
   stopIfAsked(id) {
     const session = this.sessions.get(id);
     if (!session?.debugSession || session.stopping) return;
-    if (fs.existsSync(path.join(session.directory, "stop.json")) || !fs.existsSync(session.directory)) {
+    if (this.isAskedToStop(session)) {
       session.stopping = true;
       Promise.resolve(this.vscode.debug.stopDebugging(session.debugSession)).catch((error) => this.log(`stop: ${error}`));
     }
   }
 
-  /** @param {string} id */
+  /**
+   * VS Code reports the end of the debug session, also between two adapters of a Restart.
+   * @param {string} id
+   */
   ended(id) {
-    this.sessions.get(id)?.notices.send("ended");
-    this.forget(id);
+    const session = this.sessions.get(id);
+    if (!session) return;
+    if (!session.replacing) {
+      session.notices.send(session.starts, "ended");
+      this.forget(id);
+      return;
+    }
+    // The next adapter is about to start. If it does not, the session is over without it.
+    clearTimeout(session.restartTimer);
+    session.restartTimer = setTimeout(() => {
+      session.notices.send(session.starts + 1, "ended");
+      this.forget(id);
+    }, this.restartLimit);
   }
 
   /** @param {string} id */
   forget(id) {
     const session = this.sessions.get(id);
-    if (session) clearInterval(session.timer);
+    if (session) {
+      clearInterval(session.timer);
+      clearTimeout(session.restartTimer);
+    }
     this.sessions.delete(id);
   }
 }

@@ -2,34 +2,35 @@
 //! the decisions out on its own thread.
 
 use serde::Serialize;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::io;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use super::adapter::Restarts;
 use super::bridge::{
-    self, AdapterResult, AdapterStarted, CLAIM, Claim, EditorNotice, Failed, FileReference,
-    GenerationRequest, Go, GuardRecord, LOST, Launched, Left, Lost, NoticeReader, PROTOCOL,
-    REQUEST, Ready, ReadyAnswer, Reply, Request, SESSION, STOP, SessionRecord, Unguarded,
+    self, AdapterEnd, AdapterResult, AdapterStarted, CLAIM, Claim, EditorEvent, EditorNotice,
+    Failed, FileReference, GenerationRequest, Go, Grant, GuardRecord, LOST, Launched, Left, Lost,
+    NoticeReader, PROTOCOL, REQUEST, ReadyAnswer, Reply, Request, SESSION, STOP, SessionRecord,
+    Unguarded,
 };
-use super::output::{GenerationOutput, OutputChunk};
-use super::platform::{self, FileLock, Sinks, guard, host, is_locked};
+use super::output::{OutputChunk, Outputs};
+use super::platform::{self, EndEvidence, FileLock, Sinks, guard, host, is_locked};
 use super::prepare::{self, Resolved};
-use super::session::{Action, Input, Limits, Session};
+use super::requests::{self, Requests};
+use super::session::{Action, Input, Limits, Session, Settled};
 use super::store::{PrivateDir, SessionDir, Store};
 use super::types::{
-    AdapterInstanceId, Completion, DebuggerError, EditorInstanceId, EndReason, Event,
-    ExecutionGeneration, HOW_TO_RECOVER, Nonce, Reclaim, SessionId, StartRequest, Stream,
+    AdapterInstanceId, Completion, DebuggerError, EditorInstanceId, EditorStart, EndReason, Event,
+    ExecutionGeneration, Nonce, Reclaim, RequestNumber, SessionId, StartRequest, Stream,
 };
+use super::wording::SYSTEM;
 use super::{adapter, editor};
 
 /// How often the files of the session are looked at.
 const POLL: Duration = Duration::from_millis(20);
-
-/// Generations whose output stays available: the current one and the one before it.
-const RETAINED_GENERATIONS: usize = 2;
 
 /// How long a host that started while the session ended may take to notice and leave.
 const LATE_HOST_LIMIT: Duration = Duration::from_secs(5);
@@ -125,6 +126,7 @@ fn prepare_session(
     }
     let launch = Launch {
         adapter: kind,
+        restarts: kind.restarts(),
         input: reference(&directory.root.file(SessionDir::INPUT))?,
         cwd: resolved.contest_directory.clone(),
     };
@@ -223,24 +225,13 @@ fn lock_store(store: &Store, is_cancelled: &dyn Fn() -> bool) -> Result<FileLock
 }
 
 /// Creates the directory of a new session and locks it. The caller holds the store lock.
-/// Nothing incomplete and nothing unlocked ever has the name of a session.
+/// Nothing incomplete ever has the name of a session, and nothing unlocked has it when the
+/// store lock is released, unless this process is ended in between.
 fn create(store: &Store) -> io::Result<NewSession> {
     let session = SessionId::random()?;
-    let created = (|| {
-        let directory = SessionDir::create(&store.partial, &session)?;
-        let locks = Locks {
-            owner: Some(FileLock::create(&directory.owner_lock())?),
-            _files: FileLock::create(&directory.root.file(SessionDir::FILES_LOCK))?,
-        };
-        directory
-            .root
-            .publish(SESSION, &session_record(&session)?)?;
-        drop(directory);
-        store
-            .partial
-            .move_child(session.as_str(), &store.sessions)?;
-        Ok((SessionDir::open(&store.sessions, &session)?, locks))
-    })();
+    let created = session_record(&session)
+        .and_then(|record| store.publish_session(&session, SESSION, &record))
+        .and_then(|()| lock_session(store, &session));
     match created {
         Ok((directory, locks)) => Ok((session, directory, locks)),
         Err(error) => {
@@ -248,6 +239,16 @@ fn create(store: &Store) -> io::Result<NewSession> {
             Err(error)
         }
     }
+}
+
+/// Takes the locks of a session that was just published.
+fn lock_session(store: &Store, session: &SessionId) -> io::Result<(SessionDir, Locks)> {
+    let directory = SessionDir::open(&store.sessions, session)?;
+    let locks = Locks {
+        owner: Some(FileLock::take(&directory.owner_lock())?),
+        _files: FileLock::take(&directory.root.file(SessionDir::FILES_LOCK))?,
+    };
+    Ok((directory, locks))
 }
 
 fn session_record(session: &SessionId) -> io::Result<SessionRecord> {
@@ -338,8 +339,8 @@ fn sweep(store: &Store) -> io::Result<Survey> {
             Earlier::Working(detail) => Obstacle {
                 reason: format!(
                     "an earlier debug session has not ended yet: {detail}\n\
-                     A new one can start as soon as nothing of it runs. {HOW_TO_RECOVER} They \
-                     are in {}",
+                     A new one can start as soon as nothing of it runs. {} They are in {}",
+                    SYSTEM.how_to_recover(),
                     path.display()
                 ),
                 may_pass: true,
@@ -354,13 +355,8 @@ fn sweep(store: &Store) -> io::Result<Survey> {
                      still run: {detail}\n{}",
                     match after_restart {
                         AfterRestart::Removed =>
-                            format!("{HOW_TO_RECOVER} They are in {}", path.display()),
-                        AfterRestart::Kept => format!(
-                            "Restart macOS, so that nothing of it can run. Its files are not \
-                             removed by this version of atc; after the restart, remove them \
-                             yourself: {}",
-                            path.display()
-                        ),
+                            format!("{} They are in {}", SYSTEM.how_to_recover(), path.display()),
+                        AfterRestart::Kept => SYSTEM.how_to_remove(&path),
                     }
                 ),
                 may_pass,
@@ -375,8 +371,9 @@ fn sweep(store: &Store) -> io::Result<Survey> {
             Earlier::Over { zombies } => {
                 if zombies > 0 {
                     survey.notes.push(format!(
-                        "warning: {zombies} ended process(es) of an earlier debug session stay in \
-                         the process table until macOS restarts; nothing of it runs"
+                        "warning: {zombies} ended process(es) of an earlier debug session {}; \
+                         nothing of it runs",
+                        SYSTEM.process_table()
                     ));
                 }
                 if let Err(error) = discard(store, &session) {
@@ -600,35 +597,14 @@ fn adapter_standing(
 #[derive(Debug)]
 struct Launch {
     adapter: adapter::AdapterKind,
+    /// Of this adapter.
+    restarts: Restarts,
     input: FileReference,
     cwd: std::path::PathBuf,
 }
 
 enum Command {
     End { force: bool },
-}
-
-#[derive(Debug, Default)]
-struct Outputs(Mutex<BTreeMap<u32, Arc<GenerationOutput>>>);
-
-impl Outputs {
-    fn add(&self, generation: ExecutionGeneration) -> Arc<GenerationOutput> {
-        let output = Arc::new(GenerationOutput::new());
-        let mut outputs = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        outputs.insert(generation.0, Arc::clone(&output));
-        while outputs.len() > RETAINED_GENERATIONS {
-            outputs.pop_first();
-        }
-        output
-    }
-
-    fn get(&self, generation: ExecutionGeneration) -> Option<Arc<GenerationOutput>> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&generation.0)
-            .cloned()
-    }
 }
 
 /// A running session. Dropping it ends the session and waits until that is done.
@@ -719,8 +695,7 @@ struct Owner {
     claimed: bool,
     replies_seen: Vec<String>,
     adapters: Vec<KnownAdapter>,
-    /// The last generation request that was read.
-    requested: u32,
+    requests: Requests,
     /// The records in `gen/` that tell which programs were started: those that this owner
     /// acted on.
     launches: Vec<String>,
@@ -729,7 +704,15 @@ struct Owner {
 struct KnownAdapter {
     id: AdapterInstanceId,
     nonce: Nonce,
+    start: EditorStart,
     finished: bool,
+}
+
+/// An adapter whose host released its lock, and what the host had recorded.
+struct Finished {
+    id: AdapterInstanceId,
+    start: EditorStart,
+    recorded: Option<AdapterEnd>,
 }
 
 impl Owner {
@@ -747,11 +730,11 @@ impl Owner {
         let _ = event_tx.send(Event::Published);
         let owner = Self {
             store,
+            state: Session::new(id.clone(), limits, launch.restarts, Instant::now()),
             id,
             directory,
             locks,
             launch,
-            state: Session::new(limits, Instant::now()),
             commands: command_rx,
             events: event_tx,
             outputs: Arc::clone(&outputs),
@@ -760,7 +743,7 @@ impl Owner {
             claimed: false,
             replies_seen: Vec::new(),
             adapters: Vec::new(),
-            requested: 0,
+            requests: Requests::default(),
             launches: Vec::new(),
         };
         let thread = std::thread::Builder::new()
@@ -781,9 +764,7 @@ impl Owner {
                 inputs.push_back(Input::End { force });
             }
             if let Err(error) = self.collect(&mut inputs) {
-                inputs.push_back(Input::Failed(format!(
-                    "the files of the debug session cannot be used: {error}"
-                )));
+                inputs.push_back(requests::files_unusable(&error));
             }
             inputs.push_back(Input::Tick);
             while let Some(input) = inputs.pop_front() {
@@ -835,56 +816,123 @@ impl Owner {
         // failure of the adapter, the hook, or the guard only after that happened.
         let notices = self.notices.read(directory)?;
         let finished = self.collect_adapters(inputs)?;
+        // The editor writes a notice before it acts on the adapter, so the reason why an adapter
+        // ended can only have been written by now. What came after its end is in there too.
+        let late = match finished.is_empty() {
+            true => Vec::new(),
+            false => self.notices.read(&self.directory)?,
+        };
+        self.collect_settling(inputs);
         self.collect_launch(inputs)?;
         // A host that disappeared takes the program with it. What the editor then says about the
         // program is not how that ended by itself.
-        let (lost, finished) = finished.into_iter().partition::<Vec<_>, _>(|input| {
-            matches!(input, Input::AdapterFinished { end: None, .. })
-        });
+        let (lost, finished) = finished
+            .into_iter()
+            .map(|adapter| self.judge(adapter, notices.iter().chain(&late)))
+            .partition::<Vec<_>, _>(|input| {
+                matches!(input, Input::AdapterFinished { end: None, .. })
+            });
         inputs.extend(lost);
         // But a Restart is announced before the hook runs again.
-        inputs.extend(notices.into_iter().map(|notice| match notice {
-            EditorNotice::Exited {
-                restarts,
-                exit_code,
-            } if adapter::lost_its_program(self.launch.adapter, exit_code) => {
-                Input::ProgramLost { restarts }
-            }
-            notice => Input::Notice(notice),
-        }));
+        inputs.extend(notices.into_iter().map(|notice| self.notice(notice)));
 
-        let number = self.requested.saturating_add(1);
+        // At most one, and it is handled before the next look: only the session counts them.
         let request = self
-            .directory
-            .generations
-            .read::<GenerationRequest>(&bridge::numbered(number, "request"))?;
-        if let Some(request) = request {
-            self.requested = number;
-            if request.session == self.id && request.generation == ExecutionGeneration(number) {
-                inputs.push_back(Input::GenerationRequested(request));
-            }
-        }
+            .requests
+            .read(&self.directory, &self.state, Instant::now());
+        inputs.extend(request);
         // Nothing follows the end of a host. It was looked at before the files of the hook, so
         // none of them is missed.
-        inputs.extend(finished);
+        let late = late.into_iter().map(|notice| self.notice(notice));
+        match self.launch.restarts {
+            // The editor announced the Restart before it ended the adapter, and the end must not
+            // be taken for the end of the session.
+            Restarts::NewAdapter => inputs.extend(late.chain(finished)),
+            // The adapter is not replaced, so its end is the end of the session: what the
+            // editor wrote meanwhile changes nothing, as when it is read after the end.
+            Restarts::WithinAdapter => inputs.extend(finished.into_iter().chain(late)),
+        }
         Ok(())
     }
 
-    /// Reports new adapters and returns what to report about ended ones.
-    fn collect_adapters(&mut self, inputs: &mut VecDeque<Input>) -> io::Result<Vec<Input>> {
+    fn notice(&self, notice: EditorNotice) -> Input {
+        match notice.event {
+            EditorEvent::Exited {
+                restarts,
+                exit_code,
+            } if adapter::lost_its_program(self.launch.adapter, exit_code) => Input::ProgramLost {
+                start: notice.start,
+                restarts,
+            },
+            _ => Input::Notice(notice),
+        }
+    }
+
+    /// Lets the system judge how an adapter ended. `notices` were read after it had ended and
+    /// are not handled yet.
+    fn judge<'a>(
+        &self,
+        adapter: Finished,
+        mut notices: impl Iterator<Item = &'a EditorNotice>,
+    ) -> Input {
+        // Only what the editor says before it ends an adapter. That its debug session is over
+        // (`Ended`) comes after the adapter is gone, however that happened.
+        // The adapter may have registered in this same look, so that what the editor said about
+        // it before is still kept for it.
+        let is_dismissed = self.state.is_dismissed(adapter.id)
+            || self.state.is_dismissed_early(adapter.start)
+            || notices.any(|notice| {
+                let dismisses = matches!(
+                    notice.event,
+                    EditorEvent::Disconnecting | EditorEvent::RestartRequested { .. }
+                );
+                notice.start == adapter.start && dismisses
+            });
+        Input::AdapterFinished {
+            adapter: adapter.id,
+            end: platform::judge_end(EndEvidence {
+                recorded: adapter.recorded,
+                is_dismissed,
+            }),
+        }
+    }
+
+    /// Looks at the adapters that others have replaced. Nothing is waited for here.
+    fn collect_settling(&self, inputs: &mut VecDeque<Input>) {
+        for &adapter in self.state.settling() {
+            let lock = self.directory.adapters.file(&bridge::adapter_lock(adapter));
+            let found = match is_locked(&lock) {
+                Ok(true) => continue,
+                Ok(false) => adapter_standing(&self.directory, adapter, Duration::ZERO),
+                Err(error) => Standing::unknown(error),
+            };
+            let found = match found {
+                Standing::Gone { .. } => Settled::Gone,
+                Standing::Unconfirmed {
+                    detail,
+                    may_pass: false,
+                } => Settled::Never(detail),
+                Standing::Working(_) | Standing::Unconfirmed { .. } => continue,
+            };
+            inputs.push_back(Input::Settled { adapter, found });
+        }
+    }
+
+    /// Reports new adapters and returns the ended ones.
+    fn collect_adapters(&mut self, inputs: &mut VecDeque<Input>) -> io::Result<Vec<Finished>> {
         let files = &self.directory.adapters;
         let next = AdapterInstanceId(self.adapters.len() as u32 + 1);
-        if let Some(started) = files.read::<AdapterStarted>(&bridge::numbered(next.0, "started"))?
-            && started.adapter == next
-        {
+        if let Some(started) = requests::registration(&self.directory, &self.state, next)? {
             self.adapters.push(KnownAdapter {
                 id: next,
                 nonce: started.nonce.clone(),
+                start: started.start,
                 finished: false,
             });
             inputs.push_back(Input::AdapterStarted {
                 adapter: next,
                 nonce: started.nonce,
+                start: started.start,
             });
         }
         let mut finished = Vec::new();
@@ -894,9 +942,10 @@ impl Owner {
                 let result = files
                     .read::<AdapterResult>(&bridge::numbered(adapter.id.0, "result"))
                     .unwrap_or_default();
-                finished.push(Input::AdapterFinished {
-                    adapter: adapter.id,
-                    end: result
+                finished.push(Finished {
+                    id: adapter.id,
+                    start: adapter.start,
+                    recorded: result
                         .filter(|result| result.nonce == adapter.nonce)
                         .map(|result| result.end),
                 });
@@ -962,6 +1011,7 @@ impl Owner {
                 if let Err(error) = self.prepare(&request) {
                     let message = format!("the output streams could not be prepared: {error}");
                     let _ = self.answer(
+                        RequestNumber(generation.0),
                         &request,
                         ReadyAnswer::Refused {
                             message: message.clone(),
@@ -973,8 +1023,12 @@ impl Owner {
                     });
                 }
             }
-            Action::Refuse { request, message } => {
-                self.answer(&request, ReadyAnswer::Refused { message })
+            Action::Refuse {
+                number,
+                request,
+                message,
+            } => {
+                self.answer(number, &request, ReadyAnswer::Refused { message })
                     .map_err(failed)?;
             }
             Action::Expire(generation) => {
@@ -1020,29 +1074,26 @@ impl Owner {
     fn prepare(&mut self, request: &GenerationRequest) -> io::Result<()> {
         let output = self.outputs.add(request.generation);
         let sinks = Sinks::create(&self.directory.io, request.generation, &output)?;
-        let answer = ReadyAnswer::Launch {
+        let grant = Grant::Files {
             stdin: self.launch.input.clone(),
             stdout: sinks.reference(Stream::Stdout),
             stderr: sinks.reference(Stream::Stderr),
             cwd: self.launch.cwd.clone(),
         };
-        self.answer(request, answer)?;
+        let number = RequestNumber(request.generation.0);
+        self.answer(number, request, ReadyAnswer::Launch { grant })?;
         self.remember_launch(request.generation, ["request", "ready"]);
         self.sinks = Some((request.generation, sinks));
         Ok(())
     }
 
-    fn answer(&self, request: &GenerationRequest, answer: ReadyAnswer) -> io::Result<()> {
-        self.directory.generations.publish(
-            &bridge::numbered(request.generation.0, "ready"),
-            &Ready {
-                session: self.id.clone(),
-                adapter: request.adapter,
-                generation: request.generation,
-                nonce: request.nonce.clone(),
-                answer,
-            },
-        )
+    fn answer(
+        &self,
+        number: RequestNumber,
+        request: &GenerationRequest,
+        answer: ReadyAnswer,
+    ) -> io::Result<()> {
+        requests::answer(&self.directory, &self.id, number, request, answer)
     }
 
     fn go(
@@ -1180,8 +1231,12 @@ fn claimable(store: &Store, session: &SessionId) -> Result<(), String> {
 
 /// Runs a debug adapter for an editor window. Standard input and output carry the debug
 /// protocol of the adapter.
-pub(crate) fn adapter_host(session: &SessionId, instance: &EditorInstanceId) -> io::Result<u8> {
-    host::run(session, instance)
+pub(crate) fn adapter_host(
+    session: &SessionId,
+    instance: &EditorInstanceId,
+    start: EditorStart,
+) -> io::Result<u8> {
+    host::run(session, instance, start)
 }
 
 /// Joins and guards the process group of a program. Does not return on success.

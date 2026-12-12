@@ -86,10 +86,7 @@ use std::time::Duration;
 pub(crate) fn debugger(
     _command: crate::cli::DebuggerCommand,
 ) -> Result<std::process::ExitCode, AppError> {
-    Err(crate::debugger::DebuggerError::Unsupported(
-        "the interactive debugger is available only on macOS for now".into(),
-    )
-    .into())
+    Err(crate::debugger::DebuggerError::Unsupported(crate::debugger::UNAVAILABLE.into()).into())
 }
 
 #[derive(Clone, Copy)]

@@ -23,7 +23,7 @@ use crate::debugger::bridge::{
 };
 use crate::debugger::prepare;
 use crate::debugger::store::{SessionDir, Store};
-use crate::debugger::types::{AdapterInstanceId, EditorInstanceId, Nonce, SessionId};
+use crate::debugger::types::{AdapterInstanceId, EditorInstanceId, EditorStart, Nonce, SessionId};
 
 /// How long the launch hook may take to finish a launch that is already under way. Ending
 /// the adapter in that moment could leave a program that nobody recorded.
@@ -53,7 +53,11 @@ enum Trigger {
 }
 
 /// Runs one adapter for `session` and returns its exit code.
-pub(in crate::debugger) fn run(session: &SessionId, instance: &EditorInstanceId) -> io::Result<u8> {
+pub(in crate::debugger) fn run(
+    session: &SessionId,
+    instance: &EditorInstanceId,
+    start: EditorStart,
+) -> io::Result<u8> {
     let store = Store::open()?;
     let directory = SessionDir::open(&store.sessions, session)?;
     let request = bridge::checked_request(&directory)
@@ -79,6 +83,7 @@ pub(in crate::debugger) fn run(session: &SessionId, instance: &EditorInstanceId)
             protocol: PROTOCOL,
             adapter,
             nonce: nonce.clone(),
+            start,
         },
     )?;
 

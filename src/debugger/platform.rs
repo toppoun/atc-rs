@@ -7,7 +7,33 @@
 //!   the debug protocol, and reports whether they are confirmed to be gone,
 //! - process identities that do not confuse a reused process number.
 //!
+//! - how an adapter ended, judged from what is known once its host is gone.
+//!
 //! Only macOS is implemented.
+
+use super::bridge::AdapterEnd;
+
+/// What is known about the end of an adapter when its host is gone.
+///
+/// Why a session ended, how its adapter ended, how the program ended, and what is left of them
+/// are separate facts. This is only about the second one. From it, `judge_end` of a platform
+/// makes what the session works with, `None` for a lost host. It has to keep to this:
+///
+/// - What the editor announced explains an end that nobody recorded. It never hides a failure
+///   that is already known: that of a launch is known to the session, and that of an adapter
+///   was recorded before the editor could have reacted to it.
+/// - A missing record says nothing about processes. Whether they are gone is looked at
+///   elsewhere, whatever the judgement is.
+#[derive(Debug)]
+pub(super) struct EndEvidence {
+    /// What the host recorded before it was gone.
+    pub(super) recorded: Option<AdapterEnd>,
+    /// The editor had announced that it ends this adapter: for a Stop, after the end of the
+    /// program, or for a Restart.
+    // Read by systems on which the editor can end a host before it recorded anything.
+    #[allow(dead_code)]
+    pub(super) is_dismissed: bool,
+}
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -15,7 +41,7 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub(super) use macos::{
     fifo::Sinks,
-    guard, host,
+    guard, host, judge_end,
     lock::{FileLock, is_locked},
     process::{boot_session, process_number_in_use},
     reclaim::wait_until_gone,

@@ -116,18 +116,38 @@ impl From<EditorInstanceId> for String {
 #[serde(transparent)]
 pub(crate) struct AdapterInstanceId(pub(crate) u32);
 
+/// How many adapters the editor has asked for in this session so far, as the extension counts
+/// them. What the editor reports carries this number, because it knows no other one.
+///
+/// Not an [`AdapterInstanceId`]: which of them belongs to it is what the adapter's host
+/// recorded. An adapter whose host never started has only this number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct EditorStart(pub(crate) u32);
+
 /// One start of the debugged program within a session, counted from 1. Confirmed only by
 /// the owner of the session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub(crate) struct ExecutionGeneration(pub(crate) u32);
 
+/// The number `n` of `gen/<n>.request.json`, counted from 1. Whoever asks for a run creates the
+/// file with the first unused one.
+///
+/// Not an [`ExecutionGeneration`]: a run has the number of its request, but a request that is
+/// refused uses its number up without a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct RequestNumber(pub(crate) u32);
+
+impl fmt::Display for RequestNumber {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+#[cfg(test)]
 impl ExecutionGeneration {
     pub(crate) const FIRST: Self = Self(1);
-
-    pub(crate) fn next(self) -> Self {
-        Self(self.0.saturating_add(1))
-    }
 }
 
 impl fmt::Display for AdapterInstanceId {
@@ -260,11 +280,6 @@ pub(crate) enum Reclaim {
         detail: String,
     },
 }
-
-/// What to do about a session that is not confirmed to have ended. Always safe: no process
-/// outlives a restart, and the sessions of the system before it are recognized.
-pub(crate) const HOW_TO_RECOVER: &str = "If that does not change by itself, restart macOS. \
-     The next start of the debugger then removes the files.";
 
 /// How a session ended. Sent once, as the last event. Neither part follows from the other.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -231,3 +231,51 @@ python -I -B scripts\w3_prepare.py <work>
 - 各スクリプトは結果を JSON で標準出力に書き、DAP の送受信を `<poc>\dap-w3-*.log` に残します。
 - `garbage` の `raw`・大きいインデックスと `partial` は、CPU とメモリを使い続ける要求を出します。時間（既定 60 s）とメモリ（2 GiB）の上限で、アダプタを強制終了します。
 - `w3_vscode.py` は隔離した VS Code のウィンドウを一時的に開き、そのインスタンスだけを終了します。`screen*` の実行中は 127.0.0.1 でデバッグ用のポートが開きます。画像は `<work>\vscw3` に保存されるので、リポジトリに入れないでください。
+
+## DBG1-WA（Windows の実装契約）
+
+結果と契約は [DBG1_WINDOWS_SPEC.md](../DBG1_WINDOWS_SPEC.md) にあります。LLDB は使いません。`dap_client.py`、`w2_pipe_server.py`、`w2_adapter_host.py` の定義、`w2_safe_printers.py`・`w3_safe_printers.py`、`w3_env.py` は変更せずに再利用します。
+
+W3 の PoC との主な違いは、Job を所有者がアダプタごとに作ること、ホストが世代を要求すること、`main` の先頭の確認を GDB の内部ブレークポイントで行うことです。W3 のホストは Job の稼働数が 0 になったことを回収の確認にしていましたが、`wa_job.py terminate` のとおり正しくないので、`wa_win.py` の `Job.wait_gone` に替えました。
+
+| 場所 | 内容 |
+| --- | --- |
+| `cpp/wa_main.cpp` | 終わり方（`exit <n>`・`abort`・`segv`・`loop`・`spawn`）と、コンストラクタ・`main` の最初の文などの印 |
+| `scripts/wa_win.py` | Job、ロック、プロセスの同定、no-clobber の公開。`Job.wait_gone` が回収の確認 |
+| `scripts/wa_owner.py` | 所有者（atc-rs の代わり）。世代の要求に応じて、古い Job の終了の確認、パイプと Job の用意、接続の確認、許可を行う。`serve` は強制終了の試験用 |
+| `scripts/wa_host.py` | アダプタホスト。`started`・`process`・`end`・`result` を、分かった時点で別々に記録する |
+| `scripts/wa_hook.py` | GDB の起動フック（保護スクリプトと `main` の確認） |
+| `scripts/wa_end.py` | エディタなしの GDB DAP で、終わり方ごとの終了コードと記録、`main` の確認 |
+| `scripts/wa_job.py` | Job とプロセスの寿命、所有者とホストの同時の強制終了、コンパイル中の atc の強制終了 |
+| `scripts/wa_store.py` | セッションの公開の順番、ロック、開いたハンドルと rename・削除、通知を書き続ける相手、アクセス制御 |
+| `rust/wa_pubread.rs` | 公開中のファイルを Rust の `std::fs` で読んだときの失敗の有無 |
+| `vscode-ext-wa/`、`scripts/wa_vscode.py` | 隔離した VS Code での終了・Restart・`main` の確認。VS Code の要求、DAP、ホストの記録、所有者の動作を 1 つの時計で並べて表示する |
+
+### 手順
+
+PowerShell から実行してください。`<work>` はリポジトリの外のディレクトリです。`prepare` は各スクリプトが自分で行います。シナリオの一覧は各スクリプトの先頭にあり、`wa_end.py`・`wa_job.py`・`wa_store.py` は省略すると全部を実行します。
+
+```powershell
+python -I -B scripts\wa_end.py <work>
+```
+
+```powershell
+python -I -B scripts\wa_job.py <work>
+```
+
+```powershell
+python -I -B scripts\wa_store.py <work>
+```
+
+```powershell
+python -I -B scripts\wa_vscode.py <work> exit7 stop api_stop stop_running exit0_slow stop_slow restart restart_running restart_slow restart_then_stop restart_unanswered
+```
+
+```powershell
+python -I -B scripts\wa_vscode.py <work> kill_host kill_gdb kill_exthost kill_main owner_killed hang_stop hang_owner gate gate_first gate_ctor gate_no_stderr
+```
+
+- 同じウィンドウで繰り返すには `exit0=80`・`stop=40` のように回数を付けます。ホストの記録がそろった回数を数えます。
+- `wa_job.py kill_build` は `target\debug\atc.exe` を使います。なければ NOT RUN と表示します。設定・キャッシュ・`TEMP` は作業ディレクトリに隔離します。
+- 各スクリプトは最初に自分を Job に入れるので、途中で止めても何も残りません。終了させるのは、自分が起動したプロセスだけです。
+- venv の `python.exe` は別のプロセスを起動するので、内部では元の Python（`sys._base_executable`）を使います。

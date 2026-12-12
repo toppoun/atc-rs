@@ -5,6 +5,7 @@
 //! only passes an [`AdapterKind`] around.
 
 use super::types::DebuggerError;
+use super::wording;
 use crate::language::Language;
 
 #[cfg(target_os = "macos")]
@@ -27,15 +28,31 @@ impl AdapterKind {
     pub(super) fn from_name(name: &str) -> Option<Self> {
         (name == Self::LldbDap.name()).then_some(Self::LldbDap)
     }
+
+    pub(super) fn restarts(self) -> Restarts {
+        match self {
+            Self::LldbDap => Restarts::WithinAdapter,
+        }
+    }
+}
+
+/// What becomes of the adapter when the user restarts the program. The state of a session
+/// depends on this and on nothing else about its adapter or the system.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Restarts {
+    /// It starts the program again itself. One adapter runs every generation of a session.
+    WithinAdapter,
+    /// The editor ends it and starts another one. Each adapter runs one generation.
+    // GDB works like this. Its adapter kind comes with the Windows debugger.
+    #[cfg_attr(not(test), allow(dead_code))]
+    NewAdapter,
 }
 
 /// The adapter for programs in `language` on this system.
 pub(super) fn select(language: Language) -> Result<AdapterKind, DebuggerError> {
     match language {
         Language::Cpp if cfg!(target_os = "macos") => Ok(AdapterKind::LldbDap),
-        Language::Cpp => Err(DebuggerError::Unsupported(
-            "the interactive debugger is available only on macOS for now".into(),
-        )),
+        Language::Cpp => Err(DebuggerError::Unsupported(wording::UNAVAILABLE.into())),
         Language::Python => Err(DebuggerError::Unsupported(
             "the interactive debugger supports only C++ sources for now".into(),
         )),

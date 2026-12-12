@@ -117,8 +117,24 @@ mod macos {
         let session = "0123456789abcdef0123456789abcdef";
         for arguments in [
             &["check", "--session", "../../etc"][..],
-            &["adapter-host", "--session", "x", "--instance", "a"],
-            &["adapter-host", "--session", session, "--instance", "../a"],
+            &[
+                "adapter-host",
+                "--session",
+                "x",
+                "--instance",
+                "a",
+                "--start",
+                "1",
+            ],
+            &[
+                "adapter-host",
+                "--session",
+                session,
+                "--instance",
+                "../a",
+                "--start",
+                "1",
+            ],
         ] {
             let error = fixture.failure(arguments);
             assert!(error.contains("invalid"), "{arguments:?}: {error}");
@@ -127,14 +143,28 @@ mod macos {
         assert!(output.status.success());
         let answer: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(answer["status"], "rejected");
-        assert_eq!(answer["protocol"], 1);
+        assert_eq!(answer["protocol"], 2);
         let error = fixture.failure(&[
             "adapter-host",
             "--session",
             session,
             "--instance",
             "window-1",
+            "--start",
+            "1",
         ]);
+        assert!(!error.is_empty());
+        // The editor counts the adapters of a session from 1.
+        let error = fixture.failure(&[
+            "adapter-host",
+            "--session",
+            session,
+            "--instance",
+            "window-1",
+            "--start",
+            "0",
+        ]);
+        assert!(error.contains("--start"), "{error}");
         assert!(!error.is_empty());
     }
 

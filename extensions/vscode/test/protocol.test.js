@@ -76,7 +76,8 @@ test("links, directories, and oversized files are not read", (t) => {
 test("only complete requests of this version and session are accepted", () => {
   assert.ok(protocol.parseRequest(request(), ID));
   for (const change of [
-    { protocol: 2 },
+    { protocol: protocol.PROTOCOL - 1 },
+    { protocol: protocol.PROTOCOL + 1 },
     { session: "f".repeat(32) },
     { adapter: 1 },
     { source: undefined },
@@ -92,15 +93,16 @@ test("notices are numbered and stop when nobody reads them", (t) => {
   const directory = temporary(t);
   const status = path.join(directory, "status");
   const notices = new protocol.Notices(directory);
-  notices.send("ended"); // The session is already gone.
+  notices.send(1, "ended"); // The session is already gone.
   fs.mkdirSync(status);
-  for (let count = 0; count < 100; count += 1) notices.send("exited", { restarts: 0, exitCode: count });
+  for (let count = 0; count < 100; count += 1) notices.send(1, "exited", { restarts: 0, exitCode: count });
   assert.equal(fs.readdirSync(status).length, 64);
-  assert.deepEqual(protocol.read(path.join(status, "1.json")), { event: "exited", restarts: 0, exitCode: 0 });
+  assert.deepEqual(protocol.read(path.join(status, "1.json")), { start: 1, event: "exited", restarts: 0, exitCode: 0 });
   // Once they are read, numbering continues without a gap.
   for (const name of fs.readdirSync(status)) fs.rmSync(path.join(status, name));
-  notices.send("ended");
+  notices.send(2, "ended");
   assert.deepEqual(fs.readdirSync(status), ["65.json"]);
+  assert.deepEqual(protocol.read(path.join(status, "65.json")), { start: 2, event: "ended" });
 });
 
 test("a configuration launches only the program of the session", () => {
@@ -130,6 +132,9 @@ test("names and versions agree with atc", () => {
   assert.ok(read("adapter.rs").includes('Self::LldbDap => "lldb-dap"'));
   assert.ok(read("adapter.rs").includes('"ATC_DEBUGGER_HOOK"'));
   assert.ok(read("adapter/lldb_launch.py").includes("def launch(lldb, debugger):"));
+  // The field of every notice, and the argument that tells the host which adapter it runs.
+  assert.ok(bridge.includes("pub(super) start: EditorStart,"));
+  assert.ok(fs.readFileSync(path.join(__dirname, "../../../src/cli.rs"), "utf8").includes("start: std::num::NonZeroU32,"));
   const manifest = require("../package.json");
   assert.ok(read("editor.rs").includes(`"${manifest.publisher}.${manifest.name}"`));
 });

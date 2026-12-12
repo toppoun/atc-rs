@@ -629,8 +629,8 @@ def editors_that_cannot_take_a_session(place):
     refused(place, "no VS Code window is running it", HOME=home)
     register(place, folders=[os.path.join(place.root, "elsewhere")])
     refused(place, "shows this contest")
-    register(place, protocol=2)
-    refused(place, "does not match this atc (protocol 2, expected 1)")
+    register(place, protocol=1)
+    refused(place, "does not match this atc (protocol 1, expected 2)")
     register(place, pid=99999999)
     refused(place, "no VS Code window is running it", HOME=home)
 
@@ -788,7 +788,7 @@ def a_forced_end_at_every_step_of_a_launch(place):
     """The end is asked for while the hook is right before each of its steps."""
     steps = {
         "request": "    session.request_generation()\n",
-        "create": "                create(lldb, debugger, ready)\n",
+        "create": "                create(lldb, debugger, grant)\n",
         "identify": "            identity = process_identity(pid)\n",
         "record": '            session.publish("launched", process=identity)\n',
         "guard": "        start_guard(session, identity)\n",

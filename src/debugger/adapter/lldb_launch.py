@@ -164,18 +164,18 @@ def check_file(reference, is_expected, kind):
         raise LaunchError("%s was replaced: %s" % (kind, reference["path"]))
 
 
-def create(lldb, debugger, ready):
+def create(lldb, debugger, grant):
     """Create the program, stopped before its first instruction."""
     target = debugger.GetSelectedTarget()
     if not target.IsValid():
         raise LaunchError("the program could not be loaded")
     info = lldb.SBLaunchInfo([])
-    info.SetWorkingDirectory(ready["cwd"])
+    info.SetWorkingDirectory(grant["cwd"])
     info.SetEnvironmentEntries(
         ["%s=%s" % item for item in os.environ.items() if not item[0].startswith(PREFIX)], False)
-    info.AddOpenFileAction(0, ready["stdin"]["path"], True, False)
-    info.AddOpenFileAction(1, ready["stdout"]["path"], False, True)
-    info.AddOpenFileAction(2, ready["stderr"]["path"], False, True)
+    info.AddOpenFileAction(0, grant["stdin"]["path"], True, False)
+    info.AddOpenFileAction(1, grant["stdout"]["path"], False, True)
+    info.AddOpenFileAction(2, grant["stderr"]["path"], False, True)
     info.SetLaunchFlags(info.GetLaunchFlags() | lldb.eLaunchFlagStopAtEntry)
     asynchronous = debugger.GetAsync()
     debugger.SetAsync(False)  # Return only when the program exists and is stopped.
@@ -242,12 +242,15 @@ def start(lldb, debugger, session):
             raise LaunchError("the answer belongs to another session")
         if ready["answer"] != "launch":
             raise LaunchError(ready.get("message") or "atc refused to start the program")
-        check_file(ready["stdin"], stat.S_ISREG, "the input")
-        check_file(ready["stdout"], stat.S_ISFIFO, "the output stream")
-        check_file(ready["stderr"], stat.S_ISFIFO, "the error stream")
+        grant = ready["grant"]
+        if grant["kind"] != "files":
+            raise LaunchError("atc gave a permission that this hook does not know")
+        check_file(grant["stdin"], stat.S_ISREG, "the input")
+        check_file(grant["stdout"], stat.S_ISFIFO, "the output stream")
+        check_file(grant["stderr"], stat.S_ISFIFO, "the error stream")
         with SHARED.creating:
             try:
-                create(lldb, debugger, ready)
+                create(lldb, debugger, grant)
                 created = True
             finally:
                 # Also what a creation that failed has left.
