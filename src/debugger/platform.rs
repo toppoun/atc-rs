@@ -9,7 +9,8 @@
 //!
 //! - how an adapter ended, judged from what is known once its host is gone.
 //!
-//! Only macOS is implemented.
+//! Only macOS has all of them. Windows has the locks and the process identities, and it decides who
+//! may use the state directory, which Unix does with the mode of each directory.
 
 use super::bridge::AdapterEnd;
 
@@ -49,3 +50,17 @@ pub(super) use macos::{
 
 #[cfg(all(test, target_os = "macos"))]
 pub(super) use macos::process::identify;
+
+#[cfg(windows)]
+mod windows;
+
+#[cfg(windows)]
+pub(super) use windows::access;
+
+// For the owner and the host of an adapter, which Windows does not have yet.
+#[cfg(windows)]
+#[allow(unused_imports)]
+pub(super) use windows::{
+    lock::{FileLock, is_locked},
+    process::{EditorProcess, Process, boot_session, process_number_in_use},
+};

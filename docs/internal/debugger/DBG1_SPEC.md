@@ -2,7 +2,7 @@
 
 開発者向け。DBG1（macOS の縦切り、DBG1-M）で実装した範囲の仕様です。基準は `feat/interactive-debugger` の `023eb5b` です。検証の記録は [DBG1_MACOS_RESULTS.md](DBG1_MACOS_RESULTS.md)、独立レビューの指摘と対応は [DBG1_REVIEW_R1.md](DBG1_REVIEW_R1.md)・[DBG1_REVIEW_R2.md](DBG1_REVIEW_R2.md)、完了の承認は [DBG1_REVIEW_R3.md](DBG1_REVIEW_R3.md) にあります。ここに書いた範囲だけが現行の動作で、DBG2 以降の項目は予定です。
 
-2026-12-12 の DBG1-WB で、Windows と共通に使う部分を変えました（ファイルの書式の版 2、アダプタの起動の順番 `start`、Restart の 2 つの方式、セッションの作成の順番、終わり方の判定と削除の差し込み口、OS ごとの文言）。下の各章はこの変更を反映しています。macOS の正常な操作で変わったのは、セッションのロックを取る時点（6 章の 3）だけです。**異常な要求に対する動作は変えました**: 現在のアダプタのものではない世代の要求・読めない要求を見つけたら、理由を表示してセッションを失敗として終えます（4.1。以前は拒否・無視して続け、次の Restart で原因の分からない失敗になっていた）。Windows 固有の部分はまだ実装していません。Windows の契約と、残りの実装の順番は [DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) にあります。
+2026-12-12 の DBG1-WB で、Windows と共通に使う部分を変えました（ファイルの書式の版 2、アダプタの起動の順番 `start`、Restart の 2 つの方式、セッションの作成の順番、終わり方の判定と削除の差し込み口、OS ごとの文言）。下の各章はこの変更を反映しています。macOS の正常な操作で変わったのは、セッションのロックを取る時点（6 章の 3）だけです。**異常な要求に対する動作は変えました**: 現在のアダプタのものではない世代の要求・読めない要求を見つけたら、理由を表示してセッションを失敗として終えます（4.1。以前は拒否・無視して続け、次の Restart で原因の分からない失敗になっていた）。Windows 固有の部分は、アクセス制御・保存先・ロック・プロセスの同定だけを実装しました（DBG1-WC-1）。セッションはまだ開始できません。Windows の契約と、残りの実装の順番は [DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) にあります。
 
 ## 0. 参照する方針
 
@@ -454,7 +454,7 @@ atc debugger start <PROBLEM> --sample <N> [--source <FILE>] [-c <CONTEST>]
 | --- | --- |
 | `types`・`session`・`requests`・`output`・`store`・`bridge`・`editor`・`wording`、`prepare`、拡張機能の受付・通知 | 共通。Windows でもそのまま使う。OS ごとの文言は `wording.rs` に分けた（DBG1-WB） |
 | `owner.rs`・`commands/debugger.rs` | macOS だけでコンパイルしている。`platform` に Windows の実装ができたら条件を外す |
-| `platform/` | Windows は名前付きパイプ・Job Object・`LockFileEx`・終わり方の判定・削除の待ち方を別に実装する。契約は [DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) |
+| `platform/` | Windows はアクセス制御・`LockFileEx`・プロセスの同定を実装した（DBG1-WC-1）。名前付きパイプ・Job Object・ホスト・終わり方の判定・削除の待ち方はこれから。契約は [DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) |
 | `adapter` と `lib/adapters.js` | GDB DAP（`NewAdapter`）を追加する。状態遷移（7 章）は DBG1-WB で実装済み。世代の要求元はホスト |
 | `bridge::FileReference` | 入力・FIFO の同一性を dev・ino で照合している。Windows ではボリュームとファイル ID に当たるものが要る |
 | `SessionHandle` の Command・Event・出力の取得 | DBG2 で Debugger Service の公開操作に整理する。所有者のスレッドを CLI から TUI・Engine に移しても、`session.rs` と `platform/` は変わらない見込み |

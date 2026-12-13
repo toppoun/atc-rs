@@ -420,7 +420,7 @@ impl Drop for StagedReplacement {
     }
 }
 
-fn single_component(name: &OsStr) -> io::Result<Vec<u16>> {
+pub(crate) fn single_component(name: &OsStr) -> io::Result<Vec<u16>> {
     let wide = name.encode_wide().collect::<Vec<_>>();
     let invalid = wide.is_empty()
         || name == OsStr::new(".")
@@ -457,8 +457,10 @@ fn nt_error(status: NTSTATUS, operation: &str) -> io::Error {
     )
 }
 
+/// Opens or creates `name` in the open directory `root`. With `descriptor`, a new object has that
+/// owner and access from the beginning.
 #[allow(clippy::too_many_arguments)]
-fn nt_create(
+pub(crate) fn nt_create(
     root: RawHandle,
     name: &[u16],
     access: u32,
@@ -776,13 +778,13 @@ fn copy_streams(source: &File, streams: &[NamedStream], staged: &File) -> io::Re
 }
 
 /// A self-relative security descriptor in an aligned buffer.
-struct Descriptor {
+pub(crate) struct Descriptor {
     buffer: Vec<u64>,
     len: usize,
 }
 
 impl Descriptor {
-    fn query(handle: RawHandle, information: u32) -> io::Result<Self> {
+    pub(crate) fn query(handle: RawHandle, information: u32) -> io::Result<Self> {
         let mut size = 0;
         // SAFETY: a zero-length request reports the required size.
         let result =
@@ -825,7 +827,7 @@ impl Descriptor {
         Ok(descriptor)
     }
 
-    fn from_bytes(bytes: &[u8]) -> Self {
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Self {
         let mut buffer = vec![0_u64; bytes.len().div_ceil(size_of::<u64>())];
         // SAFETY: the buffer has at least bytes.len() bytes.
         unsafe {
@@ -837,9 +839,13 @@ impl Descriptor {
         }
     }
 
-    fn bytes(&self) -> &[u8] {
+    pub(crate) fn bytes(&self) -> &[u8] {
         // SAFETY: the first `len` bytes of the buffer are initialized.
         unsafe { std::slice::from_raw_parts(self.buffer.as_ptr().cast(), self.len) }
+    }
+
+    pub(crate) fn as_ptr(&self) -> *const SECURITY_DESCRIPTOR {
+        self.buffer.as_ptr().cast()
     }
 
     fn control(&self) -> u16 {
@@ -946,7 +952,7 @@ impl OwnerOnlyDescriptor {
 }
 
 /// Returns an aligned buffer holding the process token's TOKEN_USER.
-fn current_user() -> io::Result<Vec<u64>> {
+pub(crate) fn current_user() -> io::Result<Vec<u64>> {
     let mut token: HANDLE = ptr::null_mut();
     // SAFETY: the pseudo handle is always valid; token receives an owned handle.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {

@@ -100,16 +100,19 @@ pub fn debug_include_dir() -> Result<PathBuf, etcetera::HomeDirError> {
     Ok(cache_dir()?.join("include"))
 }
 
-/// The platform's state base and the components below it that hold debugger sessions.
-/// The editor extension derives the same location (`extensions/vscode/lib/protocol.js`).
+/// The platform's state base and the components below it that hold debugger sessions. On macOS, the
+/// editor extension derives the same location (`extensions/vscode/lib/protocol.js`).
+///
+/// On Windows this is `%LOCALAPPDATA%`, not the roaming directory of the Cookie: the locks, the
+/// process numbers, and the boot ID in there mean nothing on another PC, where a running session
+/// would look like one of an earlier system.
 pub(crate) fn debugger_state_location()
 -> Result<(PathBuf, &'static [&'static str]), etcetera::HomeDirError> {
-    let location = cookie_location()?;
     #[cfg(windows)]
-    let components: &[&str] = &["atc", "state", "debugger"];
+    let base = choose_base_strategy()?.cache_dir();
     #[cfg(not(windows))]
-    let components: &[&str] = &["atc", "debugger"];
-    Ok((location.platform_base, components))
+    let base = cookie_location()?.platform_base;
+    Ok((base, &["atc", "debugger"]))
 }
 
 pub(crate) fn submission_tracking_dir() -> Result<PathBuf, etcetera::HomeDirError> {
@@ -208,6 +211,25 @@ mod tests {
         assert_eq!(include, cache.join("include"));
         assert_eq!(submission_tracking, cache.join("submission-tracking"));
     }
+
+    #[test]
+    fn debugger_state_is_apart_from_everything_else() {
+        let (base, components) = debugger_state_location().unwrap();
+        assert!(base.is_absolute());
+        assert_eq!(components, ["atc", "debugger"]);
+        #[cfg(windows)]
+        {
+            let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap();
+            assert_eq!(base, local);
+            assert_eq!(base.join("atc"), cache_dir().unwrap());
+            // What other features keep stays where it was.
+            assert_eq!(base, registry_location().unwrap().platform_base());
+            assert_ne!(base, cookie_location().unwrap().platform_base);
+        }
+        #[cfg(not(windows))]
+        assert_eq!(base, cookie_location().unwrap().platform_base);
+    }
+
     #[test]
     fn cookie_file_is_under_state_directory() {
         let location = cookie_location().unwrap();

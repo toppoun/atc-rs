@@ -6,13 +6,15 @@
 
 use cap_fs_ext::DirExt as _;
 use cap_std::ambient_authority;
-use cap_std::fs::{Dir, DirBuilder, OpenOptions};
+use cap_std::fs::{Dir, OpenOptions};
 use serde::{Serialize, de::DeserializeOwned};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
+use super::platform::access;
 use super::types::Token;
 use crate::safe_file;
 
@@ -35,30 +37,34 @@ impl PrivateDir {
         let mut path = state_base.to_path_buf();
         for (depth, name) in components.iter().enumerate() {
             path.push(name);
-            create_private(&dir, name, true)?;
+            let privacy = if depth == 0 {
+                Privacy::Shared
+            } else {
+                Privacy::Top
+            };
+            create_private(&dir, name, privacy, true)?;
             let child = dir.open_dir_nofollow(name)?;
-            // `atc` also holds files of other features; only its type and owner matter here.
-            check(&child, &path, depth > 0)?;
+            check(&child, &path, privacy)?;
             dir = child;
         }
         Ok(Self { dir, path })
     }
 
     pub(super) fn ensure_child(&self, name: &str) -> io::Result<Self> {
-        create_private(&self.dir, name, true)?;
+        create_private(&self.dir, name, Privacy::Inside, true)?;
         self.open_child(name)
     }
 
     /// Creates `name`. Fails if anything has that name.
     pub(super) fn create_child(&self, name: &str) -> io::Result<Self> {
-        create_private(&self.dir, name, false)?;
+        create_private(&self.dir, name, Privacy::Inside, false)?;
         self.open_child(name)
     }
 
     pub(super) fn open_child(&self, name: &str) -> io::Result<Self> {
         let path = self.path.join(name);
         let dir = self.dir.open_dir_nofollow(name)?;
-        check(&dir, &path, true)?;
+        check(&dir, &path, Privacy::Inside)?;
         Ok(Self { dir, path })
     }
 
@@ -221,44 +227,84 @@ pub(super) fn retries() -> impl FnMut(Step, Option<&io::Error>) -> bool {
     }
 }
 
-fn create_private(parent: &Dir, name: &str, allow_existing: bool) -> io::Result<()> {
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut builder = DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use cap_std::fs::DirBuilderExt as _;
-        builder.mode(0o700);
-    }
-    match parent.create_dir_with(name, &builder) {
+/// How private a directory has to be. On Unix, each one shows it by itself. On Windows, the access
+/// to a directory comes from the one that contains it, unless it has a list of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Privacy {
+    /// `atc`, which also holds files of other features. Others may read it, but it is no link.
+    Shared,
+    /// The directory of the debugger in it. What others may do there does not continue here.
+    Top,
+    /// Everything below.
+    Inside,
+}
+
+/// Creates `name`. With `allow_existing`, whatever has that name already is left as it is; whoever
+/// opens it has to [`check`] it.
+fn create_private(
+    parent: &Dir,
+    name: &str,
+    privacy: Privacy,
+    allow_existing: bool,
+) -> io::Result<()> {
+    match create_directory(parent, name, privacy) {
         Err(error) if allow_existing && error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         result => result,
     }
 }
 
 #[cfg(unix)]
-fn check(dir: &Dir, path: &Path, private: bool) -> io::Result<()> {
+fn create_directory(parent: &Dir, name: &str, _: Privacy) -> io::Result<()> {
+    use cap_std::fs::{DirBuilder, DirBuilderExt as _};
+
+    let mut builder = DirBuilder::new();
+    builder.mode(0o700);
+    parent.create_dir_with(name, &builder)
+}
+
+#[cfg(windows)]
+fn create_directory(parent: &Dir, name: &str, privacy: Privacy) -> io::Result<()> {
+    access::create(parent, name, privacy)
+}
+
+#[cfg(unix)]
+fn check(dir: &Dir, path: &Path, privacy: Privacy) -> io::Result<()> {
     use cap_std::fs::MetadataExt as _;
 
     let metadata = dir.dir_metadata()?;
     // SAFETY: geteuid has no preconditions.
     let owned = metadata.uid() == unsafe { libc::geteuid() };
-    let forbidden = if private { 0o077 } else { 0o022 };
+    let forbidden = if privacy == Privacy::Shared {
+        0o022
+    } else {
+        0o077
+    };
     if owned && metadata.mode() & forbidden == 0 {
         return Ok(());
     }
-    Err(io::Error::new(
+    Err(not_private(path))
+}
+
+#[cfg(windows)]
+fn check(dir: &Dir, path: &Path, privacy: Privacy) -> io::Result<()> {
+    match access::objection(dir, privacy)? {
+        None => Ok(()),
+        Some(reason) => {
+            let error = not_private(path);
+            Err(io::Error::new(error.kind(), format!("{error}: {reason}")))
+        }
+    }
+}
+
+/// An existing directory is never repaired: others may have used it already.
+fn not_private(path: &Path) -> io::Error {
+    io::Error::new(
         io::ErrorKind::PermissionDenied,
         format!(
             "debugger state directory must belong to you and be closed to other users: {}",
             path.display()
         ),
-    ))
-}
-
-/// Access control of the Windows state directory is decided with the Windows debugger.
-#[cfg(not(unix))]
-fn check(_dir: &Dir, _path: &Path, _private: bool) -> io::Result<()> {
-    Ok(())
+    )
 }
 
 /// The state directory of the debugger.
@@ -734,5 +780,330 @@ mod tests {
         symlink(&outside, directory.root.file("linked")).unwrap();
         store.sessions.remove_child(session.as_str()).unwrap();
         assert!(outside.join("secret.json").is_file());
+    }
+
+    #[cfg(windows)]
+    mod windows {
+        use super::*;
+        use crate::debugger::platform::FileLock;
+        use crate::debugger::platform::access::accounts_with_access;
+        use crate::safe_file::windows_acl_test_support::{
+            self as acl, Trustee, allow, deny, inheritable,
+        };
+        use std::time::Duration;
+        use windows_sys::Win32::Security::{SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED};
+        use windows_sys::Win32::Storage::FileSystem::{FILE_ALL_ACCESS, FILE_GENERIC_READ};
+
+        /// A state base like the one of Windows can be: everything made in it is open to others.
+        fn open_base() -> tempfile::TempDir {
+            let temp = tempfile::tempdir().unwrap();
+            let aces = [
+                inheritable(allow(Trustee::CurrentUser, FILE_ALL_ACCESS)),
+                inheritable(allow(Trustee::Users, FILE_GENERIC_READ)),
+                inheritable(allow(Trustee::Everyone, FILE_ALL_ACCESS)),
+            ];
+            acl::set_dacl(
+                temp.path(),
+                &aces,
+                SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED,
+            );
+            temp
+        }
+
+        fn open(temp: &tempfile::TempDir) -> io::Result<Store> {
+            Store::open_at(temp.path(), &["atc", "debugger"])
+        }
+
+        fn tree(directory: &Path, found: &mut Vec<PathBuf>) {
+            found.push(directory.to_path_buf());
+            for entry in fs::read_dir(directory).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    tree(&entry.path(), found);
+                } else {
+                    found.push(entry.path());
+                }
+            }
+        }
+
+        #[test]
+        fn the_state_directory_gives_nothing_to_others() {
+            let temp = open_base();
+            let store = open(&temp).unwrap();
+            let session = Token::random().unwrap();
+            store
+                .publish_session(&session, "session.json", &value("moved here"))
+                .unwrap();
+            store.requests.publish("a.json", &value("a")).unwrap();
+            let directory = SessionDir::open(&store.sessions, &session).unwrap();
+            directory.root.create_file("input", b"1\n").unwrap();
+            let _lock = FileLock::wait(
+                &store.root.file(Store::LOCK),
+                Duration::from_secs(5),
+                &|| false,
+            )
+            .unwrap();
+            // A program that knows nothing about access lists, like a compiler or an editor.
+            fs::create_dir(directory.program.file("debug")).unwrap();
+            fs::write(directory.program.file("debug").join("main.exe"), "").unwrap();
+
+            let owner = acl::owner_bytes(store.root.path());
+            let mut user_and_system = accounts_with_access(store.root.path());
+            assert_eq!(user_and_system.len(), 3, "{user_and_system:?}");
+            user_and_system.retain(|name| name != "S-1-5-18" && name != "S-1-5-32-544");
+            assert_eq!(user_and_system.len(), 1, "{user_and_system:?}");
+
+            let mut found = Vec::new();
+            tree(store.root.path(), &mut found);
+            for expected in [
+                "session.json",
+                "owner.lock",
+                "store.lock",
+                "a.json",
+                "main.exe",
+            ] {
+                assert!(
+                    found.iter().any(|path| path.ends_with(expected)),
+                    "{expected}"
+                );
+            }
+            for path in &found {
+                assert_eq!(
+                    accounts_with_access(path),
+                    accounts_with_access(store.root.path()),
+                    "{}",
+                    path.display()
+                );
+            }
+            assert_eq!(acl::owner_bytes(store.sessions.path()), owner);
+            // `atc` is not the debugger's alone, and is left as others made it.
+            let shared = accounts_with_access(&temp.path().join("atc"));
+            assert!(shared.contains(&"S-1-1-0".to_owned()), "{shared:?}");
+            drop(directory);
+
+            // Everything is accepted again, also after a session has left.
+            let again = store.reopen().unwrap();
+            SessionDir::open(&again.sessions, &session).unwrap();
+            again.discard(session.as_str()).unwrap();
+            assert!(again.sessions.names().unwrap().is_empty());
+        }
+
+        /// Not even its access is repaired: whoever had it may have left something there.
+        #[test]
+        fn an_existing_directory_that_others_can_use_is_refused_and_left_as_it_is() {
+            let private = || {
+                vec![
+                    inheritable(allow(Trustee::CurrentUser, FILE_ALL_ACCESS)),
+                    inheritable(allow(Trustee::System, FILE_ALL_ACCESS)),
+                ]
+            };
+            let with = |ace| {
+                let mut aces = private();
+                aces.push(ace);
+                aces
+            };
+            let cases = [
+                (
+                    with(allow(Trustee::Users, FILE_GENERIC_READ)),
+                    "S-1-5-32-545",
+                ),
+                (
+                    with(inheritable(allow(Trustee::Everyone, FILE_ALL_ACCESS))),
+                    "S-1-1-0",
+                ),
+                (
+                    with(deny(Trustee::Users, FILE_GENERIC_READ)),
+                    "an entry that atc does not use",
+                ),
+                (
+                    vec![allow(Trustee::CurrentUser, FILE_ALL_ACCESS)],
+                    "full access to everything in it",
+                ),
+            ];
+            let refused = |temp: &tempfile::TempDir, path: &Path, reason: &str| {
+                let mut before = Vec::new();
+                tree(temp.path(), &mut before);
+                let security = || (acl::owner_bytes(path), acl::dacl_bytes(path));
+                let kept = security();
+                let error = open(temp).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+                let message = error.to_string();
+                assert!(message.contains(reason), "{reason}: {message}");
+                assert!(message.contains(&path.display().to_string()), "{message}");
+                assert!(security() == kept, "{message}");
+                let mut after = Vec::new();
+                tree(temp.path(), &mut after);
+                assert_eq!(after, before);
+            };
+
+            // As another program would have made it, or an atc that did not know better. Whose it
+            // is depends on the process: for an elevated one, the system chooses the
+            // administrators, and then the owner is the first thing that is wrong.
+            let temp = open_base();
+            let debugger = temp.path().join("atc").join("debugger");
+            fs::create_dir_all(&debugger).unwrap();
+            refused(&temp, &debugger, "must belong to you");
+            fs::remove_dir(&debugger).unwrap();
+
+            // From here on it belongs to the user, so that only its access list is wrong.
+            let atc = Dir::open_ambient_dir(temp.path().join("atc"), ambient_authority()).unwrap();
+            access::create(&atc, "debugger", Privacy::Inside).unwrap();
+            drop(atc);
+            refused(&temp, &debugger, "takes over the access");
+            for (aces, reason) in &cases {
+                acl::set_dacl(&debugger, aces, SE_DACL_PROTECTED);
+                refused(&temp, &debugger, reason);
+            }
+            // Nothing is wrong with the entries, but a later change of `atc` would add others.
+            acl::set_dacl(&debugger, &private(), 0);
+            refused(&temp, &debugger, "takes over the access");
+            acl::set_dacl(&debugger, &private(), SE_DACL_PROTECTED);
+            drop(open(&temp).unwrap());
+
+            // The same further down. The top directory does not vouch for what is in it.
+            for name in ["requests", "sessions", "partial", "editors"] {
+                let temp = open_base();
+                drop(open(&temp).unwrap());
+                let path = temp.path().join("atc").join("debugger").join(name);
+                for (aces, reason) in &cases {
+                    acl::set_dacl(&path, aces, 0);
+                    refused(&temp, &path, reason);
+                }
+            }
+        }
+
+        #[test]
+        fn a_link_in_place_of_a_directory_is_not_followed() {
+            let link = |link: &Path, target: &Path| {
+                let made = std::process::Command::new("cmd")
+                    .args(["/c", "mklink", "/J"])
+                    .args([link, target])
+                    .output()
+                    .unwrap();
+                assert!(made.status.success());
+            };
+            for name in ["atc", r"atc\debugger", r"atc\debugger\sessions"] {
+                let temp = open_base();
+                drop(open(&temp).unwrap());
+                // It names a directory that would be accepted.
+                let place = temp.path().join(name);
+                let outside = temp.path().join("outside");
+                fs::rename(&place, &outside).unwrap();
+                link(&place, &outside);
+                let mut before = Vec::new();
+                tree(&outside, &mut before);
+                assert!(open(&temp).is_err(), "{name}");
+                let mut after = Vec::new();
+                tree(&outside, &mut after);
+                assert_eq!(after, before, "{name}");
+                fs::remove_dir(&place).unwrap();
+                fs::rename(&outside, &place).unwrap();
+                drop(open(&temp).unwrap());
+            }
+
+            let temp = open_base();
+            let store = open(&temp).unwrap();
+            let session = Token::random().unwrap();
+            drop(SessionDir::create(&store.sessions, &session).unwrap());
+            let outside = temp.path().join("outside");
+            fs::create_dir(&outside).unwrap();
+            fs::write(outside.join("secret.json"), "{\"text\":\"outside\"}").unwrap();
+            link(
+                &store.sessions.file(session.as_str()).join("linked"),
+                &outside,
+            );
+            let directory = store.sessions.open_child(session.as_str()).unwrap();
+            assert!(directory.open_child("linked").is_err());
+            assert!(directory.create_child("linked").is_err());
+            assert!(directory.ensure_child("linked").is_err());
+            drop(directory);
+            // Removing a session removes a link in it, not what the link names.
+            store.discard(session.as_str()).unwrap();
+            assert!(outside.join("secret.json").is_file());
+
+            // The base itself belongs to the system, which may have moved it elsewhere.
+            let moved = temp.path().join("moved");
+            link(&moved, temp.path());
+            drop(Store::open_at(&moved, &["atc", "debugger"]).unwrap());
+            fs::remove_dir(&moved).unwrap();
+        }
+
+        /// Sets or deletes a reparse point of a kind that is no link, as cloud storage and others
+        /// use them. The system leaves it to a driver what the directory contains.
+        fn reparse(directory: &Path, is_set: bool) {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            use std::os::windows::io::AsRawHandle as _;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            };
+            use windows_sys::Win32::System::IO::DeviceIoControl;
+
+            const SET: u32 = 0x0009_00A4;
+            const DELETE: u32 = 0x0009_00AC;
+            /// Neither of Microsoft nor a substitute for another name.
+            const TAG: u32 = 0x0000_0A7C;
+
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(directory)
+                .unwrap();
+            // The tag, no data, and the GUID of whoever made it.
+            let buffer = [TAG, 0, 0x6174_6300, 1, 2, 3];
+            let mut returned = 0;
+            // SAFETY: an open handle and a complete REPARSE_GUID_DATA_BUFFER.
+            let result = unsafe {
+                DeviceIoControl(
+                    file.as_raw_handle(),
+                    if is_set { SET } else { DELETE },
+                    buffer.as_ptr().cast(),
+                    size_of_val(&buffer) as u32,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_ne!(result, 0, "{}", io::Error::last_os_error());
+        }
+
+        #[test]
+        fn a_directory_that_a_driver_provides_is_refused_like_a_link() {
+            for name in ["atc", r"atc\debugger", r"atc\debugger\sessions"] {
+                let temp = open_base();
+                drop(open(&temp).unwrap());
+                let place = temp.path().join(name);
+                // Only an empty directory can get one.
+                for entry in fs::read_dir(&place).unwrap() {
+                    fs::remove_dir_all(entry.unwrap().path()).unwrap();
+                }
+                reparse(&place, true);
+                let error = open(&temp).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+                assert!(
+                    error.to_string().ends_with("it is a link"),
+                    "{name}: {error}"
+                );
+                reparse(&place, false);
+                assert_eq!(fs::read_dir(&place).unwrap().count(), 0);
+                drop(open(&temp).unwrap());
+            }
+        }
+
+        #[test]
+        fn of_first_starts_at_the_same_time_each_finds_a_private_directory() {
+            for _ in 0..10 {
+                let temp = open_base();
+                let together = std::sync::Barrier::new(6);
+                std::thread::scope(|scope| {
+                    for _ in 0..6 {
+                        scope.spawn(|| {
+                            together.wait();
+                            open(&temp).unwrap();
+                        });
+                    }
+                });
+            }
+        }
     }
 }
