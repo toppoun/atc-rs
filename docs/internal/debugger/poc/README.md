@@ -232,6 +232,17 @@ python -I -B scripts\w3_prepare.py <work>
 - `garbage` の `raw`・大きいインデックスと `partial` は、CPU とメモリを使い続ける要求を出します。時間（既定 60 s）とメモリ（2 GiB）の上限で、アダプタを強制終了します。
 - `w3_vscode.py` は隔離した VS Code のウィンドウを一時的に開き、そのインスタンスだけを終了します。`screen*` の実行中は 127.0.0.1 でデバッグ用のポートが開きます。画像は `<work>\vscw3` に保存されるので、リポジトリに入れないでください。
 
+## DBG1-WC-3A（Windows の回収の契約とホストの設計）
+
+結果は [DBG1_WC3_MEASUREMENTS.md](../DBG1_WC3_MEASUREMENTS.md)、設計案は [DBG1_WC3_DESIGN.md](../DBG1_WC3_DESIGN.md) にあります。
+
+| 場所 | 内容 |
+| --- | --- |
+| `rust/wc3_win.rs` | 1 ファイルの調査用プログラム。Job の完了ポートの通知と `TotalProcesses`（負荷と読み手の優先度を変えた場合を含む。WC-3B-1 で追加）、封鎖で拒否された作成、通知と物理的な終了の順番、自分の権利を外す子、入れ子の Job、終わったプロセスを持ち続ける資源（WC-3B-1 で追加）、トークンと整合性レベルの違い（同じトークンの Low の写し）、`NtQuerySystemInformation`。場面の一覧、必要な `Cargo.toml`、実行方法は先頭にある。リポジトリの外の空のパッケージに写して実行する。管理者の権限は使わない |
+| `rust/wc3_owner_rights_probe.rs` | `dad5e77` の写しの `job/tests.rs` に加えるテスト。`OWNER RIGHTS` で所有者の権利を外し、終了を命じられて止められた一員について、`Job::end` が `Confirmed` を返すかを確かめる。手順は先頭にある |
+
+どちらも、自分を kill-on-close の Job に先に入れたスクリプトから、出力をファイルに書き、期限を付けて実行しました。`wc3_win.rs` は自分でも最初に Job に入ります。
+
 ## DBG1-WC-2（Windows の Job Object・プロセスの作成・名前付きパイプ）
 
 結果は [DBG1_WC2_MEASUREMENTS.md](../DBG1_WC2_MEASUREMENTS.md)、契約は [DBG1_WINDOWS_SPEC.md](../DBG1_WINDOWS_SPEC.md) 3.2・15.8 にあります。

@@ -17,14 +17,14 @@ use std::time::{Duration, Instant, SystemTime};
 #[cfg(test)]
 use windows_sys::Win32::Foundation::SetLastError;
 use windows_sys::Win32::Foundation::{
-    ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, FILETIME, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
-    WAIT_TIMEOUT,
+    CompareObjectHandles, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_INVALID_PARAMETER,
+    ERROR_NO_MORE_FILES, FILETIME, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Threading::{
-    GetExitCodeProcess, GetProcessId, GetProcessTimes, INFINITE, OpenProcess,
+    GetCurrentProcess, GetExitCodeProcess, GetProcessId, GetProcessTimes, INFINITE, OpenProcess,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 use windows_sys::core::BOOL;
@@ -77,6 +77,42 @@ impl Process {
 
     pub(super) fn handle(&self) -> BorrowedHandle<'_> {
         self.handle.as_handle()
+    }
+
+    /// Another handle to the same process, with the same access.
+    pub(super) fn duplicate(&self) -> io::Result<Self> {
+        let mut copy = std::ptr::null_mut();
+        // SAFETY: the pseudo handles are always valid, the source is open, and a successful call
+        // returns an owned handle.
+        let handle = unsafe {
+            let this = GetCurrentProcess();
+            let copied = DuplicateHandle(
+                this,
+                self.handle.as_raw_handle(),
+                this,
+                &mut copy,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            );
+            if copied == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            OwnedHandle::from_raw_handle(copy)
+        };
+        Ok(Self {
+            handle,
+            id: self.id,
+        })
+    }
+
+    /// Whether both handles are to the same process object. Equal identities make that all but
+    /// certain; this asks the system.
+    pub(super) fn is_same_as(&self, other: &Self) -> bool {
+        // SAFETY: plain system call on two open handles.
+        unsafe {
+            CompareObjectHandles(self.handle.as_raw_handle(), other.handle.as_raw_handle()) != 0
+        }
     }
 
     pub(in crate::debugger) fn has_ended(&self) -> io::Result<bool> {
@@ -300,13 +336,13 @@ fn is_older(process: ProcessId, time: SystemTime) -> bool {
         .is_ok_and(|time| started <= time)
 }
 
-/// Identifies the running system. A process recorded under another value is gone.
+/// Identifies the start of the running kernel: `KUSER_SHARED_DATA.BootId`, which the loader counts
+/// up at every attempt to start the system, and which only the kernel writes.
 ///
-/// It is the count of starts that the kernel shows every process (`KUSER_SHARED_DATA.BootId`),
-/// which only the next start of a kernel changes. That includes every restart. A shutdown with
-/// fast startup is none: the same kernel goes on afterwards, with the same value. That is the safe
-/// side, because the same value proves nothing. What was recorded is then looked up like any other
-/// process.
+/// The same value proves nothing: a shutdown with fast startup keeps the kernel and the value, but
+/// ends the processes of the user. A different value says that the kernel was started again since,
+/// which is not documented to mean anything about processes. Nothing may conclude from it alone
+/// that a recorded process is gone; see DBG1_WC3_DESIGN.md 7.1 and its conditions of approval.
 pub(in crate::debugger) fn boot_session() -> io::Result<String> {
     /// Where the system maps this page into every process, readable, for as long as it runs.
     const SHARED_DATA: usize = 0x7FFE_0000;

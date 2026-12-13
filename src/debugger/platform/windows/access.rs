@@ -179,7 +179,7 @@ fn sid_at(bytes: &[u8], at: usize) -> Option<&[u8]> {
 }
 
 /// `S-1-5-18` and so on.
-fn name(sid: &[u8]) -> String {
+pub(super) fn name(sid: &[u8]) -> String {
     let authority = sid[2..8]
         .iter()
         .fold(0_u64, |value, &byte| value << 8 | u64::from(byte));

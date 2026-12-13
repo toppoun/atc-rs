@@ -1,6 +1,6 @@
 # DBG1-W: Windows のインタラクティブデバッガの実装契約
 
-開発者向け。DBG1-WA（2026-12-12、基準は `feat/interactive-debugger` の `0accad9`）で、既存の PoC と現在の GDB・VS Code を使って測った結果と、それに基づく実装前の契約です。WA の時点では製品コードを変えていません。共通部分は DBG1-WB で実装し、独立レビュー R1・R2 の指摘と、R2 の後の確認で見つかった要求の番号の不整合に対応しました（14 章、[DBG1_WB_REVIEW_R1.md](DBG1_WB_REVIEW_R1.md)、[DBG1_WB_REVIEW_R2.md](DBG1_WB_REVIEW_R2.md)）。macOS 実機の回帰検証と両 OS の CI も成功しました（[DBG1_WB_MACOS_RESULTS.md](DBG1_WB_MACOS_RESULTS.md)）。**WB は 2026-12-13 に正式に完了しました。** WC は WC-1〜WC-4 の 4 段階に分け、WC-1（アクセス制御・保存先・ロック・プロセスの同定）を同日に実装しました（15 章）。独立レビュー R1 の必須の指摘に対応済みです（[DBG1_WC1_REVIEW_R1.md](DBG1_WC1_REVIEW_R1.md)）。WC-2（Job Object・プロセスの作成・名前付きパイプ）も同日に実装しました（15.8、実測は [DBG1_WC2_MEASUREMENTS.md](DBG1_WC2_MEASUREMENTS.md)）。独立レビュー R1 の必須の指摘 M-1 に対応し、限定の再レビュー R2 で確認されました（[DBG1_WC2_REVIEW_R1.md](DBG1_WC2_REVIEW_R1.md)、[DBG1_WC2_REVIEW_R2.md](DBG1_WC2_REVIEW_R2.md)）。所有者を読めない一員の見落としは解決しておらず、WC-3・WC-4 の必須の対応（15.6 の R2-1）として持ち越します。WC-3 以降は未着手で、Windows ではまだデバッグを開始できません。macOS の現行の動作は [DBG1_SPEC.md](DBG1_SPEC.md) が正本です。
+開発者向け。DBG1-WA（2026-12-12、基準は `feat/interactive-debugger` の `0accad9`）で、既存の PoC と現在の GDB・VS Code を使って測った結果と、それに基づく実装前の契約です。WA の時点では製品コードを変えていません。共通部分は DBG1-WB で実装し、独立レビュー R1・R2 の指摘と、R2 の後の確認で見つかった要求の番号の不整合に対応しました（14 章、[DBG1_WB_REVIEW_R1.md](DBG1_WB_REVIEW_R1.md)、[DBG1_WB_REVIEW_R2.md](DBG1_WB_REVIEW_R2.md)）。macOS 実機の回帰検証と両 OS の CI も成功しました（[DBG1_WB_MACOS_RESULTS.md](DBG1_WB_MACOS_RESULTS.md)）。**WB は 2026-12-13 に正式に完了しました。** WC は WC-1〜WC-4 の 4 段階に分け、WC-1（アクセス制御・保存先・ロック・プロセスの同定）を同日に実装しました（15 章）。独立レビュー R1 の必須の指摘に対応済みです（[DBG1_WC1_REVIEW_R1.md](DBG1_WC1_REVIEW_R1.md)）。WC-2（Job Object・プロセスの作成・名前付きパイプ）も同日に実装しました（15.8、実測は [DBG1_WC2_MEASUREMENTS.md](DBG1_WC2_MEASUREMENTS.md)）。独立レビュー R1 の必須の指摘 M-1 に対応し、限定の再レビュー R2 で確認されました（[DBG1_WC2_REVIEW_R1.md](DBG1_WC2_REVIEW_R1.md)、[DBG1_WC2_REVIEW_R2.md](DBG1_WC2_REVIEW_R2.md)）。所有者を読めない一員の見落としは `Job::end` では解決しておらず、WC-3・WC-4 の必須の対応（15.6 の R2-1）として持ち越しました。WC-3 は設計（WC-3A。[DBG1_WC3_DESIGN.md](DBG1_WC3_DESIGN.md)、2026-12-13 に追加条件付きで承認）と実装（WC-3B-1〜3）に分け、WC-3B-1（権限の構成・台帳・回収の証明）を実装し、独立レビュー R1 で承認されました（15.9、[DBG1_WC3B1_REVIEW_R1.md](DBG1_WC3B1_REVIEW_R1.md)）。Windows ではまだデバッグを開始できません。macOS の現行の動作は [DBG1_SPEC.md](DBG1_SPEC.md) が正本です。
 
 表記: **[実測]** は今回この環境で測った結果、**[W2]**・**[W3]** は以前の調査の結果、**[コード]** は現行コード・GDB・VS Code の読解、**[推定]** は未確認の推論、**[契約]** は DBG1-WB 以降で守る決定、**[提案]** は実装時に変えてよい手段です。再現手順は [poc/README.md](poc/README.md) の「DBG1-WA」にあります。
 
@@ -640,7 +640,7 @@ WC を次の 4 段階に分けます。
 | --- | --- | --- |
 | WC-1 | アクセス制御、保存先、ロック、プロセスの同定 | 2026-12-13 に実装（基準は `b574807`）。独立レビュー R1 の M-1 に対応済み（[記録](DBG1_WC1_REVIEW_R1.md)） |
 | WC-2 | Job Object、プロセスの作成、名前付きパイプ | 2026-12-13 に実装（基準は `3e26265`。15.8）。独立レビュー R1 の M-1・L-7 に対応し、R2 で確認（[R1](DBG1_WC2_REVIEW_R1.md)・[R2](DBG1_WC2_REVIEW_R2.md)）。所有者を読めない一員の見落とし（R2-1）は WC-3・WC-4 に必須で持ち越し |
-| WC-3 | Windows のホスト、回収、終わり方の判定、削除 | 未着手 |
+| WC-3 | Windows のホスト、回収、終わり方の判定、削除 | WC-3A（設計と実測）は 2026-12-13 に追加条件付きで承認（[設計](DBG1_WC3_DESIGN.md)、[実測](DBG1_WC3_MEASUREMENTS.md)）。WC-3B-1（権限の構成・台帳・証明）は実装済みで、独立レビュー R1 で承認（15.9）。WC-3B-2（ホスト）・WC-3B-3（回収・`judge_end`・削除・パイプの期限）は未着手 |
 | WC-4 | 所有者の統合、持ち越し事項、総合検証 | 未着手 |
 
 WC-1・WC-2 の部品は、製品のどの経路からもまだ使われていません（`Store` が使うアクセス制御を除く。`Store` を開くのは所有者とホストだけ）。`atc debugger start` は今までどおり「macOS だけ」と表示します。
@@ -1008,3 +1008,12 @@ Suspended::create(job, launch)   作成。返った時点で Job の一員で、
 | WD | `args` のパイプ名は `pipe_name` で作る。GDB が実際に `client` として見えること（GDB 自身が開き、プログラムが継承する）を確かめる。GDB がリダイレクトに失敗して接続直後に閉じる場合を実機で確かめる |
 
 NOT RUN は [DBG1_WC2_MEASUREMENTS.md](DBG1_WC2_MEASUREMENTS.md) 5 章にあります。
+
+### 15.9 WC-3B-1 の実装状況
+
+WC-3A の設計（[DBG1_WC3_DESIGN.md](DBG1_WC3_DESIGN.md)）は、利用者の追加条件付きで承認されました。承認の条件と、WC-3B-1 で実装したもの・確かめたこと・残る制限は、設計書の「承認の条件」と 18 章が正本です。この仕様の 3.2〜3.4・2.5・6.4 は、WC-3B の完了の時点で、承認された内容に合わせて改めます。それまでは次のとおり読みます。
+
+- `Job::end` の `Confirmed` は 3.2 の保証の範囲の中の結果で、回収の証明ではありません（同じ利用者の `OWNER RIGHTS` の一員で見落とすことを、WC-3A で実測し、WC-3B-1 の回帰テストに固定した）。証明は台帳（`ledger.rs`）の `Proof` だけで、まだどの経路からも使われていません。
+- 権限の構成（`account.rs`）の一致は、回収の証明の条件の 1 つで、すべてのプロセスへのアクセス権が等しいことの証明ではありません。
+- WC-2 の CI（`dad5e77`、Windows のランナー）で失敗した `what_may_not_be_looked_at_is_judged_by_its_owner` は、テストが既定の所有者を利用者の SID で模擬していたためで、製品の判定は変えずに、子の実際の所有者を読む形に直しました（設計書 18.1）。
+- 独立レビュー R1（[DBG1_WC3B1_REVIEW_R1.md](DBG1_WC3B1_REVIEW_R1.md)）で、必須の修正なしに承認されました。`Proof` を作る関数は、どのアダプタのホストとの照合か（`SameAccount`）、起動の停止の確認（`nobody_starts`）、Job とアダプタの番号の対応を呼び出し側から受け取り、型では縛りません。これらと、`IsTokenRestricted` の失敗の区別、`Proof` の使い方、期限、`Watched` の破棄は、WC-3B-2・WC-3B-3・WC-4・WD・WF の必須の条件です（同 9 章の S-1〜S-9）。

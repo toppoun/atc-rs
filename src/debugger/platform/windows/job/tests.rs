@@ -123,7 +123,7 @@ fn own() -> Vec<Vec<u8>> {
     access::own_accounts().unwrap()
 }
 
-fn has_living_member(job: &Job) -> bool {
+pub(in crate::debugger::platform::windows) fn has_living_member(job: &Job) -> bool {
     let numbers = process::numbers().unwrap();
     let look = job.look(&numbers, &HashMap::new(), &own()).unwrap();
     let mut members = look.members.iter();
@@ -197,11 +197,11 @@ fn member_helper() {
     }
 }
 
-fn member_command() -> Command {
+pub(in crate::debugger::platform::windows) fn member_command() -> Command {
     Helper::command(module_path!(), "member_helper")
 }
 
-fn start_member(job: &Job) -> Member {
+pub(in crate::debugger::platform::windows) fn start_member(job: &Job) -> Member {
     let mut member = Member::start(job, &member_command());
     member.expect("ready");
     member
@@ -260,13 +260,13 @@ fn start_process(holder: &mut Helper, command: &str) -> Process {
 
 /// A member with a debugger, which is the thread that started it. When it is told to end, it does
 /// not before its debugger has taken note of that.
-struct Debugged {
-    process: Process,
-    child: Child,
+pub(in crate::debugger::platform::windows) struct Debugged {
+    pub(in crate::debugger::platform::windows) process: Process,
+    pub(in crate::debugger::platform::windows) child: Child,
 }
 
 impl Debugged {
-    fn start(job: &Job) -> Self {
+    pub(in crate::debugger::platform::windows) fn start(job: &Job) -> Self {
         let child = idle_program()
             .creation_flags(DEBUG_ONLY_THIS_PROCESS)
             .spawn()
@@ -309,7 +309,7 @@ impl Debugged {
         Some(event.dwDebugEventCode as i32)
     }
 
-    fn let_end(&mut self) {
+    pub(in crate::debugger::platform::windows) fn let_end(&mut self) {
         while self.go_on(30_000).unwrap() != EXIT_PROCESS_DEBUG_EVENT as i32 {}
         self.child.wait().unwrap();
     }
@@ -655,7 +655,10 @@ fn the_end_is_not_confirmed_while_the_host_may_start_processes() {
 }
 
 /// Takes from everyone who opens the process later every right, or all but `mask` from this user.
-fn restrict(process: &impl std::os::windows::io::AsRawHandle, mask: Option<u32>) {
+pub(in crate::debugger::platform::windows) fn restrict(
+    process: &impl std::os::windows::io::AsRawHandle,
+    mask: Option<u32>,
+) {
     use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, SetKernelObjectSecurity};
 
     let Some(mask) = mask else {

@@ -21,8 +21,10 @@ use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
 use windows_sys::Win32::System::JobObjects::{
     CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_PROCESS_ID_LIST,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicProcessIdList,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectAssociateCompletionPortInformation,
+    JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList,
     JobObjectExtendedLimitInformation, OpenJobObjectW, QueryInformationJobObject,
     SetInformationJobObject, TerminateJobObject,
 };
@@ -55,13 +57,26 @@ pub(in crate::debugger) fn job_name(session: &SessionId, adapter: AdapterInstanc
 #[derive(Debug)]
 pub(in crate::debugger) struct Job {
     handle: OwnedHandle,
+    origin: Origin,
+}
+
+/// How this process got its handle to a job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Origin {
+    /// It made the job, under a name that nothing had.
+    Made,
+    /// It opened a job that another process made.
+    Opened,
 }
 
 /// What [`Job::end`] found out.
 #[derive(Debug, PartialEq, Eq)]
 #[must_use]
 pub(in crate::debugger) enum Ending {
-    /// No process of the job runs any more, and the system lets no other one join it.
+    /// No process of the job runs any more, and the system lets no other one join it, within what
+    /// [`Job::end`] can tell. That is no proof: a member that may not be looked at and had been told
+    /// to end before is overlooked. Only a proof of the ledger (`ledger::Proof`) says that all of
+    /// them have ended.
     Confirmed,
     /// Nothing may be concluded from this, not even if nothing is known to run.
     Unconfirmed {
@@ -121,7 +136,10 @@ impl Job {
         if error.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) {
             return Err(error);
         }
-        let job = Self { handle };
+        let job = Self {
+            handle,
+            origin: Origin::Made,
+        };
         job.set_limits(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?;
         Ok(job)
     }
@@ -140,16 +158,91 @@ impl Job {
         }
         // SAFETY: a successful call returns an owned handle.
         let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-        Ok(Some(Self { handle }))
+        Ok(Some(Self {
+            handle,
+            origin: Origin::Opened,
+        }))
     }
 
     #[cfg(test)]
     pub(super) fn from_handle(handle: OwnedHandle) -> Self {
-        Self { handle }
+        Self {
+            handle,
+            origin: Origin::Opened,
+        }
     }
 
     pub(super) fn handle(&self) -> BorrowedHandle<'_> {
         self.handle.as_handle()
+    }
+
+    pub(super) fn origin(&self) -> Origin {
+        self.origin
+    }
+
+    /// Lets the system report to `port` what happens to the job, under `key`. A job takes one port
+    /// in its life, and only what happens afterwards is reported.
+    pub(super) fn report_to(&self, port: BorrowedHandle<'_>, key: usize) -> io::Result<()> {
+        let association = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
+            CompletionKey: std::ptr::without_provenance_mut(key),
+            CompletionPort: port.as_raw_handle(),
+        };
+        // SAFETY: open handles and an initialized structure of the stated size.
+        let set = unsafe {
+            SetInformationJobObject(
+                self.handle.as_raw_handle(),
+                JobObjectAssociateCompletionPortInformation,
+                (&raw const association).cast(),
+                size_of_val(&association) as u32,
+            )
+        };
+        if set == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// How many processes ever joined the job, also those that have ended. Starts that the closed
+    /// job refused were not counted on the systems that were measured (DBG1_WC3_MEASUREMENTS.md 2.2).
+    pub(super) fn total_processes(&self) -> io::Result<u32> {
+        let mut counts = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        // SAFETY: an open handle and a valid output of the stated size.
+        let asked = unsafe {
+            QueryInformationJobObject(
+                self.handle.as_raw_handle(),
+                JobObjectBasicAccountingInformation,
+                (&raw mut counts).cast(),
+                size_of_val(&counts) as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if asked == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(counts.TotalProcesses)
+    }
+
+    /// Whether the job is still closed the way [`Job::end`] closes it.
+    pub(super) fn is_closed(&self) -> io::Result<bool> {
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        // SAFETY: an open handle and a valid output of the stated size.
+        let asked = unsafe {
+            QueryInformationJobObject(
+                self.handle.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&raw mut limits).cast(),
+                size_of_val(&limits) as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if asked == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let basic = limits.BasicLimitInformation;
+        Ok(
+            basic.LimitFlags & JOB_OBJECT_LIMIT_ACTIVE_PROCESS != 0
+                && basic.ActiveProcessLimit == 0,
+        )
     }
 
     /// Whether the process is or was in this job. A process never leaves one.
@@ -421,7 +514,7 @@ impl Job {
         Ok(())
     }
 
-    fn terminate(&self) -> io::Result<()> {
+    pub(super) fn terminate(&self) -> io::Result<()> {
         // SAFETY: plain system call on an open handle.
         if unsafe { TerminateJobObject(self.handle.as_raw_handle(), 1) } == 0 {
             return Err(io::Error::last_os_error());
@@ -451,7 +544,8 @@ impl Job {
         Ok(())
     }
 
-    fn member_numbers(&self) -> io::Result<Vec<i32>> {
+    /// The numbers of the members that were not told to end yet.
+    pub(super) fn member_numbers(&self) -> io::Result<Vec<i32>> {
         const HEADER: usize = std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList);
 
         let mut room = 64_usize;
