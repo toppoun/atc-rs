@@ -9,8 +9,9 @@
 //!
 //! - how an adapter ended, judged from what is known once its host is gone.
 //!
-//! Only macOS has all of them. Windows has the locks and the process identities, and it decides who
-//! may use the state directory, which Unix does with the mode of each directory.
+//! Only macOS has all of them. Windows has the locks, the sinks, the process identities, and the job
+//! objects that its adapter host will need, but not the host. It also decides who may use the state
+//! directory, which Unix does with the mode of each directory.
 
 use super::bridge::AdapterEnd;
 
@@ -61,6 +62,9 @@ pub(super) use windows::access;
 #[cfg(windows)]
 #[allow(unused_imports)]
 pub(super) use windows::{
+    job::{END_LIMIT, Ending, Job, job_name},
     lock::{FileLock, is_locked},
+    pipe::{Sinks, pipe_name},
     process::{EditorProcess, Process, boot_session, process_number_in_use},
+    spawn::{Launch, Suspended},
 };

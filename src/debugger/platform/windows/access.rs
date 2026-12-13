@@ -8,24 +8,33 @@
 //! Making a directory and judging an existing one are separate. One that exists is used only if
 //! nobody else can have used it. It is never repaired: whoever had access may have put something
 //! in it.
+//!
+//! Job objects and pipes are in no directory, so there is nothing to take over. They get a list that
+//! names only the current user.
+//!
+//! The end of a job also asks who owns a process that it may not look at (`own_accounts`, `owner`).
 
 use cap_std::fs::{Dir, MetadataExt as _};
 use std::ffi::OsStr;
 use std::io;
-use std::os::windows::io::AsRawHandle as _;
+use std::os::windows::io::{AsRawHandle as _, BorrowedHandle, FromRawHandle as _, OwnedHandle};
 
 use windows_sys::Wdk::Storage::FileSystem::{
     FILE_CREATE, FILE_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
 };
+use windows_sys::Win32::Foundation::GENERIC_ALL;
 use windows_sys::Win32::Security::{
-    ACL_REVISION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, GetLengthSid, INHERIT_ONLY_ACE,
-    NO_PROPAGATE_INHERIT_ACE, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION, SE_DACL_PRESENT,
-    SE_DACL_PROTECTED, SE_SELF_RELATIVE, TOKEN_USER,
+    ACL_REVISION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, GetLengthSid,
+    GetTokenInformation, INHERIT_ONLY_ACE, NO_PROPAGATE_INHERIT_ACE, OBJECT_INHERIT_ACE,
+    OWNER_SECURITY_INFORMATION, SE_DACL_PRESENT, SE_DACL_PROTECTED, SE_SELF_RELATIVE, TOKEN_OWNER,
+    TOKEN_QUERY, TOKEN_USER, TokenOwner,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_READ_ATTRIBUTES,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE,
 };
+
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 use crate::debugger::store::Privacy;
 use crate::safe_file::windows_replace::{Descriptor, current_user, nt_create, single_component};
@@ -48,8 +57,8 @@ const INHERITED_BY_ALL: u32 = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
 pub(in crate::debugger) fn create(parent: &Dir, name: &str, privacy: Privacy) -> io::Result<()> {
     let descriptor = match privacy {
         Privacy::Shared => return parent.create_dir(name),
-        Privacy::Top => descriptor(&user()?, true),
-        Privacy::Inside => descriptor(&user()?, false),
+        Privacy::Top => directory_descriptor(&user()?, true),
+        Privacy::Inside => directory_descriptor(&user()?, false),
     };
     nt_create(
         parent.as_raw_handle(),
@@ -192,28 +201,101 @@ fn user() -> io::Result<Vec<u8>> {
     Ok(sid.to_vec())
 }
 
-/// A self-relative descriptor for a new directory of `user`. Without a list of its own, the
-/// directory takes over that of its parent.
-fn descriptor(user: &[u8], has_list: bool) -> Vec<u8> {
+/// The accounts that own what this process makes: its user, and the default owner of its token. That
+/// is the user, or the administrators for a process with the full token of one of them. A process
+/// that this one or one of its descendants starts belongs to the latter, unless somebody changed it.
+pub(in crate::debugger) fn own_accounts() -> io::Result<Vec<Vec<u8>>> {
+    let mut accounts = vec![user()?];
+    let owner = default_owner()?;
+    if !accounts.contains(&owner) {
+        accounts.push(owner);
+    }
+    Ok(accounts)
+}
+
+/// The default owner of the token of this process.
+fn default_owner() -> io::Result<Vec<u8>> {
+    let mut token = std::ptr::null_mut();
+    // SAFETY: the pseudo handle is always valid, and a successful call returns an owned handle.
+    let token = unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        OwnedHandle::from_raw_handle(token)
+    };
+    let mut buffer = [0_u64; 16];
+    let mut size = 0;
+    // SAFETY: an open token and an aligned buffer of the stated size.
+    let asked = unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenOwner,
+            buffer.as_mut_ptr().cast(),
+            size_of_val(&buffer) as u32,
+            &mut size,
+        )
+    };
+    if asked == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: TOKEN_OWNER is at the start of the aligned buffer, and its SID is in the same one.
+    let sid = unsafe {
+        let sid = (*buffer.as_ptr().cast::<TOKEN_OWNER>()).Owner;
+        std::slice::from_raw_parts(sid.cast::<u8>(), GetLengthSid(sid) as usize)
+    };
+    Ok(sid.to_vec())
+}
+
+/// The owner of an object, from a handle that may read its security descriptor.
+pub(in crate::debugger) fn owner(object: BorrowedHandle<'_>) -> io::Result<Vec<u8>> {
+    let found = Descriptor::query(object.as_raw_handle(), OWNER_SECURITY_INFORMATION)?;
+    let unreadable = || io::Error::other("the security descriptor has no owner");
+    let offset = u32_at(found.bytes(), 4).ok_or_else(unreadable)? as usize;
+    Ok(sid_at(found.bytes(), offset)
+        .ok_or_else(unreadable)?
+        .to_vec())
+}
+
+/// For a new job object or pipe: it belongs to the current user, who can do everything with it, and
+/// nobody else can do anything. The system turns the general right into those of the object.
+pub(in crate::debugger) fn only_this_user() -> io::Result<Descriptor> {
+    let user = user()?;
+    Ok(Descriptor::from_bytes(&descriptor(
+        &user,
+        Some((&[&user], 0, GENERIC_ALL)),
+    )))
+}
+
+/// For a new directory of `user`. Without a list of its own, it takes over that of its parent.
+fn directory_descriptor(user: &[u8], has_list: bool) -> Vec<u8> {
+    let accounts = [user, SYSTEM, ADMINISTRATORS];
+    descriptor(
+        user,
+        has_list.then_some((&accounts, INHERITED_BY_ALL, FILE_ALL_ACCESS)),
+    )
+}
+
+/// A self-relative descriptor with an owner and, unless the system is to choose it, a protected
+/// list: the accounts, the inheritance of their entries, and what they may do.
+fn descriptor(owner: &[u8], allowed: Option<(&[&[u8]], u32, u32)>) -> Vec<u8> {
     const HEADER: usize = 20;
 
     let mut list = Vec::new();
-    if has_list {
-        let accounts = [user, SYSTEM, ADMINISTRATORS];
+    if let Some((accounts, inheritance, mask)) = allowed {
         let size = 8 + accounts.iter().map(|sid| 8 + sid.len()).sum::<usize>();
         list.extend([ACL_REVISION as u8, 0]);
         list.extend((size as u16).to_le_bytes());
         list.extend((accounts.len() as u16).to_le_bytes());
         list.extend([0, 0]);
-        for sid in accounts {
-            list.extend([ALLOWED, INHERITED_BY_ALL as u8]);
+        for &sid in accounts {
+            list.extend([ALLOWED, inheritance as u8]);
             list.extend((8 + sid.len() as u16).to_le_bytes());
-            list.extend(FILE_ALL_ACCESS.to_le_bytes());
+            list.extend(mask.to_le_bytes());
             list.extend(sid);
         }
     }
-    let (control, list_offset) = if has_list {
-        (SE_DACL_PRESENT | SE_DACL_PROTECTED, HEADER + user.len())
+    let (control, list_offset) = if allowed.is_some() {
+        (SE_DACL_PRESENT | SE_DACL_PROTECTED, HEADER + owner.len())
     } else {
         (0, 0)
     };
@@ -223,9 +305,50 @@ fn descriptor(user: &[u8], has_list: bool) -> Vec<u8> {
     for offset in [HEADER, 0, 0, list_offset] {
         descriptor.extend((offset as u32).to_le_bytes());
     }
-    descriptor.extend(user);
+    descriptor.extend(owner);
     descriptor.extend(list);
     descriptor
+}
+
+/// Lets the current user do `mask` and nobody anything else, for a test that restricts a process.
+#[cfg(test)]
+pub(super) fn only_this_user_may(mask: u32) -> Descriptor {
+    let user = user().unwrap();
+    Descriptor::from_bytes(&descriptor(&user, Some((&[&user], 0, mask))))
+}
+
+/// Checks that an open job object or pipe belongs to the current user, and that its protected list
+/// has one entry, which gives `everything` to them.
+#[cfg(test)]
+pub(super) fn assert_only_this_user(
+    object: &impl std::os::windows::io::AsRawHandle,
+    everything: u32,
+) {
+    // Not `Descriptor::query`: a pipe reports another size than it fills.
+    let mut buffer = [0_u64; 64];
+    let mut size = 0;
+    // SAFETY: an open handle and an aligned buffer of the stated size.
+    let asked = unsafe {
+        windows_sys::Win32::Security::GetKernelObjectSecurity(
+            object.as_raw_handle(),
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            buffer.as_mut_ptr().cast(),
+            size_of_val(&buffer) as u32,
+            &mut size,
+        )
+    };
+    assert_ne!(asked, 0, "{}", io::Error::last_os_error());
+    let found = buffer.map(u64::to_le_bytes).concat();
+    let user = user().unwrap();
+    let owner = u32_at(&found, 4).unwrap() as usize;
+    assert_eq!(sid_at(&found, owner), Some(&user[..]));
+    assert_ne!(u16_at(&found, 2).unwrap() & SE_DACL_PROTECTED, 0);
+    let list = u32_at(&found, 16).unwrap() as usize;
+    let entries = entries(&found, list).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].sid, Some(&user[..]));
+    assert_eq!((entries[0].kind, entries[0].flags), (ALLOWED, 0));
+    assert_eq!(entries[0].mask, everything);
 }
 
 /// The accounts to which the access list of a file or directory gives anything, in order.
@@ -255,7 +378,7 @@ mod tests {
         Dir::open_ambient_dir(path, ambient_authority()).unwrap()
     }
 
-    /// Adds an entry to the list at the end of a descriptor made by [`descriptor`].
+    /// Adds an entry to the list at the end of a descriptor made by [`directory_descriptor`].
     fn with_entry(mut made: Vec<u8>, kind: u8, flags: u32, mask: u32, sid: &[u8]) -> Vec<u8> {
         let list = u32_at(&made, 16).unwrap() as usize;
         made.extend([kind, flags as u8]);
@@ -269,6 +392,27 @@ mod tests {
         made
     }
 
+    /// A process that this one starts belongs to the default owner, which `own_accounts` names, as
+    /// it names the user. Only with the full token of an administrator are the two different (NOT
+    /// RUN here).
+    #[test]
+    fn own_accounts_are_the_user_and_the_owner_of_what_this_process_starts() {
+        use std::os::windows::io::AsHandle as _;
+
+        let accounts = own_accounts().unwrap();
+        assert_eq!(accounts[0], user().unwrap());
+        assert!((1..=2).contains(&accounts.len()));
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let started = owner(child.as_handle()).unwrap();
+        child.wait().unwrap();
+        assert_eq!(started, default_owner().unwrap());
+        assert!(accounts.contains(&started));
+    }
+
     #[test]
     fn a_new_directory_is_private_at_once_and_the_system_agrees() {
         let temp = tempfile::tempdir().unwrap();
@@ -279,7 +423,7 @@ mod tests {
         let top = parent.open_dir("top").unwrap();
         assert_eq!(objection(&top, Privacy::Top).unwrap(), None);
         // What the system stored is what was asked for, byte by byte.
-        let asked = descriptor(&user().unwrap(), true);
+        let asked = directory_descriptor(&user().unwrap(), true);
         let list = u32_at(&asked, 16).unwrap() as usize;
         let stored = acl::dacl_bytes(&temp.path().join("top"));
         let stored_list = u32_at(&stored, 16).unwrap() as usize;
@@ -330,7 +474,7 @@ mod tests {
     #[test]
     fn only_a_list_that_gives_nothing_to_others_is_accepted() {
         let user = user().unwrap();
-        let good = descriptor(&user, true);
+        let good = directory_descriptor(&user, true);
         assert_eq!(judge(&good, &user, true), Ok(()));
         let refused = |changed: &[u8], expected: &str| {
             for is_top in [true, false] {
@@ -340,11 +484,11 @@ mod tests {
         };
 
         refused(
-            &descriptor(USERS, true),
+            &directory_descriptor(USERS, true),
             "belongs to another account (S-1-5-32-545)",
         );
         // Without a list, and with one that says nothing: both let everyone in.
-        refused(&descriptor(&user, false), "no access list");
+        refused(&directory_descriptor(&user, false), "no access list");
         let mut empty = good.clone();
         empty[16..20].fill(0);
         refused(&empty, "no access list");
@@ -366,7 +510,7 @@ mod tests {
     #[test]
     fn a_list_that_files_do_not_take_over_is_refused() {
         let user = user().unwrap();
-        let good = descriptor(&user, true);
+        let good = directory_descriptor(&user, true);
         let entry = u32_at(&good, 16).unwrap() as usize + 8;
         let refused = |at: usize, value: u32| {
             let mut changed = good.clone();
@@ -390,7 +534,7 @@ mod tests {
     #[test]
     fn an_incomplete_descriptor_is_never_accepted() {
         let user = user().unwrap();
-        let good = descriptor(&user, true);
+        let good = directory_descriptor(&user, true);
         for length in 0..good.len() {
             assert!(judge(&good[..length], &user, true).is_err(), "{length}");
         }

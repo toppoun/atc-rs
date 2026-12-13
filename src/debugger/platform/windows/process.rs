@@ -9,16 +9,25 @@
 //! last one. It must not be taken for one of the others.
 
 use std::io;
-use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+use std::os::windows::io::{
+    AsHandle as _, AsRawHandle as _, BorrowedHandle, FromRawHandle as _, OwnedHandle,
+};
 use std::time::{Duration, Instant, SystemTime};
 
+#[cfg(test)]
+use windows_sys::Win32::Foundation::SetLastError;
 use windows_sys::Win32::Foundation::{
-    ERROR_INVALID_PARAMETER, FILETIME, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, FILETIME, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
+};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, GetProcessId, GetProcessTimes, INFINITE, OpenProcess,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
+use windows_sys::core::BOOL;
 
 use crate::debugger::bridge::ProcessId;
 
@@ -33,50 +42,27 @@ impl Process {
     /// Holds whatever has the number `pid` now, which can also be a process that has ended while
     /// others still have it open. `None` if nothing has it.
     pub(in crate::debugger) fn with_number(pid: i32) -> io::Result<Option<Self>> {
-        let number = u32::try_from(pid).ok().filter(|&number| number != 0);
-        let number = number.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("{pid} is not the number of a process"),
-            )
-        })?;
-        let failed = |error: io::Error| {
-            io::Error::new(
-                error.kind(),
-                format!("process {pid} cannot be looked up: {error}"),
-            )
-        };
         let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
-        // SAFETY: plain system call.
-        let handle = unsafe { OpenProcess(access, 0, number) };
-        if handle.is_null() {
-            let error = io::Error::last_os_error();
-            // The other parameters are valid, so this is about the number. Everything else, above
-            // all a denied access, is about a process that exists.
-            return match error.raw_os_error() {
-                Some(code) if code == ERROR_INVALID_PARAMETER as i32 => Ok(None),
-                _ => Err(failed(error)),
-            };
-        }
-        // SAFETY: a successful call returns an owned handle.
-        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+        let Some(handle) = open(pid, access)? else {
+            return Ok(None);
+        };
+        let found = Self::from_handle(handle).map_err(|error| failed(pid, error))?;
         // The system ignores the lowest two bits of the number that it is asked for.
-        // SAFETY: plain system call on an open handle.
-        match unsafe { GetProcessId(handle.as_raw_handle()) } {
-            0 => return Err(failed(io::Error::last_os_error())),
-            actual if actual != number => return Ok(None),
-            _ => {}
-        }
-        let (start_seconds, start_microseconds) =
-            start_time(&handle).and_then(since_epoch).map_err(failed)?;
-        Ok(Some(Self {
+        Ok(Some(found).filter(|found| found.id.pid == pid))
+    }
+
+    /// Holds the process of an open handle, which must allow to look at it and to wait for it.
+    pub(super) fn from_handle(handle: OwnedHandle) -> io::Result<Self> {
+        let pid = number_of(handle.as_handle())?;
+        let (start_seconds, start_microseconds) = start_time(&handle).and_then(since_epoch)?;
+        Ok(Self {
             handle,
             id: ProcessId {
                 pid,
                 start_seconds,
                 start_microseconds,
             },
-        }))
+        })
     }
 
     /// Holds the recorded process. `None` if it has ended and nobody has it open any more,
@@ -87,6 +73,10 @@ impl Process {
 
     pub(in crate::debugger) fn id(&self) -> ProcessId {
         self.id
+    }
+
+    pub(super) fn handle(&self) -> BorrowedHandle<'_> {
+        self.handle.as_handle()
     }
 
     pub(in crate::debugger) fn has_ended(&self) -> io::Result<bool> {
@@ -125,6 +115,103 @@ impl Process {
         }
         Ok(Some(code))
     }
+}
+
+/// Opens whatever has the number `pid` now, with `access`. `None` if nothing has it. A denied access is
+/// an error of the kind `PermissionDenied`, and it is about a process that exists.
+///
+/// The system ignores the lowest two bits of the number. Whoever cares checks the number of what it
+/// got, which needs the right to look at the process.
+pub(super) fn open(pid: i32, access: u32) -> io::Result<Option<OwnedHandle>> {
+    let number = u32::try_from(pid).ok().filter(|&number| number != 0);
+    let number = number.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{pid} is not the number of a process"),
+        )
+    })?;
+    // SAFETY: plain system call.
+    let handle = unsafe { OpenProcess(access, 0, number) };
+    if handle.is_null() {
+        let error = io::Error::last_os_error();
+        // The other parameters are valid, so this is about the number. Everything else, above all a
+        // denied access, is about a process that exists.
+        return match error.raw_os_error() {
+            Some(code) if code == ERROR_INVALID_PARAMETER as i32 => Ok(None),
+            _ => Err(failed(pid, error)),
+        };
+    }
+    // SAFETY: a successful call returns an owned handle.
+    Ok(Some(unsafe { OwnedHandle::from_raw_handle(handle) }))
+}
+
+/// The number of the process of a handle that may look at it.
+pub(super) fn number_of(process: BorrowedHandle<'_>) -> io::Result<i32> {
+    // SAFETY: plain system call on an open handle.
+    match unsafe { GetProcessId(process.as_raw_handle()) } {
+        0 => Err(io::Error::last_os_error()),
+        number => signed(number),
+    }
+}
+
+fn failed(pid: i32, error: io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("process {pid} cannot be looked up: {error}"),
+    )
+}
+
+fn signed(number: u32) -> io::Result<i32> {
+    i32::try_from(number).map_err(|_| io::Error::other(format!("process number {number}")))
+}
+
+/// The numbers of the processes of this system, without the one of the idle process. The system
+/// goes through its list from the oldest to the newest process, and a new one is added at the end.
+/// So whatever runs during the whole call is in it, and a process that is missing was started later
+/// or had ended before.
+pub(super) fn numbers() -> io::Result<Vec<i32>> {
+    // SAFETY: plain system call.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a successful call returns an owned handle.
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..PROCESSENTRY32W::default()
+    };
+    let mut numbers = Vec::new();
+    // SAFETY: an open snapshot and an initialized entry of the stated size.
+    let mut found = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) };
+    let mut read = 1;
+    while found != 0 {
+        if entry.th32ProcessID != 0 {
+            numbers.push(signed(entry.th32ProcessID)?);
+        }
+        found = next_process(&snapshot, &mut entry, read);
+        read += 1;
+    }
+    let error = io::Error::last_os_error();
+    // Anything else means that the list is not complete.
+    if error.raw_os_error() != Some(ERROR_NO_MORE_FILES as i32) {
+        return Err(error);
+    }
+    Ok(numbers)
+}
+
+/// Reads the entry after the first `read` ones. A test can make this fail like the system does, for
+/// example when it runs out of memory, so that the rest of the code is what runs then.
+fn next_process(snapshot: &OwnedHandle, entry: &mut PROCESSENTRY32W, read: usize) -> BOOL {
+    #[cfg(test)]
+    if let Some(code) = tests::listing_fails(read) {
+        // SAFETY: plain system call.
+        unsafe { SetLastError(code) };
+        return 0;
+    }
+    let _ = read;
+    // SAFETY: an open snapshot and an initialized entry of the stated size.
+    unsafe { Process32NextW(snapshot.as_raw_handle(), entry) }
 }
 
 /// When the process started, in units of 100 ns since 1601. The system stores it with the
@@ -234,12 +321,61 @@ pub(in crate::debugger) fn boot_session() -> io::Result<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
-    use crate::debugger::platform::windows::test_support::{Helper, wait_until};
+    use crate::debugger::platform::windows::test_support::{Helper, hiding, wait_until};
+    use std::os::windows::io::AsRawHandle;
     use std::process::{Child, Command, Stdio};
 
     const LIMIT: Duration = Duration::from_secs(30);
+
+    thread_local! {
+        /// After how many entries `numbers` fails on this thread, and with which error.
+        static LISTING_FAILS: std::cell::Cell<Option<(usize, u32)>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn listing_fails(read: usize) -> Option<u32> {
+        LISTING_FAILS
+            .get()
+            .and_then(|(after, code)| (read >= after).then_some(code))
+    }
+
+    /// Until the value is dropped, every list of the processes that this thread makes fails with
+    /// `code` after `after` entries, as if the system had failed there.
+    pub(in crate::debugger::platform::windows) fn fail_listing(
+        after: usize,
+        code: u32,
+    ) -> impl Drop {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                LISTING_FAILS.set(None);
+            }
+        }
+        LISTING_FAILS.set(Some((after, code)));
+        Restore
+    }
+
+    /// A list that fails is never taken for a shorter one.
+    #[test]
+    fn a_list_of_the_processes_that_fails_on_the_way_is_an_error() {
+        use windows_sys::Win32::Foundation::ERROR_NOT_ENOUGH_MEMORY;
+
+        let complete = numbers().unwrap();
+        assert!(complete.len() > 3);
+        for after in [1, 2, complete.len() / 2] {
+            let _failing = fail_listing(after, ERROR_NOT_ENOUGH_MEMORY);
+            let error = numbers().unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(ERROR_NOT_ENOUGH_MEMORY as i32));
+        }
+        // Only this thread, and only as long as it is asked for.
+        let _failing = fail_listing(1, ERROR_NOT_ENOUGH_MEMORY);
+        let other = std::thread::spawn(numbers).join().unwrap();
+        assert!(other.unwrap().len() > 3);
+        drop(_failing);
+        assert!(numbers().unwrap().len() > 3);
+    }
 
     /// Ends with the exit code that it is told, or when its standard input ends.
     #[test]
@@ -375,6 +511,7 @@ mod tests {
     /// The process exists and runs, but this one may not look at it.
     #[test]
     fn a_process_that_cannot_be_looked_at_has_not_ended() {
+        let _hiding = hiding();
         let mut helper = helper();
         let pid = number(&helper.child);
         let id = Process::with_number(pid).unwrap().unwrap().id();
@@ -392,7 +529,7 @@ mod tests {
     }
 
     /// Takes every access to a process of this test away from everyone who opens it later.
-    fn deny_everything(child: &Child) {
+    pub(in crate::debugger::platform::windows) fn deny_everything(child: &impl AsRawHandle) {
         use crate::safe_file::windows_replace::Descriptor;
         use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, SetKernelObjectSecurity};
 
@@ -415,7 +552,7 @@ mod tests {
 
     /// With this privilege, which shells of administrators can pass on, every process can be
     /// opened. No test needs it.
-    fn give_up_debugging_others() {
+    pub(in crate::debugger::platform::windows) fn give_up_debugging_others() {
         use windows_sys::Win32::Foundation::{CloseHandle, LUID};
         use windows_sys::Win32::Security::{
             AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,

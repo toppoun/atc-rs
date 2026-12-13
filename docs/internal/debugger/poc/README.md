@@ -232,6 +232,16 @@ python -I -B scripts\w3_prepare.py <work>
 - `garbage` の `raw`・大きいインデックスと `partial` は、CPU とメモリを使い続ける要求を出します。時間（既定 60 s）とメモリ（2 GiB）の上限で、アダプタを強制終了します。
 - `w3_vscode.py` は隔離した VS Code のウィンドウを一時的に開き、そのインスタンスだけを終了します。`screen*` の実行中は 127.0.0.1 でデバッグ用のポートが開きます。画像は `<work>\vscw3` に保存されるので、リポジトリに入れないでください。
 
+## DBG1-WC-2（Windows の Job Object・プロセスの作成・名前付きパイプ）
+
+結果は [DBG1_WC2_MEASUREMENTS.md](../DBG1_WC2_MEASUREMENTS.md)、契約は [DBG1_WINDOWS_SPEC.md](../DBG1_WINDOWS_SPEC.md) 3.2・15.8 にあります。
+
+| 場所 | 内容 |
+| --- | --- |
+| `rust/wc2_win.rs` | 1 ファイルの調査用プログラム。作成と同時の Job への割り当て、終了の確認の競合、封鎖、所有者とホストの同時消失、名前付きパイプの挙動。場面の一覧、必要な `Cargo.toml`、実行方法は先頭にある。リポジトリの外の空のパッケージに写して実行する。GDB・VS Code は使わない |
+
+最初に自分を Job に入れるので、途中で止めても何も残りません。`hunt`・`escape`・`last load` は CPU を使い切る負荷をかけ、数分かかります。
+
 ## DBG1-WA（Windows の実装契約）
 
 結果と契約は [DBG1_WINDOWS_SPEC.md](../DBG1_WINDOWS_SPEC.md) にあります。LLDB は使いません。`dap_client.py`、`w2_pipe_server.py`、`w2_adapter_host.py` の定義、`w2_safe_printers.py`・`w3_safe_printers.py`、`w3_env.py` は変更せずに再利用します。

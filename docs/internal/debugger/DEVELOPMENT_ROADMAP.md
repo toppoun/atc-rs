@@ -1,6 +1,6 @@
 # DBG0: MVP の開発ロードマップ（提案）
 
-開発者向け。暫定のロードマップ（DBG0〜DBG6）を、DBG0 の結果に合わせて調整した提案です。2026-12-12 に DBG0-M（macOS 実機）と DBG0-W3（Windows の lldb-dap）の結果を反映しました。DBG0 の主要な技術調査は終了しました。アダプタと進め方の決定事項は「DBG0 の終了と DBG1 以降の決定事項」にあります。それ以外の仕様は確定していません。DBG1-M（macOS の最小縦切り）は、同日に実装とレビューを終えました。DBG1-W は、WA（実装契約）と WB（共通の状態管理。独立レビュー R1・R2 の指摘に対応済み。2026-12-13 に正式に完了。[DBG1_WB_MACOS_RESULTS.md](DBG1_WB_MACOS_RESULTS.md)）まで終えました。WC は 4 段階に分け、WC-1（アクセス制御・保存先・ロック・プロセスの同定）を 2026-12-13 に実装し、独立レビュー R1 の必須の指摘に対応しました（[DBG1_WC1_REVIEW_R1.md](DBG1_WC1_REVIEW_R1.md)）。WC-2 以降は未着手です。Windows のアダプタは GDB DAP に確定しました（下の「Windows のアダプタの確定」）。DBG2 以降は予定です。M3〜M6、U1・U2 は保留のままです。
+開発者向け。暫定のロードマップ（DBG0〜DBG6）を、DBG0 の結果に合わせて調整した提案です。2026-12-12 に DBG0-M（macOS 実機）と DBG0-W3（Windows の lldb-dap）の結果を反映しました。DBG0 の主要な技術調査は終了しました。アダプタと進め方の決定事項は「DBG0 の終了と DBG1 以降の決定事項」にあります。それ以外の仕様は確定していません。DBG1-M（macOS の最小縦切り）は、同日に実装とレビューを終えました。DBG1-W は、WA（実装契約）と WB（共通の状態管理。独立レビュー R1・R2 の指摘に対応済み。2026-12-13 に正式に完了。[DBG1_WB_MACOS_RESULTS.md](DBG1_WB_MACOS_RESULTS.md)）まで終えました。WC は 4 段階に分け、WC-1（アクセス制御・保存先・ロック・プロセスの同定）を 2026-12-13 に実装し、独立レビュー R1 の必須の指摘に対応しました（[DBG1_WC1_REVIEW_R1.md](DBG1_WC1_REVIEW_R1.md)）。WC-2（Job Object・プロセスの作成・名前付きパイプ）も同日に実装し、独立レビュー R1 の必須の指摘 M-1 と L-7 に対応しました。限定の再レビュー R2 で確認され、コミットが承認されました（[DBG1_WC2_REVIEW_R1.md](DBG1_WC2_REVIEW_R1.md)、[DBG1_WC2_REVIEW_R2.md](DBG1_WC2_REVIEW_R2.md)、実測は [DBG1_WC2_MEASUREMENTS.md](DBG1_WC2_MEASUREMENTS.md)）。所有者を読めない一員の見落としは解決しておらず、WC-3・WC-4 の必須の対応です。WC-3 以降は未着手です。Windows のアダプタは GDB DAP に確定しました（下の「Windows のアダプタの確定」）。DBG2 以降は予定です。M3〜M6、U1・U2 は保留のままです。
 
 ## 1. フェーズ
 
@@ -12,7 +12,7 @@
 | DBG0-W3（済） | Windows の lldb-dap（MSYS2 の LLDB）の比較 | [WINDOWS_LLDB_COMPARISON.md](WINDOWS_LLDB_COMPARISON.md)、`poc/` の `w3_*` の資料 | [MACOS_POC_RESULTS.md](MACOS_POC_RESULTS.md) 12.4 の 7 項目に結論が出た。Windows は GDB DAP を推奨 |
 | MVP の仕様・アダプタ選定（提案） | 両 OS のアダプタ、Restart の方式、起動フック・ガードの製品形、ビルドのフラグを決める | 仕様のメモ（OVERVIEW の更新） | 下の「DBG1 で結論を出す課題」のうち、仕様で決める事項が決まっている |
 | DBG1-M（済。実装・レビュー完了） | MVP の最小縦切りの macOS 部分 | 隠しサブコマンドでサンプル 1 件をスナップショットにし、デバッグ用ビルドを作り、開発用の拡張機能から VS Code で開始し、FIFO で出力を受ける。仕様は [DBG1_SPEC.md](DBG1_SPEC.md)、検証は [DBG1_MACOS_RESULTS.md](DBG1_MACOS_RESULTS.md)、レビューは [R1](DBG1_REVIEW_R1.md)・[R2](DBG1_REVIEW_R2.md)・[R3](DBG1_REVIEW_R3.md) | TUI なしで、サンプルの入力・停止・ステップ・出力・終了・回収が一通り動く。R3 の後に完了を承認 |
-| DBG1-W（WA: 契約と WB: 共通部分は済。WC-1 は実装と R1 の対応が済み。次は WC-2） | 同じ縦切りの Windows 部分。WA（終了・Restart の実測と契約）、WB（共通の状態管理）、WC（Windows の資源管理）、WD（GDB とビルド）、WE（拡張機能）、WF（通しの検証とレビュー）に分ける | 同じ契約を満たす Windows の実装（名前付きパイプ、Job Object、GDB DAP）。契約・順序・各段階の完了条件は [DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md)。申し送りは [DBG1_MACOS_RESULTS.md](DBG1_MACOS_RESULTS.md) 8 章 | Windows で同じ範囲が一通り動く。下の課題 1〜3 の結論が出ている |
+| DBG1-W（WA: 契約と WB: 共通部分は済。WC-1 は実装と R1 の対応が済み。WC-2 は実装と R1 の M-1 の対応が済み、R2 で確認。次は WC-3） | 同じ縦切りの Windows 部分。WA（終了・Restart の実測と契約）、WB（共通の状態管理）、WC（Windows の資源管理）、WD（GDB とビルド）、WE（拡張機能）、WF（通しの検証とレビュー）に分ける | 同じ契約を満たす Windows の実装（名前付きパイプ、Job Object、GDB DAP）。契約・順序・各段階の完了条件は [DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md)。申し送りは [DBG1_MACOS_RESULTS.md](DBG1_MACOS_RESULTS.md) 8 章 | Windows で同じ範囲が一通り動く。下の課題 1〜3 の結論が出ている |
 | DBG2 | UI 非依存の Debugger Service | `debugger` モジュール（Command・Query・Event、状態遷移の純粋関数、準備・起動仕様・出力・回収）と単体テスト | 実際のアダプタなしで状態遷移・失効・回収をテストできる。アダプタありの統合テストは環境依存として分ける |
 | DBG3 | VS Code 連携 | 拡張機能（要求の受付、`startDebugging`、状態の通知、終了依頼）、ファイルプロトコル、配布方法 | 複数ウィンドウ、受け手なし、エディタの終了、Restart の各場合が仕様どおり。**R3-1 の修正と検証が、正式配布の前に終わっている（必須）** |
 | DBG4 | TUI 統合 | Start Debugger の操作、状態と出力の表示、終了操作 | Sample を選んで開始し、デバッグ後に通常の Watch に戻る |
@@ -97,11 +97,27 @@ DBG1-WB（共通の状態管理）は、独立レビュー（[R1](DBG1_WB_REVIEW
 | L-4: アダプタの登録の欠番 | WC-4（ホスト側の記録は WC-3） |
 | `NoticeReader` が、一時的に読めない通知も消す | WC-4 |
 | 所有者の 1 回の確認の間に Restart が 4 回以上重なると、予告が失われる（`NewAdapter` だけ） | WC-4 |
-| Windows 固有の資源管理 | WC-1（済。R1 に対応済み）〜WC-4。内訳は [DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) 15 章 |
+| Windows 固有の資源管理 | WC-1（済。R1 に対応済み）、WC-2（済。R1 の M-1 に対応し、R2 で確認）、WC-3・WC-4（未着手）。内訳は [DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) 15 章 |
 | L-2: `describe` の例外の後に登録が残る | WE |
 | 異常終了の後の `disconnecting` の抑制、Windows の拡張機能の問題 | WE |
 
 R3-1〜R3-4 と DBG6 の確認の期限は、上の表のまま変えていません。
+
+### DBG1-WC-2 からの申し送り
+
+詳細は [DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) 15.8.6・15.8.8 にあります。
+
+| 事項 | 段階 |
+| --- | --- |
+| **所有者とホストが同時に消えた後の判定を改める。** Job の名前の消失と、記録したプロセスの終了だけでは、停止済みと判定できない（記録していない子孫が動いていた実測がある）。O-1・O-3 と一緒に決める。第三のプロセスに Job のハンドルを持たせる方法は未検証の候補 | WC-3 |
+| 次の atc が Job を名前で開くと、そのハンドルで Job が生き続ける。開いた後の扱いを決める | WC-3 |
+| 世代の交代は「古い出力を閉じる → 古い Job の停止を確認する → 新しいパイプを作る」の順番で行う | WC-4 |
+| **R2-1（必須）: 所有者を読めない一員の見落とし**（R1 の M-1 の残り。[R2](DBG1_WC2_REVIEW_R2.md) 3 章）。atc より高い権限の一員（**エディタだけが管理者として動く場合**を含む。通常の操作なので範囲外にしない）、`OWNER RIGHTS`、所有者の変更、別のアカウントの 4 種類で、所有者は終了を命じられた一員を見落とし得る。支援する権限の構成を決め、ホストの権限を記録し、所有者と違えば確認したとしないか、開始の前に拒否するなどを決める。ホストが得た終了の確認の結果を所有者がどう扱うかも決める | WC-3 |
+| **R2-1（必須）**: `owner.rs` を Windows で有効にする前に、支援する権限の構成で誤った回収成功が起きない契約を確立する。確認できなければ新しい実行を許可しない。`Job::end` の `Confirmed` を、仕様 3.2 の保証の範囲の外で終了の証明に使わない | WC-4 |
+| ホストは複数のスレッドからプロセスを起動しない。`Launch` をログに出さない。パイプの取消の失敗時の待ちを、終了の期限とそろえる | WC-3 |
+| 世代の交代の前の確認の上限（5 s）と `END_LIMIT`（10 s）をそろえる。`client` の生成時刻と接続時刻の照合、`go` の条件、`connected()` の観測の遅れ | WC-4 |
+| GDB がリダイレクトに失敗し、接続の直後に閉じる場合を実機で確かめる | WD |
+| `runner.rs` の Job への割り当てを、作成と同時（`PROC_THREAD_ATTRIBUTE_JOB_LIST`）にする。今は、作成と割り当ての間に atc が落ちると、停止したままのプロセスが Job の外に残り得る（動きはしない）。デバッガとは別の作業で、時期は未定（R1 の L-8） | 未定 |
 
 ### DBG1-WC-1 のレビューからの申し送り
 
