@@ -738,20 +738,23 @@ fn a_member_that_cannot_be_waited_for_is_not_overlooked() {
 }
 
 /// What a look concludes about processes that it may not open to wait for them. The accounts that
-/// it is given stand for those of this process: the second one plays the default owner, which is
-/// the administrators for an elevated process (NOT RUN with a real one).
+/// it is given stand for those of this process. The second one plays its default owner, so it is
+/// the real owner of what this process starts: the user, or the administrators where the tests run
+/// elevated, as on the runners of the CI. The first one, `S-1-1-0`, owns no process.
 #[test]
 fn what_may_not_be_looked_at_is_judged_by_its_owner() {
     let _hiding = hiding();
     give_up_debugging_others();
     let job = new_job();
-    let system = vec![1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
-    let user = own()[0].clone();
+    let nobody = vec![1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
 
     // Outside the job: one that may be looked at, and one that may not. Both are ended also if
     // this test fails, since a hidden process of this user makes every other end unclear.
     let visible = Ended(idle_program().spawn().unwrap());
     let hidden = Ended(idle_program().spawn().unwrap());
+    // Read while it may still be read, with the handle of its parent.
+    let owner = access::owner(std::os::windows::io::AsHandle::as_handle(&hidden.0)).unwrap();
+    assert!(own().contains(&owner), "{owner:?} is none of {:?}", own());
     restrict(&visible.0, Some(PROCESS_QUERY_LIMITED_INFORMATION));
     restrict(&hidden.0, None);
     let number = |child: &Ended| i32::try_from(child.0.id()).unwrap();
@@ -762,10 +765,10 @@ fn what_may_not_be_looked_at_is_judged_by_its_owner() {
     // It is not known that it is outside, so it counts as a possible member.
     let possible = job.restricted(number(&hidden), &own()).unwrap();
     assert!(matches!(possible, Restricted::Unknown(_)), "{possible:?}");
-    let as_default_owner = [system.clone(), user];
+    let as_default_owner = [nobody.clone(), owner];
     let possible = job.restricted(number(&hidden), &as_default_owner).unwrap();
     assert!(matches!(possible, Restricted::Unknown(_)), "{possible:?}");
-    let of_another_account = job.restricted(number(&hidden), &[system]).unwrap();
+    let of_another_account = job.restricted(number(&hidden), &[nobody]).unwrap();
     assert_eq!(of_another_account, Restricted::Beyond);
     assert_eq!(job.restricted(NOBODY, &own()).unwrap(), Restricted::Gone);
 }
