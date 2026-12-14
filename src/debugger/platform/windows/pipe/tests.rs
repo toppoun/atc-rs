@@ -1,7 +1,9 @@
 use super::*;
 use crate::debugger::platform::windows::job::Ending;
 use crate::debugger::platform::windows::job::tests::{alone, new_job};
-use crate::debugger::platform::windows::test_support::{Helper, Member, idle_program, quiet};
+use crate::debugger::platform::windows::test_support::{
+    Helper, Member, idle_program, quiet, wait_until,
+};
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::process::Command;
@@ -16,6 +18,18 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleC
 const LIMIT: Duration = Duration::from_secs(30);
 const NAME: &str = "ATC_TEST_PIPE";
 const BOTH: [Stream; 2] = [Stream::Stdout, Stream::Stderr];
+
+thread_local! {
+    /// The readers that this thread makes cannot cancel their operations, as if `CancelIoEx` had
+    /// failed for them.
+    pub(super) static CANCEL_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Finishes as the end of a generation does, and expects both readers to stop.
+#[track_caller]
+fn finish(sinks: Sinks) {
+    assert!(sinks.finish_within(FINISH_LIMIT).is_complete());
+}
 
 struct Fixture {
     session: SessionId,
@@ -137,7 +151,7 @@ fn owner_helper() {
                         next.wait_for(Stream::Stdout, |state, _| state == StreamState::Ended);
                     }
                     Sinks::create(&next.session, &next.output).unwrap_err();
-                    sinks.finish();
+                    finish(sinks);
                     // Not counting what the first use of these functions leaves.
                     if round == 50 {
                         before = handles();
@@ -189,7 +203,7 @@ fn streams_are_separate_and_visible_before_the_writer_ends() {
     assert_eq!(fixture.state(Stream::Stderr), StreamState::Connected);
     // Nor is one that was connected.
     assert!(!sinks.connected());
-    sinks.finish();
+    finish(sinks);
     assert_eq!(fixture.state(Stream::Stdout), StreamState::Ended);
     assert_eq!(fixture.state(Stream::Stderr), StreamState::Cancelled);
 }
@@ -204,7 +218,7 @@ fn a_missing_writer_is_not_an_end_and_can_be_cancelled() {
         assert!(sinks.client(stream).is_none());
     }
     let started = Instant::now();
-    sinks.finish();
+    finish(sinks);
     assert!(started.elapsed() < Duration::from_secs(2));
     for stream in BOTH {
         assert_eq!(fixture.state(stream), StreamState::Cancelled);
@@ -236,7 +250,7 @@ fn a_silent_writer_is_not_an_end_and_can_be_cancelled() {
     std::thread::sleep(Duration::from_millis(50));
     assert!(sinks.connected());
     let started = Instant::now();
-    sinks.finish();
+    finish(sinks);
     assert!(started.elapsed() < Duration::from_secs(2));
     for (stream, writer) in BOTH.into_iter().zip(&mut writers) {
         assert_eq!(fixture.state(stream), StreamState::Cancelled);
@@ -260,7 +274,7 @@ fn reads_on_after_the_limit_and_takes_what_is_left_when_cancelled() {
     }
     // Less than the pipe holds, so it can still be there when the reader is cancelled.
     stderr.write_all(&block[..50_000]).unwrap();
-    sinks.finish();
+    finish(sinks);
     let chunk = fixture.output.stream(Stream::Stdout).read_from(0, 0);
     assert_eq!(chunk.dropped, 4 * MIB as u64);
     let last = fixture
@@ -287,7 +301,7 @@ fn a_program_that_never_stops_writing_cannot_hold_up_the_end() {
         fixture.wait_for(stream, |_, length| length > 1_000_000);
     }
     let started = Instant::now();
-    sinks.finish();
+    finish(sinks);
     assert!(started.elapsed() < Duration::from_secs(5));
     for writer in writers {
         writer.join().unwrap();
@@ -391,8 +405,8 @@ fn names_in_use_are_refused_and_left_alone() {
     next.wait_for(Stream::Stdout, |state, _| state == StreamState::Connected);
     assert!(Sinks::create(&next.session, &fixture.output).is_err());
     assert_eq!(next.state(Stream::Stdout), StreamState::Connected);
-    sinks.finish();
-    next.next().sinks().finish();
+    finish(sinks);
+    finish(next.next().sinks());
 }
 
 #[test]
@@ -429,7 +443,7 @@ fn generations_do_not_mix() {
         writer.write_all(b"old").unwrap();
         first.wait_for(stream, |_, length| length == 3);
     }
-    sinks.finish();
+    finish(sinks);
 
     // The writers of the first generation still have their ends.
     let second = first.next();
@@ -460,7 +474,7 @@ fn a_process_that_opens_the_name_late_gets_the_next_pipe_but_is_known() {
     let old_job = new_job();
     let mut old = Member::start(&old_job, &writer_command(&first.session));
     old.expect("ready");
-    first.sinks().finish();
+    finish(first.sinks());
 
     // The wrong order: it still runs.
     let second = first.next();
@@ -472,7 +486,7 @@ fn a_process_that_opens_the_name_late_gets_the_next_pipe_but_is_known() {
     assert_eq!(client.id(), old.process.id());
     assert!(old_job.contains(client).unwrap());
     assert!(!new_job().contains(client).unwrap());
-    sinks.finish();
+    finish(sinks);
 
     // The right one.
     assert_eq!(old_job.end(&alone, LIMIT), Ending::Confirmed);
@@ -543,7 +557,7 @@ fn an_owner_that_is_gone_leaves_no_pipe_and_no_waiting_writer() {
     owner.child.kill().unwrap();
     owner.child.wait().unwrap();
     writing.join().unwrap();
-    fixture.sinks().finish();
+    finish(fixture.sinks());
 }
 
 #[test]
@@ -558,4 +572,88 @@ fn nothing_is_left_of_many_generations() {
     let difference = after.parse::<i64>().unwrap() - before.parse::<i64>().unwrap();
     // 250 rounds. Threads that the system adds in between have a few handles of their own.
     assert!(difference < 50, "{counted}");
+}
+
+/// Readers whose cancellation does not take, as when `CancelIoEx` fails (DBG1_WC3_DESIGN.md 10.2).
+fn stuck(fixture: &Fixture) -> (Sinks, [File; 2]) {
+    CANCEL_FAILS.set(true);
+    let sinks = Sinks::create(&fixture.session, &fixture.output);
+    CANCEL_FAILS.set(false);
+    let sinks = sinks.unwrap();
+    let writers = BOTH.map(|stream| fixture.open(stream).unwrap());
+    for stream in BOTH {
+        fixture.wait_for(stream, |state, _| state == StreamState::Connected);
+    }
+    // Each reader waits for its read now, which only a write or the end of the writer completes.
+    std::thread::sleep(Duration::from_millis(20));
+    (sinks, writers)
+}
+
+/// A reader that does not stop is not waited for beyond the limit. It is left with its pipe, its
+/// buffer, and its operation, and goes on until the system is done with that operation, also when
+/// it completes with data; only then does it let go of them. Meanwhile the output counts as
+/// incomplete, and the pipe keeps its name.
+#[test]
+fn a_reader_whose_cancellation_does_not_take_is_left_with_what_it_uses() {
+    let fixture = Fixture::new();
+    let (sinks, mut writers) = stuck(&fixture);
+    let started = Instant::now();
+    let finished = sinks.finish_within(Duration::from_millis(200));
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_millis(200) && took < Duration::from_secs(2),
+        "{took:?}"
+    );
+    assert!(!finished.is_complete());
+    let Finished::Detached(lingering) = finished else {
+        panic!("{finished:?}");
+    };
+    assert_eq!(lingering.streams(), BOTH);
+    assert!(!lingering.have_stopped());
+    for stream in BOTH {
+        // Nothing is read for the output any more.
+        assert_eq!(fixture.state(stream), StreamState::Cancelled);
+    }
+
+    // A write completes the operation into the buffer that the reader still owns. The reader goes
+    // on with the next one, which does not end either.
+    writers[0].write_all(b"late").unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!lingering.have_stopped());
+    assert_eq!(fixture.text(Stream::Stdout), "");
+    let next = fixture.next();
+    assert!(Sinks::create(&next.session, &next.output).is_err());
+
+    // Once the writers are gone, the operations are over and the readers let go of everything.
+    drop(writers);
+    assert!(wait_until(LIMIT, || lingering.have_stopped()));
+    assert!(wait_until(LIMIT, || names_are_free(&fixture)));
+    finish(next.sinks());
+}
+
+/// Dropping sinks whose readers do not stop does not wait without a limit either.
+#[test]
+fn sinks_that_are_dropped_do_not_wait_for_a_reader_that_does_not_stop() {
+    let fixture = Fixture::new();
+    let (sinks, writers) = stuck(&fixture);
+    let started = Instant::now();
+    drop(sinks);
+    let took = started.elapsed();
+    assert!(
+        took >= FINISH_LIMIT && took < FINISH_LIMIT + Duration::from_secs(2),
+        "{took:?}"
+    );
+    for stream in BOTH {
+        assert_eq!(fixture.state(stream), StreamState::Cancelled);
+    }
+    drop(writers);
+    assert!(wait_until(LIMIT, || names_are_free(&fixture)));
+}
+
+/// Whether no pipe has the names of the session.
+fn names_are_free(fixture: &Fixture) -> bool {
+    BOTH.iter().all(|stream| {
+        matches!(fixture.open(*stream), Err(error)
+            if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32))
+    })
 }

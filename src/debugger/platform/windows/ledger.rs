@@ -163,6 +163,11 @@ impl Proof {
     pub(in crate::debugger) fn is_verified(&self) -> bool {
         self.support == Support::Standard
     }
+
+    /// The configuration that it was made in.
+    pub(in crate::debugger) fn support(&self) -> Support {
+        self.support
+    }
 }
 
 /// How the end of the processes of a job came out.
@@ -970,6 +975,37 @@ impl Tally {
             may_hear_more: false,
         };
         settle(&sources, Prover::Host, &self.binding, &self.same, deadline)
+    }
+}
+
+/// The job is asked for its count only once `deadline` has passed, so that a proof comes late, as
+/// one does when the system is slow at the last look.
+#[cfg(test)]
+fn counted_late(deadline: Instant) -> impl Fn(&Job) -> io::Result<u32> {
+    move |job| {
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        std::thread::sleep(Duration::from_millis(10));
+        job.total_processes()
+    }
+}
+
+#[cfg(test)]
+impl Watched {
+    /// Like [`Watched::settle`], for a proof that comes after `deadline`.
+    pub(in crate::debugger) fn settle_late(
+        &self,
+        nobody_starts: &dyn Fn() -> io::Result<bool>,
+        deadline: Instant,
+    ) -> Settlement {
+        self.settle_by(nobody_starts, deadline, &counted_late(deadline))
+    }
+}
+
+#[cfg(test)]
+impl Tally {
+    /// Like [`Tally::settle`], for a proof that comes after `deadline`.
+    pub(in crate::debugger) fn settle_late(&mut self, deadline: Instant) -> Settlement {
+        self.settle_by(deadline, &counted_late(deadline))
     }
 }
 

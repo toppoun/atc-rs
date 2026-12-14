@@ -170,7 +170,19 @@ impl PrivateDir {
         let mut last = None;
         loop {
             let removed = self.dir.remove_dir_all(name);
-            if !self.contains(name)? {
+            let is_there = match self.contains(name) {
+                Ok(is_there) => is_there,
+                // Windows does not let anybody look at an entry whose removal waits for the last
+                // handle to it. It is still there, then.
+                #[cfg(windows)]
+                Err(error) => {
+                    last = Some(error);
+                    true
+                }
+                #[cfg(not(windows))]
+                Err(error) => return Err(error),
+            };
+            if !is_there {
                 return Ok(());
             }
             last = removed.err().or(last);
@@ -211,8 +223,7 @@ pub(super) type Retry<'a> = dyn FnMut(Step, Option<&io::Error>) -> bool + 'a;
 
 /// On Unix, open files stop neither step. Only entries that others add while the directory is
 /// erased do, and that is soon over.
-///
-/// Windows needs more patience, for both steps. That comes with its debugger.
+#[cfg(not(windows))]
 pub(super) fn retries() -> impl FnMut(Step, Option<&io::Error>) -> bool {
     const ATTEMPTS: usize = 5;
 
@@ -224,6 +235,118 @@ pub(super) fn retries() -> impl FnMut(Step, Option<&io::Error>) -> bool {
         failed += 1;
         std::thread::sleep(std::time::Duration::from_millis(5));
         failed < ATTEMPTS
+    }
+}
+
+/// How long both steps of a removal on Windows may take together. Shorter than others wait for the
+/// store lock, which the remover holds meanwhile (DBG1_WINDOWS_SPEC.md 6.4).
+#[cfg(windows)]
+pub(super) const REMOVAL_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The pause before another attempt on Windows.
+#[cfg(windows)]
+const REMOVAL_RETRY: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// On Windows, an open file in a directory, or a process that works in it, keeps it from being
+/// renamed, and a file that is in use keeps it from being erased. Both steps are tried again every
+/// 20 ms, within one limit for both, and only for an error that passes once the other process lets
+/// go (DBG1_WINDOWS_SPEC.md 6.4).
+#[cfg(windows)]
+pub(super) fn retries() -> impl FnMut(Step, Option<&io::Error>) -> bool {
+    retries_within(REMOVAL_LIMIT)
+}
+
+#[cfg(windows)]
+fn retries_within(limit: std::time::Duration) -> impl FnMut(Step, Option<&io::Error>) -> bool {
+    let deadline = std::time::Instant::now() + limit;
+    move |step, error| {
+        if !passes(step, error) {
+            return false;
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        std::thread::sleep(left.min(REMOVAL_RETRY));
+        true
+    }
+}
+
+/// Whether an error of `step` can pass once another process lets go of a file. Measured in DBG1-WA
+/// for the rename: access denied (5, an open file inside) and a sharing violation (32, a working
+/// directory). For the erasing, the same two and a directory that is not empty yet (145, a file whose
+/// removal waits for its last handle): this one is not measured, it is tried again by design, within
+/// the same limit.
+#[cfg(windows)]
+fn passes(step: Step, error: Option<&io::Error>) -> bool {
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_DIR_NOT_EMPTY, ERROR_SHARING_VIOLATION,
+    };
+
+    let Some(code) = error
+        .and_then(system_code)
+        .and_then(|code| u32::try_from(code).ok())
+    else {
+        return false;
+    };
+    match step {
+        Step::Leave => matches!(code, ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION),
+        Step::Erase => matches!(
+            code,
+            ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_DIR_NOT_EMPTY
+        ),
+    }
+}
+
+/// The error code of the system behind `error`, also when something on the way wrapped it with
+/// more words, as the rename that does not replace does.
+#[cfg(windows)]
+fn system_code(error: &io::Error) -> Option<i32> {
+    if let Some(code) = error.raw_os_error() {
+        return Some(code);
+    }
+    let mut cause = error
+        .get_ref()
+        .map(|inner| inner as &(dyn std::error::Error + 'static));
+    while let Some(current) = cause {
+        if let Some(code) = current
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::raw_os_error)
+        {
+            return Some(code);
+        }
+        cause = current.source();
+    }
+    None
+}
+
+/// Why a session was not removed completely. Neither says anything about its processes.
+#[derive(Debug)]
+pub(super) enum Unremoved {
+    /// It did not leave `sessions/`: it is still there, complete, and a later sweep finds it.
+    Stayed(io::Error),
+    /// It left, so no session has its name any more, but some of its files are still in
+    /// `partial/`, which a later sweep clears.
+    Left(io::Error),
+}
+
+impl Unremoved {
+    pub(super) fn into_error(self) -> io::Error {
+        match self {
+            Self::Stayed(error) | Self::Left(error) => error,
+        }
+    }
+}
+
+impl std::fmt::Display for Unremoved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stayed(error) => write!(f, "the session could not be moved away: {error}"),
+            Self::Left(error) => write!(
+                f,
+                "the session was moved away, but some of its files are left: {error}"
+            ),
+        }
     }
 }
 
@@ -378,26 +501,40 @@ impl Store {
     /// Removes a session. After the first step, no other process finds it any more; what an
     /// interruption leaves after that is removed by [`Self::clear_partial`].
     pub(super) fn discard(&self, session: &str) -> io::Result<()> {
+        self.discard_session(session).map_err(Unremoved::into_error)
+    }
+
+    /// The same, saying which step failed.
+    pub(super) fn discard_session(&self, session: &str) -> Result<(), Unremoved> {
         self.discard_with(session, &mut retries())
     }
 
-    fn discard_with(&self, session: &str, retry: &mut Retry<'_>) -> io::Result<()> {
-        while self.sessions.contains(session)? {
+    fn discard_with(&self, session: &str, retry: &mut Retry<'_>) -> Result<(), Unremoved> {
+        while self.sessions.contains(session).map_err(Unremoved::Stayed)? {
             match self.sessions.move_child(session, &self.partial) {
                 Ok(()) => break,
                 Err(error) if retry(Step::Leave, Some(&error)) => {}
-                Err(error) => return Err(error),
+                Err(error) => return Err(Unremoved::Stayed(error)),
             }
         }
-        self.partial.remove_child_with(session, retry)
+        self.partial
+            .remove_child_with(session, retry)
+            .map_err(Unremoved::Left)
     }
 
     /// Removes what interrupted creations and removals left. Returns what could not be
-    /// removed; it stays for the next time.
+    /// removed; it stays for the next time. On Windows, all of it shares one limit, and what is
+    /// left after it is tried once more each.
     pub(super) fn clear_partial(&self) -> io::Result<Vec<String>> {
         let mut failed = Vec::new();
+        #[cfg(windows)]
+        let mut retry = retries();
         for name in self.partial.names()? {
-            if let Err(error) = self.partial.remove_child(&name) {
+            #[cfg(windows)]
+            let removed = self.partial.remove_child_with(&name, &mut retry);
+            #[cfg(not(windows))]
+            let removed = self.partial.remove_child(&name);
+            if let Err(error) = removed {
                 failed.push(format!("{}: {error}", self.partial.file(&name).display()));
             }
         }
@@ -626,6 +763,7 @@ mod tests {
 
     /// What Unix has done before there were other systems: no patience for leaving, a little
     /// for erasing.
+    #[cfg(not(windows))]
     #[test]
     fn the_retries_of_unix_are_those_of_before() {
         let mut retry = retries();
@@ -1104,6 +1242,276 @@ mod tests {
                     }
                 });
             }
+        }
+    }
+
+    /// The removal of a session on Windows (DBG1_WINDOWS_SPEC.md 6.4 and 6.5). What a removal means
+    /// is the same everywhere: see [`Retry`].
+    #[cfg(windows)]
+    mod windows_removal {
+        use super::*;
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use std::process::{Child, Command, Stdio};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_DIR_NOT_EMPTY, ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+
+        /// How long others wait for the store lock, which the remover holds.
+        const STORE_LIMIT: Duration = Duration::from_secs(5);
+
+        fn session(store: &Store) -> Token {
+            let session = Token::random().unwrap();
+            store
+                .publish_session(&session, "session.json", &value("a"))
+                .unwrap();
+            session
+        }
+
+        fn code(error: &io::Error) -> Option<u32> {
+            system_code(error).and_then(|code| u32::try_from(code).ok())
+        }
+
+        fn system_program(name: &str) -> PathBuf {
+            let root = std::env::var_os("SystemRoot").unwrap();
+            Path::new(&root).join("System32").join(name)
+        }
+
+        /// A program that runs for a minute in `directory`, unless it is ended.
+        struct Idle(Child);
+
+        impl Idle {
+            fn start(program: &Path, directory: &Path) -> Self {
+                Self(
+                    Command::new(program)
+                        .args(["-n", "60", "127.0.0.1"])
+                        .current_dir(directory)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .unwrap(),
+                )
+            }
+
+            /// The same, once it works in `directory`. A new process opens its working directory
+            /// itself as it starts, before it writes anything; until then, a rename can still win.
+            fn start_in(directory: &Path) -> Self {
+                use std::io::Read as _;
+
+                let mut child = Command::new(system_program("PING.EXE"))
+                    .args(["-n", "60", "127.0.0.1"])
+                    .current_dir(directory)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                let mut first = [0_u8];
+                child
+                    .stdout
+                    .as_mut()
+                    .unwrap()
+                    .read_exact(&mut first)
+                    .unwrap();
+                Self(child)
+            }
+
+            fn end(&mut self) {
+                let _ = self.0.kill();
+                self.0.wait().unwrap();
+            }
+        }
+
+        impl Drop for Idle {
+            fn drop(&mut self) {
+                self.end();
+            }
+        }
+
+        fn is_gone(store: &Store) -> bool {
+            store.sessions.names().unwrap().is_empty() && store.partial.names().unwrap().is_empty()
+        }
+
+        /// Only errors that pass once another process lets go of a file are tried again, every
+        /// 20 ms, and both steps share one limit, which ends before others stop waiting for the
+        /// store lock.
+        #[test]
+        fn only_errors_that_pass_are_tried_again_within_one_limit() {
+            let error = |code: u32| io::Error::from_raw_os_error(code as i32);
+            let mut retry = retries_within(Duration::from_millis(400));
+            assert!(!retry(Step::Leave, None));
+            assert!(!retry(Step::Erase, None));
+            assert!(!retry(Step::Leave, Some(&error(ERROR_FILE_NOT_FOUND))));
+            assert!(!retry(Step::Erase, Some(&error(ERROR_FILE_NOT_FOUND))));
+            // Measured for the rename (DBG1-WA), and not a directory that is not empty yet.
+            assert!(!retry(Step::Leave, Some(&error(ERROR_DIR_NOT_EMPTY))));
+            let started = Instant::now();
+            assert!(retry(Step::Leave, Some(&error(ERROR_ACCESS_DENIED))));
+            assert!(started.elapsed() >= Duration::from_millis(15));
+            assert!(retry(Step::Leave, Some(&error(ERROR_SHARING_VIOLATION))));
+            // By design for the erasing, the not empty directory included.
+            for code in [
+                ERROR_ACCESS_DENIED,
+                ERROR_SHARING_VIOLATION,
+                ERROR_DIR_NOT_EMPTY,
+            ] {
+                assert!(retry(Step::Erase, Some(&error(code))));
+            }
+            // An error that something on the way wrapped counts by its code.
+            let wrapped = io::Error::other(error(ERROR_SHARING_VIOLATION));
+            assert!(retry(Step::Leave, Some(&wrapped)));
+            std::thread::sleep(Duration::from_millis(400));
+            assert!(!retry(Step::Leave, Some(&error(ERROR_ACCESS_DENIED))));
+            assert!(!retry(Step::Erase, Some(&error(ERROR_ACCESS_DENIED))));
+            assert!(REMOVAL_LIMIT < STORE_LIMIT);
+        }
+
+        /// While an editor writes notices as fast as it can, a removal succeeds within its limit,
+        /// or fails and leaves the session complete. Once the writer stops, the next one succeeds.
+        #[test]
+        fn writers_delay_a_removal_but_do_not_break_it() {
+            let (_temp, store) = store();
+            for _ in 0..5 {
+                let session = session(&store);
+                let status = SessionDir::open(&store.sessions, &session)
+                    .unwrap()
+                    .status
+                    .path()
+                    .to_path_buf();
+                let stop = Arc::new(AtomicBool::new(false));
+                let (wrote, written) = std::sync::mpsc::channel();
+                let writer = {
+                    let stop = Arc::clone(&stop);
+                    std::thread::spawn(move || {
+                        for number in 0.. {
+                            if stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let _ = fs::write(status.join(format!("{number}.json")), b"{}");
+                            let _ = wrote.send(());
+                        }
+                    })
+                };
+                written.recv().unwrap();
+                let started = Instant::now();
+                let removed = store.discard_session(session.as_str());
+                let took = started.elapsed();
+                assert!(took < REMOVAL_LIMIT + Duration::from_secs(1), "{took:?}");
+                match removed {
+                    Ok(()) => {}
+                    Err(Unremoved::Stayed(error)) => {
+                        assert!(is_complete(&store, &session), "{error}");
+                    }
+                    Err(Unremoved::Left(error)) => panic!("{error}"),
+                }
+                stop.store(true, Ordering::Relaxed);
+                writer.join().unwrap();
+                store.discard_session(session.as_str()).unwrap();
+                assert!(is_gone(&store));
+            }
+        }
+
+        /// A file that is open in the session keeps it from moving, however the file was opened:
+        /// the removal fails and leaves the session complete, and the next one succeeds once the
+        /// file is closed.
+        #[test]
+        fn an_open_file_keeps_the_session_complete_until_the_next_removal() {
+            let (_temp, store) = store();
+            for share in [FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0] {
+                let session = session(&store);
+                let path = store.sessions.file(session.as_str()).join("session.json");
+                let file = fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(share)
+                    .open(&path)
+                    .unwrap();
+                let removed = store.discard_session(session.as_str());
+                let Err(Unremoved::Stayed(error)) = removed else {
+                    panic!("{removed:?}");
+                };
+                assert_eq!(code(&error), Some(ERROR_ACCESS_DENIED), "{error}");
+                assert!(is_complete(&store, &session));
+                assert!(store.partial.names().unwrap().is_empty());
+                drop(file);
+                store.discard_session(session.as_str()).unwrap();
+                assert!(is_gone(&store));
+            }
+        }
+
+        /// A process that works in the session keeps it from moving until it ends. A removal that
+        /// is under way when it ends succeeds.
+        #[test]
+        fn a_working_directory_of_another_process_delays_a_removal() {
+            let (_temp, store) = store();
+            let session = session(&store);
+            let directory = store.sessions.file(session.as_str());
+            let mut idle = Idle::start_in(&directory);
+            let (removed, took) = std::thread::scope(|scope| {
+                let removal = scope.spawn(|| {
+                    let started = Instant::now();
+                    (store.discard_session(session.as_str()), started.elapsed())
+                });
+                std::thread::sleep(Duration::from_millis(300));
+                idle.end();
+                removal.join().unwrap()
+            });
+            removed.unwrap();
+            assert!(took >= Duration::from_millis(250), "{took:?}");
+            assert!(is_gone(&store));
+        }
+
+        /// A program that runs from the session does not keep it from moving away, but from being
+        /// erased. That is reported as a removal that failed, never as one that succeeded, and the
+        /// program still runs. Once it has ended, what is left is cleared.
+        #[test]
+        fn a_running_program_is_not_removed_and_not_called_gone() {
+            let (temp, store) = store();
+            let session = session(&store);
+            let program = SessionDir::open(&store.sessions, &session)
+                .unwrap()
+                .program
+                .file("main.exe");
+            fs::copy(system_program("PING.EXE"), &program).unwrap();
+            let mut idle = Idle::start(&program, temp.path());
+            let removed = store.discard_session(session.as_str());
+            let Err(Unremoved::Left(error)) = removed else {
+                panic!("{removed:?}");
+            };
+            assert_eq!(code(&error), Some(ERROR_ACCESS_DENIED), "{error}");
+            assert!(idle.0.try_wait().unwrap().is_none());
+            assert!(store.sessions.names().unwrap().is_empty());
+            assert_eq!(store.clear_partial().unwrap().len(), 1);
+            idle.end();
+            assert!(store.clear_partial().unwrap().is_empty());
+            assert!(is_gone(&store));
+        }
+
+        /// A removal that cannot get anywhere gives up after its limit, before others stop waiting
+        /// for the store lock that the remover holds.
+        #[test]
+        fn the_removal_gives_up_before_others_stop_waiting() {
+            let (_temp, store) = store();
+            let session = session(&store);
+            let directory = store.sessions.file(session.as_str());
+            let _idle = Idle::start_in(&directory);
+            let started = Instant::now();
+            let removed = store.discard_session(session.as_str());
+            let took = started.elapsed();
+            let Err(Unremoved::Stayed(error)) = removed else {
+                panic!("{removed:?}");
+            };
+            assert_eq!(code(&error), Some(ERROR_SHARING_VIOLATION), "{error}");
+            assert!(
+                took >= REMOVAL_LIMIT - Duration::from_millis(30) && took < STORE_LIMIT,
+                "{took:?}"
+            );
+            assert!(is_complete(&store, &session));
         }
     }
 }

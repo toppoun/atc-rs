@@ -1,7 +1,8 @@
 //! Windows: access lists, `LockFileEx`, process handles, job objects, and named pipes; the accounts
-//! that processes run with, the ledgers that prove that every process of a job has ended, and the
-//! adapter host. The owner, the debug adapter itself, and what a later atc can conclude when the
-//! owner and the host are both gone are still missing, so no session can be started yet.
+//! that processes run with, the ledgers that prove that every process of a job has ended, the
+//! adapter host, and what the owner and a later atc conclude about what is left of a session
+//! (`reclaim`). The owner itself and the debug adapter are still missing, so no session can be
+//! started yet.
 
 pub(in crate::debugger) mod access;
 pub(in crate::debugger) mod account;
@@ -11,6 +12,7 @@ pub(in crate::debugger) mod ledger;
 pub(in crate::debugger) mod lock;
 pub(in crate::debugger) mod pipe;
 pub(in crate::debugger) mod process;
+pub(in crate::debugger) mod reclaim;
 pub(in crate::debugger) mod spawn;
 
 #[cfg(test)]

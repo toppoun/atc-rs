@@ -60,7 +60,8 @@ pub(in crate::debugger) struct Account {
 }
 
 /// Which way of running a supported account is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(in crate::debugger) enum Support {
     /// The ordinary rights of a user, which the debugger is tested with.
     Standard,
@@ -200,6 +201,12 @@ impl Account {
             logon: u64::from(logon.HighPart as u32) << 32 | u64::from(logon.LowPart),
             session: first_word(&session),
         })
+    }
+
+    /// The Windows session. A name in the `Local\` namespace, like that of a job, is known only in
+    /// the Windows session that made it.
+    pub(in crate::debugger) fn windows_session(&self) -> u32 {
+        self.session
     }
 
     /// Whether the debugger runs this way, and as what.

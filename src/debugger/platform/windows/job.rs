@@ -164,6 +164,25 @@ impl Job {
         }))
     }
 
+    /// Whether a job has `name`, for a later atc that must not keep one alive (DBG1_WC3_DESIGN.md
+    /// 6.4): the handle is closed at once. `Ok(false)` only if nothing has the name in the namespace
+    /// of this process. A name that exists but may not be opened, or that another kind of object
+    /// has, is an error, never a job that does not exist.
+    pub(in crate::debugger) fn exists(name: &str) -> io::Result<bool> {
+        // SAFETY: plain system call with a valid name.
+        let handle = unsafe { OpenJobObjectW(JOB_OBJECT_QUERY, 0, wide(name).as_ptr()) };
+        if handle.is_null() {
+            let error = io::Error::last_os_error();
+            return match error.raw_os_error() {
+                Some(code) if code == ERROR_FILE_NOT_FOUND as i32 => Ok(false),
+                _ => Err(error),
+            };
+        }
+        // SAFETY: a successful call returns an owned handle, which is closed here.
+        drop(unsafe { OwnedHandle::from_raw_handle(handle) });
+        Ok(true)
+    }
+
     #[cfg(test)]
     pub(super) fn from_handle(handle: OwnedHandle) -> Self {
         Self {

@@ -21,9 +21,12 @@
 //! 7. It records how the adapter ended and, as a separate fact, whether that proof was made
 //!    (`result`). It closes every handle, and releases its lock last.
 //!
-//! Once it has registered, it records a result whatever happens, also when nothing ran. A result
-//! says that the processes are gone only with a proof of this host's own ledger about the job of
-//! this session, number, and generation.
+//! Once it has registered, it records a result after every failure that it can report, also when
+//! nothing ran. It cannot when it is ended, when the result cannot be published, or when it panics;
+//! a missing result proves nothing, whatever the reason was. A result says that the processes are
+//! gone only with a proof of this host's own ledger about the job of this session, number, and
+//! generation, and it says how that proof was made ([`HostProof`]). Its handles are closed before
+//! its lock is released, also when it unwinds.
 //!
 //! What it starts is up to an [`Adapter`]: GDB comes with DBG1-WD. It starts that one program and
 //! nothing else, on one thread: while a process is made, the standard streams that it gets are
@@ -46,11 +49,12 @@ use windows_sys::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
 };
 
-use super::account::{Account, SameAccount};
+use super::account::{Account, SameAccount, Support};
 use super::job::{END_LIMIT, job_name};
 use super::ledger::{Binding, Prover, Settlement, Tally};
 use super::lock::{FileLock, is_locked};
 use super::process::{Process, boot_session};
+use super::reclaim::Deadline;
 use super::spawn::{Launch, Suspended};
 use crate::debugger::bridge::{
     self, AdapterEnd, AdapterProcess, AdapterResult, AdapterStarted, CLAIM, Claim,
@@ -71,7 +75,7 @@ pub(in crate::debugger) const READY_LIMIT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(50);
 
 /// The most adapter numbers, and requests, of one session.
-const NUMBERS: u32 = 1000;
+pub(in crate::debugger) const NUMBERS: u32 = 1000;
 
 /// What the owner writes under the name of an adapter number that it gives up.
 const SKIPPED: &str = "skipped";
@@ -199,8 +203,8 @@ pub(in crate::debugger) struct HostStarted {
 }
 
 /// `adapters/<a>.result.json` of a Windows host: what every system records, and what a later atc
-/// compares with the session before it takes `left.reclaimed` as proof, once the owner is gone.
-/// The nonce of the result is the one of `started`.
+/// compares with the session before it takes `left.reclaimed` as proof, once the owner is gone
+/// (`reclaim`). The nonce of the result is the one of `started`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::debugger) struct HostResult {
@@ -208,13 +212,28 @@ pub(in crate::debugger) struct HostResult {
     pub(in crate::debugger) result: AdapterResult,
     pub(in crate::debugger) session: SessionId,
     pub(in crate::debugger) adapter: AdapterInstanceId,
-    /// The job that the host opened, if it did.
+    /// The job that the host took, if it did.
     pub(in crate::debugger) job: Option<String>,
     /// The generation that the owner permitted, if it did.
     pub(in crate::debugger) generation: Option<ExecutionGeneration>,
     pub(in crate::debugger) account: Account,
     /// The start of Windows (`boot_session`) during which the host ran.
     pub(in crate::debugger) boot: String,
+    /// How the proof behind `left.reclaimed` was made; there is one exactly if that is true.
+    pub(in crate::debugger) proof: Option<HostProof>,
+}
+
+/// How a host proved that every process of its job has ended (O-3 of DBG1_WC3B2_REVIEW_R1.md).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(in crate::debugger) struct HostProof {
+    /// How many processes were in the job.
+    pub(in crate::debugger) members: usize,
+    /// The way that the host and the session ran. Only `standard` has been verified.
+    pub(in crate::debugger) support: Support,
+    /// Whether it came by the deadline of the end. Nothing that has a deadline rests on a result
+    /// anyway (N-2 of DBG1_WC3B2_REVIEW_R1.md): this is for whoever reads why a session ended late.
+    pub(in crate::debugger) in_time: bool,
 }
 
 /// `adapters/<a>.skipped.json`: the owner gave number `a` up. No host registers with it.
@@ -285,14 +304,19 @@ pub(in crate::debugger) fn serve(host: Host<'_>) -> io::Result<u8> {
     let directory = SessionDir::open(&store.sessions, session)?;
     let checked = check(&directory, session, instance, account)?;
     let (number, lock) = take_number(&directory)?;
+    // From here on, whatever way this returns or unwinds, the handles of the session are closed
+    // before the lock is released (DBG1_WINDOWS_SPEC.md 6.3, O-2 of DBG1_WC3B2_REVIEW_R1.md).
+    let held = Held {
+        directory,
+        _store: store,
+        _lock: lock,
+    };
+    let directory = &held.directory;
     reached(Stage::Numbered);
-    let (nonce, same) = match register(&directory, session, number, start, &checked) {
+    let (nonce, same) = match register(directory, session, number, start, &checked) {
         Ok(registered) => registered,
         Err(error) => {
-            // Also here, the handles of the session are closed before the lock is released.
-            drop(directory);
-            drop(store);
-            drop(lock);
+            drop(held);
             return Err(error);
         }
     };
@@ -300,7 +324,7 @@ pub(in crate::debugger) fn serve(host: Host<'_>) -> io::Result<u8> {
 
     // From here on the owner learns what happened from the result, also when nothing ran.
     let run = Run {
-        directory: &directory,
+        directory,
         session,
         request: &checked.request,
         number,
@@ -326,20 +350,27 @@ pub(in crate::debugger) fn serve(host: Host<'_>) -> io::Result<u8> {
             generation: outcome.generation,
             account: checked.own,
             boot: checked.boot,
+            proof: outcome.proof,
         },
     );
     // Every handle that the session needs is closed before the lock is released (DBG1_WINDOWS_SPEC.md
     // 6.3): the job and its members, and the directories.
     drop(outcome.tally);
-    drop(directory);
-    drop(store);
-    drop(lock);
+    drop(held);
     reached(Stage::Released);
     published?;
     match outcome.end {
         AdapterEnd::NotStarted { message } => Err(io::Error::other(message)),
         _ => Ok(outcome.code),
     }
+}
+
+/// What a host holds of its session once it has a number. Its fields are dropped in this order, also
+/// when the host unwinds: the lock last.
+struct Held {
+    directory: SessionDir,
+    _store: Store,
+    _lock: FileLock,
 }
 
 /// What a host found out before it takes a number.
@@ -471,26 +502,29 @@ struct Run<'a> {
 struct Outcome {
     end: AdapterEnd,
     left: Left,
+    proof: Option<HostProof>,
     generation: Option<ExecutionGeneration>,
-    /// The ledger of the job, if the host opened it. It holds the job and its members until the
+    /// The ledger of the job, if the host took it. It holds the job and its members until the
     /// result is published.
     tally: Option<Tally>,
     code: u8,
 }
 
 impl Outcome {
-    /// Nothing ran, and no job was opened, so nothing is proved either.
-    fn not_started(message: String, generation: Option<ExecutionGeneration>) -> Self {
+    /// Nothing ran, and the host did not take the job, so it proved nothing either. `why` says why
+    /// it did not: it may have opened the job and refused it.
+    fn not_started(message: String, generation: Option<ExecutionGeneration>, why: &str) -> Self {
         Self {
             end: AdapterEnd::NotStarted { message },
             left: Left {
                 reclaimed: false,
-                unclear: vec![
-                    "the host did not open the job of the adapter, so it proved nothing about it"
-                        .into(),
-                ],
+                unclear: vec![format!(
+                    "the host did not take the job of the adapter ({why}), so it proved nothing \
+                     about it"
+                )],
                 ..Left::default()
             },
+            proof: None,
             generation,
             tally: None,
             code: 1,
@@ -507,18 +541,19 @@ enum Trigger {
 impl Run<'_> {
     /// Steps 3 to 6.
     fn supervise(&self) -> Outcome {
+        const UNOPENED: &str = "it never opened it";
         let (generation, nonce) = match self.ask() {
             Ok(asked) => asked,
-            Err(error) => return Outcome::not_started(error.to_string(), None),
+            Err(error) => return Outcome::not_started(error.to_string(), None, UNOPENED),
         };
         (self.reached)(Stage::Requested);
         if let Err(message) = self.await_ready(generation, &nonce) {
-            return Outcome::not_started(message, None);
+            return Outcome::not_started(message, None, UNOPENED);
         }
         (self.reached)(Stage::Granted);
         let granted = Some(generation);
         if let Err(message) = self.check_files() {
-            return Outcome::not_started(message, granted);
+            return Outcome::not_started(message, granted, UNOPENED);
         }
         let binding = Binding {
             session: self.session.clone(),
@@ -531,11 +566,13 @@ impl Run<'_> {
             Ok(Some(tally)) => tally,
             Ok(None) => {
                 let message = "the owner of the session had ended the job of the adapter";
-                return Outcome::not_started(message.into(), granted);
+                return Outcome::not_started(message.into(), granted, "nothing had it any more");
             }
             Err(error) => {
+                // It may have opened the job and found it unfit (O-4 of DBG1_WC3B2_REVIEW_R1.md).
                 let message = format!("the job of the adapter cannot be used: {error}");
-                return Outcome::not_started(message, granted);
+                let why = format!("it could not open it or refused it: {error}");
+                return Outcome::not_started(message, granted, &why);
             }
         };
 
@@ -547,13 +584,15 @@ impl Run<'_> {
             nonce: &nonce,
         };
         let (end, code) = self.run_adapter(&granted_to, &mut tally);
-        let deadline = Instant::now() + self.limits.end;
+        let deadline = Deadline::after(self.limits.end);
         (self.reached)(Stage::Ending);
-        let settlement = tally.settle(deadline);
+        let settlement = tally.settle(deadline.at());
         (self.reached)(Stage::Settled);
+        let (left, proof) = left(settlement, &binding);
         Outcome {
             end,
-            left: left(settlement, &binding),
+            left,
+            proof,
             generation: granted,
             tally: Some(tally),
             code,
@@ -768,29 +807,39 @@ impl Run<'_> {
     }
 }
 
-/// What the host records about the processes of its job (S-4 of DBG1_WC3B1_REVIEW_R1.md). They are
-/// gone only by a proof of this host's own ledger about the job of `binding`: of this session,
-/// number, generation, and start of Windows, and of the nonce that this host registered with. A
-/// proof that came after its deadline is still one, and nothing waits for this record.
-fn left(settlement: Settlement, binding: &Binding) -> Left {
+/// What the host records about the processes of its job (S-4 of DBG1_WC3B1_REVIEW_R1.md), and how
+/// it proved their end. They are gone only by a proof of this host's own ledger about the job of
+/// `binding`: of this session, number, generation, and start of Windows, and of the nonce that this
+/// host registered with. A proof that came after its deadline is still one, and nothing waits for
+/// this record: it says so, and nothing with a deadline rests on it.
+fn left(settlement: Settlement, binding: &Binding) -> (Left, Option<HostProof>) {
     match settlement {
         Settlement::Proven(proof)
             if proof.prover() == Prover::Host && proof.binding() == binding =>
         {
-            Left {
+            let made = HostProof {
+                members: proof.members(),
+                support: proof.support(),
+                in_time: proof.is_in_time(),
+            };
+            let left = Left {
                 reclaimed: true,
                 ..Left::default()
-            }
+            };
+            (left, Some(made))
         }
-        Settlement::Proven(proof) => Left {
-            reclaimed: false,
-            unclear: vec![format!(
-                "a proof by the {:?} about {:?} is not this host's own about its job",
-                proof.prover(),
-                proof.binding()
-            )],
-            ..Left::default()
-        },
+        Settlement::Proven(proof) => {
+            let left = Left {
+                reclaimed: false,
+                unclear: vec![format!(
+                    "a proof by the {:?} about {:?} is not this host's own about its job",
+                    proof.prover(),
+                    proof.binding()
+                )],
+                ..Left::default()
+            };
+            (left, None)
+        }
         Settlement::Unproven {
             running,
             mut unclear,
@@ -798,12 +847,13 @@ fn left(settlement: Settlement, binding: &Binding) -> Left {
             if running.is_empty() && unclear.is_empty() {
                 unclear.push("the end of the processes of the job was not proved".into());
             }
-            Left {
+            let left = Left {
                 reclaimed: false,
                 running,
                 unclear,
                 ..Left::default()
-            }
+            };
+            (left, None)
         }
     }
 }

@@ -9,6 +9,9 @@ use crate::debugger::bridge::{FileReference, ProcessId, REQUEST, STOP};
 use crate::debugger::platform::windows::job::Job;
 use crate::debugger::platform::windows::job::tests::restrict;
 use crate::debugger::platform::windows::ledger::{Ledger, Proof, Watched};
+use crate::debugger::platform::windows::reclaim::{
+    self, Earlier, EndOfJob, Recovery, Why, end_generation,
+};
 use crate::debugger::platform::windows::test_support::{
     Helper, Member, hiding, idle_program, quiet, wait_until,
 };
@@ -281,7 +284,7 @@ impl Drop for Started {
 struct Fixture {
     temp: tempfile::TempDir,
     base: PathBuf,
-    _store: Store,
+    store: Store,
     session: SessionId,
     directory: Option<SessionDir>,
     owner: Option<FileLock>,
@@ -338,11 +341,16 @@ impl Fixture {
             .root
             .create_file(SessionDir::INPUT, b"1 2\n")
             .unwrap();
+        // As every session has it; nothing here holds it.
+        directory
+            .root
+            .create_file(SessionDir::FILES_LOCK, b"")
+            .unwrap();
         let owner = FileLock::create(&directory.owner_lock()).unwrap();
         Self {
             temp,
             base,
-            _store: store,
+            store,
             session,
             directory: Some(directory),
             owner: Some(owner),
@@ -578,11 +586,21 @@ fn a_host_starts_its_adapter_in_order_and_records_how_it_ended() {
                 generation: Some(ExecutionGeneration(1)),
                 account: fixture.account.clone(),
                 boot: boot_session().unwrap(),
+                proof: Some(HostProof {
+                    members: 1,
+                    support: Support::Standard,
+                    in_time: true,
+                }),
             }
         );
         assert_eq!(host.stages(), STAGES);
-        // The owner proves it as well, by itself.
-        assert_eq!(proven(fixture.settle(&watched)).members(), 1);
+        // The owner proves it as well, by itself, as it ends the generation.
+        let lock = fixture.lock(1);
+        let ended = end_generation(None, &watched, &lock, reclaim::Deadline::after(LIMIT));
+        let EndOfJob::Proved(proof) = ended.job else {
+            panic!("{ended:?}");
+        };
+        assert_eq!(proof.members(), 1);
 
         // Once the owner lets go of the session as well, it can be moved.
         let path = fixture.dir().root.path().to_path_buf();
@@ -825,6 +843,11 @@ fn a_host_that_cannot_use_its_job_starts_nothing() {
     let result = not_started(&fixture, &mut host, "had ended the job");
     assert_eq!(result.job, None);
     assert!(!result.result.left.reclaimed);
+    assert_eq!(result.proof, None);
+    assert!(
+        result.result.left.unclear[0].contains("nothing had it any more"),
+        "{result:?}"
+    );
 
     // Something joined the job first, or it was closed.
     let prepares: [fn(&Job); 2] = [
@@ -839,6 +862,11 @@ fn a_host_that_cannot_use_its_job_starts_nothing() {
         fixture.permit(1, &watched);
         let result = not_started(&fixture, &mut host, "cannot be used");
         assert_eq!(result.job, None);
+        // O-4 of DBG1_WC3B2_REVIEW_R1.md: the host opened the job, and refused it.
+        assert!(
+            result.result.left.unclear[0].contains("could not open it or refused it"),
+            "{result:?}"
+        );
         let _ = fixture.settle(&watched);
         assert!(!crate::debugger::platform::windows::job::tests::has_living_member(watched.job()));
     }
@@ -849,9 +877,11 @@ fn a_host_that_cannot_use_its_job_starts_nothing() {
     fixture.dir().root.create_child(SessionDir::INPUT).unwrap();
     let mut host = fixture.start(&[]);
     let watched = fixture.grant(1);
-    assert_eq!(
-        not_started(&fixture, &mut host, "not a regular file").job,
-        None
+    let result = not_started(&fixture, &mut host, "not a regular file");
+    assert_eq!(result.job, None);
+    assert!(
+        result.result.left.unclear[0].contains("never opened it"),
+        "{result:?}"
     );
     assert_eq!(proven(fixture.settle(&watched)).members(), 0);
     let fixture = Fixture::new();
@@ -963,6 +993,16 @@ fn the_end_of_the_owner_ends_the_adapter_and_the_host_proves_it() {
         Some(job_name(&fixture.session, AdapterInstanceId(1)))
     );
     assert_eq!(result.generation, Some(ExecutionGeneration(1)));
+
+    // A later atc takes this record as the proof, and removes the session.
+    fixture.close();
+    let earlier = reclaim::examine(&fixture.store, &fixture.session);
+    let Earlier::Stopped(stop) = earlier else {
+        panic!("{earlier:?}");
+    };
+    assert_eq!(stop.why(), Why::ByHosts);
+    reclaim::remove_earlier(&fixture.store, stop).unwrap();
+    assert!(fixture.store.sessions.names().unwrap().is_empty());
 }
 
 /// The owner is gone after the adapter was recorded, but before it ran: it never runs.
@@ -1028,6 +1068,14 @@ fn when_the_owner_and_the_host_are_gone_at_once_nothing_is_proved() {
         assert_eq!(fixture.result(1), None);
         assert!(fixture.started(1).is_some());
         assert!(Job::open(&name).unwrap().is_none());
+        // A later atc does not take that for an end.
+        match reclaim::examine(&fixture.store, &fixture.session) {
+            Earlier::Unconfirmed { detail, recovery } => {
+                assert_eq!(recovery, Recovery::Restart);
+                assert!(detail.contains("left no result"), "{detail}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }
 
@@ -1116,16 +1164,34 @@ fn only_a_proof_of_its_own_job_is_recorded() {
         )
         .unwrap()
     };
-    let by_host = |binding: &Binding| {
+    let by_host_by = |binding: &Binding, is_late: bool| {
         let made = Job::create(&binding.job()).unwrap();
         let mut tally = Tally::open(binding.clone(), same(binding))
             .unwrap()
             .unwrap();
-        let settlement = tally.settle(Instant::now() + LIMIT);
+        let settlement = if is_late {
+            tally.settle_late(Instant::now() + Duration::from_millis(200))
+        } else {
+            tally.settle(Instant::now() + LIMIT)
+        };
         drop(made);
         settlement
     };
-    assert_eq!(left(by_host(&own), &own), reclaimed());
+    let by_host = |binding: &Binding| by_host_by(binding, false);
+    let made = |in_time| {
+        Some(HostProof {
+            members: 0,
+            support: Support::Standard,
+            in_time,
+        })
+    };
+    assert_eq!(left(by_host(&own), &own), (reclaimed(), made(true)));
+    // O-3 of DBG1_WC3B2_REVIEW_R1.md: a proof that came after its deadline still says that the
+    // processes are gone, and the record says that it came late.
+    assert_eq!(
+        left(by_host_by(&own, true), &own),
+        (reclaimed(), made(false))
+    );
 
     let others = [
         Binding {
@@ -1150,9 +1216,10 @@ fn only_a_proof_of_its_own_job_is_recorded() {
         },
     ];
     for other in &others {
-        let left = left(by_host(other), &own);
+        let (left, made) = left(by_host(other), &own);
         assert!(!left.reclaimed, "{other:?}");
         assert!(left.unclear[0].contains("not this host's own"), "{left:?}");
+        assert_eq!(made, None);
     }
     // A proof of the owner about the same job is the owner's.
     let ledger = Ledger::start().unwrap();
@@ -1160,7 +1227,7 @@ fn only_a_proof_of_its_own_job_is_recorded() {
         .watch(Job::create(&own.job()).unwrap(), own.clone(), same(&own))
         .unwrap();
     let settlement = watched.settle(&|| Ok(true), Instant::now() + LIMIT);
-    assert!(!left(settlement, &own).reclaimed);
+    assert_eq!(left(settlement, &own).1, None);
 
     let running = vec![ProcessId {
         pid: 4,
@@ -1173,18 +1240,22 @@ fn only_a_proof_of_its_own_job_is_recorded() {
     };
     assert_eq!(
         left(unproven, &own),
-        Left {
-            reclaimed: false,
-            running,
-            ..Left::default()
-        }
+        (
+            Left {
+                reclaimed: false,
+                running,
+                ..Left::default()
+            },
+            None
+        )
     );
     let unproven = Settlement::Unproven {
         running: Vec::new(),
         unclear: Vec::new(),
     };
-    let left = left(unproven, &own);
+    let (left, made) = left(unproven, &own);
     assert!(!left.reclaimed && !left.unclear.is_empty(), "{left:?}");
+    assert_eq!(made, None);
 }
 
 /// O-2 of DBG1-WC-1 and L-4 of DBG1-WB R1: once the owner gave a number up, under its lock, no
@@ -1266,4 +1337,169 @@ fn what_a_host_starts_shows_no_values_of_variables() {
         "{shown}"
     );
     assert!(!shown.contains("secret value"), "{shown}");
+}
+
+// O-1 of DBG1_WC3B2_REVIEW_R1.md (appendix A): standard streams that share a handle.
+const ALIAS: &str = "ATC_TEST_HOST_ALIAS";
+const ALIAS_REPORT: &str = "ATC_TEST_HOST_ALIAS_REPORT";
+
+/// Gives this process standard streams that share handles as `ALIAS` says, with strict handle
+/// checks (closing a closed handle raises an exception), lets go of them as a host does, and writes
+/// what it found to `ALIAS_REPORT`.
+#[test]
+#[ignore = "launched as a child process by host tests"]
+fn aliased_streams_helper() {
+    use std::os::windows::io::IntoRawHandle as _;
+    use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_CHAR, GetFileType};
+    use windows_sys::Win32::System::SystemServices::{
+        PROCESS_MITIGATION_STRICT_HANDLE_CHECK_POLICY,
+        PROCESS_MITIGATION_STRICT_HANDLE_CHECK_POLICY_0,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessHandleCount, ProcessStrictHandleCheckPolicy,
+        SetProcessMitigationPolicy,
+    };
+
+    let case = std::env::var(ALIAS).unwrap();
+    let report = PathBuf::from(std::env::var(ALIAS_REPORT).unwrap());
+    let directory = report.parent().unwrap().to_path_buf();
+    let open = |name: &str| -> HANDLE {
+        File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(directory.join(format!("{case}.{name}")))
+            .unwrap()
+            .into_raw_handle()
+    };
+    let (a, b, c) = (open("a"), open("b"), open("c"));
+    let [input, output, error] = match case.as_str() {
+        "none" => [a, b, c],
+        "io" => [a, a, c],
+        "ie" => [a, b, a],
+        "oe" => [b, a, a],
+        "ioe" => [a, a, a],
+        other => panic!("{other}"),
+    };
+    let count = || {
+        let mut count = 0;
+        // SAFETY: plain system call with a valid output.
+        assert_ne!(
+            unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) },
+            0
+        );
+        count
+    };
+    let strict = PROCESS_MITIGATION_STRICT_HANDLE_CHECK_POLICY {
+        Anonymous: PROCESS_MITIGATION_STRICT_HANDLE_CHECK_POLICY_0 { Flags: 0b11 },
+    };
+    // SAFETY: plain system calls with open handles and a valid input.
+    unsafe {
+        assert_ne!(SetStdHandle(STD_INPUT_HANDLE, input), 0);
+        assert_ne!(SetStdHandle(STD_OUTPUT_HANDLE, output), 0);
+        assert_ne!(SetStdHandle(STD_ERROR_HANDLE, error), 0);
+        assert_ne!(
+            SetProcessMitigationPolicy(
+                ProcessStrictHandleCheckPolicy,
+                (&raw const strict).cast(),
+                size_of_val(&strict),
+            ),
+            0,
+            "{}",
+            io::Error::last_os_error()
+        );
+    }
+    let before = count();
+    let released = release_standard_streams();
+    let after = count();
+
+    let mut problems = Vec::new();
+    if let Err(error) = released {
+        problems.push(format!("not released: {error}"));
+    }
+    // SAFETY: plain system calls.
+    let (new_input, new_output, new_error) = unsafe {
+        (
+            GetStdHandle(STD_INPUT_HANDLE),
+            GetStdHandle(STD_OUTPUT_HANDLE),
+            GetStdHandle(STD_ERROR_HANDLE),
+        )
+    };
+    // A closed old handle's number can come back for a new one, so the kind of file tells them
+    // apart: the old ones are files on disk, the new ones `NUL`.
+    for (name, handle) in [("input", new_input), ("output", new_output)] {
+        // SAFETY: an open handle.
+        if unsafe { GetFileType(handle) } != FILE_TYPE_CHAR {
+            problems.push(format!("the {name} is not NUL"));
+        }
+    }
+    if new_input == new_output {
+        problems.push("the input and the output got one handle".into());
+    }
+    if new_error != error {
+        problems.push("the standard error changed".into());
+    }
+    // Exactly the old handles that no stream uses any more are closed, each once.
+    let mut gone: Vec<HANDLE> = [input, output]
+        .into_iter()
+        .filter(|handle| *handle != error)
+        .collect();
+    gone.dedup();
+    let expected = before + 2 - gone.len() as u32;
+    if after != expected {
+        problems.push(format!(
+            "{before} handles before, {after} after, {expected} expected"
+        ));
+    }
+    for handle in [a, b, c]
+        .into_iter()
+        .filter(|handle| !gone.contains(handle))
+    {
+        let mut flags = 0;
+        // SAFETY: a handle that must still be open; strict checks raise if it is not.
+        if unsafe { GetHandleInformation(handle, &mut flags) } == 0 {
+            problems.push("a handle that a stream uses was closed".into());
+        }
+    }
+    let text = if problems.is_empty() {
+        "ok".to_owned()
+    } else {
+        problems.join("\n")
+    };
+    std::fs::write(&report, text).unwrap();
+}
+
+/// Standard streams that share a handle: the host closes each old handle once, and none that a
+/// stream still uses. Each case runs in its own process with strict handle checks.
+#[test]
+fn standard_streams_that_share_a_handle_are_let_go_of_once() {
+    let temp = tempfile::tempdir().unwrap();
+    for case in ["none", "io", "ie", "oe", "ioe"] {
+        let report = temp.path().join(format!("{case}.report"));
+        let mut child = Helper::command(module_path!(), "aliased_streams_helper")
+            .arg("--test-threads=1")
+            .env(ALIAS, case)
+            .env(ALIAS_REPORT, &report)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut status = None;
+        let ended = wait_until(LIMIT, || {
+            status = child.try_wait().unwrap();
+            status.is_some()
+        });
+        if !ended {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert!(ended, "{case}: the helper did not end");
+        let status = status.unwrap();
+        let found = std::fs::read_to_string(&report).unwrap_or_else(|error| error.to_string());
+        assert!(status.success(), "{case}: {status:?} {found}");
+        assert_eq!(found, "ok", "{case}");
+    }
 }

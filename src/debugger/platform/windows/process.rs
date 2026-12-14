@@ -30,6 +30,7 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::core::BOOL;
 
 use crate::debugger::bridge::ProcessId;
+use crate::debugger::platform::EditorState;
 
 /// A process that is held open. It can be looked at and waited for, but not ended.
 #[derive(Debug)]
@@ -325,6 +326,15 @@ impl EditorProcess {
             Editor::Held(process) => process.wait(limit),
             Editor::Gone => Ok(true),
             Editor::Unknown(reason) => Err(io::Error::other(reason.clone())),
+        }
+    }
+
+    /// The same, as what the end of an adapter is judged with (DBG1_WC3_DESIGN.md 9.2).
+    pub(in crate::debugger) fn state_within(&self, limit: Duration) -> EditorState {
+        match self.ends_within(limit) {
+            Ok(true) => EditorState::Ended,
+            Ok(false) => EditorState::Running,
+            Err(_) => EditorState::Unknown,
         }
     }
 }

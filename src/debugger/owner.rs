@@ -568,9 +568,9 @@ fn adapter_standing(
     };
     // The host already waited. What it left can have ended since.
     let (left, limit) = match result.filter(|result| result.nonce == started.nonce) {
-        Some(AdapterResult { left, .. }) if left.reclaimed => {
+        Some(result) if platform::host_proved_end(&result) => {
             return Standing::Gone {
-                zombies: left.zombies.len(),
+                zombies: result.left.zombies.len(),
             };
         }
         Some(AdapterResult { left, .. }) => (left, Duration::ZERO),
@@ -893,6 +893,7 @@ impl Owner {
             end: platform::judge_end(EndEvidence {
                 recorded: adapter.recorded,
                 is_dismissed,
+                editor: None,
             }),
         }
     }

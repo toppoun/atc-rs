@@ -13,11 +13,20 @@
 //!
 //! What this relies on (measured in DBG1-WC-2): a read tells the end of the writers from a writer
 //! that has written nothing, and whatever they wrote before the end can still be read after it.
+//!
+//! **A reader is never waited for without a limit** (DBG1_WC3_DESIGN.md 10.2). It cancels its
+//! operation and then waits until the system is done with it, since until then the system may still
+//! write into its buffer and its `OVERLAPPED`. If the cancellation does not take, that wait does not
+//! end before the writer writes or goes. Then [`Sinks::finish_within`] leaves the reader to it: the
+//! reader still owns the pipe, the buffer, and the operation, and lets go of them only once the
+//! operation is over. Its pipe keeps its name meanwhile, but what keeps the next generation from
+//! starting is the answer [`Finished::Detached`], not that the name is taken.
 
 use std::io;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_OPERATION_ABORTED,
@@ -48,6 +57,13 @@ const PIPE_BYTES: u32 = 64 * 1024;
 /// Read at most this much after a cancellation, so that a program that never stops writing
 /// cannot hold up the end. A pipe holds less.
 const FINAL_READ: usize = 256 * 1024;
+
+/// How long the end of a generation waits for its readers, at most (DBG1_WC3_DESIGN.md 10.2). Also
+/// what dropping [`Sinks`] waits.
+pub(in crate::debugger) const FINISH_LIMIT: Duration = Duration::from_secs(1);
+
+/// How often a reader that was told to stop is looked at.
+const STOP_POLL: Duration = Duration::from_millis(1);
 
 /// The name that a program opens as one of its streams, in every generation of the session.
 pub(in crate::debugger) fn pipe_name(session: &SessionId, stream: Stream) -> String {
@@ -110,10 +126,82 @@ impl Sinks {
         self.sink(stream).client.get()
     }
 
-    /// Takes what is already in the pipes, stops both readers, and closes the pipes. Their names
-    /// are free then, and writers that are still connected get an error.
-    pub(in crate::debugger) fn finish(self) {
-        drop(self);
+    /// Takes what is already in the pipes, stops both readers, and closes the pipes, waiting at most
+    /// for `limit`. If both readers stopped, the names are free, and writers that are still
+    /// connected get an error. Otherwise see [`Finished::Detached`].
+    pub(in crate::debugger) fn finish_within(mut self, limit: Duration) -> Finished {
+        let deadline = Instant::now() + limit;
+        // Both at once, so that a slow one does not take the time of the other.
+        self.stdout.cancel();
+        self.stderr.cancel();
+        let mut lingering = Lingering {
+            streams: Vec::new(),
+            readers: Vec::new(),
+        };
+        for (stream, sink) in [
+            (Stream::Stdout, &mut self.stdout),
+            (Stream::Stderr, &mut self.stderr),
+        ] {
+            if let Some(reader) = sink.stop_by(deadline) {
+                lingering.streams.push(stream);
+                lingering.readers.push(reader);
+            }
+        }
+        if lingering.streams.is_empty() {
+            Finished::Complete
+        } else {
+            Finished::Detached(lingering)
+        }
+    }
+}
+
+/// What became of the readers of a generation when its output was finished.
+#[derive(Debug)]
+#[must_use]
+pub(in crate::debugger) enum Finished {
+    /// Both readers have stopped and their pipes are closed: the output is taken completely, and
+    /// the names are free.
+    Complete,
+    /// A reader did not stop in time: its cancellation did not take. It goes on by itself until the
+    /// system is done with its operation, and it owns everything that operation uses until then, so
+    /// nothing is freed early. Its pipe keeps the name meanwhile. The output of the generation is
+    /// **not** taken completely, and no next generation may start on it (DBG1_WC3_DESIGN.md 0.1).
+    Detached(Lingering),
+}
+
+impl Finished {
+    pub(in crate::debugger) fn is_complete(&self) -> bool {
+        matches!(self, Self::Complete)
+    }
+}
+
+/// Readers that were left to stop by themselves.
+#[derive(Debug)]
+pub(in crate::debugger) struct Lingering {
+    streams: Vec<Stream>,
+    /// Never joined: dropping these lets the threads go on.
+    readers: Vec<JoinHandle<()>>,
+}
+
+impl Lingering {
+    /// The streams whose readers did not stop.
+    pub(in crate::debugger) fn streams(&self) -> &[Stream] {
+        &self.streams
+    }
+
+    /// Whether all of them have stopped since. Their output is still incomplete.
+    pub(in crate::debugger) fn have_stopped(&self) -> bool {
+        self.readers.iter().all(JoinHandle::is_finished)
+    }
+
+    /// What finishing leaves when the readers of `streams` did not stop, for tests of what depends
+    /// on it.
+    #[cfg(test)]
+    pub(in crate::debugger) fn without_readers(streams: Vec<Stream>) -> Self {
+        Self {
+            streams,
+            readers: Vec::new(),
+        }
     }
 }
 
@@ -130,6 +218,8 @@ struct Sink {
 
 impl Sink {
     fn create(name: &str, output: Arc<OutputBuffer>) -> io::Result<Self> {
+        #[cfg(test)]
+        let cancel_fails = tests::CANCEL_FAILS.get();
         let pipe = create_pipe(name).map_err(|error| {
             io::Error::new(
                 error.kind(),
@@ -144,6 +234,8 @@ impl Sink {
                 pipe: Arc::clone(&pipe),
                 cancel: Arc::clone(&cancel),
                 done: event()?,
+                #[cfg(test)]
+                cancel_fails,
             };
             let (output, client) = (Arc::clone(&output), Arc::clone(&client));
             std::thread::Builder::new()
@@ -167,13 +259,35 @@ impl Sink {
     }
 }
 
-impl Drop for Sink {
-    fn drop(&mut self) {
+impl Sink {
+    /// Tells the reader to stop.
+    fn cancel(&self) {
         // SAFETY: plain system call on an open handle.
         unsafe { SetEvent(self.cancel.as_raw_handle()) };
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
+    }
+
+    /// Waits until the reader has stopped, but not beyond `deadline`. Returns the reader if it has
+    /// not: it is left to stop by itself. Either way nothing is read for the output any more.
+    fn stop_by(&mut self, deadline: Instant) -> Option<JoinHandle<()>> {
+        let reader = self.reader.take()?;
+        while !reader.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(STOP_POLL.min(deadline.saturating_duration_since(Instant::now())));
         }
+        self.output.set_state(StreamState::Cancelled);
+        if reader.is_finished() {
+            let _ = reader.join();
+            None
+        } else {
+            Some(reader)
+        }
+    }
+}
+
+impl Drop for Sink {
+    /// Like [`Sinks::finish_within`] with [`FINISH_LIMIT`], for a sink that was not finished.
+    fn drop(&mut self) {
+        self.cancel();
+        drop(self.stop_by(Instant::now() + FINISH_LIMIT));
         self.output.set_state(StreamState::Cancelled);
     }
 }
@@ -219,11 +333,15 @@ fn event() -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(event) })
 }
 
-/// Runs one operation on the pipe after the other.
+/// Runs one operation on the pipe after the other. The reader owns this, and with it everything that
+/// an operation of the system may still use.
 struct Operation {
     pipe: Arc<OwnedHandle>,
     cancel: Arc<OwnedHandle>,
     done: OwnedHandle,
+    /// Cancellations do not take, as if `CancelIoEx` failed.
+    #[cfg(test)]
+    cancel_fails: bool,
 }
 
 impl Operation {
@@ -302,8 +420,10 @@ impl Operation {
         let events = [self.cancel.as_raw_handle(), self.done.as_raw_handle()];
         // SAFETY: two open handles.
         let waited = unsafe { WaitForMultipleObjects(2, events.as_ptr(), 0, INFINITE) };
-        if waited != WAIT_OBJECT_0 + 1 {
-            // Also if the wait failed. This does nothing if the operation is over.
+        if waited != WAIT_OBJECT_0 + 1 && !self.cancel_fails() {
+            // Also if the wait failed. This does nothing if the operation is over. If it fails, the
+            // operation goes on, and so does the wait below: nothing that it uses is freed before it
+            // is over. Whoever waits for this reader does not wait beyond its own limit.
             // SAFETY: an open pipe and the operation that was started on it.
             unsafe { CancelIoEx(pipe, overlapped) };
         }
@@ -316,6 +436,16 @@ impl Operation {
             Ok(count)
         };
         (result, waited != WAIT_OBJECT_0 + 1)
+    }
+
+    #[cfg(not(test))]
+    fn cancel_fails(&self) -> bool {
+        false
+    }
+
+    #[cfg(test)]
+    fn cancel_fails(&self) -> bool {
+        self.cancel_fails
     }
 
     fn client(&self) -> Option<Process> {

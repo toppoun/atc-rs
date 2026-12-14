@@ -12,12 +12,19 @@ use std::io;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 
 use super::EndEvidence;
-use crate::debugger::bridge::AdapterEnd;
+use crate::debugger::bridge::{AdapterEnd, AdapterResult};
 
 /// A host outlives its adapter and the editor, and records every end, also that of the editor.
 /// So its record is the end, and without one the host itself was lost.
 pub(in crate::debugger) fn judge_end(evidence: EndEvidence) -> Option<AdapterEnd> {
     evidence.recorded
+}
+
+/// Whether the result of a host says that nothing of its adapter runs any more. A host here sees
+/// every process of its group end before it records that, and the owner takes its word, alive or
+/// not. Windows has no such function: see the module of the platforms.
+pub(in crate::debugger) fn host_proved_end(result: &AdapterResult) -> bool {
+    result.left.reclaimed
 }
 
 /// Turns the `-1` of a system call into the error it left in `errno`.
