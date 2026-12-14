@@ -36,8 +36,7 @@ use super::job::Job;
 use super::process::Process;
 
 /// What to start. It shares the console of this process, if there is one. Its `Debug` shows the
-/// values of the variables, so it must not be written to a log.
-#[derive(Debug)]
+/// names of the variables, but not their values.
 pub(in crate::debugger) struct Launch<'a> {
     /// An absolute path to an `.exe` file. It is never searched for.
     pub(in crate::debugger) program: &'a Path,
@@ -50,6 +49,27 @@ pub(in crate::debugger) struct Launch<'a> {
     pub(in crate::debugger) stdin: BorrowedHandle<'a>,
     pub(in crate::debugger) stdout: BorrowedHandle<'a>,
     pub(in crate::debugger) stderr: BorrowedHandle<'a>,
+}
+
+impl std::fmt::Debug for Launch<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Launch")
+            .field("program", &self.program)
+            .field("arguments", &self.arguments)
+            .field("directory", &self.directory)
+            .field(
+                "environment",
+                &self
+                    .environment
+                    .iter()
+                    .map(|(name, _)| name)
+                    .collect::<Vec<_>>(),
+            )
+            .field("stdin", &self.stdin)
+            .field("stdout", &self.stdout)
+            .field("stderr", &self.stderr)
+            .finish()
+    }
 }
 
 /// A process that has not run yet. It is ended when this value is dropped.

@@ -1,6 +1,6 @@
-# DBG1-WC-3A: Windows デバッガの回収契約とホストの設計（承認済みの設計と WC-3B-1 の記録）
+# DBG1-WC-3A: Windows デバッガの回収契約とホストの設計（承認済みの設計と WC-3B-1・WC-3B-2 の記録）
 
-開発者向け。2026-12-13 の DBG1-WC-3A の成果物です。WC-3 を、設計と必要な実測（WC-3A）と、実装（WC-3B）に分けました。**設計は同日に追加条件付きで承認されました。承認の条件（0.1）は本文に優先します。** WC-3B は 3 段階に分け、WC-3B-1（権限の構成・台帳・回収の証明）を実装しました（18 章）。WC-3B-1 は独立レビュー R1 で、必須の修正なしに承認されました（[DBG1_WC3B1_REVIEW_R1.md](DBG1_WC3B1_REVIEW_R1.md)。後の段階の必須の条件は 18.11）。
+開発者向け。2026-12-13 の DBG1-WC-3A の成果物です。WC-3 を、設計と必要な実測（WC-3A）と、実装（WC-3B）に分けました。**設計は同日に追加条件付きで承認されました。承認の条件（0.1）は本文に優先します。** WC-3B は 3 段階に分け、WC-3B-1（権限の構成・台帳・回収の証明）を実装しました（18 章）。WC-3B-1 は独立レビュー R1 で、必須の修正なしに承認されました（[DBG1_WC3B1_REVIEW_R1.md](DBG1_WC3B1_REVIEW_R1.md)。後の段階の必須の条件は 18.11）。WC-3B-2（Windows のホスト）は実装し、独立レビュー R1 で、必須の修正なしに承認されました（19 章、[DBG1_WC3B2_REVIEW_R1.md](DBG1_WC3B2_REVIEW_R1.md)。後の段階の必須の条件は 19.11）。
 
 - 基準: `feat/interactive-debugger` の `dad5e77`（origin と一致、作業ツリーは変更なしで開始）。
 - 現行の契約の正本は [DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md)（以下「仕様」）です。macOS の動作は [DBG1_SPEC.md](DBG1_SPEC.md) が正本で、この案は変えません。
@@ -39,7 +39,7 @@ WC-3B は次の 3 段階に分けます: **WC-3B-1**（`Account`・`Ledger`・`P
 
 | 段階 | 事項 |
 | --- | --- |
-| WC-3B-2・WC-4 | O-2・L-4: 欠番を確定した後に、遅れていたホストが `started` を書けない仕組みを設ける。後の番号があることや経過時間だけで、先のホストの消失を確定しない。必要なら、ロックの下で欠番を確定し、ホストが公開の前にそれを確かめる契約を設計する（8.3 の案は、この条件で改める） |
+| WC-3B-2・WC-4 | O-2・L-4: 欠番を確定した後に、遅れていたホストが `started` を書けない仕組みを設ける。後の番号があることや経過時間だけで、先のホストの消失を確定しない。必要なら、ロックの下で欠番を確定し、ホストが公開の前にそれを確かめる契約を設計する（8.3 の案は、この条件で改める）。**WC-3B-2 で、番号のロックの下の `skipped` の記録として実装した（8.3、19.6）。所有者からの使用は WC-4** |
 | WC-3B-3 | パイプの読み手のスレッドを切り離したら、出力の回収が終わっていないことを記録する。後続の世代を許可しない条件を明確にする。取消に失敗しても `OVERLAPPED` とバッファを早く解放しない（10.2） |
 
 ## 1. 開始時の確認
@@ -250,7 +250,7 @@ Ledger::watch(job, adapter)             作った直後、ready の前に、所�
 Ledger::settle(job, deadline)           P3 の後に、ポートを読み切り、全員の終了と数の一致を確かめる
 ```
 
-- **ポートは所有者に 1 つ**で、全アダプタの Job を、アダプタ番号をキーにして結び付けます。スレッドも 1 つです。
+- **ポートは所有者に 1 つ**で、全アダプタの Job を、アダプタ番号をキーにして結び付けます。スレッドも 1 つです。**（O-7 による訂正）実装はアダプタ番号をキーにせず、台帳が 1 から振る独自のキーを使い、使い直しません。`ACTIVE_PROCESS_LIMIT` も数えません。正しいのは 18.5 です。**
 - 照合: P3（`Job::end`）の後、保持しているハンドルがすべて終了状態で、確認不能なものがなく、保持した一員の数が `TotalProcesses` と一致すれば P4 が成り立ちます。通知の件数は使いません。少なければ、期限までポートを読み直します（通知の遅れ）。多ければ異常として証明しません。
 - 保持するハンドルは、証明が確定するまで閉じません（承認の条件）。上限は Job あたり 1024 で、終わった一員 1 つにつき、カーネルのメモリ約 5〜8 KB、コミット約 65〜82 KB を使います（[実測](DBG1_WC3_MEASUREMENTS.md) 6.1）。
 - 結び付けに失敗したら、その Job には許可を出しません（P1）。
@@ -399,7 +399,7 @@ stateDiagram-v2
     Checked --> Refused: account が違う・要求が不正・受付が別のウィンドウ
     Refused --> [*]: 番号を取らずに終わる
     Checked --> Numbered: アダプタのロックファイルを作り、ロックを取る
-    Numbered --> Abandoned: 所有者のロックが空いている
+    Numbered --> Abandoned: 所有者のロックが空いている・番号が放棄されている（19.6）
     Abandoned --> [*]: started を書かずに終わる。番号は欠番
     Numbered --> Registered: started を公開する
     Registered --> Requested: 世代を要求する
@@ -437,7 +437,9 @@ stateDiagram-v2
 
 ホストは、VS Code の `taskkill /T /F` で、どの段階でも消え得ます（正常な Stop でも、`disconnect` の応答から約 115〜150 ms 後）[WA 2.3]。どの段階でも、所有者がいれば所有者が台帳で証明します。
 
-### 8.3 O-2 と L-4 [提案]
+### 8.3 O-2 と L-4 [提案。承認の条件で改め、WC-3B-2 で実装した。現行の契約は 19.6]
+
+**この節の L-4 の案（後の番号の `started` や 3 s の経過で飛ばす）は、承認の条件（0.1 の O-2・L-4）で採りませんでした。** WC-3B-2 では、所有者が番号のロックの下で `skipped` を記録し、ホストはロックを取った後、`started` の前にそれがないことを確かめます（19.6）。下の表の 1〜3 行目のホストの扱いはそのままです。
 
 | 場合 | 扱い |
 | --- | --- |
@@ -638,7 +640,7 @@ WC-3B は 3 段階に分けました（0.1）。下の表の段階の列がそ�
 | --- | --- | --- |
 | `platform/windows/account.rs` | `Account`（3.3 の 8 項目）、`Account::current`、一致の判定、表示（WC-3B-1） | 新規 |
 | `platform/windows/ledger.rs` | 所有者の台帳（1 つのポート、Job ごとのキー、通知のスレッド、保持、照合）とホストの照会の台帳。証明の型 `Proof`（WC-3B-1） | 新規 |
-| `platform/windows/host.rs` | 8 章の状態遷移。GDB の起動の中身は差し込み（WD で GDB を入れる。WC-3B は偽のアダプタ）（WC-3B-2） | 新規 |
+| `platform/windows/host.rs` | 8 章の状態遷移。GDB の起動の中身は差し込み（WD で GDB を入れる。WC-3B は偽のアダプタ）（WC-3B-2。Windows だけが書く記録の型 `SessionAccount`・`HostStarted`・`HostResult`・`Skipped` もここに置いた。19 章） | 新規 |
 | `platform/windows/reclaim.rs` | 所有者の終了処理（10.3 の期限、`Job::end` と台帳）、以前のセッションの判定（6.1・7.1。ファイルとロックだけを見る純粋な関数）、`judge_end`（9.2）（WC-3B-3） | 新規 |
 | `platform/windows/job.rs` | `Job::create` の直後のポートの結び付けの口。`TotalProcesses` の読み取り。封鎖の確認。出自（作ったか開いたか）（WC-3B-1） | 変更（小） |
 | `platform/windows/spawn.rs` | `Launch` の `Debug` を、環境変数の値を出さない実装に（WC-3B-2） | 変更（小） |
@@ -647,7 +649,7 @@ WC-3B は 3 段階に分けました（0.1）。下の表の段階の列がそ�
 | `platform/windows/lock.rs` | `create` の `WouldBlock` の取り直し（8.3。0.1 の O-2・L-4 の条件で改める）（WC-3B-2） | 変更（小） |
 | `platform.rs` | Windows の公開（WC-3B-1）、`EndEvidence` の `editor`（WC-3B-3） | 変更 |
 | `store.rs` | Windows の削除の再試行（10.1）（WC-3B-3） | 変更 |
-| `bridge.rs` | `SessionRecord`・`AdapterStarted`・`AdapterResult` の `account` などの任意の項目（macOS は書かない）、`Reclaimed`（WC-3B-2・WC-3B-3） | 変更。`protocol` は 2 のまま（atc だけが読む項目のため） |
+| `bridge.rs` | `SessionRecord`・`AdapterStarted`・`AdapterResult` の `account` などの任意の項目（macOS は書かない）、`Reclaimed`（WC-3B-2・WC-3B-3） | 変更。`protocol` は 2 のまま（atc だけが読む項目のため）。**WC-3B-2 では共通の型を変えず、`Grant::Job` だけを加えた。Windows の項目は、共通の型を `flatten` で含む `host.rs` の型に置き、共通の型を読む側はそのまま読める（19.3）** |
 | 変えない | `runner.rs`、`owner.rs`（macOS 限定のまま）、`session.rs`、macOS の `platform` | — |
 
 `owner.rs` を Windows で有効にしないので、`check` の照合（3.4）・`claimable`・`classify` への組み込みは WC-4 です。WC-3B は、それらが呼ぶ関数を用意し、単体で確かめます。
@@ -901,3 +903,210 @@ P3（`Job::end`）と P4（台帳）が共通に依存する未文書の動作: 
 | S-9 | WC-4 | `is_verified` が偽の証明の扱いを決める（実環境で確かめるまで検証済みとしない） |
 
 レビューで、最終確認の封鎖と起動の停止の再確認を壊す変異がテストで検出されないこと（任意の改善 O-1）も分かりました。コードは正しく、計数の再確認は検出されます。
+
+## 19. WC-3B-2 の実装（2026-12-13）
+
+基準は `e562b76`（origin と一致、作業ツリーは変更なしで開始）。この章は実装担当の記録です（独立レビュー R1 の結果は 19.11）。範囲は 0.1 の WC-3B-2（Windows のホスト）と、そのために必要な既存の API の小さな変更、WC-3B-1 のレビュー（[R1](DBG1_WC3B1_REVIEW_R1.md)）の S-1〜S-4・S-6 のホスト側、任意の改善 O-1〜O-4・O-6・O-7 です。所有者（`owner.rs`）の Windows での有効化、回収・`judge_end`・削除・パイプの期限、`runner.rs` は変えていません。`atc debugger adapter-host` は Windows ではまだホストにつながっていません（WC-4。GDB は WD）。
+
+### 19.1 開始時の確認
+
+| 項目 | 結果 |
+| --- | --- |
+| HEAD・origin | どちらも `e562b761c44717cc04fa22c581a0f720d76c8586`。作業ツリーは変更なし |
+| CI（[49107682667](https://github.com/toppoun/atc-rs/actions/runs/49107682667)） | 確認した時点で実行中（メタデータの検証は成功、Windows・macOS は実行中）。待っていない。WC-2 の管理者環境のテストの修正（`af66611`、18.1）の昇格したランナーでの結果も、この実行の結果待ちで未確認 |
+
+### 19.2 ホストの構成と状態遷移
+
+`platform/windows/host.rs` の `serve(Host)` が 1 つのアダプタを動かします。何を起動するかは `Adapter`（`program(&Granted) -> Program`）が決め、GDB は WD で入れます。テストは、テストのプログラム自身を偽のアダプタとして起動します。`Stage` はテストがホストを途中で止めるための通知で、ほかの何もそれに依存しません。
+
+| 段階（`Stage`） | 処理 | 失敗したとき |
+| --- | --- | --- |
+| 1（なし） | 要求（`checked_request`）・受付（`claim`）・`session.json`（版・セッション・`BootId` が今と同じ）・セッションの `account`（`SessionAccount`）と自分の `Account::current` の照合（`Account::check`）・自分の作業ディレクトリがセッションの外にあること | 番号を取らずに終わる。ファイルを何も作らない |
+| 2 `Numbered` | 使われていない最初の番号のロックファイルを作ってロックする（`FileLock::create`。確認と重なれば 20 ms おきに最大 1 s 取り直す） | 期限を過ぎたら、その番号を欠番のまま残して失敗する。次の番号には進まない |
+| 2〜3 `Registered` | ロックの下で、所有者がその番号を放棄していない（`skipped` がない）こと、`owner.lock` が持たれていること。`SameAccount::admit(session, adapter, …)`。`started`（`HostStarted`: 共通の項目と `account`）を公開する | ロックファイルだけが残る（`started` なし） |
+| 3 `Requested` | 使われていない最初の番号で `gen/<n>.request.json` を公開する | ここから後の失敗は、すべて `result` に記録する |
+| 3 `Granted` | `ready` を最大 10 s 待つ（50 ms ごとに `owner.lock` を見る）。nonce・セッション・アダプタ・世代が一致し、`Grant::Job` の名前が `job_name(session, adapter)` であること | `NotStarted`。Job を開かない |
+| 4 | 入力が通常ファイル（リパースポイントでない）で、ソースの SHA-256 が要求と同じ | `NotStarted` |
+| 4 | `Tally::open(binding, same)`: 自分のセッションと番号の名前で Job を開き、その場で台帳を始める | `None`（所有者が終わらせた）・失敗は `NotStarted` |
+| 4 `Created` | `Adapter::program`、その作業ディレクトリがセッションの外にあること、`Suspended::create`（Job の中に停止状態で作る。渡すハンドルは標準入出力の 3 つだけ） | `NotStarted`。ここから後は、Job を終わらせて証明を試みる |
+| 5 `Recorded` | `Suspended::process` → `Tally::hold` → `process` の公開 | `NotStarted`（停止中のプロセスは `Suspended` の破棄で終わる） |
+| 5 | `owner.lock` を確かめてから `resume` | 所有者がいなければ再開せずに `NotStarted` |
+| 5 `Running` | 標準入力・出力を `NUL` に差し替え、元のハンドルを閉じる（標準エラーは残す。ほかの標準のストリームと同じハンドルは閉じない） | 失敗は `Unwatched` |
+| 6 | 50 ms ごとに、アダプタの終了・`owner.lock`・Job の一覧（`Tally::look`）を見る | アダプタが終われば `Exited`（終了コード）。所有者が消えれば `Stopped { OwnerGone }`（アダプタが先に終わっていれば `Exited`）。監視の失敗は `Unwatched` |
+| 6 `Ending`・`Settled` | 期限を 1 つ（10 s）作り、`Tally::settle(deadline)`（封鎖 → 最後の照会 → `Job::end` → 台帳の照合） | 証明できなければ `reclaimed` は偽 |
+| 7 `Released` | `result`（`HostResult`）を公開し、台帳（Job と一員のハンドル）、セッションのディレクトリ、`Store` を閉じ、最後にロックを放す | 公開の失敗は、閉じて放した後でエラーとして返す |
+
+ホストの終了コードは、アダプタが自分で終わった場合はその終了コード（0〜255 に収まらなければ 1）、それ以外は 1 です。`NotStarted` はエラーとして返します。エディタの消失は判定しません（8.4）。
+
+### 19.3 既存の基盤の使い方と記録の形
+
+| 部品 | ホストでの使い方 |
+| --- | --- |
+| `Store`・`SessionDir`・`PrivateDir::publish` | すべての記録の公開（完全なファイルだけを、既存の名前を置き換えずに）。読み取りは既存の大きさの上限と通常ファイルの確認を通る |
+| `bridge::checked_request`・`SessionRecord::read` | 要求と記録の確認（macOS と同じ関数） |
+| `FileLock::create`・`FileLock::take`・`is_locked` | 番号のロック、`skip`、所有者の生存の確認 |
+| `Account`・`SameAccount` | 番号の前の照合（`Account::check`）と、番号に結び付けた照合（`SameAccount::admit`） |
+| `Tally`（`open`・`hold`・`look`・`settle`） | Job を開くのは `Tally::open` の中だけ |
+| `Suspended`・`Launch`・`Process` | 作成・同定・再開、終了と終了コード |
+| `requests::answer` | テストの所有者が `ready` を書く（製品の所有者と同じ関数） |
+
+Windows だけが書く項目は、共通の型を `#[serde(flatten)]` で含む型として `host.rs` に置きました: `SessionAccount`（`session.json` ＋ `account`）、`HostStarted`（`started` ＋ `account`）、`HostResult`（`result` ＋ `session`・`adapter`・`job`・`generation`・`account`・`boot`）、`Skipped`（`skipped`）。共通の型（`AdapterStarted`・`AdapterResult`）を読む側は、知らない項目を無視してそのまま読めます。`protocol` は 2 のままで、共通の型は変えていません。`bridge.rs` には `Grant::Job { job }`（Windows の許可）だけを加えました。macOS の所有者は作らず、macOS の起動フックは知らない種類として拒否します。macOS のテストの `match` 1 か所に、その種類の腕を加えました（動作は同じ）。
+
+### 19.4 起動と終了の安全性
+
+| 必須の順番・制約 | 守り方 |
+| --- | --- |
+| `started` → 世代の要求 → `ready` → プロセスの作成 | `serve` の中で、`register` → `ask` → `await_ready` → `run_adapter` の順にしか進まない。`ready` を確かめられなければ Job も開かない |
+| `Job::open` → `Tally::begin` → プロセスの作成 | `Tally::open` が開いてその場で `begin` する。ホストは Job を直接開かない。`begin` は `TotalProcesses` が 0 で、制限が所有者の作ったとおり（O-4）でなければ拒否する |
+| 作成 → 記録 → 所有者の確認 → 再開 | `run_adapter` の中の順番。再開の前に所有者がいなければ、`Suspended` の破棄で終わらせる |
+| Job のハンドルを子に継承させない | `Job::open` は継承させない（WC-2 のまま）。子に渡るのは `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` の 3 つだけ |
+| 複数のスレッドから作成しない | ホストはスレッドを作らず、プロセスを 1 つだけ作る |
+| `Launch` の環境変数の値をログに出さない | `Launch` と `Program` の `Debug` を、変数の名前だけを表示する実装にした |
+| ホストの作業ディレクトリをセッションにしない | 自分の作業ディレクトリがセッションの中なら番号を取らずに拒否する。アダプタの作業ディレクトリがセッションの中なら起動しない |
+| 作成・記録の途中の失敗で、管理外のプロセスを動かさない | 作成は Job の中に停止状態で行い、記録と確認の前に失敗すれば `Suspended` の破棄で終わらせる。Job から離れられない（WC-2） |
+| 終了の理由と物理的な回収を分ける | `end`（終わり方）と `left`（回収）を別々に決める。所有者の消失でも、証明がなければ `reclaimed` は偽 |
+| 新しいプロセスを起動しない状態への移行 | 監視の後は何も起動しない。`Tally::settle` が封鎖してから最後の照会と `Job::end` を行う |
+| ハンドルを閉じてからロックを放す | `result` の公開 → 台帳・ディレクトリ・`Store` の破棄 → ロックの破棄 |
+
+### 19.5 S-1〜S-4・S-6 への対応
+
+| 番号 | 対応 |
+| --- | --- |
+| S-1 | 制限 SID を `GetTokenInformation(TokenRestrictedSids)` で読み、`GroupCount` で判定する（`IsTokenRestricted` をやめた）。読めなければ `Account::of_token` が失敗し、照合は `Unreadable` で起動を許可しない |
+| S-2 | `SameAccount` は `SameAccount::admit(session, adapter, session_account, host)` だけが作り、セッションと番号を持つ。台帳は作るときに照合を受け取り（`Ledger::watch(job, binding, same)`・`Tally::open(binding, same)`）、`Binding` と違うセッション・番号のものを拒否する。`settle` は照合を受け取らないので、後から別の照合を渡せない。番号を取る前の照合は `Account::check` で、`SameAccount` を作らない。所有者側の組み込み（`started` の `account` との照合）は WC-4 |
+| S-3 | `Tally::open` が `binding` の名前（`job_name(session, adapter)`）で開き、その場で `begin` する。`Tally::begin` は非公開で、ホストは Job の名前を自分で選ばない |
+| S-4 | 台帳は作られたときから `Binding`（セッション・番号・`started` の nonce・世代・`boot`）を持ち、`Proof` はその写しを持つ。`host::left` は `Settlement` を値で受け取り、証明者がホストで、`Binding` がホスト自身のものと一致する場合だけ `reclaimed` を真にする。別のセッション・番号・世代・nonce・`boot` の証明と、所有者の証明は記録しない。`result` の同一性の項目は、ホスト自身の文脈（`Binding` と照合の結果）から書く。`Unproven` は常に偽で、理由がなければ理由を補う |
+| S-6 | `Watched::settle`・`Tally::settle` は期限（`Instant`）を受け取り、`Job::end` と台帳の照合に残りの時間を渡す（数え直さない）。ホストは終了処理の始めに 10 s の期限を 1 つ作る。期限を過ぎてから作られた証明は `Proof::is_in_time` が偽になる。ホストの `result` は物理的な終了の記録で、期限のある許可には使わないので、期限を過ぎた証明でも `reclaimed` にする。期限のある許可（Restart の 5 s）での扱いは WC-3B-3・WC-4 |
+
+### 19.6 ロックと欠番の契約（O-2・L-4）[契約。所有者側は WC-4]
+
+- **ホスト**: 番号のロックファイルを自分で作り、確認と重なって取れなければ 20 ms おきに最大 1 s 取り直す。期限を過ぎたら、ファイルを残して失敗し、次の番号には進まない（番号は使い直さない）。ロックを取った後、`started` を公開する前に、`adapters/<a>.skipped.json` がないことを確かめる。あれば何も公開せずに終わる。
+- **所有者**（`host::skip`。WC-4 で使う）: その番号のロックを排他で取れなければ `Held`（ホストがまだ登録し得る）。取れたら、`started` があれば `Registered`、なければ `skipped` を公開して `Skipped`。
+- 両方とも同じロックの下で行うので、`skipped` と `started` が両方あることはない。`skipped` を公開した後に、遅れていたホストが `started` を書くことはない。
+- 経過時間・後の番号は、ホストの消失を確定しない。`skip` は欠番を**作る**操作で、ホストが消えたことを推定しない。所有者が早く放棄すると、遅れていただけのホストは何も起動せずに終わる（安全側）。
+- 許可されたプロセスは `started` → 要求 → `ready` → 作成の順でしか生まれないので、`started` のない番号で許可済みのプロセスは生まれない。ただし、次の atc の判定（WC-3B-3）は `started` がないことだけに頼らず、6.1 の 7 行目（`ready` の許可）と `skipped` も見る。
+
+### 19.7 任意の改善
+
+| 番号 | 対応 |
+| --- | --- |
+| O-1 | 最終確認の 2 つの再確認を、実際の Job と `settle` の経路で確かめるテストを加えた（`the_last_look_before_a_proof_is_made_on_the_way_to_it`。`Job::end` の確認の後に、ほかのハンドルの持ち主が封鎖を解く場合と、ホストがまた起動し得る場合。所有者とホストの両方）。変異 M13・M14 を検出（19.8） |
+| O-2 | レビューで写しに加えたテストのうち、入れ子の Job、監視をやめた Job の通知、期限、ホストが保持できなかった一員を製品のテストに加えた。200 世代のハンドル数は再実行していない |
+| O-3 | `Tally::settle` は、Job を封鎖してから最後の照会を行う |
+| O-4 | `Tally::begin` は Job の制限が `KILL_ON_JOB_CLOSE` だけであること（離脱を許さず、まだ封鎖されていない）を確かめる |
+| O-5 | 対応していない（今回の範囲外） |
+| O-6 | `CompareObjectHandles` は Windows 10 1607（ビルド 14393）以降の関数で、静的に取り込まれる。Windows のデバッガは Windows 10 1607 以降を対応条件とした（仕様 15.10） |
+| O-7 | 5.1 に訂正を記した（正しいのは 18.5） |
+
+### 19.8 テストと検証
+
+ホストのテスト（`host/tests.rs`）は、ホストをテストのプログラムの別のプロセス（`host_helper`）として、エディタと同じように標準入出力をつないで起動します。ホストはテストのプログラム自身をアダプタ（`adapter_helper`。読んだ行を標準出力と標準エラーに返す）として起動します。テストは所有者を演じ、セッション・Job・台帳を作り、製品の関数（`requests::answer`、`Ledger::watch`、`Watched::settle`）で答えます。途中で止める試験は、ホストがその段階で待ち、テストが強制終了するか続けさせます。どれも実際の Windows API と製品のコードを使います。証明を期待するテストは `quiet`、隠れたプロセスを作るテストは `hiding` を取ります（現行の規則）。
+
+#### 19.8.1 新しいテスト（22 件）
+
+| 確かめること | テスト |
+| --- | --- |
+| 正常系: 順番（`started` → 要求 → 許可の前は何も作らない → 作成 → 記録 → 実行）、標準入出力（往復）、正常終了と非ゼロ終了、台帳への登録（`process` の一員が所有者の Job にいる）、`result` の全項目と証明、ロックの解放、全段階の順番、アダプタの終了で標準出力が終わる（ホストが生きている間に）、ホストが止まっている間にセッションのディレクトリを移動できる（ハンドルが残っていない）、所有者の台帳でも証明できる | `a_host_starts_its_adapter_in_order_and_records_how_it_ended`（終了コード 7 と 0） |
+| `account` の不一致（ログオンセッション）・読み取りの失敗・記録にない、別の起動、別のウィンドウの受付、要求がない、終了処理中: 番号もファイルも作らない | `a_host_whose_session_does_not_fit_takes_no_number` |
+| 拒否、空の理由の拒否、別の nonce・アダプタ・世代、別のアダプタの Job、知らない許可、壊れた `ready`、応答の期限切れ、待つ間の所有者の消失: 何も起動せず Job も開かない（Job があっても一員は 0） | `a_host_that_is_not_permitted_starts_nothing` |
+| Job がない、先に一員がいる、封鎖済み、入力がディレクトリ、ソースの変更、アダプタの起動の失敗、セッションの中での起動: 何も起動しない。Job を開いた後は空の Job の証明を記録する | `a_host_that_cannot_use_its_job_starts_nothing` |
+| `Numbered`〜`Settled` の 9 段階のどこで強制終了しても、ロックは空き、`result` はなく、記録はその段階までで、所有者は証明でき（一員の数も段階どおり）、アダプタは記録と再開の前に一度も動いていない | `a_host_that_is_ended_at_any_stage_leaves_nothing_that_runs` |
+| 実行中の所有者の消失: ホストが終わらせ、証明して記録する | `the_end_of_the_owner_ends_the_adapter_and_the_host_proves_it` |
+| 記録の後、再開の前の所有者の消失: 再開せずに終わり、証明する | `an_adapter_whose_owner_is_gone_before_it_ran_never_runs` |
+| 所有者とホストの同時消失（実行中、およびホストの証明の後・公開の前）: `result` がなく、Job も名前で開けず、誰も証明を作れない | `when_the_owner_and_the_host_are_gone_at_once_nothing_is_proved` |
+| 保持できない一員がいる場合: `reclaimed` は偽で理由に番号、終わり方は `Exited 0` | `a_host_that_cannot_prove_the_end_records_why` |
+| `result` を公開できない場合: 既存のファイルを変えず、エラーで終わり、ロックを放す | `a_result_that_cannot_be_published_claims_nothing` |
+| 別のアダプタ・世代・nonce・起動・セッションの証明、所有者の証明、証明のない結果を `reclaimed` にしない（S-4） | `only_a_proof_of_its_own_job_is_recorded` |
+| 放棄された番号に登録しない、保持中の番号は放棄しない、登録した番号は放棄しない、次の番号へ進む、番号の後に所有者が消えていれば登録しない（O-2・L-4） | `a_number_that_the_owner_gave_up_is_never_registered` |
+| `Program`・`Launch` の `Debug` に変数の値が出ない | `what_a_host_starts_shows_no_values_of_variables`、`what_is_started_shows_the_names_of_its_variables_but_not_their_values` |
+| O-1: 最終確認の封鎖と起動の停止の再確認（所有者とホスト） | `the_last_look_before_a_proof_is_made_on_the_way_to_it` |
+| S-2・S-3: 別のセッション・アダプタの照合を拒否し、`Binding` の Job だけを開く | `a_ledger_is_bound_to_one_job_from_its_start` |
+| O-4: 離脱を許す・封鎖済みの・制限のない Job を拒否する | `a_host_takes_only_a_job_as_its_owner_made_it` |
+| S-6: 動いている一員がいる間は期限 0・1 ms・300 ms のどれでも証明せず、期限の近くで戻る。期限の後に作られた証明は `is_in_time` が偽 | `the_end_of_a_job_keeps_to_one_deadline` |
+| O-2（レビューのテストの取り込み） | `a_member_of_a_job_inside_the_job_is_held_and_counted`、`reports_about_a_job_that_is_not_watched_any_more_change_nothing`、`a_member_that_a_host_could_not_hold_keeps_the_end_unproven` |
+| O-2: 作ったばかりのロックファイルを確認されても、取り直して取れる。長く持たれれば失敗し、ファイルは残る | `a_new_lock_that_others_look_at_is_taken_once_they_stop` |
+
+既存のテストの変更: 台帳・権限の構成のテストは API の変更（`Binding`、`SameAccount::admit`、`Account::check`、期限）に合わせた。期待値は変えていない。`a_host_that_missed_a_member_proves_nothing` は、終わったプロセスが Job の一覧に少しの間残ることがあり、ホストの照会がそれを保持して前提の確認が失敗した（変異の実行の 1 回）。テストの前提（照会の前に一覧から消えている）を待つようにした。製品の判定は変えていない（終わった一員を保持しても誤った証明にはならない）。
+
+#### 19.8.2 変異テスト（18 件。中心の契約だけ）
+
+作業ツリーの写し（リポジトリの外）で 1 件ずつ当て、`host`・`ledger`・`account`・`lock` のテスト（54 件）を実行した。変異の前の写しは 54 件すべて成功。
+
+| 変異 | 結果 |
+| --- | --- |
+| M1 許可を待たずに起動する | 検出（9 件） |
+| M2 記録の後に所有者を確かめずに再開する | 検出 |
+| M3 ホストの証明なら `Binding` を問わず記録する | 検出 |
+| M4 所有者の証明を記録する | 検出 |
+| M5 `Binding` のアダプタだけを比べる | 検出 |
+| M6 動いている一員がなければ証明なしでも回収済みにする | 検出 |
+| M7 放棄された番号を見ない | 検出 |
+| M8 番号の前に `account` を照合しない | 検出 |
+| M9 別の要求への応答を受け入れる | 検出 |
+| M10 別の Job の許可を受け入れる | 検出 |
+| M11 S-2: 別のアダプタの照合を受け入れる | 検出 |
+| M12 O-4: どの制限の Job でも受け入れる | 検出 |
+| M13 O-1: 最後の封鎖の確認をしない | 検出 |
+| M14 O-1: 最後の起動の停止の確認をしない | 検出 |
+| M15 S-6: `Job::end` が自分の上限（10 s）で数え直す | 検出 |
+| M16 S-6: すべての証明を期限内とする | 検出 |
+| M17 S-1: 制限 SID を常にないと読む | 検出 |
+| M18 O-2: 作ったばかりのロックが取れなければすぐ失敗する | 検出 |
+
+変異は 18 件すべて検出されました。変異の実行は、上の 19.8.1 の最後の 2 つの変更（許可されない場合の Job、終わった一員が一覧に残る場合の待ち）と、標準入出力の解放・終わり方の対応づけの小さな修正の前の写しで行いました（これらは変異の対象の箇所を変えていない）。過去の変異テスト（WC-2 の 53 件、WC-3B-1 の 10 件）は再実行していません。
+
+#### 19.8.3 検証
+
+すべて PowerShell から実行した。テストは、自分を kill-on-close の Job に先に入れるスクリプトから、期限を付け、出力をファイルに書いて実行した。
+
+| 検証 | 結果 |
+| --- | --- |
+| `cargo fmt --all -- --check`、`cargo check --locked --all-features`、`git diff --check` | 成功 |
+| `cargo clippy --locked --all-targets --all-features` | 成功。警告は変更していないファイルの既存のものだけ（途中で出た `result_large_err` の 3 件は、台帳の内部の結果の型を小さくして直した） |
+| macOS 向けの `cargo check`・`cargo clippy`（`aarch64-apple-darwin`、C コンパイラの代役） | 成功。警告は既存のものだけ（`settings_store.rs` の 1 件と、デバッガ以外の clippy の警告）。macOS のテストの実行は NOT RUN（CI か実機が要る） |
+| `platform::windows` のテスト（すべての変更の後） | 成功 116、失敗 0、無視 11。続けて 3 回とも同じ |
+| `debugger::` のテスト（最後の小さな修正の前） | 成功 221、失敗 0。2 回 |
+| 結合テスト（`--test '*'`） | すべて成功 |
+| 単体テスト全体（`--bin atc`）。1 回目は全体のテスト（`cargo test --locked --all-features --no-fail-fast`）の中 | 1 回目: Watch のテスト 1 件が失敗し（`home_during_initialization_absorbs_saves_of_contests_indexed_later`）、別の 1 件（`saves_in_a_contest_with_broken_samples_are_not_run_until_repaired`）が 20 分以上終わらなかったので、自分で止めた（Job で全プロセスを終わらせた。残ったプロセスはなかった）。2 回目: 成功 2711、失敗 1（`global_home_production_loop_keeps_authentication_paste_out_of_path_input`） |
+| 基準との交互の実行（基準 `e562b76` の写しを別の target で組み立て、基準 → 作業ツリー → 基準 → 作業ツリー） | 基準: 失敗 0、失敗 3（`home_during_initialization_…`、`cookie_symlink_is_rejected_…`、`workspace_home_production_loop_…`）。作業ツリー: 失敗 2（`home_during_initialization_…`、`global_home_production_loop_…`）、失敗 1（`cookie_symlink_is_rejected_…`） |
+| 失敗したテストの因果関係 | どれも、以前から基準のコミットで記録されている不安定なテストで、今回も基準で同じ種類が失敗した。終わらなかった 1 件と、失敗した Watch の 1 件は、単独で 5 回とも成功した。終わらなかったテストは子プロセスを起動せず、デバッガのコードも使わない。今回の変更は Watch・TUI から呼ばれない Windows のデバッガの部品だけなので、因果関係はないと判断した。終わらなかった現象は、その後の単体テスト全体の実行（作業ツリー 3 回、基準 2 回）では再現せず、原因は調べていない |
+| CI（開始時の 1 回だけ確認） | 実行中で、結果は未確認（19.1） |
+
+### 19.9 WC-3B-3・WC-4・WD・WE への申し送り
+
+| 段階 | 事項 |
+| --- | --- |
+| WC-3B-3 | 次の atc がホストの `result` を証明として受け入れるのは、`HostResult` の `nonce` が `started` と、`account` がセッションと、`session`・`adapter`・`job`（`job_name(session, adapter)`）・`generation`（許可した世代）・`boot` がすべて一致し、`left.reclaimed` が真の場合だけ（6.1 の 8 行目）。読めない・知らない形の `result` を、ないことと同じに扱わない |
+| WC-3B-3 | `skipped` のある番号は何も起動していない。`started` がないことだけで判定せず、6.1 の 7 行目（`ready` の許可）も見る。`NotStarted` で `job` がない `result` は、ホストが Job を開く前に終わったことを示す（ホストは Job を開く前にプロセスを作らない）。これを「何も起動していない」の根拠に使うかは WC-3B-3 で決める（今は `reclaimed` が偽で、理由を `unclear` に書く） |
+| WC-3B-3・WC-4 | 期限のある許可（Restart の 5 s）では、`Proof::is_in_time` が偽の証明で許可しない（S-6） |
+| WC-4 | 所有者は `session.json` を `SessionAccount`（`account` を含む）で書く。`started` を `HostStarted` で読み、`SameAccount::admit(session, adapter, セッションの account, Ok(started.account))` で照合する（S-2）。`Job::create(&binding.job())` で作り、`Ledger::watch(job, binding, same)` の `Binding` は、`started` の nonce・許可する世代・`boot` から作る。許可は `Grant::Job { job }` |
+| WC-4 | L-4: 登録のない番号は `host::skip` で放棄してから飛ばす。`Held` なら待ち、`Registered` なら `started` を読む。経過時間や後の番号から、ホストの消失を確定しない |
+| WC-4 | `atc debugger adapter-host` を Windows で `host::serve` につなぐ（`Account::current()`、既定の `Limits`、GDB の `Adapter`）。`check`（受付の前の照合）は `Account::check` を使う。S-5・S-7・S-9 は変わらず WC-4 |
+| WD | GDB の `Adapter`: 起動フックのファイル、環境変数（値をログに出さない）、`PATH`、作業ディレクトリ（セッションの外。ホストは中なら起動しない）。起動フックの `launched` などの記録と `go` |
+| WE | 拡張機能は、ホストの作業ディレクトリをセッションの外にする（中ならホストが番号を取らずに拒否する）。ホストは標準入力・出力を解放した後は何も書かない |
+| WF | Windows 10 1607 より古い Windows での atc.exe の起動（O-6）、VS Code から起動したホストの標準入出力の解放、`taskkill` との競合を実際の環境で確かめる |
+
+### 19.10 残る制限と NOT RUN
+
+- ホストは製品のどの経路からもまだ使われない（CLI・所有者・GDB がない）。テストは偽の所有者と偽のアダプタ（テストのプログラム自身）で、実際の Windows API と製品の関数を使う。
+- GDB・VS Code での実行、VS Code が起動したホスト（コンソールのない場合を含む）での標準入出力の解放と終わりの伝わり方は NOT RUN（WD・WE・WF）。
+- 管理者として動かした所有者・ホストは NOT RUN（この PC では承認なしに行わない）。昇格したランナーでの CI は、push していないので未確認。
+- 所有者とホストの同時消失の後の判定（6.1）は WC-3B-3。今回は、同時消失では `result` が残らず、Job の名前で開ける Job もなく、誰も証明を作れないことだけを確かめた。
+- 標準入力と標準出力が同じハンドルの場合の解放は、コードの読解だけで確かめた（テストなし）。独立レビュー R1 で、写しの回帰テスト（5 通りの共有と、厳密なハンドルの確認）で確かめた（19.11）。
+- `Grant::Job` の名前はホストが自分で知っている名前と照合するだけで、ホストは `ready` の名前では Job を開かない。
+
+### 19.11 独立レビュー R1
+
+2026-12-14 の独立レビュー R1（[DBG1_WC3B2_REVIEW_R1.md](DBG1_WC3B2_REVIEW_R1.md)）で、必須の修正なしに承認されました。起動と終了の順番は、失敗・強制終了・所有者の消失の経路を含めて守られています。標準入出力が同じハンドルを共有する場合の解放は、写しの回帰テスト（5 通り。厳密なハンドルの確認で二重の `CloseHandle` を例外にする）と変異 3 件で確かめました（製品のテストには未取り込み。任意の改善 O-1）。
+
+「`started` の後に `result` を書く」は、通常のエラーでは守られます。強制終了・`result` の公開の I/O エラー・panic では `result` が残らず、`result` がないことは回収の根拠になりません（仕様 15.10 と `INVARIANTS.md` の文言を改めた）。
+
+後の段階の必須の条件（詳細はレビューの 9 章）:
+
+| 番号 | 段階 | 条件 |
+| --- | --- | --- |
+| N-1 | WC-3B-3・WC-4 | 共通の所有者のコード（`owner.rs` の `adapter_standing`）が使う、ホストの `result` の `left.reclaimed` を、Windows では所有者が生きている間の回収の根拠にしない。所有者が消えた後の受け入れ（19.9）には、`HostResult` の `account` が通常の権限の構成であることを加える（S-9） |
+| N-2 | WC-3B-3・WC-4 | `HostResult` には証明が期限に間に合ったかが記録されない。期限のある許可にホストの `result` を使わない（S-6） |
+| N-3 | WC-4 | `host::skip` はロックファイルのある番号にだけ使い、`Held`・`Registered`・エラーを欠番にしない。所有者は終わるとき、自分のロックを放してからアダプタのロックを見る |
+
+19.1 で実行中だった CI（Run 49107682667、`e562b76`）は、Windows が成功し（WC-2 の管理者環境のテストの修正は昇格したランナーで成功）、macOS が `debugger::owner::tests::a_program_that_ends_with_its_host_shows_no_exit_code` で失敗しました。所有者がセッションを終えて消した後に、テストが通知を書こうとする、テスト固有の競合です。今回の変更とは関係がなく、終わり方の判定と回収に影響しません。修正案はレビューの 7 章にあり、macOS で確かめるまで入れていません。

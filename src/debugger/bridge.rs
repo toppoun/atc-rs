@@ -309,6 +309,9 @@ pub(super) enum Grant {
         stderr: FileReference,
         cwd: PathBuf,
     },
+    /// The owner made the job of the adapter (Windows), under this name. The host opens the job by
+    /// the name that it knows itself, and takes this only as the owner's word that it is there.
+    Job { job: String },
 }
 
 /// `gen/<n>.launched.json`: the program is stopped before its first instruction.

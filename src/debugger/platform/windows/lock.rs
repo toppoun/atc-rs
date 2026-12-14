@@ -6,8 +6,9 @@
 //!   children": whoever builds holds `build.lock` alone, and a free one says only that this atc is
 //!   gone. That its compiler ends too is up to the job object that the runner starts it in.
 //! - **Looking at a lock takes it for a moment**, shared. Looks do not disturb each other, but an
-//!   exclusive lock cannot be taken in that moment. So [`FileLock::create`] and
-//!   [`FileLock::take`] are only for locks that nobody looks at yet, and whoever can meet others
+//!   exclusive lock cannot be taken in that moment. [`FileLock::create`] tries again for a moment,
+//!   since a file that it has just made can be looked at before it is locked (O-2 of DBG1-WC-1).
+//!   [`FileLock::take`] is only for locks that nobody looks at yet, and whoever can meet others
 //!   uses [`FileLock::wait`].
 //! - **The file cannot be removed or renamed while the lock is held**, so no second file with the
 //!   same name can be locked meanwhile. Its contents cannot be read either; lock files are empty.
@@ -27,6 +28,10 @@ use crate::attempt::clean_cancellation_io_error;
 /// How often a lock that another process holds is looked at again.
 const RETRY: Duration = Duration::from_millis(20);
 
+/// How long a file that was just made may stay locked by others: by looks, and by the owner of a
+/// session that gives up an adapter number under the lock of that number (`host::skip`).
+const CREATE_LIMIT: Duration = Duration::from_secs(1);
+
 /// An exclusive lock held until this value is dropped or the process ends.
 #[derive(Debug)]
 pub(in crate::debugger) struct FileLock {
@@ -34,9 +39,32 @@ pub(in crate::debugger) struct FileLock {
 }
 
 impl FileLock {
-    /// Creates `path` and locks it. Fails if the path exists.
+    /// Creates `path` and locks it. Fails if the path exists, and with an error of the kind
+    /// `WouldBlock` if others keep the new file locked for longer than a moment. The file then
+    /// stays: whoever made it is the only one that would lock it for itself, and its name is not
+    /// used for anything else.
     pub(in crate::debugger) fn create(path: &Path) -> io::Result<Self> {
-        Self::acquire(open(path, holder().create_new(true))?)
+        Self::acquire_made(open(path, holder().create_new(true))?, path, CREATE_LIMIT)
+    }
+
+    /// Locks a file that this process has just made, and that others may look at meanwhile.
+    fn acquire_made(file: File, path: &Path, limit: Duration) -> io::Result<Self> {
+        let started = Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { _file: file }),
+                Err(TryLockError::Error(error)) => return Err(error),
+                Err(TryLockError::WouldBlock) => {}
+            }
+            let left = limit.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!("others keep the new lock {} locked", path.display()),
+                ));
+            }
+            std::thread::sleep(left.min(RETRY));
+        }
     }
 
     /// Locks `path`, which exists and which nobody else locks. Does not wait: a held lock is an
@@ -361,6 +389,48 @@ mod tests {
             stop.store(true, Ordering::Relaxed);
             taken.unwrap();
         });
+    }
+
+    /// O-2 of DBG1-WC-1: a look in the moment between making a lock file and locking it used to
+    /// make `create` fail, and to leave a file that nobody would lock. Now the maker tries again
+    /// for a moment, and if others keep it locked for longer, it fails and the file stays.
+    #[test]
+    fn a_new_lock_that_others_look_at_is_taken_once_they_stop() {
+        let temp = tempfile::tempdir().unwrap();
+        for (look, is_taken) in [(Duration::from_millis(150), true), (LIMIT, false)] {
+            let path = lock_path(&temp, &format!("{is_taken}.lock"));
+            let made = open(&path, holder().create_new(true)).unwrap();
+            let looking = open(&path, OpenOptions::new().read(true)).unwrap();
+            looking.try_lock_shared().unwrap();
+            let started = Instant::now();
+            let lock = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(look.min(CREATE_LIMIT * 2));
+                    drop(looking);
+                });
+                FileLock::acquire_made(made, &path, CREATE_LIMIT)
+            });
+            let waited = started.elapsed();
+            match lock {
+                Ok(lock) => {
+                    assert!(is_taken);
+                    assert!(waited >= Duration::from_millis(100), "{waited:?}");
+                    assert!(is_locked(&path).unwrap());
+                    drop(lock);
+                }
+                Err(error) => {
+                    assert!(!is_taken);
+                    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+                    assert!(waited >= CREATE_LIMIT && waited < LIMIT, "{waited:?}");
+                    // The file stays, unlocked, and no other `create` takes its name.
+                    assert!(!is_locked(&path).unwrap());
+                    assert_eq!(
+                        FileLock::create(&path).unwrap_err().kind(),
+                        io::ErrorKind::AlreadyExists
+                    );
+                }
+            }
+        }
     }
 
     #[test]

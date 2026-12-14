@@ -1,5 +1,7 @@
 use super::*;
 use std::os::windows::io::AsHandle as _;
+
+const ADAPTER: AdapterInstanceId = AdapterInstanceId(1);
 use windows_sys::Win32::Security::{
     CreateRestrictedToken, DuplicateTokenEx, SID_AND_ATTRIBUTES, SecurityImpersonation,
     SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TokenPrimary,
@@ -73,8 +75,14 @@ fn the_account_of_this_process_is_read_and_supported() {
         Support::Elevated => assert!(account.elevated && account.integrity == HIGH),
     }
     assert!(!account.restricted && !account.app_container);
-    let same = Account::admit(&account, Account::current()).unwrap();
+    assert_eq!(
+        Account::check(&account, Account::current().as_ref()),
+        Ok(support)
+    );
+    let session = SessionId::random().unwrap();
+    let same = SameAccount::admit(&session, ADAPTER, &account, Account::current()).unwrap();
     assert_eq!((same.account(), same.support()), (&account, support));
+    assert_eq!((same.session(), same.adapter()), (&session, ADAPTER));
 }
 
 /// A process at low integrity is another account, and one that is not supported.
@@ -87,8 +95,8 @@ fn a_copy_at_low_integrity_is_not_supported() {
     let reason = low.support().unwrap_err();
     assert!(reason.contains("0x1000"), "{reason}");
     for refused in [
-        Account::admit(&this, Ok(low.clone())),
-        Account::admit(&low, Ok(this.clone())),
+        Account::check(&this, Ok(&low)),
+        Account::check(&low, Ok(&this)),
     ] {
         assert!(
             matches!(refused, Err(Refusal::Unsupported(_))),
@@ -127,7 +135,7 @@ fn a_restricted_token_is_not_supported() {
     assert!(account.restricted);
     let current = Account::current().unwrap();
     assert_eq!(current.differences(&account), ["restricted token"]);
-    let refused = Account::admit(&current, Ok(account)).unwrap_err();
+    let refused = Account::check(&current, Ok(&account)).unwrap_err();
     assert!(matches!(&refused, Refusal::Unsupported(reason) if reason.contains("restricted")));
 }
 
@@ -149,7 +157,7 @@ fn every_difference_is_refused() {
         (|account| account.session += 1, "Windows session"),
     ];
     for (change, name) in supported {
-        let refused = Account::admit(&this, Ok(changed(change))).unwrap_err();
+        let refused = Account::check(&this, Ok(&changed(change))).unwrap_err();
         assert_eq!(refused, Refusal::Different(vec![name]));
         assert!(
             refused.to_string().contains("different rights"),
@@ -166,8 +174,8 @@ fn every_difference_is_refused() {
     for change in unsupported {
         let other = changed(change);
         for refused in [
-            Account::admit(&this, Ok(other.clone())),
-            Account::admit(&other, Ok(this.clone())),
+            Account::check(&this, Ok(&other)),
+            Account::check(&other, Ok(&this)),
         ] {
             assert!(
                 matches!(refused, Err(Refusal::Unsupported(_))),
@@ -187,10 +195,12 @@ fn every_difference_is_refused() {
         elevated: false,
         ..this.clone()
     };
-    let same = Account::admit(&elevated, Ok(elevated.clone())).unwrap();
-    assert_eq!(same.support(), Support::Elevated);
+    assert_eq!(
+        Account::check(&elevated, Ok(&elevated)),
+        Ok(Support::Elevated)
+    );
     for (session, process) in [(&elevated, &standard), (&standard, &elevated)] {
-        let refused = Account::admit(session, Ok(process.clone())).unwrap_err();
+        let refused = Account::check(session, Ok(process)).unwrap_err();
         assert_eq!(
             refused,
             Refusal::Different(vec!["administrator", "integrity level"])
@@ -202,7 +212,11 @@ fn every_difference_is_refused() {
 #[test]
 fn an_account_that_cannot_be_read_admits_nothing() {
     let this = Account::current().unwrap();
-    let refused = Account::admit(&this, Err(io::Error::other("no token"))).unwrap_err();
+    let session = SessionId::random().unwrap();
+    let error = io::Error::other("no token");
+    let refused = Account::check(&this, Err(&error)).unwrap_err();
+    assert_eq!(refused, Refusal::Unreadable("no token".into()));
+    let refused = SameAccount::admit(&session, ADAPTER, &this, Err(error)).unwrap_err();
     assert_eq!(refused, Refusal::Unreadable("no token".into()));
     assert!(refused.to_string().contains("cannot be read"), "{refused}");
     // A token that may not be queried.

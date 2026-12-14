@@ -391,6 +391,7 @@ fn restart_gets_the_same_input_but_new_streams_and_the_session_is_removed_at_the
         ReadyAnswer::Launch {
             grant: Grant::Files { stdin, cwd, .. },
         } => (stdin, cwd),
+        ReadyAnswer::Launch { grant } => panic!("{grant:?}"),
         ReadyAnswer::Refused { message } => panic!("{message}"),
     };
     assert_eq!(input(first_input), input(fixture.read::<Ready>(2, "ready")));

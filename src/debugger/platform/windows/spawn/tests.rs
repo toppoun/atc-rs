@@ -385,3 +385,27 @@ fn variables_are_replaced_without_regard_to_case_and_in_order() {
     );
     assert_eq!(block(&[], &[]), "\0\0");
 }
+
+/// DBG1_WC3_DESIGN.md 8.4: what is started may be written to a log, but the values of its variables
+/// must not, since they can carry anything.
+#[test]
+fn what_is_started_shows_the_names_of_its_variables_but_not_their_values() {
+    let nothing = File::open("NUL").unwrap();
+    let environment = [(
+        OsString::from("ATC_TEST_SECRET_NAME"),
+        OsString::from("secret value"),
+    )];
+    let launch = Launch {
+        program: Path::new(r"C:\program.exe"),
+        arguments: &[OsString::from("--argument")],
+        directory: Path::new(r"C:\"),
+        environment: &environment,
+        stdin: nothing.as_handle(),
+        stdout: nothing.as_handle(),
+        stderr: nothing.as_handle(),
+    };
+    let shown = format!("{launch:?}");
+    assert!(shown.contains("ATC_TEST_SECRET_NAME"), "{shown}");
+    assert!(shown.contains("--argument"), "{shown}");
+    assert!(!shown.contains("secret value"), "{shown}");
+}

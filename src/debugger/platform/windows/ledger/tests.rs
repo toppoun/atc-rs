@@ -1,15 +1,19 @@
 use super::*;
 use crate::debugger::platform::windows::job::job_name;
 use crate::debugger::platform::windows::job::tests::{
-    Debugged, alone, has_living_member, new_job, restrict, start_member,
+    Debugged, alone, has_living_member, limit_to, new_job, restrict, start_member,
 };
+use crate::debugger::platform::windows::process::boot_session;
 use crate::debugger::platform::windows::process::tests::give_up_debugging_others;
 use crate::debugger::platform::windows::test_support::{
-    Member, hiding, idle_program, quiet, system_program, wait_until,
+    Member, hiding, idle_child, idle_program, quiet, system_program, wait_until,
 };
 use crate::debugger::types::SessionId;
 use std::process::Command;
 use std::sync::Condvar;
+use windows_sys::Win32::System::JobObjects::{
+    JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
 
 const LIMIT: Duration = Duration::from_secs(30);
 const ADAPTER: AdapterInstanceId = AdapterInstanceId(1);
@@ -122,13 +126,44 @@ impl Tally {
     }
 }
 
-fn same() -> SameAccount {
+/// What a ledger of these tests is about: one adapter of a session that has no files, and the match
+/// of this process with itself for that adapter.
+pub(in crate::debugger::platform::windows) fn bound(
+    adapter: AdapterInstanceId,
+) -> (Binding, SameAccount) {
+    let session = SessionId::random().unwrap();
     let account = Account::current().unwrap();
-    Account::admit(&account, Ok(account.clone())).unwrap()
+    let same = SameAccount::admit(&session, adapter, &account, Ok(account.clone())).unwrap();
+    let binding = Binding {
+        session,
+        adapter,
+        nonce: Nonce::random().unwrap(),
+        generation: ExecutionGeneration(1),
+        boot: boot_session().unwrap(),
+    };
+    (binding, same)
+}
+
+fn try_watch(ledger: &Ledger, job: Job, adapter: AdapterInstanceId) -> io::Result<Watched> {
+    let (binding, same) = bound(adapter);
+    ledger.watch(job, binding, same)
+}
+
+fn watch(ledger: &Ledger, job: Job, adapter: AdapterInstanceId) -> Watched {
+    try_watch(ledger, job, adapter).unwrap()
 }
 
 fn watched(ledger: &Ledger) -> Watched {
-    ledger.watch(new_job(), ADAPTER).unwrap()
+    watch(ledger, new_job(), ADAPTER)
+}
+
+fn try_tally(job: Job, limit: usize) -> io::Result<Tally> {
+    let (binding, same) = bound(ADAPTER);
+    Tally::begin(job, binding, same, limit)
+}
+
+fn after(limit: Duration) -> Instant {
+    Instant::now() + limit
 }
 
 #[track_caller]
@@ -210,7 +245,7 @@ fn a_member_that_takes_its_rights_away_after_it_was_held_is_waited_for() {
     }
 
     let started = Instant::now();
-    let (running, _) = unproven(watched.settle(&alone, &same(), Duration::from_secs(2)));
+    let (running, _) = unproven(watched.settle(&alone, after(Duration::from_secs(2))));
     assert!(started.elapsed() < LIMIT);
     let running = running
         .iter()
@@ -220,10 +255,13 @@ fn a_member_that_takes_its_rights_away_after_it_was_held_is_waited_for() {
     assert!(!debugged.process.has_ended().unwrap());
 
     debugged.let_end();
-    let proof = proven(watched.settle(&alone, &same(), LIMIT));
+    let proof = proven(watched.settle(&alone, after(LIMIT)));
     assert_eq!(proof.prover(), Prover::Owner);
     assert_eq!((proof.adapter(), proof.members()), (ADAPTER, 1));
-    assert_eq!(proof.is_verified(), same().support() == Support::Standard);
+    assert_eq!(
+        proof.is_verified(),
+        bound(ADAPTER).1.support() == Support::Standard
+    );
 }
 
 /// A member that took its rights away before the ledger could hold it: its end cannot be told,
@@ -243,7 +281,7 @@ fn a_member_that_could_not_be_held_keeps_the_end_unproven() {
     watched.job().terminate().unwrap();
     assert!(member.process.wait(LIMIT).unwrap());
 
-    let (_, unclear) = unproven(watched.settle(&alone, &same(), LIMIT));
+    let (_, unclear) = unproven(watched.settle(&alone, after(LIMIT)));
     says(&unclear, &[&format!("process {number} "), "cannot be held"]);
 }
 
@@ -261,7 +299,7 @@ fn a_lost_report_keeps_the_end_unproven() {
 
     let started = Instant::now();
     let limit = Duration::from_secs(1);
-    let (_, unclear) = unproven(watched.settle(&alone, &same(), limit));
+    let (_, unclear) = unproven(watched.settle(&alone, after(limit)));
     assert!(started.elapsed() >= limit && started.elapsed() < LIMIT);
     says(&unclear, &["counted 1", "heard of only 0"]);
     assert!(member.process.has_ended().unwrap());
@@ -281,7 +319,7 @@ fn a_repeated_report_is_counted_once() {
     watched.until_offered(3);
     assert_eq!(watched.counts(), (1, 0, 3));
 
-    let proof = proven(watched.settle(&alone, &same(), LIMIT));
+    let proof = proven(watched.settle(&alone, after(LIMIT)));
     assert_eq!(proof.members(), 1);
 }
 
@@ -301,7 +339,7 @@ fn a_repeated_report_does_not_make_up_for_a_lost_one() {
     watched.report(usize::try_from(twice.process.id().pid).unwrap());
     watched.until_offered(2);
 
-    let (_, unclear) = unproven(watched.settle(&alone, &same(), Duration::from_secs(1)));
+    let (_, unclear) = unproven(watched.settle(&alone, after(Duration::from_secs(1))));
     says(&unclear, &["counted 2", "heard of only 1"]);
 }
 
@@ -318,7 +356,7 @@ fn a_number_that_another_process_has_is_not_an_ended_member() {
     watched.report(NOBODY);
     watched.until(1, 2);
 
-    let (_, unclear) = unproven(watched.settle(&alone, &same(), LIMIT));
+    let (_, unclear) = unproven(watched.settle(&alone, after(LIMIT)));
     says(&unclear, &[&format!("process {this} "), "outside the job"]);
     says(
         &unclear,
@@ -347,7 +385,7 @@ fn a_member_that_was_gone_before_it_was_held_is_not_counted() {
     drop(paused);
     watched.until(0, 1);
 
-    let (_, unclear) = unproven(watched.settle(&alone, &same(), LIMIT));
+    let (_, unclear) = unproven(watched.settle(&alone, after(LIMIT)));
     says(&unclear, &[&format!("process {} ", id.pid)]);
 }
 
@@ -356,8 +394,8 @@ fn a_member_that_was_gone_before_it_was_held_is_not_counted() {
 fn the_jobs_of_one_ledger_are_kept_apart() {
     let _quiet = quiet();
     let ledger = Ledger::start().unwrap();
-    let first = ledger.watch(new_job(), AdapterInstanceId(1)).unwrap();
-    let second = ledger.watch(new_job(), AdapterInstanceId(2)).unwrap();
+    let first = watch(&ledger, new_job(), AdapterInstanceId(1));
+    let second = watch(&ledger, new_job(), AdapterInstanceId(2));
     let of_first = Member::start(first.job(), &idle_program());
     let _of_second = Member::start(second.job(), &idle_program());
     first.until(1, 0);
@@ -366,12 +404,12 @@ fn the_jobs_of_one_ledger_are_kept_apart() {
     second.report(usize::try_from(of_first.process.id().pid).unwrap());
     second.until(1, 1);
 
-    let proof = proven(first.settle(&alone, &same(), LIMIT));
+    let proof = proven(first.settle(&alone, after(LIMIT)));
     assert_eq!(
         (proof.adapter(), proof.members()),
         (AdapterInstanceId(1), 1)
     );
-    let (_, unclear) = unproven(second.settle(&alone, &same(), LIMIT));
+    let (_, unclear) = unproven(second.settle(&alone, after(LIMIT)));
     says(&unclear, &["outside the job"]);
 }
 
@@ -387,10 +425,10 @@ fn a_ledger_whose_reader_stopped_proves_nothing() {
         ledger.stop_reader(panics);
         assert!(wait_until(LIMIT, || ledger.has_stopped()));
 
-        let (_, unclear) = unproven(watched.settle(&alone, &same(), LIMIT));
+        let (_, unclear) = unproven(watched.settle(&alone, after(LIMIT)));
         let reason = if panics { "unexpectedly" } else { "closed" };
         says(&unclear, &[reason]);
-        assert!(ledger.watch(new_job(), AdapterInstanceId(2)).is_err());
+        assert!(try_watch(&ledger, new_job(), AdapterInstanceId(2)).is_err());
     }
 }
 
@@ -403,15 +441,15 @@ fn a_full_ledger_proves_nothing() {
     let _first = Member::start(watched.job(), &idle_program());
     let _second = Member::start(watched.job(), &idle_program());
     watched.until(1, 1);
-    let (_, unclear) = unproven(watched.settle(&alone, &same(), LIMIT));
+    let (_, unclear) = unproven(watched.settle(&alone, after(LIMIT)));
     says(&unclear, &["more than 1 processes"]);
 
-    let mut tally = Tally::with_limit(new_job(), ADAPTER, 1).unwrap();
+    let mut tally = try_tally(new_job(), 1).unwrap();
     let _first = Member::start(tally.job(), &idle_program());
     let _second = Member::start(tally.job(), &idle_program());
     tally.look();
     assert_eq!(tally.counts(), (1, 1));
-    let (_, unclear) = unproven(tally.settle(&same(), LIMIT));
+    let (_, unclear) = unproven(tally.settle(after(LIMIT)));
     says(&unclear, &["more than 1 processes"]);
 }
 
@@ -432,12 +470,12 @@ fn counts_that_differ_or_are_unknown_prove_nothing() {
     let _member = Member::start(watched.job(), &idle_program());
     watched.until(1, 0);
     let short = Duration::from_millis(300);
-    let (_, unclear) = unproven(watched.settle_by(&alone, &same(), short, &|_| Ok(2)));
+    let (_, unclear) = unproven(watched.settle_by(&alone, after(short), &|_| Ok(2)));
     says(&unclear, &["counted 2", "heard of only 1"]);
-    let (_, unclear) = unproven(watched.settle_by(&alone, &same(), short, &|_| Ok(0)));
+    let (_, unclear) = unproven(watched.settle_by(&alone, after(short), &|_| Ok(0)));
     says(&unclear, &["holds 1", "counted only 0"]);
     let failing = |_: &Job| Err(io::Error::other("no count"));
-    let (_, unclear) = unproven(watched.settle_by(&alone, &same(), short, &failing));
+    let (_, unclear) = unproven(watched.settle_by(&alone, after(short), &failing));
     says(&unclear, &["cannot tell how many", "no count"]);
     // A count that changes after it matched.
     let calls = std::cell::Cell::new(0);
@@ -446,14 +484,14 @@ fn counts_that_differ_or_are_unknown_prove_nothing() {
         job.total_processes()
             .map(|count| count + u32::from(calls.get() > 1))
     };
-    let (_, unclear) = unproven(watched.settle_by(&alone, &same(), short, &changing));
+    let (_, unclear) = unproven(watched.settle_by(&alone, after(short), &changing));
     says(&unclear, &["instead of 1 meanwhile"]);
     // Somebody may start processes again: no proof either.
     let (_, unclear) =
-        unproven(watched.settle_by(&|| Ok(false), &same(), short, &Job::total_processes));
+        unproven(watched.settle_by(&|| Ok(false), after(short), &Job::total_processes));
     says(&unclear, &["may still start processes"]);
 
-    let proof = proven(watched.settle(&alone, &same(), LIMIT));
+    let proof = proven(watched.settle(&alone, after(LIMIT)));
     assert_eq!(proof.members(), 1);
 }
 
@@ -485,7 +523,7 @@ fn an_end_that_does_not_come_is_given_up_in_time() {
     watched.until(1, 0);
     let limit = Duration::from_millis(800);
     let started = Instant::now();
-    let (running, _) = unproven(watched.settle(&alone, &same(), limit));
+    let (running, _) = unproven(watched.settle(&alone, after(limit)));
     let took = started.elapsed();
     assert!(
         took >= limit && took < limit + Duration::from_secs(5),
@@ -499,7 +537,7 @@ fn an_end_that_does_not_come_is_given_up_in_time() {
         [debugged.process.id().pid]
     );
     debugged.let_end();
-    let _ = proven(watched.settle(&alone, &same(), LIMIT));
+    let _ = proven(watched.settle(&alone, after(LIMIT)));
 }
 
 /// Members that keep starting processes while the job is closed and ended: whatever comes of it,
@@ -515,7 +553,7 @@ fn members_that_keep_starting_processes_are_proved_only_once_nothing_runs() {
         member.tell("busy");
         member.expect("busy");
         std::thread::sleep(Duration::from_millis(200));
-        match watched.settle(&alone, &same(), LIMIT) {
+        match watched.settle(&alone, after(LIMIT)) {
             Settlement::Proven(proof) => {
                 assert!(!has_living_member(watched.job()));
                 assert!(proof.members() > 1);
@@ -539,19 +577,19 @@ fn only_a_new_job_is_watched() {
     let name = job_name(&SessionId::random().unwrap(), ADAPTER);
     let _made = Job::create(&name).unwrap();
     let opened = Job::open(&name).unwrap().unwrap();
-    let error = ledger.watch(opened, ADAPTER).unwrap_err();
+    let error = try_watch(&ledger, opened, ADAPTER).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
 
     let job = new_job();
     let _member = Member::start(&job, &idle_program());
-    let error = ledger.watch(job, ADAPTER).unwrap_err();
+    let error = try_watch(&ledger, job, ADAPTER).unwrap_err();
     assert!(
         error.to_string().contains("before it was watched"),
         "{error}"
     );
     let job = new_job();
     let _member = Member::start(&job, &idle_program());
-    let error = Tally::begin(job, ADAPTER).unwrap_err();
+    let error = try_tally(job, MEMBER_LIMIT).unwrap_err();
     assert!(
         error.to_string().contains("before the host held any"),
         "{error}"
@@ -565,7 +603,7 @@ fn only_a_new_job_is_watched() {
 #[test]
 fn a_process_that_a_host_finds_on_several_ways_is_held_once() {
     let _quiet = quiet();
-    let mut tally = Tally::begin(new_job(), ADAPTER).unwrap();
+    let mut tally = try_tally(new_job(), MEMBER_LIMIT).unwrap();
     let (suspended, member) = Member::suspended(tally.job(), &idle_program());
     tally.hold(&member.process);
     tally.hold_recorded(member.process.id());
@@ -574,7 +612,7 @@ fn a_process_that_a_host_finds_on_several_ways_is_held_once() {
     tally.look();
     assert_eq!(tally.counts(), (1, 0));
 
-    let proof = proven(tally.settle(&same(), LIMIT));
+    let proof = proven(tally.settle(after(LIMIT)));
     assert_eq!(proof.prover(), Prover::Host);
     assert_eq!((proof.adapter(), proof.members()), (ADAPTER, 1));
 }
@@ -583,22 +621,28 @@ fn a_process_that_a_host_finds_on_several_ways_is_held_once() {
 #[test]
 fn a_host_that_missed_a_member_proves_nothing() {
     let _quiet = quiet();
-    let mut tally = Tally::begin(new_job(), ADAPTER).unwrap();
+    let mut tally = try_tally(new_job(), MEMBER_LIMIT).unwrap();
     let member = Member::start(tally.job(), &short_program());
     assert!(member.process.wait(LIMIT).unwrap());
+    // A process that has ended can stay in the list of the job for a moment.
+    assert!(wait_until(LIMIT, || tally
+        .job()
+        .member_numbers()
+        .unwrap()
+        .is_empty()));
     tally.look();
     assert_eq!(tally.counts(), (0, 0));
-    let (_, unclear) = unproven(tally.settle(&same(), LIMIT));
+    let (_, unclear) = unproven(tally.settle(after(LIMIT)));
     says(&unclear, &["counted 1", "heard of only 0"]);
     // A recorded process that is gone before the host holds it.
-    let mut tally = Tally::begin(new_job(), ADAPTER).unwrap();
+    let mut tally = try_tally(new_job(), MEMBER_LIMIT).unwrap();
     let member = Member::start(tally.job(), &short_program());
     let id = member.process.id();
     assert!(member.process.wait(LIMIT).unwrap());
     drop(member);
     assert!(wait_until(LIMIT, || Process::find(id).unwrap().is_none()));
     tally.hold_recorded(id);
-    let (_, unclear) = unproven(tally.settle(&same(), LIMIT));
+    let (_, unclear) = unproven(tally.settle(after(LIMIT)));
     says(&unclear, &["was recorded", "had ended before"]);
 }
 
@@ -607,13 +651,13 @@ fn a_host_that_missed_a_member_proves_nothing() {
 fn a_host_waits_for_a_member_that_takes_its_rights_away() {
     let _hiding = hiding();
     give_up_debugging_others();
-    let mut tally = Tally::begin(new_job(), ADAPTER).unwrap();
+    let mut tally = try_tally(new_job(), MEMBER_LIMIT).unwrap();
     let mut debugged = Debugged::start(tally.job());
     tally.look();
     assert_eq!(tally.counts(), (1, 0));
     owner_rights_only(&debugged.child);
     tally.job().terminate().unwrap();
-    let (running, _) = unproven(tally.settle(&same(), Duration::from_secs(1)));
+    let (running, _) = unproven(tally.settle(after(Duration::from_secs(1))));
     assert_eq!(
         running
             .iter()
@@ -622,5 +666,235 @@ fn a_host_waits_for_a_member_that_takes_its_rights_away() {
         [debugged.process.id().pid]
     );
     debugged.let_end();
-    let _ = proven(tally.settle(&same(), LIMIT));
+    let _ = proven(tally.settle(after(LIMIT)));
+}
+
+/// O-1 of DBG1_WC3B1_REVIEW_R1.md, on the way that a proof is made: once `Job::end` has confirmed
+/// and every member is held and has ended, the job is looked at once more. A job that refuses new
+/// members no more, or a host that may start processes again, proves nothing.
+#[test]
+fn the_last_look_before_a_proof_is_made_on_the_way_to_it() {
+    let _quiet = quiet();
+    let ledger = Ledger::start().unwrap();
+    // Somebody with a handle to the job lets members join again, after the end closed it.
+    let watched = watched(&ledger);
+    let member = Member::start(watched.job(), &idle_program());
+    watched.until(1, 0);
+    let opened = std::cell::Cell::new(false);
+    let reopening = |job: &Job| {
+        if member.process.has_ended().unwrap() && !opened.replace(true) {
+            limit_to(job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE);
+        }
+        job.total_processes()
+    };
+    let (_, unclear) = unproven(watched.settle_by(&alone, after(LIMIT), &reopening));
+    assert!(opened.get());
+    says(&unclear, &["does not refuse new members"]);
+
+    // The host of the adapter may start processes again once the end has confirmed.
+    let watched = self::watched(&ledger);
+    let member = Member::start(watched.job(), &idle_program());
+    watched.until(1, 0);
+    let concluding = std::cell::Cell::new(false);
+    let starts = || Ok(!concluding.get());
+    let counting = |job: &Job| {
+        concluding.set(true);
+        job.total_processes()
+    };
+    let (_, unclear) = unproven(watched.settle_by(&starts, after(LIMIT), &counting));
+    assert!(member.process.has_ended().unwrap());
+    says(&unclear, &["may still start processes"]);
+
+    // A host's tally looks at its job in the same way.
+    let mut tally = try_tally(new_job(), MEMBER_LIMIT).unwrap();
+    let member = Member::start(tally.job(), &idle_program());
+    tally.look();
+    let opened = std::cell::Cell::new(false);
+    let reopening = |job: &Job| {
+        if !opened.replace(true) {
+            limit_to(job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE);
+        }
+        job.total_processes()
+    };
+    let (_, unclear) = unproven(tally.settle_by(after(LIMIT), &reopening));
+    assert!(member.process.has_ended().unwrap());
+    says(&unclear, &["does not refuse new members"]);
+}
+
+/// S-2 and S-3 of DBG1_WC3B1_REVIEW_R1.md: a ledger takes only the match of accounts that was made
+/// for its own session and adapter, and a host opens only the job that belongs to its binding. Its
+/// proof carries that binding.
+#[test]
+fn a_ledger_is_bound_to_one_job_from_its_start() {
+    let _quiet = quiet();
+    let (binding, same) = bound(ADAPTER);
+    let account = Account::current().unwrap();
+    let other_adapter = SameAccount::admit(
+        &binding.session,
+        AdapterInstanceId(2),
+        &account,
+        Ok(account.clone()),
+    )
+    .unwrap();
+    let (_, other_session) = bound(ADAPTER);
+    let made = Job::create(&binding.job()).unwrap();
+    for other in [&other_adapter, &other_session] {
+        let error = Tally::open(binding.clone(), other.clone()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+        let ledger = Ledger::start().unwrap();
+        let error = ledger
+            .watch(new_job(), binding.clone(), other.clone())
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+    }
+    // The job of another adapter is not there, and nothing else is opened in its place.
+    let (missing, missing_same) = bound(AdapterInstanceId(2));
+    assert!(Tally::open(missing, missing_same).unwrap().is_none());
+
+    let mut tally = Tally::open(binding.clone(), same).unwrap().unwrap();
+    let member = Member::start(&made, &idle_program());
+    tally.look();
+    assert_eq!(tally.counts(), (1, 0));
+    let proof = proven(tally.settle(after(LIMIT)));
+    assert!(member.process.has_ended().unwrap());
+    assert_eq!(proof.binding(), &binding);
+    assert_eq!(proof.members(), 1);
+    assert!(proof.is_in_time());
+}
+
+/// O-4 of DBG1_WC3B1_REVIEW_R1.md: a host takes only a job that has the limits that its owner gives
+/// it. One that lets processes leave, or that was closed already, is refused before anything runs.
+#[test]
+fn a_host_takes_only_a_job_as_its_owner_made_it() {
+    let _quiet = quiet();
+    let job = new_job();
+    limit_to(
+        &job,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+    );
+    let error = try_tally(job, MEMBER_LIMIT).unwrap_err();
+    says(&[error.to_string()], &["other limits"]);
+    let job = new_job();
+    job.close().unwrap();
+    let error = try_tally(job, MEMBER_LIMIT).unwrap_err();
+    says(&[error.to_string()], &["other limits"]);
+    let job = new_job();
+    limit_to(&job, 0);
+    assert!(try_tally(job, MEMBER_LIMIT).is_err());
+}
+
+/// S-6 of DBG1_WC3B1_REVIEW_R1.md: the end of a job has one deadline. While a member runs, nothing
+/// is proved however short it is, and the end gives up close to it. A proof that is made only after
+/// it is still a proof, and says that it is late.
+#[test]
+fn the_end_of_a_job_keeps_to_one_deadline() {
+    let _hiding = hiding();
+    give_up_debugging_others();
+    let ledger = Ledger::start().unwrap();
+    let watched = watched(&ledger);
+    let mut debugged = Debugged::start(watched.job());
+    watched.until(1, 0);
+    // Somebody else tells it to end, and its debugger keeps it from ending.
+    watched.job().terminate().unwrap();
+    for limit in [
+        Duration::ZERO,
+        Duration::from_millis(1),
+        Duration::from_millis(300),
+    ] {
+        let started = Instant::now();
+        let (running, _) = unproven(watched.settle(&alone, after(limit)));
+        let took = started.elapsed();
+        assert_eq!(running.len(), 1, "{limit:?}");
+        assert!(took < limit + Duration::from_secs(5), "{limit:?}: {took:?}");
+    }
+    debugged.let_end();
+    drop(watched);
+
+    let watched = self::watched(&ledger);
+    let deadline = after(Duration::from_millis(200));
+    let late = |job: &Job| {
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        std::thread::sleep(Duration::from_millis(10));
+        job.total_processes()
+    };
+    let proof = proven(watched.settle_by(&alone, deadline, &late));
+    assert!(!proof.is_in_time());
+    let proof = proven(self::watched(&ledger).settle(&alone, after(LIMIT)));
+    assert!(proof.is_in_time());
+}
+
+/// From the review R1 of DBG1-WC-3B-1 (O-2): what a job inside the watched one starts is a member
+/// of the watched one too, and is counted and proved with it.
+#[test]
+fn a_member_of_a_job_inside_the_job_is_held_and_counted() {
+    let _quiet = quiet();
+    let ledger = Ledger::start().unwrap();
+    let watched = watched(&ledger);
+    let inner = new_job();
+    let (suspended, member) = Member::suspended(watched.job(), &idle_child());
+    let handle = member.with_every_right();
+    // SAFETY: plain system call on open handles.
+    let assigned = unsafe {
+        windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(
+            inner.handle().as_raw_handle(),
+            handle.as_raw_handle(),
+        )
+    };
+    assert_ne!(assigned, 0, "{}", io::Error::last_os_error());
+    suspended.resume().unwrap();
+    // The command interpreter and what it starts.
+    watched.until(2, 0);
+    let proof = proven(watched.settle(&alone, after(LIMIT)));
+    assert_eq!(proof.members(), 2);
+    assert!(member.process.has_ended().unwrap());
+}
+
+/// From the review R1 of DBG1-WC-3B-1 (O-2): once a job is not watched any more, what is still
+/// reported about it changes nothing, also if it is reported under its old key, and the ledger
+/// goes on with the next job.
+#[test]
+fn reports_about_a_job_that_is_not_watched_any_more_change_nothing() {
+    let _quiet = quiet();
+    let ledger = Ledger::start().unwrap();
+    let name = job_name(&SessionId::random().unwrap(), ADAPTER);
+    let first = watch(&ledger, Job::create(&name).unwrap(), ADAPTER);
+    let still = Job::open(&name).unwrap().unwrap();
+    let key = first.key;
+    drop(first);
+    let member = Member::start(&still, &idle_program());
+    for _ in 0..2 {
+        ledger
+            .shared
+            .post(JOB_OBJECT_MSG_NEW_PROCESS, key, NOBODY)
+            .unwrap();
+    }
+    let next = watched(&ledger);
+    let other = Member::start(next.job(), &idle_program());
+    next.until(1, 0);
+    let proof = proven(next.settle(&alone, after(LIMIT)));
+    assert_eq!(proof.members(), 1);
+    assert!(other.process.has_ended().unwrap());
+    assert!(!ledger.has_stopped());
+    still.terminate().unwrap();
+    assert!(member.process.wait(LIMIT).unwrap());
+}
+
+/// From the review R1 of DBG1-WC-3B-1 (O-2): a member that a host could not hold, because it took
+/// its rights away before, keeps the end unproved, also after it has ended.
+#[test]
+fn a_member_that_a_host_could_not_hold_keeps_the_end_unproven() {
+    let _hiding = hiding();
+    let mut tally = try_tally(new_job(), MEMBER_LIMIT).unwrap();
+    let (suspended, member) = Member::suspended(tally.job(), &idle_program());
+    restrict(&member.with_every_right(), None);
+    tally.look();
+    assert_eq!(tally.counts(), (0, 1));
+    drop(suspended);
+    assert!(member.process.wait(LIMIT).unwrap());
+    // Once nothing holds it any more, `Job::end` alone would confirm.
+    let id = member.process.id();
+    drop(member);
+    assert!(wait_until(LIMIT, || matches!(Process::find(id), Ok(None))));
+    let (_, unclear) = unproven(tally.settle(after(LIMIT)));
+    says(&unclear, &["cannot be held"]);
 }

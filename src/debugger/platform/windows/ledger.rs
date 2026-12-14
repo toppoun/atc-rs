@@ -25,12 +25,22 @@
 //! A [`Proof`] is made here and nowhere else, and only if all of this holds at once: the job came
 //! from where it should and was watched before anything joined it, [`Job::end`] confirmed it, the
 //! job is still closed and nobody else starts processes in it, every member that the job counted
-//! is held and has ended, and the processes involved run with the same account. Both kinds of
-//! proof rest on behaviour of Windows that is not documented, part of which [`Job::end`] relies on
-//! too, so the two checks are not independent there: that a process does not end while one of its
-//! calls still makes a child, and that a closed job refuses every new member (DBG1_WC3_DESIGN.md
-//! 2.3). The counts rest on `TotalProcesses`, which is documented, but whose exact counting of
-//! refused starts is not.
+//! is held and has ended, and the processes involved run with the same account.
+//!
+//! A ledger is bound from its start to one job of one session ([`Binding`]) and to the match of
+//! accounts for that adapter ([`SameAccount`]), and its proof carries that binding. Whatever records
+//! a proof takes the session, the adapter, the generation, the nonce, and the start of Windows from
+//! there and compares them with its own, so that a proof is never recorded for another job (S-2 to
+//! S-4 of DBG1_WC3B1_REVIEW_R1.md). A host does not even name its job: [`Tally::open`] opens the one
+//! of its binding. A proof also says whether it came in time: one that came after the deadline
+//! that the end was given is still one that every process has ended, but nothing that had to happen
+//! by then may rest on it (S-6).
+//!
+//! Both kinds of proof rest on behaviour of Windows that is not documented, part of which
+//! [`Job::end`] relies on too, so the two checks are not independent there: that a process does not
+//! end while one of its calls still makes a child, and that a closed job refuses every new member
+//! (DBG1_WC3_DESIGN.md 2.3). The counts rest on `TotalProcesses`, which is documented, but whose
+//! exact counting of refused starts is not.
 
 use std::collections::HashMap;
 use std::io;
@@ -49,10 +59,10 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use super::account::{Account, SameAccount, Support};
-use super::job::{Ending, Job, Origin};
+use super::job::{Ending, Job, Origin, job_name};
 use super::process::Process;
 use crate::debugger::bridge::ProcessId;
-use crate::debugger::types::AdapterInstanceId;
+use crate::debugger::types::{AdapterInstanceId, ExecutionGeneration, Nonce, SessionId};
 
 /// How many members one job may have had. Each one is held until the end is proved, and one that
 /// has ended still costs about 5 to 8 KB of kernel memory and 65 to 82 KB of commit
@@ -68,16 +78,47 @@ const PAUSE: Duration = Duration::from_millis(5);
 /// The completion key that stops the reader. Jobs have the others.
 const STOP: usize = 0;
 
+/// Which job a ledger is about: the one of `adapter` in `session`, made for `generation`, while
+/// Windows ran since `boot`. `nonce` is the one that the host of the adapter registered with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::debugger) struct Binding {
+    pub(in crate::debugger) session: SessionId,
+    pub(in crate::debugger) adapter: AdapterInstanceId,
+    pub(in crate::debugger) nonce: Nonce,
+    pub(in crate::debugger) generation: ExecutionGeneration,
+    pub(in crate::debugger) boot: String,
+}
+
+impl Binding {
+    /// The name of the job.
+    pub(in crate::debugger) fn job(&self) -> String {
+        job_name(&self.session, self.adapter)
+    }
+
+    /// Whether `same` was checked for the host of this adapter.
+    fn admits(&self, same: &SameAccount) -> io::Result<()> {
+        if *same.session() == self.session && same.adapter() == self.adapter {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the accounts were compared for another adapter",
+        ))
+    }
+}
+
 /// That every process that ever was in a job has ended, and that no other one can join it. Only
-/// this module makes one; see there for what that takes.
+/// this module makes one; see there for what that takes. It cannot be copied: whoever uses it
+/// takes it.
 #[derive(Debug)]
 #[must_use]
 pub(in crate::debugger) struct Proof {
     prover: Prover,
-    adapter: AdapterInstanceId,
+    binding: Binding,
     members: usize,
     account: Account,
     support: Support,
+    in_time: bool,
 }
 
 /// Who proved it, and so how it heard of the members.
@@ -95,7 +136,18 @@ impl Proof {
     }
 
     pub(in crate::debugger) fn adapter(&self) -> AdapterInstanceId {
-        self.adapter
+        self.binding.adapter
+    }
+
+    /// The job that this is about.
+    pub(in crate::debugger) fn binding(&self) -> &Binding {
+        &self.binding
+    }
+
+    /// Whether it was made by the deadline that the end was given. One that came later is still a
+    /// proof, but not for what had to be done by then.
+    pub(in crate::debugger) fn is_in_time(&self) -> bool {
+        self.in_time
     }
 
     /// How many processes were in the job.
@@ -324,14 +376,29 @@ struct Sources<'a> {
     may_hear_more: bool,
 }
 
+/// Why nothing was proved: what ran at the limit, and what else could not be told.
+struct Unproved {
+    running: Vec<ProcessId>,
+    unclear: Vec<String>,
+}
+
+impl Unproved {
+    fn because(unclear: Vec<String>) -> Self {
+        Self {
+            running: Vec::new(),
+            unclear,
+        }
+    }
+}
+
 /// After [`Job::end`] confirmed: waits until every member that the job counted is held and has
 /// ended, then checks once more that nothing joined meanwhile and nothing can join any more.
 /// Returns how many members there were.
-fn conclude(sources: &Sources<'_>, deadline: Instant) -> Result<usize, Settlement> {
+fn conclude(sources: &Sources<'_>, deadline: Instant) -> Result<usize, Unproved> {
     let left = || deadline.saturating_duration_since(Instant::now());
     loop {
         if let Some(reason) = (sources.deaf)() {
-            return Err(Settlement::unproven(vec![reason]));
+            return Err(Unproved::because(vec![reason]));
         }
         let verdict = match sources.members.lock() {
             Ok(members) => members.judge((sources.counted)(sources.job)),
@@ -339,7 +406,7 @@ fn conclude(sources: &Sources<'_>, deadline: Instant) -> Result<usize, Settlemen
         };
         let (running, missing) = match verdict {
             Verdict::Complete(count) => return recheck(sources, count),
-            Verdict::Never(reasons) => return Err(Settlement::unproven(reasons)),
+            Verdict::Never(reasons) => return Err(Unproved::because(reasons)),
             Verdict::Waiting { running, missing } => (running, missing),
         };
         let gives_up = missing.is_some() && !sources.may_hear_more;
@@ -348,7 +415,7 @@ fn conclude(sources: &Sources<'_>, deadline: Instant) -> Result<usize, Settlemen
             if !running.is_empty() {
                 unclear.push("processes of the job had not ended in time".into());
             }
-            return Err(Settlement::Unproven { running, unclear });
+            return Err(Unproved { running, unclear });
         }
         std::thread::sleep(left().min(PAUSE));
     }
@@ -356,8 +423,8 @@ fn conclude(sources: &Sources<'_>, deadline: Instant) -> Result<usize, Settlemen
 
 /// The last checks before a proof: the job is still closed, nobody else starts processes in it,
 /// it counts what it counted before, and the ledger still holds those and nothing unclear.
-fn recheck(sources: &Sources<'_>, count: usize) -> Result<usize, Settlement> {
-    let failed = |reason: String| Err(Settlement::unproven(vec![reason]));
+fn recheck(sources: &Sources<'_>, count: usize) -> Result<usize, Unproved> {
+    let failed = |reason: String| Err(Unproved::because(vec![reason]));
     match sources.job.is_closed() {
         Ok(true) => {}
         Ok(false) => return failed("the job does not refuse new members any more".into()),
@@ -394,33 +461,38 @@ fn recheck(sources: &Sources<'_>, count: usize) -> Result<usize, Settlement> {
     }
     match sources.members.lock() {
         Ok(members) if members.held.len() == count && members.unclear.is_empty() => Ok(count),
-        Ok(members) => Err(Settlement::unproven(members.reasons())),
+        Ok(members) => Err(Unproved::because(members.reasons())),
         Err(_) => failed("the ledger failed".into()),
     }
 }
 
-/// Ends the job, and proves that all of its members have ended, if it can.
+/// Ends the job, and proves that all of its members have ended, if it can by `deadline`. The
+/// deadline is the one of the whole end, and every step gets what is left of it. The last look
+/// can still take a moment after it, and a proof that comes then says so.
 fn settle(
     sources: &Sources<'_>,
     prover: Prover,
-    adapter: AdapterInstanceId,
+    binding: &Binding,
     same: &SameAccount,
-    limit: Duration,
+    deadline: Instant,
 ) -> Settlement {
-    let deadline = Instant::now() + limit;
-    if let Ending::Unconfirmed { running, unclear } = sources.job.end(sources.nobody_starts, limit)
-    {
+    if let Err(error) = binding.admits(same) {
+        return Settlement::unproven(vec![error.to_string()]);
+    }
+    let left = deadline.saturating_duration_since(Instant::now());
+    if let Ending::Unconfirmed { running, unclear } = sources.job.end(sources.nobody_starts, left) {
         return Settlement::Unproven { running, unclear };
     }
     match conclude(sources, deadline) {
         Ok(members) => Settlement::Proven(Proof {
             prover,
-            adapter,
+            binding: binding.clone(),
             members,
             account: same.account().clone(),
             support: same.support(),
+            in_time: Instant::now() <= deadline,
         }),
-        Err(settlement) => settlement,
+        Err(Unproved { running, unclear }) => Settlement::Unproven { running, unclear },
     }
 }
 
@@ -456,7 +528,8 @@ struct State {
 #[derive(Debug)]
 struct Entry {
     job: Job,
-    adapter: AdapterInstanceId,
+    binding: Binding,
+    same: SameAccount,
     members: Mutex<Members>,
 }
 
@@ -538,14 +611,16 @@ impl Ledger {
         })
     }
 
-    /// Starts to hold the members of `job` for `adapter`. The job must be one that this process
-    /// has just made, and nothing may have been started in it yet: what joined before was not
-    /// reported, so a job that counts a member already is refused. Each job has a key of its own,
-    /// so the members of one are never taken for those of another.
+    /// Starts to hold the members of `job`, which this process has just made under the name of
+    /// `binding`, and in which nothing may have been started yet: what joined before was not
+    /// reported, so a job that counts a member already is refused. `same` is the match of the
+    /// session with the host of the same adapter. Each job has a key of its own, so the members of
+    /// one are never taken for those of another.
     pub(in crate::debugger) fn watch(
         &self,
         job: Job,
-        adapter: AdapterInstanceId,
+        binding: Binding,
+        same: SameAccount,
     ) -> io::Result<Watched> {
         if job.origin() != Origin::Made {
             return Err(io::Error::new(
@@ -553,9 +628,11 @@ impl Ledger {
                 "only a job that this process made can be watched",
             ));
         }
+        binding.admits(&same)?;
         let entry = Arc::new(Entry {
             job,
-            adapter,
+            binding,
+            same,
             members: Mutex::new(Members::new(self.shared.limit)),
         });
         let key = {
@@ -687,27 +764,29 @@ impl Watched {
     }
 
     pub(in crate::debugger) fn adapter(&self) -> AdapterInstanceId {
-        self.entry.adapter
+        self.entry.binding.adapter
+    }
+
+    pub(in crate::debugger) fn binding(&self) -> &Binding {
+        &self.entry.binding
     }
 
     /// Ends every process of the job, and proves that all of them have ended, if that can be done
-    /// within `limit`. `nobody_starts` is what [`Job::end`] takes: whether the host of the adapter
-    /// no longer starts processes. `same` is that the host and the session run with one account.
+    /// by `deadline`. `nobody_starts` is what [`Job::end`] takes: whether the host of the adapter
+    /// no longer starts processes.
     pub(in crate::debugger) fn settle(
         &self,
         nobody_starts: &dyn Fn() -> io::Result<bool>,
-        same: &SameAccount,
-        limit: Duration,
+        deadline: Instant,
     ) -> Settlement {
-        self.settle_by(nobody_starts, same, limit, &Job::total_processes)
+        self.settle_by(nobody_starts, deadline, &Job::total_processes)
     }
 
     /// `counted` tells how many processes the job had.
     fn settle_by(
         &self,
         nobody_starts: &dyn Fn() -> io::Result<bool>,
-        same: &SameAccount,
-        limit: Duration,
+        deadline: Instant,
         counted: &dyn Fn(&Job) -> io::Result<u32>,
     ) -> Settlement {
         let sources = Sources {
@@ -718,7 +797,14 @@ impl Watched {
             deaf: &|| self.shared.stopped(),
             may_hear_more: true,
         };
-        settle(&sources, Prover::Owner, self.entry.adapter, same, limit)
+        let entry = &self.entry;
+        settle(
+            &sources,
+            Prover::Owner,
+            &entry.binding,
+            &entry.same,
+            deadline,
+        )
     }
 }
 
@@ -737,17 +823,36 @@ impl Drop for Watched {
 #[derive(Debug)]
 pub(in crate::debugger) struct Tally {
     job: Job,
-    adapter: AdapterInstanceId,
+    binding: Binding,
+    same: SameAccount,
     members: Mutex<Members>,
 }
 
 impl Tally {
-    /// Starts to hold the members of the job of `adapter`, before the host starts anything in it.
-    pub(in crate::debugger) fn begin(job: Job, adapter: AdapterInstanceId) -> io::Result<Self> {
-        Self::with_limit(job, adapter, MEMBER_LIMIT)
+    /// Opens the job of `binding` and starts to hold its members at once, before the host starts
+    /// anything in it (S-3 of DBG1_WC3B1_REVIEW_R1.md). `same` is the match of the session with
+    /// this host. `None` if nobody has a handle to the job any more: its owner ended it, or never
+    /// made it.
+    pub(in crate::debugger) fn open(
+        binding: Binding,
+        same: SameAccount,
+    ) -> io::Result<Option<Self>> {
+        binding.admits(&same)?;
+        let Some(job) = Job::open(&binding.job())? else {
+            return Ok(None);
+        };
+        Self::begin(job, binding, same, MEMBER_LIMIT).map(Some)
     }
 
-    fn with_limit(job: Job, adapter: AdapterInstanceId, limit: usize) -> io::Result<Self> {
+    /// Takes a job that nothing has joined yet, and that its owner made for this: it ends with the
+    /// last handle, and none of its processes may leave it (O-4 of DBG1_WC3B1_REVIEW_R1.md).
+    fn begin(job: Job, binding: Binding, same: SameAccount, limit: usize) -> io::Result<Self> {
+        binding.admits(&same)?;
+        if !job.is_as_made()? {
+            return Err(io::Error::other(
+                "the job of the adapter has other limits than its owner gives it",
+            ));
+        }
         let counted = job.total_processes()?;
         if counted != 0 {
             return Err(io::Error::other(format!(
@@ -756,13 +861,18 @@ impl Tally {
         }
         Ok(Self {
             job,
-            adapter,
+            binding,
+            same,
             members: Mutex::new(Members::new(limit)),
         })
     }
 
     pub(in crate::debugger) fn job(&self) -> &Job {
         &self.job
+    }
+
+    pub(in crate::debugger) fn binding(&self) -> &Binding {
+        &self.binding
     }
 
     /// Holds a process that the host started.
@@ -837,21 +947,19 @@ impl Tally {
     }
 
     /// Like [`Watched::settle`]. The host starts nothing any more, and nothing else does.
-    pub(in crate::debugger) fn settle(
-        &mut self,
-        same: &SameAccount,
-        limit: Duration,
-    ) -> Settlement {
-        self.settle_by(same, limit, &Job::total_processes)
+    pub(in crate::debugger) fn settle(&mut self, deadline: Instant) -> Settlement {
+        self.settle_by(deadline, &Job::total_processes)
     }
 
     fn settle_by(
         &mut self,
-        same: &SameAccount,
-        limit: Duration,
+        deadline: Instant,
         counted: &dyn Fn(&Job) -> io::Result<u32>,
     ) -> Settlement {
-        // What still runs is held before it is told to end.
+        // What still runs is held before it is told to end, and the job is closed before the last
+        // look, so that nothing can join after it (O-3 of DBG1_WC3B1_REVIEW_R1.md). If closing
+        // fails, `Job::end` fails at it again and confirms nothing.
+        let _ = self.job.close();
         self.look();
         let sources = Sources {
             job: &self.job,
@@ -861,7 +969,7 @@ impl Tally {
             deaf: &|| None,
             may_hear_more: false,
         };
-        settle(&sources, Prover::Host, self.adapter, same, limit)
+        settle(&sources, Prover::Host, &self.binding, &self.same, deadline)
     }
 }
 

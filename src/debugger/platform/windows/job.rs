@@ -224,6 +224,20 @@ impl Job {
 
     /// Whether the job is still closed the way [`Job::end`] closes it.
     pub(super) fn is_closed(&self) -> io::Result<bool> {
+        let basic = self.limits()?.BasicLimitInformation;
+        Ok(
+            basic.LimitFlags & JOB_OBJECT_LIMIT_ACTIVE_PROCESS != 0
+                && basic.ActiveProcessLimit == 0,
+        )
+    }
+
+    /// Whether the job has exactly the limits that [`Job::create`] gives it: it ends everything
+    /// with its last handle, no process may leave it, and it has not been closed yet.
+    pub(super) fn is_as_made(&self) -> io::Result<bool> {
+        Ok(self.limits()?.BasicLimitInformation.LimitFlags == JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+    }
+
+    fn limits(&self) -> io::Result<JOBOBJECT_EXTENDED_LIMIT_INFORMATION> {
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         // SAFETY: an open handle and a valid output of the stated size.
         let asked = unsafe {
@@ -238,11 +252,7 @@ impl Job {
         if asked == 0 {
             return Err(io::Error::last_os_error());
         }
-        let basic = limits.BasicLimitInformation;
-        Ok(
-            basic.LimitFlags & JOB_OBJECT_LIMIT_ACTIVE_PROCESS != 0
-                && basic.ActiveProcessLimit == 0,
-        )
+        Ok(limits)
     }
 
     /// Whether the process is or was in this job. A process never leaves one.
@@ -490,7 +500,7 @@ impl Job {
 
     /// From now on the system refuses every process that would join the job, whoever starts it:
     /// a member, also one in a job inside this one, or somebody with a handle.
-    fn close(&self) -> io::Result<()> {
+    pub(super) fn close(&self) -> io::Result<()> {
         // With this flag, the number of active processes that the job may have is the one in the
         // same structure, which is 0. Those that are in it stay.
         self.set_limits(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS)

@@ -1,10 +1,11 @@
 //! Windows: access lists, `LockFileEx`, process handles, job objects, and named pipes; the accounts
-//! that processes run with, and the ledgers that prove that every process of a job has ended. The
-//! adapter host, the owner, and what a later atc can conclude when both are gone are still
-//! missing, so no session can be started yet.
+//! that processes run with, the ledgers that prove that every process of a job has ended, and the
+//! adapter host. The owner, the debug adapter itself, and what a later atc can conclude when the
+//! owner and the host are both gone are still missing, so no session can be started yet.
 
 pub(in crate::debugger) mod access;
 pub(in crate::debugger) mod account;
+pub(in crate::debugger) mod host;
 pub(in crate::debugger) mod job;
 pub(in crate::debugger) mod ledger;
 pub(in crate::debugger) mod lock;

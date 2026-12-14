@@ -11,7 +11,11 @@
 //!
 //! Supported are the ordinary rights of a user. Elevated processes on both sides are a candidate
 //! that no elevated system has confirmed (NOT RUN). Other integrity levels, restricted tokens, and
-//! app containers are not supported. An account that cannot be read is refused.
+//! app containers are not supported. An account that cannot be read is refused, also when only one
+//! of its parts cannot be read: no part is taken to have a value that it was not read to have.
+//!
+//! A match is always one of a session and one adapter of it ([`SameAccount`]), so that what was
+//! checked for one host is not taken for another one (S-2 of DBG1_WC3B1_REVIEW_R1.md).
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -19,14 +23,15 @@ use std::io;
 use std::os::windows::io::{AsRawHandle as _, BorrowedHandle, FromRawHandle as _, OwnedHandle};
 
 use windows_sys::Win32::Security::{
-    GetLengthSid, GetTokenInformation, IsTokenRestricted, TOKEN_ELEVATION, TOKEN_INFORMATION_CLASS,
+    GetLengthSid, GetTokenInformation, TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS,
     TOKEN_MANDATORY_LABEL, TOKEN_OWNER, TOKEN_QUERY, TOKEN_STATISTICS, TOKEN_USER, TokenElevation,
-    TokenIntegrityLevel, TokenIsAppContainer, TokenOwner, TokenSessionId, TokenStatistics,
-    TokenUser,
+    TokenIntegrityLevel, TokenIsAppContainer, TokenOwner, TokenRestrictedSids, TokenSessionId,
+    TokenStatistics, TokenUser,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 use super::access;
+use crate::debugger::types::{AdapterInstanceId, SessionId};
 
 /// The last part of the identifier of an integrity level.
 const MEDIUM: u32 = 0x2000;
@@ -90,21 +95,52 @@ impl fmt::Display for Refusal {
     }
 }
 
-/// Two processes run with the same account, and it is supported. Only [`Account::admit`] makes
-/// this, so whatever needs both to run alike can ask for it.
+/// The host of one adapter runs with the same account as its session, and it is supported. Only
+/// [`SameAccount::admit`] makes this, and it is only about that session and that adapter: a ledger
+/// takes it for the job of the same adapter only (S-2 of DBG1_WC3B1_REVIEW_R1.md).
 #[derive(Debug, Clone)]
 pub(in crate::debugger) struct SameAccount {
+    /// The account of the host.
     account: Account,
     support: Support,
+    session: SessionId,
+    adapter: AdapterInstanceId,
 }
 
 impl SameAccount {
+    /// Whether the host of `adapter` of `session` may take part. `session_account` is what the
+    /// session recorded, and `host` what the host read for itself, which is the host's own account
+    /// when the host asks, and what it recorded when the owner does.
+    pub(in crate::debugger) fn admit(
+        session: &SessionId,
+        adapter: AdapterInstanceId,
+        session_account: &Account,
+        host: io::Result<Account>,
+    ) -> Result<Self, Refusal> {
+        let support = Account::check(session_account, host.as_ref())?;
+        let account = host.map_err(|error| Refusal::Unreadable(error.to_string()))?;
+        Ok(Self {
+            account,
+            support,
+            session: session.clone(),
+            adapter,
+        })
+    }
+
     pub(in crate::debugger) fn account(&self) -> &Account {
         &self.account
     }
 
     pub(in crate::debugger) fn support(&self) -> Support {
         self.support
+    }
+
+    pub(in crate::debugger) fn session(&self) -> &SessionId {
+        &self.session
+    }
+
+    pub(in crate::debugger) fn adapter(&self) -> AdapterInstanceId {
+        self.adapter
     }
 }
 
@@ -149,8 +185,11 @@ impl Account {
         // SAFETY: as above.
         let logon = unsafe { (*statistics.as_ptr().cast::<TOKEN_STATISTICS>()).AuthenticationId };
         let session = information(token, TokenSessionId)?;
-        // SAFETY: plain system call on an open token.
-        let restricted = unsafe { IsTokenRestricted(token.as_raw_handle()) } != 0;
+        // `IsTokenRestricted` answers "not restricted" also when it fails (S-1 of
+        // DBG1_WC3B1_REVIEW_R1.md), so the restricting identifiers are read like the rest.
+        let restricting = information(token, TokenRestrictedSids)?;
+        // SAFETY: as above.
+        let restricted = unsafe { (*restricting.as_ptr().cast::<TOKEN_GROUPS>()).GroupCount } != 0;
         Ok(Self {
             user,
             owner,
@@ -181,23 +220,22 @@ impl Account {
         }
     }
 
-    /// Whether a process may take part in the session whose account is `session`. `process` is
-    /// what the process read for itself; for the account of the session itself, it is that one.
-    pub(in crate::debugger) fn admit(
+    /// Whether a process may take part in the session whose account is `session`, and how it is
+    /// supported. `process` is what the process read for itself. This is for a process that is no
+    /// host, or for a host before it has an adapter number; whatever is proved about the processes
+    /// of an adapter takes a [`SameAccount`].
+    pub(in crate::debugger) fn check(
         session: &Self,
-        process: io::Result<Self>,
-    ) -> Result<SameAccount, Refusal> {
+        process: Result<&Self, &io::Error>,
+    ) -> Result<Support, Refusal> {
         let process = process.map_err(|error| Refusal::Unreadable(error.to_string()))?;
         let support = session.support().map_err(Refusal::Unsupported)?;
         process.support().map_err(Refusal::Unsupported)?;
-        let different = session.differences(&process);
+        let different = session.differences(process);
         if !different.is_empty() {
             return Err(Refusal::Different(different));
         }
-        Ok(SameAccount {
-            account: process,
-            support,
-        })
+        Ok(support)
     }
 
     /// The names of what differs, in the words of the user.

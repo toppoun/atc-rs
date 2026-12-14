@@ -46,6 +46,11 @@ pub(in crate::debugger::platform::windows) fn new_job() -> Job {
     Job::create(&unused_name()).unwrap()
 }
 
+/// Gives the job these limits, as any process with a handle to it can.
+pub(in crate::debugger::platform::windows) fn limit_to(job: &Job, flags: u32) {
+    job.set_limits(flags).unwrap();
+}
+
 /// What to tell [`Job::end`] if no other process has a handle to the job.
 pub(in crate::debugger::platform::windows) fn alone() -> io::Result<bool> {
     Ok(true)
