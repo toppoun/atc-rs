@@ -9,17 +9,17 @@
 //!
 //! - how an adapter ended, judged from what is known once its host is gone.
 //!
-//! Only macOS has all of them. Windows has the locks, the sinks, the process identities, the job
-//! objects, the accounts, the ledgers, the adapter host, and what the owner of a session and a later
-//! atc conclude about what is left (`reclaim`), but not the owner itself, which uses all of that. It
-//! also decides who may use the state directory, which Unix does with the mode of each directory.
+//! macOS and Windows have all of them. Windows has job objects, accounts, and ledgers besides, and
+//! what the owner of a session and a later atc conclude about what is left (`reclaim`). It also
+//! decides who may use the state directory, which Unix does with the mode of each directory. Its
+//! debug adapter comes with DBG1-WD, so no session can be started there yet.
 //!
 //! **Whose word says that the processes of an adapter are gone differs** (N-1 of
 //! DBG1_WC3B2_REVIEW_R1.md). On macOS, a host that recorded `left.reclaimed` saw everything end
 //! (`host_proved_end`). On Windows, the owner of a session relies only on the proof of its own
 //! ledger while it runs, and a later atc takes the record of a host only once the owner is gone and
-//! the record fits the session in every respect (`reclaim`). So Windows has no `host_proved_end`, and
-//! the owner does not compile there until it uses the functions of `reclaim` in its place.
+//! the record fits the session in every respect (`reclaim`). So Windows has no `host_proved_end`:
+//! its owner uses the functions of `reclaim` in its place (`owner_windows.rs`).
 
 use super::bridge::AdapterEnd;
 
@@ -82,20 +82,27 @@ mod windows;
 #[cfg(windows)]
 pub(super) use windows::access;
 
-// For the owner of a session, which Windows does not have yet, and the command of its host.
+// For the owner of a session and the command of its host.
 #[cfg(windows)]
-#[allow(unused_imports)]
 pub(super) use windows::{
-    account::{Account, Refusal, SameAccount, Support},
+    account::{Account, SameAccount, Support},
     host,
-    job::{END_LIMIT, Ending, Job, job_name},
-    ledger::{Binding, Ledger, Proof, Prover, Settlement, Tally, Watched},
+    job::{END_LIMIT, Job},
+    ledger::{Binding, Ledger, Proof, Watched},
     lock::{FileLock, is_locked},
-    pipe::{FINISH_LIMIT, Finished, Sinks, pipe_name},
+    pipe::{FINISH_LIMIT, Sinks},
     process::{EditorProcess, Process, boot_session, process_number_in_use},
     reclaim::{
-        Deadline, EDITOR_LIMIT, Earlier, EndOfJob, Ended, Grants, REPLACEMENT_LIMIT, Reclaimed,
-        Replaced, end_generation, examine, judge_end, remove_earlier, remove_owned, replace,
+        Deadline, EDITOR_LIMIT, Earlier, EndOfJob, Grants, Output, REPLACEMENT_LIMIT, Reclaimed,
+        Recovery, end_generation, examine, judge_end, remove_earlier, remove_owned, replace,
     },
-    spawn::{Launch, Suspended},
+};
+
+#[cfg(all(test, windows))]
+pub(super) use windows::{
+    job::job_name,
+    job::tests::{Debugged, restrict},
+    pipe::pipe_name,
+    pipe::tests::{Observed, observe},
+    test_support,
 };

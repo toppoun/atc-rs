@@ -626,4 +626,4 @@ fn wide(name: &str) -> Vec<u16> {
 }
 
 #[cfg(test)]
-pub(super) mod tests;
+pub(in crate::debugger) mod tests;

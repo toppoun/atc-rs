@@ -1,6 +1,6 @@
-# DBG1-WC-3A: Windows デバッガの回収契約とホストの設計（承認済みの設計と WC-3B-1〜WC-3B-3 の記録）
+# DBG1-WC-3A: Windows デバッガの回収契約とホストの設計（承認済みの設計と WC-3B-1〜WC-3B-3・WC-4 の記録）
 
-開発者向け。2026-12-13 の DBG1-WC-3A の成果物です。WC-3 を、設計と必要な実測（WC-3A）と、実装（WC-3B）に分けました。**設計は同日に追加条件付きで承認されました。承認の条件（0.1）は本文に優先します。** WC-3B は 3 段階に分け、WC-3B-1（権限の構成・台帳・回収の証明）を実装しました（18 章）。WC-3B-1 は独立レビュー R1 で、必須の修正なしに承認されました（[DBG1_WC3B1_REVIEW_R1.md](DBG1_WC3B1_REVIEW_R1.md)。後の段階の必須の条件は 18.11）。WC-3B-2（Windows のホスト）は実装し、独立レビュー R1 で、必須の修正なしに承認されました（19 章、[DBG1_WC3B2_REVIEW_R1.md](DBG1_WC3B2_REVIEW_R1.md)。後の段階の必須の条件は 19.11）。WC-3B-3（回収の判定・終わり方の判定・削除・パイプの期限付きの終了）は 2026-12-14 に実装し、独立レビュー R1 で、製品の必須の修正なしに承認されました（20 章、[DBG1_WC3B3_REVIEW_R1.md](DBG1_WC3B3_REVIEW_R1.md)。WC-4 への必須の条件は 20.9）。これで WC-3 は完了しました。承認された内容は [DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) の 2.5・3.2〜3.4・6.4・15.11 に統合しました。
+開発者向け。2026-12-13 の DBG1-WC-3A の成果物です。WC-3 を、設計と必要な実測（WC-3A）と、実装（WC-3B）に分けました。**設計は同日に追加条件付きで承認されました。承認の条件（0.1）は本文に優先します。** WC-3B は 3 段階に分け、WC-3B-1（権限の構成・台帳・回収の証明）を実装しました（18 章）。WC-3B-1 は独立レビュー R1 で、必須の修正なしに承認されました（[DBG1_WC3B1_REVIEW_R1.md](DBG1_WC3B1_REVIEW_R1.md)。後の段階の必須の条件は 18.11）。WC-3B-2（Windows のホスト）は実装し、独立レビュー R1 で、必須の修正なしに承認されました（19 章、[DBG1_WC3B2_REVIEW_R1.md](DBG1_WC3B2_REVIEW_R1.md)。後の段階の必須の条件は 19.11）。WC-3B-3（回収の判定・終わり方の判定・削除・パイプの期限付きの終了）は 2026-12-14 に実装し、独立レビュー R1 で、製品の必須の修正なしに承認されました（20 章、[DBG1_WC3B3_REVIEW_R1.md](DBG1_WC3B3_REVIEW_R1.md)。WC-4 への必須の条件は 20.9）。これで WC-3 は完了しました。承認された内容は [DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) の 2.5・3.2〜3.4・6.4・15.11 に統合しました。WC-4（所有者の統合）は 2026-12-14 に実装し、独立レビュー R1 で、製品の必須の修正なしに承認されました（21 章、[DBG1_WC4_REVIEW_R1.md](DBG1_WC4_REVIEW_R1.md)。要約は 21.11）。これで WC（WC-1〜WC-4）は完了しました。
 
 - 基準: `feat/interactive-debugger` の `dad5e77`（origin と一致、作業ツリーは変更なしで開始）。
 - 現行の契約の正本は [DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md)（以下「仕様」）です。macOS の動作は [DBG1_SPEC.md](DBG1_SPEC.md) が正本で、この案は変えません。
@@ -1290,3 +1290,212 @@ WC-3B-1・WC-3B-2 からの S-5・S-7・S-8・S-9・N-3・N-5 は、そのまま
 - 新しいテストの 11 件が、昇格して動く CI の runner で失敗することを、`Account` を昇格に見せる写しで確かめました。製品は管理者どうしの構成を設計どおりに拒否しており、テストが通常の権限を前提にしていた。`reclaim` のテストは通常の権限の `account` を自分で作り、`host` のテストはホストが実際に動いた構成を期待値にした（T-2。期待値は緩めていない）。
 - T-1・T-2 はテストだけの修正で、実装とは別のコミットにしました。
 - WC-4 への必須の申し送りに C-9 と C-2 の補足を加えました（20.9）。任意の改善は O-1〜O-5 です。
+
+## 21. WC-4 の実装（2026-12-14）
+
+基準は `d332663`（origin と一致、作業ツリーは変更なしで開始）。この章は実装担当の記録です（21.10 まで）。独立レビュー R1 の結果は 21.11 と [DBG1_WC4_REVIEW_R1.md](DBG1_WC4_REVIEW_R1.md) にあります。範囲は、20.9 の C-1〜C-9、[DBG1_WC3B3_REVIEW_R1.md](DBG1_WC3B3_REVIEW_R1.md) 8 章の一覧、任意の改善 O-1〜O-4（WC-4 の指示で必須）、WC-1・WC-2・WB からの申し送り（L-4・N-3、`store.lock` の共有違反、`NoticeReader`、4 回以上重なった Restart の予告、`build.lock`、入力と `main.exe` の保持、`EditorProcess` と `judge_end`、`CTRL_CLOSE_EVENT`、R2-1）です。Windows の所有者の内部の経路は完成しましたが、**一般の利用者は Windows でデバッグを開始できません**: `adapter::select` が Windows ではどの言語も拒否し（GDB を起動する部分は WD）、拡張機能の Windows 対応（WE）もまだです。S-8・N-5・WE の公開の条件は変えていません。`runner.rs` は変えておらず、共通の基盤への整理、管理者としての実行、OS の再起動、commit・push はしていません。
+
+### 21.1 開始時の確認
+
+| 項目 | 結果 |
+| --- | --- |
+| HEAD・origin | どちらも `d3326635e65a7b0eba845337c486ea551ae37cc1`。作業ツリーは変更なし |
+| CI（[49243394128](https://github.com/toppoun/atc-rs/actions/runs/49243394128)） | 確認した時点で実行中（メタデータの検証は成功、Windows・macOS は実行中）。待っていない。T-1・T-2 の CI での確認は未確認のまま |
+
+### 21.2 実装したもの
+
+| 場所 | 内容 |
+| --- | --- |
+| `owner_windows.rs`（新規） | Windows の所有者の部分。開始の前の権限の確認、`begin`・`sweep`（`examine` と `remove_earlier`）・`create`、起動しなかったセッションの削除（`remove_unused`）、入力と `main.exe` の保持（`HeldFiles`）、エディタ側の `check` の権限の照合、`adapter-host` から `host::serve`、所有者の状態（台帳・許可・証明・エディタ）、登録と欠番、世代の交代、`go` の前の確認、許可、終了と回収 |
+| `owner.rs` | `cfg` で macOS と Windows に分けた。共通の部分（`Session` の駆動、要求・通知・登録の読み取り、要求への応答、`check_records`、`remember_lost_records`）は 1 つのまま。macOS の経路の中身は変えていない（21.8） |
+| `platform/windows/reclaim.rs` | C-9（`Replaced` が証明を持つ）、O-1（`Ended` が期限を持つ）、O-2（`Output`）、O-3（`SessionDir`・ロック・`Stop` の照合）、O-4（番号の上限）、`Deadline::at_moment` |
+| `platform/windows/lock.rs` | `FileLock` が取ったパスを持つ（O-3 の照合のため）。`FileLock::wait` は共有違反も期限と取消の中で待つ（WC-1 の O-4） |
+| `platform/windows/pipe.rs`・`process.rs` | 接続を見た時刻（`Sinks::connected_at`）と、ある時刻までに始まったか（`Process::started_by`） |
+| `session.rs` | 欠番（`Input::Skipped`）、Restart の予告の保持（予告された Restart の後のアダプタへ連なる限り）、`settle_by`（次の世代の要求の期限）、`SETTLE_LIMIT` |
+| `bridge.rs` | `NoticeReader` が一時的に読めない通知を消さない（両 OS） |
+| `adapter.rs` | Windows だけの `AdapterKind::Gdb`（`NewAdapter`。`select` は選ばない）と、WD が埋める `check_environment`（拒否）・`lost_its_program`（偽） |
+| `commands/debugger.rs`・`commands/mod.rs`・`debugger.rs` | Windows で `atc debugger` を有効にした。`check` と `adapter-host` は動く。`start` は `adapter::select` で拒否される。`group-guard` は Windows では拒否。Ctrl+C・Ctrl+Break と、コンソールが閉じられた場合（`CTRL_CLOSE_EVENT` など）の有限の終了処理 |
+
+### 21.3 C-9 と O-1〜O-4
+
+| 番号 | 対応 [コード] |
+| --- | --- |
+| C-9 | 推奨案 (a)。`replace(ended, before)` は成功すると `Replaced { proof }` を返す。`Replaced` は複製できず、`members()` と `into_proof(self)` だけを持つ。所有者は `Replaced` を受け取った時点で証明を取り出して保持し（`State::proofs`）、`Watched`（Job と一員のハンドル）をすぐ手放す。証明は `Binding`（セッション・番号・nonce・世代・起動）を持ったままで、`Reclaimed::new` が許可の記録と照合する。次の世代の許可に使えるのは `end_generation` が作った `Ended` だけで、`Ended` は期限を持つ非公開の項目があるので、取り出した証明から作り直せない（別の許可へ再利用できない）。Restart 済みの古いアダプタは `Grants` に残り、セッションの終わりに、過去の証明と、最後の `end_generation` の証明を合わせて `Reclaimed::new` に渡す。途中で拒否された Restart の Job は保持したままにし、終わりに `END_LIMIT` の期限でもう一度終わらせて証明する。古い `Watched` を保持して確かめ直す案 (b) は採らなかった |
+| O-1 | `Ended` は `end_generation` に渡した `Deadline` を非公開の項目として持ち、`replace(ended, before)` はそれを使う。`replace` に期限を渡す引数はなくした。世代の交代の期限は、`Session` が次の世代の要求に与えた期限（要求を読んだ時点から 5 s。`Session::settle_by`）そのもので、要求が待ち始めた時点で 1 度だけ取り、以後は変えない。要求が来る前には古い Job を終わらせない（21.6） |
+| O-2 | `end_generation` は `Output`（`Open(Sinks)`・`Done(Finished)`・`Unknown`）を受け取る。`Ended::output` は `Option<Finished>` で、`Unknown` なら `None`。`replace` は `None` を「完全に回収されたと分からない」として拒否する。渡し忘れて `Complete` になる経路はない。`Detached` も拒否する（変更なし） |
+| O-3 | `Reclaimed::publish(directory)` は、`directory` がそのセッションのものでなければ何も書かずに拒否する。`remove_owned` は、`directory` が渡された `Store` の `sessions/` の中にあり、`Stop` のセッションの名前を持ち、すべてのロックがそのディレクトリの直下のものでなければ、何も消さずに `Unremoved::Stayed` を返す（ロックは放す。後の判定は記録だけで決まる） |
+| O-4 | `adapters/` に `host::NUMBERS`（1000）を超える番号の記録（ロック・`started`・`skipped`・`result`・`process`）があれば、記録の読み取りの失敗として扱う。同じ起動では回収未確認（`Restart`）、違う起動では矛盾（`Resolve`）。停止済みとも削除とも判定しない |
+| O-5 | 加えていない。所有者のテストの待ちはすべて有限（30 s）で、全体は kill-on-close の Job の中で期限を付けて実行した |
+
+### 21.4 起動・Restart・終了・回収の契約
+
+**開始**（`atc debugger start`。今は `adapter::select` が拒否する）: 自分の権限を読み、通常の権限でなければ何も作らずに拒否する（S-9）。`store.lock` を持ったまま `examine` で以前のセッションを判定し、`Stopped` だけを `remove_earlier` で消す。`Working` は 10 s まで、`store.lock` を放して見直す。`Unconfirmed` は理由とディレクトリを示して開始を拒否し、削除も再起動も案内しない（`Kept` は「この版はそのまま残す」とだけ言う）。セッションは自分の `account` を記録して作る。ビルドの間は `build.lock` を `FileLock::create` で持ち、ビルドの後に入力と `program\main.exe` を読み取り共有だけで開いたままにする（セッションの終わりの削除の前に閉じる）。
+
+**受付**: エディタ側の `check` は、セッションの `account` と自分（エディタが起動した atc）の `account` を `Account::check` で照合し、違う・読めない・支援しない構成なら拒否する。両方が管理者の構成も拒否する。所有者は受付を読んだ時点で、そのウィンドウが登録した PID のプロセスを `EditorProcess::hold` で保持する（受付のファイルの更新時刻より後に始まったものは保持しない）。
+
+**登録と欠番**: 次の番号の `started`（`HostStarted`）を読み、ホストの `account` を覚える。`started` がなく、その番号のロックファイルがあり、より後の番号の `started` があるときだけ `host::skip` を呼び、`Skipped` なら欠番として次へ進み、`Session` に `Input::Skipped` を渡す。`Held`・`Registered`・エラーは欠番にしない（N-3）。`Session` は、間の番号がすべて欠番なら、次のアダプタを前のアダプタの後とみなす。
+
+**許可**（`Prepare`）: ホストの `account` をそのアダプタについて `SameAccount::admit` で照合し、通常の権限でなければ拒否する（S-9）。パイプを作り、Job を作って台帳で監視し始め（プロセスより前）、`Grants::enter` に記録し、所有者の記録に Job を加えてから `ready`（`Grant::Job`）を公開する。公開に失敗した Job も、セッションの終わりに終わらせて証明する。
+
+**実行の許可**（`go`）: ガードはない。`launched` を読んだら、記録されたプロセスを `Process::find` で開き、そのアダプタの Job の一員かを確かめる（1 度だけ）。一員ならガードの代わりに `Guarded` を、一員でない・開けない・終わっていた・確かめられないなら起動の失敗を `Session` に渡す。両方のパイプが接続されていて、まだ閉じていないこと（`connected()`）は、`launched` の後（世代が `Created` のとき）だけ見る。そのとき、両方のパイプのクライアントが分かり（`None` は失敗）、接続を見た時刻までに始まっていて（それより後に始まったプロセスは、番号を受け継いだ別のもの）、同じ Job の一員であることを確かめる。
+
+**Restart**: 予告の時点で古い世代を失効させ、その出力の読み手を終わらせる（`Output::Done`）。新しいアダプタの要求が待ち始めたら、`Session` の期限を世代の交代の期限として 1 度だけ取り、古いホストのロックが空くか期限を過ぎたら `end_generation`（出力 → ホストのロック → 台帳）→ `replace` を行い、`Replaced` が返ったときだけ `Settled::Gone` を渡す（`Session` が次の世代を許可する）。`HostRuns`・証明なし・`Detached`・期限切れ・`Binding` の不一致・未検証の構成は `Settled::Never` で、セッションは起動の失敗として終わる。許可されなかったアダプタには Job がないので、すぐ `Gone`。
+
+**終了**: `Session` が所有者のロックを先に放す（`ReleaseOwnership`。ホストは何も起動せず、登録もしない）。所有者は `Grants` を締め切り、`END_LIMIT`（10 s）の 1 つの期限で、まだ証明のない Job を順に `end_generation` で終わらせる（`nobody_starts` はそのホストのロックが空いていることの実際の確認。S-5）。証明はホストの `result` に頼らず、所有者自身の台帳だけ（C-1・N-1）。証明を得た Job の `Watched` はすぐ手放す。残ったホストのロックを、同じ期限の中で最大 5 s 待つ（何も起動できないが、ファイルを開いたままだと移動できない）。記録の欠落がなく、すべての Job が証明されれば、`Reclaimed::new` → `publish` → 入力・`main.exe` とセッションのハンドルを閉じる → `remove_owned`。1 つでも証明できなければ削除せず、回収未確認として残す。
+
+**資源**（S-7）: Job は現在のアダプタにだけ、それより前の Job がすべて証明されて手放された後で作るので、証明のない Job は同時に 1 つまで（一員は台帳の上限 1024 まで）。途中で拒否された Restart の Job はセッションが終わるまで残るが、その後に新しい Job は作られない。止まらない出力の読み手は、切り離されて自分のスレッドで操作の終わりを待ち、次の世代を許可させない。
+
+**コンソールが閉じられた場合**: `CTRL_CLOSE_EVENT`（と `CTRL_LOGOFF_EVENT`・`CTRL_SHUTDOWN_EVENT`）で、2 回目の Ctrl+C と同じくエディタを待たずに終わらせ、セッションの終わりの報告まで、最大 4 s（`CLOSE_LIMIT`。Windows が既定でプロセスを終わらせる 5 s より短い）待ってから戻る。間に合わなければ、所有者のロックがないのでホストが Job を終わらせて証明を記録し、次の atc がそれを判定する。実際の VS Code の統合ターミナルを閉じた場合は WF で確かめる。
+
+### 21.5 C-1〜C-9 と以前からの申し送り
+
+| 番号 | 内容 | 対応 | テスト |
+| --- | --- | --- | --- |
+| C-1・N-1 | Windows の経路を `reclaim` に置き換え、`host_proved_end` を作らない | `adapter_standing`・`classify`・`standing`・`finish` は macOS だけ。Windows は `owner_windows.rs` が `end_generation`・`replace`・`Reclaimed`・`examine`・`remove_owned`・`remove_earlier` を使う | 所有者のテスト全体 |
+| C-2・N-2 | `end_generation` → `replace`、同じ期限、`Detached`・`HostRuns`・期限切れは拒否 | 21.3・21.4 | `a_next_run_waits_for_the_proof_of_the_run_before_within_one_deadline`、`a_next_generation_is_permitted_only_on_a_proof_of_the_owner_in_time` |
+| C-3 | 公開の前に `Grants::enter`、`close` の後に `Reclaimed` → `publish` → `remove_owned` | 21.4 | `a_session_runs_and_is_removed_once_its_job_is_proved_to_be_empty` |
+| C-4・C-5 | `store.lock` の下で `examine`、`Stopped` だけを `remove_earlier`、`Working` は 10 s、同じ起動で以前の Job を開かない | `sweep`（`examine` は同じ起動では Job を調べない） | `only_earlier_sessions_that_are_proved_to_have_stopped_are_removed`、`lost_records_never_prove_that_the_processes_ended` |
+| C-6 | 受付で `EditorProcess::hold`、アダプタの終わりで `state_within(EDITOR_LIMIT)` | 予告のない終わりのときだけ聞く（予告があれば 9.2 の 1〜4 行で決まる） | `an_adapter_that_ends_with_its_editor_is_told_from_a_lost_one` |
+| C-7・S-9 | 管理者どうしの構成を受け入れない | 開始・`check`・許可で拒否（`replace`・`Reclaimed`・`examine` の拒否も残す） | `other_rights_and_elevated_configurations_are_refused_before_anything_starts`、`failures_before_a_run_starts_leave_nothing` |
+| C-8 | `REMOVES_AFTER_RESTART` は偽のまま | 変えていない。再起動も案内しない（`sweep` と CLI の報告） | `only_earlier_sessions_…`（「estart」を含まない） |
+| C-9 | Restart の証明の保持 | 21.3 | `the_proofs_that_permitted_restarts_complete_the_record_of_the_session`、`restarts_get_jobs_and_streams_of_their_own_and_every_job_is_proved` |
+| S-5 | `nobody_starts` はホストのロックの実際の確認 | `end_generation`（変更なし）を所有者が使う | C-2・C-3 のテスト |
+| S-7 | `Watched` の解放と上限 | 21.4 | `restarts_get_…`（古いプログラムが終わっている） |
+| L-4・N-3 | 欠番 | 21.4 | `a_number_that_its_host_left_is_given_up_but_a_late_host_is_waited_for`、`an_adapter_after_a_number_that_was_given_up_follows_the_one_before` |
+| WC-1 O-4 | `store.lock` の共有違反 | 期限と取消の中で待つ。ほかの開けない理由はすぐ失敗 | `a_lock_file_that_another_program_keeps_open_is_waited_for_within_the_limit`、`only_earlier_…` |
+| `NoticeReader` | 一時的に読めない通知 | 読めない（`InvalidData` 以外の）エラーで読み取りを止め、ファイルも番号も残す。完全だが通知でないものだけ消して進む | `a_notice_that_cannot_be_read_for_a_moment_is_read_later`（両 OS）、`a_notice_that_cannot_be_read_for_a_moment_is_not_lost` |
+| 4 回以上の Restart | 予告の喪失 | 予告された Restart の後のアダプタへ連なる限り、64 個先まで、アダプタごとに種類ごとに 1 つ保持する | `many_restarts_in_one_look_are_kept_for_the_adapters_that_follow`、`many_restarts_at_once_are_all_kept` |
+| `build.lock` | Windows の対応 | `FileLock::create` | （ビルドは WD。コードの読解だけ） |
+| 入力と `main.exe` | 保持 | `HeldFiles`（読み取り共有だけ、リンクを辿らない、通常のファイルだけ） | 所有者のテスト（削除の前に閉じないと削除できない） |
+| `EndEvidence` | Windows の `judge_end` | `editor` を渡す | C-6 のテスト |
+| `CTRL_CLOSE_EVENT` | 有限の終了処理 | 21.4 | `a_closed_console_ends_the_session_within_a_limit` |
+| R2-1 | すべての Windows の経路 | 所有者の回収は台帳の証明だけ。`Job::end` の確認を根拠にしない | `a_member_that_hides_and_does_not_end_keeps_the_session_unconfirmed` |
+| 15.8.8 | `go` の前の確認 | 21.4 | `failures_before_a_run_starts_leave_nothing` |
+
+### 21.6 判断したこと（設計に書かれていない細部）
+
+- **世代の交代の期限の起点**: 最初は、古いアダプタが置き換えられた時点で 5 s を作りました。テストで、`Session` が要求に与える期限（要求を読んだ時点から 5 s）が 1 回の確認（20 ms）だけ先に切れ、`Session` の側の「前の実行が終わっていない」で終わることが分かりました。期限を 2 つ持つのは C-2 に反するので、`Session::settle_by` の時刻をそのまま使い、要求が待ち始めてから古い Job を終わらせることにしました。要求の前には何も終わらせないので、遅い要求で誤って失敗することもありません。
+- **出力の終わり**: macOS と同じく、失効（`Expire`）の時点で読み手を終わらせ、結果（`Finished`）を Job と一緒に残して `end_generation` に渡します（`Output::Done`）。失効した世代の出力は、その時点で固定されます。
+- **作成の失敗**: Windows の `create` は、ロックを取れなかったセッションを消しません。何も許可していないので、次の `sweep` が `NothingStarted` として消します（Windows で削除は `Stop` を通すだけにした）。
+- **起動しなかったセッションの削除**（`start` の途中の失敗）: 許可のない `Grants` を締め切り、アダプタのない `reclaimed.json` を公開してから `remove_owned` で消します。
+- **記録できなかった証明**: すべて証明したが `reclaimed.json` を公開できなかった場合は、ファイルを残し、回収未確認と報告します（次の atc が確かめられないため）。
+- **エディタの登録がない**: `EditorProcess` を持たず、終わりの判定では「分からない」（9.2 の 7 行目。ホストの消失）。
+- **`AdapterKind::Gdb`**: 名前は `gdb`。`from_name` は今までどおり `lldb-dap` だけを読む（macOS のホストの動作を変えない）。WD で決め直してよい。
+- **`atc debugger group-guard`**: Windows では使わないので拒否する。
+
+### 21.7 テストと検証
+
+すべて PowerShell から、kill-on-close の Job に先に入るスクリプトで、期限を付け、出力をファイルに書いて実行しました。
+
+#### 21.7.1 新しいテスト
+
+所有者（`owner_windows_tests.rs`。所有者はテストのプロセスの中、エディタとホストはテストが演じる。プログラムはテストのプログラム自身で、ホストが開いた Job の中で動き、パイプを開く。最後の 2 件は実際のホストを別のプロセスで動かす）:
+
+| テスト | 確かめること | `owner_tests.rs`（macOS）の対応 |
+| --- | --- | --- |
+| `a_session_runs_and_is_removed_once_its_job_is_proved_to_be_empty` | 正常な開始・終了、非ゼロの終了コードの表示、出力、Job の証明と削除、プログラムが残らない | `restart_gets_the_same_input_…`（前半）、`files_are_kept_while_…` |
+| `restarts_get_jobs_and_streams_of_their_own_and_every_job_is_proved` | 3 回の Restart、世代ごとの Job とパイプ、失効した世代の出力が新しい世代に入らない、古いプログラムの終了、最後の完全な回収（C-9） | `restart_gets_the_same_input_…`、`replaced_adapters_get_the_runs_of_their_own_requests` |
+| `a_session_that_atc_ends_is_ended_with_or_without_the_editor` | Stop と強制の終了 | `an_editor_that_ignores_the_request_to_stop_…`、`a_forced_end_does_not_wait_…` |
+| `a_next_run_waits_for_the_proof_of_the_run_before_within_one_deadline` | 古いホストが期限を過ぎて残ると次の世代を拒否、終わりに証明、残り続ければ回収未確認と新しい開始の拒否 | `a_session_is_refused_while_the_end_of_an_earlier_one_is_not_confirmed` |
+| `failures_before_a_run_starts_leave_nothing` | 許可の前（別の権限・管理者どうし）、作成の前（フックの失敗）、実行の前（Job の外のプログラム・Job の外のクライアント） | `a_failure_of_the_hook_is_noticed_…` |
+| `other_rights_and_elevated_configurations_are_refused_before_anything_starts` | 開始と `check` の権限の照合 | なし（Windows だけ） |
+| `a_number_that_its_host_left_is_given_up_but_a_late_host_is_waited_for` | 欠番と、遅れたホスト | なし |
+| `an_adapter_that_ends_with_its_editor_is_told_from_a_lost_one` | エディタの終了とホストの消失の区別 | `a_host_that_disappears_is_checked_against_its_records` |
+| `a_notice_that_cannot_be_read_for_a_moment_is_not_lost` | 一時的に読めない通知 | なし |
+| `many_restarts_at_once_are_all_kept` | 5 回の Restart の予告を 1 度に | なし |
+| `a_member_that_hides_and_does_not_end_keeps_the_session_unconfirmed` | R2-1。隠れて終わらない一員があれば回収未確認で、`reclaimed.json` を書かない | `files_are_kept_while_a_process_runs_…` |
+| `only_earlier_sessions_that_are_proved_to_have_stopped_are_removed` | 削除するのは停止済みだけ、知らない版は残す、所有者あり・ホストあり・`store.lock` の競合と取消 | `only_sessions_that_are_over_are_removed`、`a_second_session_is_refused_while_one_has_an_owner`、`a_session_waits_for_an_earlier_one_…`、`a_busy_state_directory_does_not_hold_atc_forever` |
+| `lost_records_never_prove_that_the_processes_ended` | 記録の消失 | 同名 |
+| `the_real_host_runs_its_adapter_in_the_job_of_the_owner` | `adapter-host` の経路（`host::serve`）で、実際のホストが所有者の Job で起動し、所有者が確かめて実行を許可する。昇格した runner では許可の前に拒否される | なし |
+| `forced_ends_of_the_owner_the_host_or_both_leave_nothing_unknown` | ホストの強制終了（所有者が証明する）、所有者の強制終了（ホストが証明し、次の atc が消す）、両方（Job の最後のハンドルで終わるが、証明がないので回収未確認で開始を拒否） | `a_host_that_disappears_…` |
+
+macOS だけの契約（FIFO の `reference`・`unlink`、グループガード、`host_proved_end`、`/bin/sleep` の記録したプロセスの再確認）は Windows では別の仕組みなので、対応するテストはありません。
+
+ほかに: `reclaim` の `the_proofs_that_permitted_restarts_complete_the_record_of_the_session`（Restart なし・1 回・3 回・途中の拒否）と `a_removal_takes_only_the_files_and_the_locks_of_the_session_that_ended`（O-3・O-4）、`a_next_generation_is_permitted_only_on_a_proof_of_the_owner_in_time` の拡張（O-1・O-2）、`lock` の共有違反、`bridge` の一時的に読めない通知、`session` の欠番と多数の Restart、`pipe` の接続時刻、CLI の `CTRL_CLOSE_EVENT`。
+
+#### 21.7.2 変異テスト
+
+統合で新しく生じた契約に絞った 21 件です（既存の未変更の基盤の変異は再実行していない）。1 件ずつ作業ツリーに入れ、関係するテストだけを kill-on-close の Job の中で実行し、元に戻しました（終了後に全ファイルが元と一致することを確かめた）。
+
+| 番号 | 変異 | 結果 |
+| --- | --- | --- |
+| M1 | `replace` が何も言われていない出力（`None`）を受け入れる（O-2） | 検出 |
+| M2 | Restart の証明を保持しない（C-9） | 検出 |
+| M3 | 世代の交代が自分で 5 s を数える（置き換えた時点から） | 検出 |
+| M4 | Job の外のクライアントを受け入れる | 検出 |
+| M5 | Job の外のプログラムを受け入れる | 検出 |
+| M6 | 別のセッションのディレクトリ・ロックで削除する（O-3） | 検出 |
+| M7 | 別のセッションに記録を公開する（O-3） | 検出 |
+| M8 | 1000 を超える番号を見落とす（O-4） | 検出 |
+| M9 | ホストがロックを持つ番号を欠番にする（N-3） | 検出 |
+| M10 | 一時的に読めない通知を消す | 検出 |
+| M11 | 予告を次のアダプタの分だけ保持する | 検出 |
+| M12 | 欠番を間のアダプタとみなす（L-4） | 検出 |
+| M13 | 共有なしで開かれたロックファイルを待たない | 検出 |
+| M14 | エディタの状態を聞かない（C-6） | 検出 |
+| M15 | 管理者どうしの構成で許可する（S-9） | 検出 |
+| M16 | 管理者のエディタを受付で通す（S-9） | 検出 |
+| M17 | 入力・`main.exe` を開いたまま削除する | 検出 |
+| M18 | `end_generation` が `replace` に別の期限を渡す（O-1） | 検出 |
+| M19 | 許可を `Grants` に記録しない（C-3） | 検出 |
+| M20 | 接続より後に始まったクライアントを受け入れる | 実装の時点では**生存**（番号の再利用を実際に起こすテストがなく、照合は `Process::started_by` と `Sinks::connected_at` の単体の確認と読解だけだった）。レビュー R1 で回帰テストを加えて**検出**（21.11） |
+| M21 | 拒否した世代の交代の Job を終わりにもう一度証明しない | 検出 |
+
+#### 21.7.3 検証
+
+| 検証 | 結果 |
+| --- | --- |
+| `cargo fmt --all -- --check` | 成功 |
+| `cargo check --locked --all-features` | 成功（警告なし） |
+| `cargo clippy --locked --all-targets --all-features` | 成功。警告 12 件はどれも変更していないファイル（`commands/stress.rs`・`commands/watch_tui.rs`・`stress.rs`・`tui/view.rs`・`workspace.rs`）の既存のもの |
+| `aarch64-apple-darwin` 向けの `cargo check`・`clippy`（`--all-targets --all-features`。C コンパイラの代わりを使う） | 成功。警告は上の 12 件と、macOS だけの既存の `settings_store.rs:223` だけ。デバッガのコードに警告はない |
+| デバッガの単体テスト全体（`debugger::` と `commands::debugger`） | 成功 267、失敗 0（所有者のテストを加える前の時点。加えた後は下の全体のテストに含む） |
+| 全体のテスト（`cargo test --locked --all-features --no-fail-fast`） | 結合テストはすべて成功。単体テストは成功 2758、失敗 1、無視 31。失敗は `tui::global_home::tests::global_home_production_loop_keeps_authentication_paste_out_of_path_input`（以前から基準のコミットで失敗が記録されている TUI のテストで、デバッガのコードを使わない）。単独で 3 回続けて実行すると 3 回とも成功 |
+| `git diff --check`（新しいファイルを含む） | 成功 |
+| 実行の後に残ったプロセス | テストの実行・変異テストの後に、テストのプログラム・`ping.exe`・`cargo` は残っていない |
+
+NOT RUN: 管理者の権限での実行（昇格した CI の runner での結果は次の CI による）、macOS のテストの実行、実際の GDB・VS Code・WE の拡張機能、実際の統合ターミナルを閉じる操作、OS の再起動・休止状態からの復帰、既存の未変更の基盤の変異テストと大規模な実測の再実行。CI の完了は待っていません。
+
+### 21.8 macOS への影響
+
+macOS の経路の中身は変えていません。変えたのは次のとおりで、どれも動作を変えない形です [コード]。
+
+- `owner.rs`: 関数・型・取り込みに `cfg` を付けた。`collect_adapters` の登録の部分を `collect_registration` に分けた（同じコード）。`remember_lost_records` は記録を作る関数を受け取る（macOS は今までどおり `session_record`）。`remember_launch` は配列ではなくスライスを受け取る。`Launch::restarts()` は今までの項目を返す。
+- `session.rs`: 予告の保持の範囲と欠番は、`Restarts::NewAdapter` の場合と `Input::Skipped` でだけ働く。macOS は `WithinAdapter` で、`Skipped` を渡さないので変わらない。
+- `bridge.rs`: `NoticeReader` の変更は両 OS に効く。macOS でも、一時的に読めない通知を消さず、番号を進めなくなった（WB のレビューで両 OS の修正として持ち越したもの）。完全だが知らない形の通知は今までどおり捨てる。
+- `commands/debugger.rs`: macOS の表示・割り込みの処理は同じ。テスト `an_unconfirmed_end_is_explained_without_a_reason_to_remove_files` は、Windows では再起動を案内しないことを確かめるように、OS ごとの期待値にした（macOS の期待値は同じ）。
+
+macOS のテストの実行は、この環境ではできません（NOT RUN。CI か実機）。`aarch64-apple-darwin` 向けの `cargo check`・`clippy` の結果は 21.7.3 にあります。
+
+### 21.9 残る制限と NOT RUN
+
+- **一般の利用者は Windows で開始できない**: `adapter::select` が拒否し、`check_environment` も拒否する（WD）。拡張機能の Windows 対応（WE）、通知の修正（9.3。Windows の公開の条件）もまだ。
+- **実際の GDB・VS Code での確認は NOT RUN**（WD・WE・WF）。`launched` を書いてパイプを開くのは、テストでは偽のアダプタ（テストのプログラム）。GDB とフックが同じ順番で動くことは WD で確かめる。
+- **クライアントの生成時刻の照合**（読み手が接続を見た時刻より後に始まったプロセスを拒否する）は、接続したプロセスの同一性の証明ではない。接続から読み手が見るまでの間に番号を受け継いだプロセスは除けず、その後に時計が戻された場合も除けない。保証するのは、示された番号のプロセスが Job の一員で、その時点までに始まっていたことだけ（[DBG1_WC4_REVIEW_R1.md](DBG1_WC4_REVIEW_R1.md) 5.3）。時計が戻された場合は、正しいクライアントも拒否され得る（安全側）。番号の再利用はテストで実際には起こさず、R1 でパイプの読み手の障害注入で代えた（21.11）。
+- **世代の交代の期限**は、次の世代の要求を読んだ時点からの 5 s で、古いアダプタが置き換えられた時点からではない。要求が来るまで古い Job は終わらせない。古いホストが要求の前に何をしていても、許可は期限の中の証明でだけ行う。
+- **終わりの証明を記録できなかった場合**（`reclaimed.json` の公開の失敗）は、プロセスは終わっていても回収未確認と報告し、ファイルを残す。次の atc は、ホストの `result` がそろわなければ回収未確認のまま（安全側）。
+- **Restart で VS Code が古いホストを `taskkill` した場合**、所有者が生きていれば所有者の証明で回収できる（C-9）。所有者も消えると、古いホストの `result` がない限り、次の atc は回収未確認のまま（`REMOVES_AFTER_RESTART` を有効にするまで、再起動でも消えない）。
+- **コンソールが閉じられた場合**: 4 s の中で終われない終了処理（`END_LIMIT` 10 s の一部）は、プロセスごと打ち切られる。その後はホストの証明と次の atc の判定に任せる。実際の統合ターミナルでの動作は NOT RUN（WF）。
+- **欠番**: より後の番号の登録が見えた時点で、その前の番号のロックを取れれば放棄する。ロックファイルを作った直後で、まだロックしていないホストとぶつかると、そのホストは登録できずに終わる（19.6 で承認済みの安全側の動作）。
+- **エディタの登録**がない（拡張機能が登録しない、読めない）と、予告のないホストの終わりは「ホストの消失」になる（エディタの終了とは判定しない）。
+- **管理者どうしの構成**は、どこでも受け入れない（S-9）。昇格した CI の runner では、実際のホストを使うテストは、許可の前の拒否を確かめるだけになる。強制終了のテストはその runner では何も確かめない（メッセージを出して終わる）。
+- **OS の再起動・休止状態からの復帰**の実測と自動の削除（C-8）は、別に承認を得て WF までに行う。NOT RUN。
+- macOS のテストの実行、変異テストの全体の再実行、既存の未変更の基盤の大規模な実測は行っていない（指示による）。
+
+### 21.10 WD・WE・WF への申し送り
+
+| 段階 | 事項 |
+| --- | --- |
+| WD | `AdapterKind::Gdb` の名前・`check_environment`・`lost_its_program` と、ホストが起動するアダプタ（今は「まだない」と答える）を埋める。`select` を有効にするのは WE・WF の条件がそろってから。フックは `launched`（`nonce` と自分の `ProcessId`）を書いてから `go` を待ち、GDB 自身が両方のパイプを開く（所有者はクライアントが Job の一員で、接続より前に始まっていることを確かめる）。`build.lock` と `main.exe` の保持が実際のビルドと GDB で問題ないことを確かめる。S-8（回収未確認の頻度）・N-5 |
+| WE | 拡張機能の Windows 対応と、`onError`・`onExit` の後の `disconnecting` を送らない修正（9.3）。`check` が権限の違いを拒否したときの表示。エディタの登録（`pid`）は C-6 の判定に要る |
+| WF | 両 OS の総合検証。実際の統合ターミナルを閉じた場合（`CTRL_CLOSE_EVENT`）、GDB での回収未確認の頻度、共有ハンドル（N-5）、再起動・休止状態からの復帰（C-8。OS の再起動は別に承認を得る）、`ERROR_DIR_NOT_EMPTY` の実測、Windows 10 1607 より古い環境の扱い（15.10 の O-6） |
+| 次の macOS の確認 | `NoticeReader` の変更（両 OS）を含めた macOS のテストの実行。WC-3B-2 の R1 の 7 章のテストの競合の修正案は、今回も入れていない |
+
+### 21.11 独立レビュー R1（2026-12-14）
+
+記録は [DBG1_WC4_REVIEW_R1.md](DBG1_WC4_REVIEW_R1.md) です。**製品の必須の修正はなく、WC-4 を承認しました。これで WC は完了です。**
+
+- **M20**: 回帰テスト `a_stream_counts_only_for_a_known_member_that_had_started_when_it_connected` を加えた。パイプの読み手が記録する接続の時刻とクライアントを、テストの間だけパイプの名前ごとに差し替える障害注入（`pipe/tests.rs` の `Observed`）を使い、製品の `go` の判定の経路で、正しいクライアントの受け入れと、接続を見た時刻より後に始まったクライアント・分からないクライアントの拒否を、両方のパイプで確かめる。M20 と、標準エラーだけ照合しない変異、分からないクライアントを飛ばす変異を検出した。
+- **時刻の照合の保証の範囲**（R1 の 5.3）: 接続したプロセスの同一性の証明ではない。21.9 と `check_clients` の説明、仕様 15.8.5・15.12、`INVARIANTS.md` に書いた。回収はこの照合に頼らない。
+- **任意の改善**: Q-1（`check_program` の結果を `launched` の記録に結び付ける。WD）、Q-2（取り下げられた要求の期限を使い続ける。安全側。S-8 と一緒に WF）、Q-3（通常のファイルでない通知で読み取りが止まる。両 OS。WE）。
+- 検証: 新しいテスト、デバッガの単体テスト 269 件、fmt・check・clippy、`aarch64-apple-darwin` 向けの check・clippy、全体のテスト（単体の失敗 2 件は以前から記録のある TUI・Watch のテストで、単独では成功）。昇格した CI の runner での WC-4 の実行と、macOS のテストの実行は NOT RUN。

@@ -26,7 +26,7 @@ use std::io;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use windows_sys::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_OPERATION_ABORTED,
@@ -120,10 +120,18 @@ impl Sinks {
     /// The process that opened a stream: the debugger, not the program, which inherits it. It is
     /// looked up by the number that the system gives right after the connection, so it can be one
     /// that has ended since, or another process that got that number in between. Alone it proves
-    /// nothing; whoever needs to know asks whether it is in the job of the adapter. `None` before
-    /// the connection, and if nothing had the number or it could not be looked at.
+    /// nothing; whoever needs to know asks whether it is in the job of the adapter, and whether it
+    /// started before [`Sinks::connected_at`]. `None` before the connection, and if nothing had the
+    /// number or it could not be looked at.
     pub(in crate::debugger) fn client(&self, stream: Stream) -> Option<&Process> {
-        self.sink(stream).client.get()
+        self.sink(stream).client.get()?.process.as_ref()
+    }
+
+    /// When the reader of a stream saw its writer connect, by the clock of the system, which
+    /// also gives the start times of processes. The writer started before that. `None` before the
+    /// connection.
+    pub(in crate::debugger) fn connected_at(&self, stream: Stream) -> Option<SystemTime> {
+        Some(self.sink(stream).client.get()?.at)
     }
 
     /// Takes what is already in the pipes, stops both readers, and closes the pipes, waiting at most
@@ -205,10 +213,17 @@ impl Lingering {
     }
 }
 
+/// Who connected to a pipe, and when that was seen.
+#[derive(Debug)]
+struct Client {
+    process: Option<Process>,
+    at: SystemTime,
+}
+
 #[derive(Debug)]
 struct Sink {
     output: Arc<OutputBuffer>,
-    client: Arc<OnceLock<Process>>,
+    client: Arc<OnceLock<Client>>,
     /// Open as long as this value, also after the last writer is gone, so that nobody else can
     /// take the name.
     _pipe: Arc<OwnedHandle>,
@@ -220,6 +235,8 @@ impl Sink {
     fn create(name: &str, output: Arc<OutputBuffer>) -> io::Result<Self> {
         #[cfg(test)]
         let cancel_fails = tests::CANCEL_FAILS.get();
+        #[cfg(test)]
+        let observed = tests::observed(name);
         let pipe = create_pipe(name).map_err(|error| {
             io::Error::new(
                 error.kind(),
@@ -236,6 +253,8 @@ impl Sink {
                 done: event()?,
                 #[cfg(test)]
                 cancel_fails,
+                #[cfg(test)]
+                observed,
             };
             let (output, client) = (Arc::clone(&output), Arc::clone(&client));
             std::thread::Builder::new()
@@ -342,12 +361,15 @@ struct Operation {
     /// Cancellations do not take, as if `CancelIoEx` failed.
     #[cfg(test)]
     cancel_fails: bool,
+    /// What the reader observes of its writer in place of what it saw.
+    #[cfg(test)]
+    observed: Option<tests::Observed>,
 }
 
 impl Operation {
     /// Waits for a writer, and copies everything that it writes to `output`. Returns at the end of
     /// the writers, or after a cancellation.
-    fn read_all(&self, output: &OutputBuffer, client: &OnceLock<Process>) -> io::Result<()> {
+    fn read_all(&self, output: &OutputBuffer, client: &OnceLock<Client>) -> io::Result<()> {
         // SAFETY: an open pipe, and an operation that `run` waits for.
         let (connected, is_cancelled) =
             self.run(|pipe, overlapped| unsafe { ConnectNamedPipe(pipe, overlapped) });
@@ -357,10 +379,14 @@ impl Operation {
             Err(ERROR_OPERATION_ABORTED) if is_cancelled => return Ok(()),
             Err(code) => return Err(error(code)),
         }
+        // Before the process is looked up. The writer started before this, so a process that has
+        // its number and started later is another one.
+        let at = SystemTime::now();
+        let process = self.client();
+        #[cfg(test)]
+        let (process, at) = tests::as_observed(self.observed, process, at);
         // Before the state, so that nobody sees a writer without it.
-        if let Some(process) = self.client() {
-            let _ = client.set(process);
-        }
+        let _ = client.set(Client { process, at });
         output.set_state(StreamState::Connected);
 
         let mut buffer = vec![0_u8; PIPE_BYTES as usize];
@@ -470,4 +496,4 @@ fn error(code: u32) -> io::Error {
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::debugger) mod tests;

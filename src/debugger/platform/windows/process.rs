@@ -76,6 +76,12 @@ impl Process {
         self.id
     }
 
+    /// Whether it had started by `time`, by the clock of the system. A process that started later
+    /// cannot be one that did something then.
+    pub(in crate::debugger) fn started_by(&self, time: SystemTime) -> bool {
+        is_older(self.id, time)
+    }
+
     pub(super) fn handle(&self) -> BorrowedHandle<'_> {
         self.handle.as_handle()
     }

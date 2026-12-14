@@ -91,6 +91,11 @@ impl Deadline {
         Self(Instant::now() + limit)
     }
 
+    /// The moment that another part has fixed already, so that both keep to the same one.
+    pub(in crate::debugger) fn at_moment(at: Instant) -> Self {
+        Self(at)
+    }
+
     pub(in crate::debugger) fn at(self) -> Instant {
         self.0
     }
@@ -183,8 +188,24 @@ pub(in crate::debugger) enum EndOfJob {
 #[derive(Debug)]
 #[must_use]
 pub(in crate::debugger) struct Ended {
-    pub(in crate::debugger) output: Finished,
+    /// `None` if nothing was said about the output: then it is not known to be taken completely.
+    pub(in crate::debugger) output: Option<Finished>,
     pub(in crate::debugger) job: EndOfJob,
+    /// The one deadline that the end had, which a replacement keeps to as well (O-1 of
+    /// DBG1_WC3B3_REVIEW_R1.md). Nothing outside this module can give it another one.
+    deadline: Deadline,
+}
+
+/// The output of a generation that is ended, as its owner has it. It has to say which: forgetting
+/// the readers never makes the output complete (O-2 of DBG1_WC3B3_REVIEW_R1.md).
+#[derive(Debug)]
+pub(in crate::debugger) enum Output {
+    /// Its readers, which are finished first.
+    Open(Sinks),
+    /// What finishing its readers gave before, when the generation expired.
+    Done(Finished),
+    /// Nothing is known about it. No next generation may rest on this end.
+    Unknown,
 }
 
 /// Ends a generation as its owner does, all within `deadline` (DBG1_WC3_DESIGN.md 10.3, 10.4): its
@@ -192,16 +213,22 @@ pub(in crate::debugger) struct Ended {
 /// most 5 s), and then it ends the job and settles the ledger with what is left. What the host
 /// recorded is not asked: only the owner's own proof counts while the owner runs.
 pub(in crate::debugger) fn end_generation(
-    sinks: Option<Sinks>,
+    output: Output,
     watched: &Watched,
     host_lock: &Path,
     deadline: Deadline,
 ) -> Ended {
-    let output = sinks.map_or(Finished::Complete, |sinks| {
-        sinks.finish_within(deadline.within(FINISH_LIMIT))
-    });
+    let output = match output {
+        Output::Open(sinks) => Some(sinks.finish_within(deadline.within(FINISH_LIMIT))),
+        Output::Done(finished) => Some(finished),
+        Output::Unknown => None,
+    };
     let job = end_job(watched, host_lock, deadline);
-    Ended { output, job }
+    Ended {
+        output,
+        job,
+        deadline,
+    }
 }
 
 fn end_job(watched: &Watched, host_lock: &Path, deadline: Deadline) -> EndOfJob {
@@ -256,39 +283,56 @@ fn wait_until_free(path: &Path, limit: Duration) -> io::Result<bool> {
 }
 
 /// That the generation before is over in time: what the next one may be permitted on. Only
-/// [`replace`] makes one.
+/// [`replace`] makes one. It keeps the proof that it rests on, for the record of the whole session
+/// (C-9 of DBG1_WC3B3_REVIEW_R1.md), and gives it up only once, with itself.
 #[derive(Debug)]
 #[must_use]
 pub(in crate::debugger) struct Replaced {
-    /// How many processes were in the job before.
-    members: usize,
+    proof: Proof,
 }
 
 impl Replaced {
+    /// How many processes were in the job before.
     pub(in crate::debugger) fn members(&self) -> usize {
-        self.members
+        self.proof.members()
+    }
+
+    /// The proof about the job before, for [`Reclaimed::new`] alone: it cannot be copied, and no
+    /// next generation can be permitted on it again, since only [`end_generation`] makes what
+    /// [`replace`] takes.
+    pub(in crate::debugger) fn into_proof(self) -> Proof {
+        self.proof
     }
 }
 
 /// Whether a next generation may start once `ended`, the generation of `before`, is over
-/// (DBG1_WINDOWS_SPEC.md 4.4, 15.8.5). Its output must be taken completely: a reader that was left
-/// running refuses it, whether or not the pipe could be made again. The owner's own ledger must
-/// have proved, by `deadline`, that every process of that job has ended, in a configuration that
-/// has been verified; and the permission must not come later either. `deadline` is the one of the
-/// replacement that `ended` was made within. A proof that came late still says that the processes
-/// are gone, but nothing that had to hold by then rests on it. The proof is used up.
-pub(in crate::debugger) fn replace(
-    ended: Ended,
-    before: &Binding,
-    deadline: Deadline,
-) -> Result<Replaced, String> {
-    let Ended { output, job } = ended;
-    if let Finished::Detached(lingering) = &output {
-        return Err(format!(
-            "the output of the generation before was not taken completely: the readers of {:?} \
-             did not stop",
-            lingering.streams()
-        ));
+/// (DBG1_WINDOWS_SPEC.md 4.4, 15.8.5). Its output must be known to be taken completely: a reader
+/// that was left running refuses it, whether or not the pipe could be made again, and so does an
+/// output that nobody said anything about. The owner's own ledger must have proved, by the deadline
+/// that `ended` was made within, that every process of that job has ended, in a configuration that
+/// has been verified; and the permission must not come later either. A proof that came late still
+/// says that the processes are gone, but nothing that had to hold by then rests on it. The proof
+/// goes on with what this returns.
+pub(in crate::debugger) fn replace(ended: Ended, before: &Binding) -> Result<Replaced, String> {
+    let Ended {
+        output,
+        job,
+        deadline,
+    } = ended;
+    match &output {
+        Some(Finished::Complete) => {}
+        Some(Finished::Detached(lingering)) => {
+            return Err(format!(
+                "the output of the generation before was not taken completely: the readers of \
+                 {:?} did not stop",
+                lingering.streams()
+            ));
+        }
+        None => {
+            return Err(
+                "the output of the generation before is not known to be taken completely".into(),
+            );
+        }
     }
     let proof = match job {
         EndOfJob::Proved(proof) => proof,
@@ -320,9 +364,7 @@ pub(in crate::debugger) fn replace(
     if deadline.has_passed() {
         return Err("the limit for the end of the generation before has passed".into());
     }
-    Ok(Replaced {
-        members: proof.members(),
-    })
+    Ok(Replaced { proof })
 }
 
 fn describe(running: &[ProcessId], unclear: &[String]) -> String {
@@ -497,8 +539,14 @@ impl Reclaimed {
     }
 
     /// Publishes this into the session, complete, the way every record is. Then the session may be
-    /// removed.
+    /// removed. `directory` must be the one of this session (O-3 of DBG1_WC3B3_REVIEW_R1.md).
     pub(in crate::debugger) fn publish(&self, directory: &SessionDir) -> io::Result<Stop> {
+        if !is_of(directory, &self.session) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the record of a session was to be published into another one",
+            ));
+        }
         directory.root.publish(RECLAIMED, self)?;
         Ok(Stop {
             session: self.session.clone(),
@@ -694,6 +742,14 @@ fn adapter_records(directory: &PrivateDir) -> Result<BTreeMap<u32, AdapterRecord
         .collect::<BTreeSet<_>>();
     for kind in kinds {
         numbers.extend(bridge::numbers(&names, &format!("{kind}.json")));
+    }
+    // No host takes a number beyond these, and nothing could look up the job of one after a
+    // restart, so such a record contradicts the rest (O-4 of DBG1_WC3B3_REVIEW_R1.md).
+    if let Some(number) = numbers.iter().find(|&&number| number > host::NUMBERS) {
+        return Err(format!(
+            "it has records of adapter {number}, beyond the {} that a session can have",
+            host::NUMBERS
+        ));
     }
     Ok(numbers
         .into_iter()
@@ -1289,6 +1345,11 @@ fn restarted(
 /// processes, not files), then the store lock is taken (at most 5 s), then the owner's own `locks`
 /// are released, and then the session is moved away and erased, both within 2 s, which is shorter
 /// than others wait for the store lock. Whether it succeeds changes nothing about what was proved.
+///
+/// `directory` and every lock in `locks` must be those of the session of `stop`, in `store`, or
+/// nothing is removed (O-3 of DBG1_WC3B3_REVIEW_R1.md): a proof of one session and the files or
+/// the locks of another one are never combined. The locks are released all the same; whatever
+/// looks at a session later goes by its records, not by who held it.
 pub(in crate::debugger) fn remove_owned(
     store: &Store,
     stop: Stop,
@@ -1296,6 +1357,17 @@ pub(in crate::debugger) fn remove_owned(
     locks: Vec<FileLock>,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<(), Unremoved> {
+    let in_store = directory.root.path().parent() == Some(store.sessions.path());
+    let held_there = locks
+        .iter()
+        .all(|lock| lock.path().parent() == Some(directory.root.path()));
+    if !in_store || !is_of(&directory, &stop.session) || !held_there {
+        return Err(Unremoved::Stayed(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the files and the locks to remove are not those of the session that was proved to \
+             have ended",
+        )));
+    }
     drop(directory);
     let store_lock = FileLock::wait(&store.root.file(Store::LOCK), STORE_LIMIT, is_cancelled)
         .map_err(Unremoved::Stayed)?;
@@ -1308,6 +1380,11 @@ pub(in crate::debugger) fn remove_owned(
 /// Removes an earlier session that [`examine`] found stopped. The caller holds the store lock.
 pub(in crate::debugger) fn remove_earlier(store: &Store, stop: Stop) -> Result<(), Unremoved> {
     remove(store, &stop)
+}
+
+/// Whether `directory` is the one of `session`.
+fn is_of(directory: &SessionDir, session: &SessionId) -> bool {
+    directory.root.path().file_name() == Some(std::ffi::OsStr::new(session.as_str()))
 }
 
 fn remove(store: &Store, stop: &Stop) -> Result<(), Unremoved> {

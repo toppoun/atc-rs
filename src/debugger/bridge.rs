@@ -405,20 +405,26 @@ impl NoticeReader {
         Self { next: 1 }
     }
 
+    /// The notices that are there, in order, up to the first that is not there yet.
+    ///
+    /// Files appear complete, so one whose content is no notice of this version never becomes
+    /// one: it is removed and passed over, as one that carries nothing the session depends on.
+    /// Every other error says nothing about the notice (it may be open in another program for a
+    /// moment): it stays, its number stays the next one, and it is read again the next time, like
+    /// a request for a generation (`requests::Requests::read`). Nothing after it is read before it.
     pub(super) fn read(&mut self, directory: &SessionDir) -> io::Result<Vec<EditorNotice>> {
         let mut notices = Vec::new();
         for _ in 0..MAX_PENDING_STATUS {
             let name = format!("{}.json", self.next);
-            let notice = directory.status.read::<EditorNotice>(&name);
-            if matches!(notice, Ok(None)) {
-                break;
-            }
+            let notice = match directory.status.read::<EditorNotice>(&name) {
+                Ok(None) => break,
+                Ok(Some(notice)) => Some(notice),
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => None,
+                Err(_) => break,
+            };
             directory.status.remove_file(&name)?;
             self.next += 1;
-            // A notice this version does not know carries nothing the session depends on.
-            if let Ok(Some(notice)) = notice {
-                notices.push(notice);
-            }
+            notices.extend(notice);
         }
         Ok(notices)
     }
@@ -611,6 +617,87 @@ mod tests {
         // A number that was already read is not read again.
         put(1, json!({"start": 1, "event": "ended"}));
         assert!(reader.read(&directory).unwrap().is_empty());
+    }
+
+    /// A notice that cannot be read for a moment is neither removed nor passed over, and nothing
+    /// after it is read before it. Only one that is complete but no notice is passed over.
+    #[test]
+    fn a_notice_that_cannot_be_read_for_a_moment_is_read_later() {
+        let (_temp, _id, directory) = session();
+        let mut reader = NoticeReader::new();
+        let put = |number: u32, value: serde_json::Value| {
+            directory
+                .status
+                .publish(&format!("{number}.json"), &value)
+                .unwrap();
+        };
+        put(1, json!({"start": 1, "event": "disconnecting"}));
+        put(2, json!({"start": 1, "event": "ended"}));
+        let path = directory.status.file("1.json");
+        {
+            let _unreadable = unreadable(&path);
+            for _ in 0..3 {
+                assert!(reader.read(&directory).unwrap().is_empty());
+            }
+            assert!(directory.status.contains("1.json").unwrap());
+            assert!(directory.status.contains("2.json").unwrap());
+        }
+        let notice = |event| EditorNotice {
+            start: EditorStart(1),
+            event,
+        };
+        assert_eq!(
+            reader.read(&directory).unwrap(),
+            [
+                notice(EditorEvent::Disconnecting),
+                notice(EditorEvent::Ended)
+            ]
+        );
+        assert!(directory.status.names().unwrap().is_empty());
+
+        // Complete, but no notice: it never becomes one.
+        directory
+            .status
+            .create_file("3.json", b"{\"start\":")
+            .unwrap();
+        put(4, json!({"start": 1, "event": "ended"}));
+        assert_eq!(
+            reader.read(&directory).unwrap(),
+            [notice(EditorEvent::Ended)]
+        );
+        assert!(directory.status.names().unwrap().is_empty());
+    }
+
+    /// Keeps `path` from being read until the value is dropped.
+    #[cfg(windows)]
+    fn unreadable(path: &Path) -> impl Drop {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        struct Kept(#[allow(dead_code)] std::fs::File);
+        impl Drop for Kept {
+            fn drop(&mut self) {}
+        }
+        Kept(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(path)
+                .unwrap(),
+        )
+    }
+
+    #[cfg(unix)]
+    fn unreadable(path: &Path) -> impl Drop {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        struct Restored(std::path::PathBuf);
+        impl Drop for Restored {
+            fn drop(&mut self) {
+                std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        Restored(path.to_path_buf())
     }
 
     #[test]

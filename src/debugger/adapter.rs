@@ -15,6 +15,11 @@ mod lldb;
 pub(crate) enum AdapterKind {
     /// Apple's `lldb-dap` from the Command Line Tools or Xcode.
     LldbDap,
+    /// GDB's own debug adapter (DBG1_WINDOWS_SPEC.md 1). The owner of a session works with it, but
+    /// nothing selects it before DBG1-WD, which brings what starts it.
+    #[cfg(windows)]
+    #[cfg_attr(not(test), allow(dead_code))]
+    Gdb,
 }
 
 impl AdapterKind {
@@ -22,6 +27,8 @@ impl AdapterKind {
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::LldbDap => "lldb-dap",
+            #[cfg(windows)]
+            Self::Gdb => "gdb",
         }
     }
 
@@ -32,6 +39,8 @@ impl AdapterKind {
     pub(super) fn restarts(self) -> Restarts {
         match self {
             Self::LldbDap => Restarts::WithinAdapter,
+            #[cfg(windows)]
+            Self::Gdb => Restarts::NewAdapter,
         }
     }
 }
@@ -42,9 +51,9 @@ impl AdapterKind {
 pub(super) enum Restarts {
     /// It starts the program again itself. One adapter runs every generation of a session.
     WithinAdapter,
-    /// The editor ends it and starts another one. Each adapter runs one generation.
-    // GDB works like this. Its adapter kind comes with the Windows debugger.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// The editor ends it and starts another one. Each adapter runs one generation. GDB works
+    /// like this.
+    #[cfg_attr(all(not(test), not(windows)), allow(dead_code))]
     NewAdapter,
 }
 
@@ -133,6 +142,28 @@ mod system {
 pub(super) use system::{
     check_environment, hook_environment, launch_hook, locate, lost_its_program,
 };
+
+/// What DBG1-WD fills in. Until then nothing selects an adapter on Windows, so these are never asked
+/// in a session that a user started.
+#[cfg(windows)]
+mod system {
+    use super::{AdapterKind, DebuggerError, wording};
+
+    /// Nothing is checked yet, so nothing may start.
+    pub(in crate::debugger) fn check_environment(
+        _kind: AdapterKind,
+    ) -> Result<Vec<String>, DebuggerError> {
+        Err(DebuggerError::Unsupported(wording::UNAVAILABLE.into()))
+    }
+
+    /// No exit code of GDB is known to mean that it lost its program; DBG1-WD decides that.
+    pub(in crate::debugger) fn lost_its_program(_kind: AdapterKind, _exit_code: i64) -> bool {
+        false
+    }
+}
+
+#[cfg(windows)]
+pub(super) use system::{check_environment, lost_its_program};
 
 #[cfg(test)]
 mod tests {

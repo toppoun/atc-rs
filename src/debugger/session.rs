@@ -36,7 +36,8 @@ use std::time::{Duration, Instant};
 
 use super::adapter::Restarts;
 use super::bridge::{
-    AdapterEnd, EditorEvent, EditorNotice, GenerationRequest, RequestFile, StopCause,
+    AdapterEnd, EditorEvent, EditorNotice, GenerationRequest, MAX_PENDING_STATUS, RequestFile,
+    StopCause,
 };
 use super::types::{
     AdapterInstanceId, EditorStart, EndReason, Event, ExecutionGeneration, Nonce, RequestNumber,
@@ -45,6 +46,14 @@ use super::types::{
 
 /// How many requests for a run one session decides. Bounds its files.
 const MAX_REQUESTS: u32 = 1000;
+
+/// From the request of a generation by a new adapter until nothing of the one before it runs any
+/// more (`Limits::settle`, DBG1_WINDOWS_SPEC.md 4.4).
+pub(super) const SETTLE_LIMIT: Duration = Duration::from_secs(5);
+
+/// How many adapters after the current one what the editor says is kept for, before their hosts
+/// are seen. The editor writes at most this many notices that are not read yet.
+const KEPT_AHEAD: u32 = MAX_PENDING_STATUS;
 
 /// Why a run of an adapter that the editor replaces is refused.
 const RESTARTED: &str = "the program is restarted";
@@ -99,7 +108,7 @@ impl Default for Limits {
             guard: Duration::from_secs(15),
             restart: Duration::from_secs(20),
             decide: Duration::from_secs(3),
-            settle: Duration::from_secs(5),
+            settle: SETTLE_LIMIT,
             stop: Duration::from_secs(5),
             disconnect: Duration::from_secs(10),
             report: Duration::from_secs(15),
@@ -118,6 +127,13 @@ pub(super) enum Input {
         adapter: AdapterInstanceId,
         nonce: Nonce,
         start: EditorStart,
+    },
+    /// No host registers with this adapter number any more: its owner gave it up. The numbers are
+    /// passed on in order, each either as this or as [`Input::AdapterStarted`]. Only Windows gives
+    /// numbers up.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Skipped {
+        adapter: AdapterInstanceId,
     },
     /// The host of this adapter released its lock. `end` is how the adapter ended as far as
     /// the system can tell, and `None` when its host was lost.
@@ -353,6 +369,9 @@ pub(super) struct Session {
     /// The last adapter whose host was seen, whether it became the current one or not. A request
     /// of a later one can be read before its host is seen.
     registered: AdapterInstanceId,
+    /// Numbers that no host registers with, because the owner gave them up. An adapter after them
+    /// still follows the one before them.
+    skipped: Vec<AdapterInstanceId>,
     restart_by: Option<Instant>,
     /// A new adapter whose Restart was not announced yet. The announcement was written before
     /// this adapter started, but the two can be read in the other order. Without one, this
@@ -360,9 +379,10 @@ pub(super) struct Session {
     unannounced: Option<Adapter>,
     /// The adapters before the current one of which something may still run.
     unsettled: Vec<AdapterInstanceId>,
-    /// What the editor said about the next adapter of an announced Restart before its host was
-    /// seen. It takes effect when that host registers, as of when it was read. At most one of
-    /// each kind, and only for the next adapter.
+    /// What the editor said about the next adapters of an announced Restart before their hosts were
+    /// seen. It takes effect when the host of its adapter registers, as of when it was read. At most
+    /// one of each kind for each adapter: the next one, and each one after an adapter of which a
+    /// Restart is kept here, but none beyond the [`KEPT_AHEAD`] adapters after the current one.
     early: Vec<Early>,
     ending: Option<Ending>,
 }
@@ -383,6 +403,7 @@ impl Session {
             decided: RequestNumber(0),
             undecided: None,
             registered: AdapterInstanceId(0),
+            skipped: Vec::new(),
             restart_by: None,
             unannounced: None,
             unsettled: Vec::new(),
@@ -421,6 +442,17 @@ impl Session {
     /// The replaced adapters to look at until nothing of them runs any more.
     pub(super) fn settling(&self) -> &[AdapterInstanceId] {
         &self.unsettled
+    }
+
+    /// By when the adapters before the current one have to be settled, once the next request
+    /// waits for that: after this, it is refused. Nothing that settles them may count from another
+    /// moment. The owner on Windows ends those adapters by then.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(super) fn settle_by(&self) -> Option<Instant> {
+        match self.current().map(|current| &current.stage) {
+            Some(GenerationStage::Held { until, .. }) => Some(*until),
+            _ => None,
+        }
     }
 
     /// Whether the editor said that it ends the adapter that it calls `start` before its host
@@ -492,6 +524,11 @@ impl Session {
                     disconnect_by: None,
                 };
                 self.adapter_started(adapter, &mut actions);
+            }
+            Input::Skipped { adapter } => {
+                if !self.skipped.contains(&adapter) && self.skipped.len() < MAX_REQUESTS as usize {
+                    self.skipped.push(adapter);
+                }
             }
             Input::AdapterFinished { adapter, end } => {
                 // An adapter that ended before its Restart was announced is not the next one.
@@ -658,7 +695,11 @@ impl Session {
             Stage::Attached(last) | Stage::Between(last) => last,
             Stage::Finished => return,
         };
-        let follows = next.id.0 == last.id.0.saturating_add(1) && next.start > last.start;
+        // Every number in between was given up, so no host registered with it.
+        let follows = next.id > last.id
+            && (last.id.0.saturating_add(1)..next.id.0)
+                .all(|number| self.skipped.contains(&AdapterInstanceId(number)))
+            && next.start > last.start;
         // An adapter that handles Restart itself lives as long as the editor's debug session,
         // so there is no other one. One that is not the next, or that comes while the session
         // ends, is not answered either. The owner still waits for its host when it cleans up.
@@ -684,25 +725,28 @@ impl Session {
         {
             self.unsettled.push(last.id);
         }
-        for early in std::mem::take(&mut self.early) {
-            if early.start == start {
-                match early.kind {
-                    Dismissal::Stop => self.disconnected(true, early.at),
-                    Dismissal::Restart => self.restart_announced(early.at, actions),
-                }
+        // What is about adapters after `next` stays for them.
+        let (now, later) = std::mem::take(&mut self.early)
+            .into_iter()
+            .filter(|early| early.start >= start)
+            .partition::<Vec<_>, _>(|early| early.start == start);
+        self.early = later;
+        for early in now {
+            match early.kind {
+                Dismissal::Stop => self.disconnected(true, early.at),
+                Dismissal::Restart => self.restart_announced(early.at, actions),
             }
         }
     }
 
-    /// Keeps what the editor said about the next adapter until its host is seen. A repeated
-    /// notice does not move the time of the first one.
+    /// Keeps what the editor said about an adapter after the current one until its host is seen.
+    /// A repeated notice does not move the time of the first one.
     fn keep(&mut self, start: EditorStart, kind: Dismissal, at: Instant) {
         let known = self
             .early
             .iter()
             .any(|early| early.start == start && early.kind == kind);
         if self.ending.is_none() && !known {
-            self.early.retain(|early| early.start == start);
             self.early.push(Early { start, kind, at });
         }
     }
@@ -808,11 +852,13 @@ impl Session {
             Stage::Requested { .. } | Stage::Claimed { .. } => {
                 return self.adapter_never_came(event, now, actions);
             }
-            // The next adapter of a Restart, before its host was seen. The editor can already
-            // end it while its host is about to register, so that is kept for it. Only the end of
-            // the editor's debug session shows that it will never be seen.
+            // The next adapter of a Restart, before its host was seen, or one after an adapter whose
+            // Restart the editor announced before its host was seen. The editor can already end it
+            // while its host is about to register, so that is kept for it, also when the user
+            // restarts again and again faster than hosts are seen (DBG1_WB_REVIEW_R2.md 2.4). Only
+            // the end of the editor's debug session shows that it will never be seen.
             Stage::Attached(last) | Stage::Between(last)
-                if last.is_replaced && start.0 == last.start.0.saturating_add(1) =>
+                if last.is_replaced && is_announced(last.start, &self.early, start) =>
             {
                 match event {
                     EditorEvent::Disconnecting => self.keep(start, Dismissal::Stop, now),
@@ -1341,6 +1387,19 @@ impl Session {
         };
         self.end(EndReason::LaunchFailed(reason.into()), now, actions);
     }
+}
+
+/// Whether the editor can have started the adapter that it calls `start` after `last`, whose
+/// Restart was announced: it is the next one, or the one after an adapter of which a Restart was
+/// kept. The editor starts an adapter only after it announced the Restart of the one before.
+fn is_announced(last: EditorStart, early: &[Early], start: EditorStart) -> bool {
+    let follows = |before: EditorStart| start.0 == before.0.saturating_add(1);
+    start > last
+        && start.0 - last.0 <= KEPT_AHEAD
+        && (follows(last)
+            || early
+                .iter()
+                .any(|early| early.kind == Dismissal::Restart && follows(early.start)))
 }
 
 /// The answer to a request that was accepted, but waited for the adapter before its own.
@@ -3057,6 +3116,74 @@ mod tests {
         assert_eq!(driver.run_after(2, &replaced), LAST);
     }
 
+    /// DBG1_WB_REVIEW_R2.md 2.4: the owner reads every notice of a look at once, but one host
+    /// record per look. However many Restarts the user makes in one look, none of them is lost: each
+    /// adapter in between is replaced once its host is seen, and the last one runs.
+    #[test]
+    fn many_restarts_in_one_look_are_kept_for_the_adapters_that_follow() {
+        for restarts in [3, 4, 6] {
+            let mut driver = Driver::replacing();
+            // The look reads the record of adapter 2, and then every notice.
+            assert!(driver.next_adapter().is_empty());
+            for start in 1..=restarts {
+                driver.send(about(start, RESTART));
+            }
+            assert!(driver.session.is_dismissed(AdapterInstanceId(2)));
+            // The next looks read one record each.
+            for number in 3..=restarts + 1 {
+                driver.next_adapter();
+                let replaced = number <= restarts;
+                assert_eq!(
+                    driver.session.is_dismissed(AdapterInstanceId(number)),
+                    replaced,
+                    "{restarts} restarts, adapter {number}"
+                );
+                if replaced {
+                    // Its end is part of the Restart, not of the session.
+                    assert!(driver.finish_adapter(number, IN_ORDER).is_empty());
+                }
+            }
+            let replaced = (1..=restarts).collect::<Vec<_>>();
+            assert_eq!(
+                driver.session.settling(),
+                replaced
+                    .iter()
+                    .map(|&number| AdapterInstanceId(number))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                driver.run_after(2, &replaced),
+                ExecutionGeneration(2),
+                "{restarts} restarts"
+            );
+        }
+    }
+
+    /// L-4 of DBG1_WB_REVIEW_R1.md: a number that the owner gave up is no adapter in between. The
+    /// adapter after it follows the one before it; one after a number that a host registered with
+    /// does not.
+    #[test]
+    fn an_adapter_after_a_number_that_was_given_up_follows_the_one_before() {
+        let mut driver = Driver::replacing();
+        driver.announce();
+        driver.send(Input::Skipped {
+            adapter: AdapterInstanceId(2),
+        });
+        driver.id.0 += 1;
+        driver.next_adapter();
+        assert_eq!(driver.id, AdapterInstanceId(3));
+        assert_eq!(driver.session.settling(), [AdapterInstanceId(1)]);
+        assert_eq!(driver.run_after(2, &[1]), ExecutionGeneration(2));
+
+        // Without the number given up, adapter 3 is a stranger.
+        let mut driver = Driver::replacing();
+        driver.announce();
+        driver.id.0 += 1;
+        assert!(driver.next_adapter().is_empty());
+        assert!(driver.session.settling().is_empty());
+        assert!(!driver.session.is_dismissed(AdapterInstanceId(3)));
+    }
+
     #[test]
     fn an_end_while_notices_are_kept_is_carried_out_without_them() {
         for force in [false, true] {
@@ -3179,11 +3306,41 @@ mod tests {
                 driver.now += Duration::from_millis(10);
             }
         }
-        let kept = &driver.session.early;
-        assert_eq!(kept.len(), 2);
-        assert!(kept.iter().all(|early| early.start == EditorStart(2)));
+        // One of each kind for each adapter after the current one, also beyond the next one.
+        let kept = |driver: &Driver| {
+            let mut kept = driver
+                .session
+                .early
+                .iter()
+                .map(|early| (early.start.0, early.kind))
+                .collect::<Vec<_>>();
+            kept.sort_by_key(|&(start, kind)| (start, kind == Dismissal::Restart));
+            kept
+        };
+        assert_eq!(
+            kept(&driver),
+            [
+                (2, Dismissal::Stop),
+                (2, Dismissal::Restart),
+                (3, Dismissal::Stop)
+            ]
+        );
+        // Not for adapters that nothing written yet can be about.
+        let beyond = 1 + KEPT_AHEAD + 1;
+        driver.send(about(beyond, EditorEvent::Disconnecting));
+        driver.send(about(beyond, RESTART));
+        assert_eq!(kept(&driver).len(), 3);
         driver.send(Input::End { force: false });
         assert!(driver.session.early.is_empty());
+
+        // A chain of Restarts is kept as far as the editor can have written it, and no further.
+        let mut driver = Driver::between();
+        for start in 2..=KEPT_AHEAD + 2 {
+            driver.send(about(start, RESTART));
+        }
+        let kept = kept(&driver);
+        assert_eq!(kept.len() as u32, KEPT_AHEAD);
+        assert_eq!(kept.last(), Some(&(1 + KEPT_AHEAD, Dismissal::Restart)));
 
         // An adapter that handles Restart itself has no next one.
         let mut driver = Driver::new();

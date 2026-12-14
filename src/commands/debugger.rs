@@ -1,13 +1,20 @@
 //! `atc debugger`: a provisional front end of the debugger. It resolves what to debug, shows
 //! what happens, and turns Ctrl+C into requests to end the session.
+//!
+//! On Windows, `adapter-host` and `check` work for the editor extension, and `start` is refused
+//! until there is a debug adapter (DBG1-WD); the rest is ready for it.
 
 use std::io::{self, Write};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
+#[cfg(windows)]
+use std::time::Instant;
 
-use crate::cli::{DebuggerCommand, DebuggerStartArgs, GroupGuardArgs};
+#[cfg(target_os = "macos")]
+use crate::cli::GroupGuardArgs;
+use crate::cli::{DebuggerCommand, DebuggerStartArgs};
 use crate::config::Config;
 use crate::debugger::{
     self, Completion, DebugTarget, DebuggerError, EditorStart, Event, ExecutionGeneration, Reclaim,
@@ -37,7 +44,14 @@ pub(crate) fn debugger(command: DebuggerCommand) -> Result<ExitCode, AppError> {
             EditorStart(start.get()),
         )?
         .into()),
+        #[cfg(target_os = "macos")]
         DebuggerCommand::GroupGuard(args) => group_guard(args),
+        // Windows keeps a program in the job of its adapter instead.
+        #[cfg(windows)]
+        DebuggerCommand::GroupGuard(_) => Err(DebuggerError::Unsupported(
+            "process groups are not guarded on Windows".into(),
+        )
+        .into()),
         DebuggerCommand::Check { session } => {
             let session = identifier(&session, "session")?;
             println!("{}", debugger::check_request(&session));
@@ -55,6 +69,7 @@ fn identifier<T: std::str::FromStr<Err = String>>(value: &str, name: &str) -> io
     })
 }
 
+#[cfg(target_os = "macos")]
 fn group_guard(args: GroupGuardArgs) -> Result<ExitCode, AppError> {
     debugger::group_guard(
         identifier(&args.session, "session")?,
@@ -76,7 +91,9 @@ fn start(args: DebuggerStartArgs) -> Result<ExitCode, AppError> {
     })?;
     let _watch = InterruptWatch::start(&session)?;
     let completion = follow(&session, &mut console);
-    Ok(report(&completion, &mut console))
+    let code = report(&completion, &mut console);
+    interrupts::done();
+    Ok(code)
 }
 
 /// Resolves the problem and the source the way `atc test` does. Without `--source` the
@@ -186,11 +203,20 @@ fn report(completion: &Completion, console: &mut Console<impl Write, impl Write>
                 "could not confirm that every process of the session ended: {detail}"
             ));
             console.message(&match directory {
+                #[cfg(target_os = "macos")]
                 Some(directory) => format!(
                     "Its files were kept in {}\n\
                      No new debug session starts while its program may still run. {}",
                     directory.display(),
                     SYSTEM.how_to_recover()
+                ),
+                // A restart is not advised: atc does not remove such a session after one yet
+                // (C-8 of DBG1_WC3_DESIGN.md 20.9).
+                #[cfg(windows)]
+                Some(directory) => format!(
+                    "Its files were kept in {}\n\
+                     No new debug session starts while its program may still run.",
+                    directory.display(),
                 ),
                 None => SYSTEM.how_to_be_safe(),
             });
@@ -376,6 +402,7 @@ fn escape(text: &str, shown: &mut String) {
 }
 
 /// Counts Ctrl+C. The handler only sets atomics.
+#[cfg(target_os = "macos")]
 mod interrupts {
     use super::*;
 
@@ -408,6 +435,76 @@ mod interrupts {
             }
         }
         Ok(())
+    }
+
+    /// Nothing waits for the end of the session on macOS.
+    pub(super) fn done() {}
+}
+
+/// Counts Ctrl+C and Ctrl+Break, and ends the session when the console is closed.
+#[cfg(windows)]
+mod interrupts {
+    use super::*;
+    use windows_sys::Win32::System::Console::{
+        CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
+        SetConsoleCtrlHandler,
+    };
+
+    /// How long a closed console keeps this process for the end of the session. Windows ends the
+    /// process a few seconds after the console was closed (5 s by default), whatever the handler
+    /// does, so this is shorter. What is not done by then is left to the hosts, which end their
+    /// jobs once the lock of the owner is gone, and to a later atc.
+    pub(super) const CLOSE_LIMIT: Duration = Duration::from_secs(4);
+
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    static DONE: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn count() -> u32 {
+        COUNT.load(Ordering::SeqCst)
+    }
+
+    /// The session has ended and was reported: a closed console waits no longer.
+    pub(super) fn done() {
+        DONE.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) fn install() -> io::Result<()> {
+        unsafe extern "system" fn on_event(event: u32) -> windows_sys::core::BOOL {
+            match event {
+                CTRL_C_EVENT | CTRL_BREAK_EVENT => {
+                    let _ = COUNT.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+                        count.checked_add(1)
+                    });
+                    1
+                }
+                // The system ends the process once this returns, or after its own limit.
+                CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT => {
+                    close(&|| DONE.load(Ordering::SeqCst), CLOSE_LIMIT);
+                    1
+                }
+                _ => 0,
+            }
+        }
+
+        // SAFETY: the handler has the required system ABI, stays valid, and only uses atomics
+        // and sleeps.
+        if unsafe { SetConsoleCtrlHandler(Some(on_event), 1) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// The console is closed: the session is ended without the editor, as on a second Ctrl+C
+    /// (never a third, which would leave at once), and this waits until it is done, but at most
+    /// for `limit`.
+    pub(super) fn close(is_done: &dyn Fn() -> bool, limit: Duration) {
+        let _ = COUNT.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+            (count < 2).then_some(2)
+        });
+        let deadline = Instant::now() + limit;
+        while !is_done() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
@@ -518,16 +615,44 @@ mod tests {
             "could not confirm that every process of the session ended: still running: process 5",
             "were kept in /state/sessions/a",
             "No new debug session starts while its program may still run",
-            "restart macOS",
         ] {
             assert!(text.contains(part), "{text}");
         }
+        // Windows does not remove such a session after a restart yet, so it does not advise one.
+        if cfg!(windows) {
+            assert!(!text.contains("estart"), "{text}");
+        } else {
+            assert!(text.contains("restart macOS"), "{text}");
+        }
         let text = told(None);
+        let system = if cfg!(windows) {
+            "Windows (Restart, not Shut down)"
+        } else {
+            "macOS"
+        };
         assert!(
-            text.contains("Restart macOS before you start one"),
+            text.contains(&format!("Restart {system} before you start one")),
             "{text}"
         );
         assert!(!text.contains("kept"), "{text}");
+    }
+
+    /// A closed console ends the session without the editor, never leaves at once, and keeps the
+    /// process only until the session is done, or at most for the limit.
+    #[cfg(windows)]
+    #[test]
+    fn a_closed_console_ends_the_session_within_a_limit() {
+        let started = Instant::now();
+        interrupts::close(&|| true, Duration::from_secs(30));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(interrupts::count(), 2);
+        let limit = Duration::from_millis(100);
+        let started = Instant::now();
+        interrupts::close(&|| false, limit);
+        assert!(started.elapsed() >= limit);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(interrupts::count(), 2);
+        assert!(interrupts::CLOSE_LIMIT < Duration::from_secs(5));
     }
 
     #[test]

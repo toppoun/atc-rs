@@ -265,13 +265,13 @@ fn start_process(holder: &mut Helper, command: &str) -> Process {
 
 /// A member with a debugger, which is the thread that started it. When it is told to end, it does
 /// not before its debugger has taken note of that.
-pub(in crate::debugger::platform::windows) struct Debugged {
-    pub(in crate::debugger::platform::windows) process: Process,
-    pub(in crate::debugger::platform::windows) child: Child,
+pub(in crate::debugger) struct Debugged {
+    pub(in crate::debugger) process: Process,
+    pub(in crate::debugger) child: Child,
 }
 
 impl Debugged {
-    pub(in crate::debugger::platform::windows) fn start(job: &Job) -> Self {
+    pub(in crate::debugger) fn start(job: &Job) -> Self {
         let child = idle_program()
             .creation_flags(DEBUG_ONLY_THIS_PROCESS)
             .spawn()
@@ -314,7 +314,7 @@ impl Debugged {
         Some(event.dwDebugEventCode as i32)
     }
 
-    pub(in crate::debugger::platform::windows) fn let_end(&mut self) {
+    pub(in crate::debugger) fn let_end(&mut self) {
         while self.go_on(30_000).unwrap() != EXIT_PROCESS_DEBUG_EVENT as i32 {}
         self.child.wait().unwrap();
     }
@@ -660,7 +660,7 @@ fn the_end_is_not_confirmed_while_the_host_may_start_processes() {
 }
 
 /// Takes from everyone who opens the process later every right, or all but `mask` from this user.
-pub(in crate::debugger::platform::windows) fn restrict(
+pub(in crate::debugger) fn restrict(
     process: &impl std::os::windows::io::AsRawHandle,
     mask: Option<u32>,
 ) {

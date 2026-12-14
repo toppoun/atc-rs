@@ -1,0 +1,1608 @@
+//! The owner on Windows against a scripted editor and host, and against the real host in another
+//! process: the real files, locks, jobs, ledgers, and pipes, but no editor and no GDB. The program
+//! of a run is this test program (`program_helper`), started in the job of its adapter, which opens
+//! the pipes the way GDB does for it and records itself the way the hook of GDB will (DBG1-WD).
+//!
+//! These are the contracts of `owner_tests.rs` (macOS) as far as they hold on Windows, and those of
+//! DBG1_WC3_DESIGN.md 20.9 (C-1 to C-9). The records here are made with the ordinary rights of a
+//! user where the test plays the host, since the elevated runners of the CI are refused everywhere
+//! (S-9); tests with the real host expect what the real configuration gets.
+
+use super::*;
+use crate::debugger::adapter::AdapterKind;
+use crate::debugger::bridge::{
+    AdapterEnd, AdapterProcess, AdapterResult, AdapterStarted, EditorEvent, EditorNotice, Go, LOST,
+    Left, Lost, REQUEST, Ready, Request, STOP, StopCause,
+};
+use crate::debugger::owner::{Launch, SessionHandle};
+use crate::debugger::platform::host::HostResult;
+use crate::debugger::platform::test_support::{Helper, Member, hiding, idle_program, quiet};
+use crate::debugger::platform::{Debugged, Observed, job_name, observe, pipe_name, restrict};
+use crate::debugger::session::Limits;
+use serde::Serialize;
+use serde_json::json;
+use std::ffi::OsString;
+use std::io::{BufRead as _, BufReader, Read, Write as _};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Stdio};
+use std::sync::mpsc::{self, Receiver};
+
+const WAIT: Duration = Duration::from_secs(30);
+const INSTANCE: &str = "test-window";
+/// Of "int main() {}\n".
+const SOURCE_SHA256: &str = "bc8bb8e433bf65214540115414c821c904b2a30d60a3ac0424bf9b77a00024b7";
+
+// What the tests tell the processes that they start.
+const BASE: &str = "ATC_TEST_OWNER_BASE";
+const SESSION_ID: &str = "ATC_TEST_OWNER_SESSION";
+const GENERATION: &str = "ATC_TEST_OWNER_GENERATION";
+const NONCE: &str = "ATC_TEST_OWNER_NONCE";
+const WORK: &str = "ATC_TEST_OWNER_WORK";
+
+fn limits() -> Limits {
+    Limits {
+        claim: WAIT,
+        other_window: Duration::from_millis(50),
+        stop: Duration::from_millis(100),
+        ..Limits::default()
+    }
+}
+
+fn store(base: &Path) -> Store {
+    Store::open_at(base, &["atc", "debugger"]).unwrap()
+}
+
+/// The account of this process with the ordinary rights of a user, the configuration that has been
+/// verified.
+fn standard() -> Account {
+    let account = Account::current().unwrap();
+    let user = serde_json::to_value(&account).unwrap()["user"].clone();
+    let standard = changed(&account, |value| {
+        value["integrity"] = json!(0x2000);
+        value["elevated"] = json!(false);
+        value["owner"] = user;
+    });
+    assert_eq!(standard.support(), Ok(Support::Standard));
+    standard
+}
+
+fn changed(account: &Account, change: impl FnOnce(&mut serde_json::Value)) -> Account {
+    let mut value = serde_json::to_value(account).unwrap();
+    change(&mut value);
+    serde_json::from_value(value).unwrap()
+}
+
+fn elevated(account: &Account) -> Account {
+    changed(account, |value| {
+        value["integrity"] = json!(0x3000);
+        value["elevated"] = json!(true);
+        value["owner"] = json!("S-1-5-32-544");
+    })
+}
+
+/// Whether this process runs the way that is supported; the runners of the CI do not.
+fn runs_standard() -> bool {
+    Account::current().unwrap().support() == Ok(Support::Standard)
+}
+
+fn until<T>(what: &str, mut poll: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if let Some(value) = poll() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Writes what a session needs before its owner runs: the input, a program, the request, and the
+/// source that it names.
+fn prepare_files(store: &Store, session: &SessionId, directory: &SessionDir, contest: &Path) {
+    directory
+        .root
+        .create_file(SessionDir::INPUT, b"1 2\n")
+        .unwrap();
+    directory
+        .program
+        .create_file(PROGRAM, b"not run by these tests")
+        .unwrap();
+    std::fs::create_dir_all(contest).unwrap();
+    std::fs::write(contest.join("A.cpp"), "int main() {}\n").unwrap();
+    let request = Request {
+        protocol: PROTOCOL,
+        session: session.clone(),
+        name: "A.cpp (Sample 1)".into(),
+        language: "cpp".into(),
+        adapter: AdapterKind::Gdb.name().into(),
+        contest_directory: contest.to_path_buf(),
+        source: contest.join("A.cpp"),
+        source_sha256: SOURCE_SHA256.into(),
+    };
+    directory.root.publish(REQUEST, &request).unwrap();
+    store
+        .requests
+        .publish(&format!("{session}.json"), &request)
+        .unwrap();
+}
+
+/// A session with its owner in this process.
+struct Fixture {
+    base: PathBuf,
+    work: PathBuf,
+    id: SessionId,
+    account: Account,
+    handle: SessionHandle,
+    notices: u32,
+    /// The last field: dropping `handle` waits for the owner, which may write into the directory.
+    _temp: tempfile::TempDir,
+}
+
+impl Fixture {
+    fn new(limits: Limits) -> Self {
+        Self::with(limits, standard())
+    }
+
+    /// With the session made for `account`.
+    fn with(limits: Limits, account: Account) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("state");
+        let work = temp.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let store = store(&base);
+        let (id, directory, locks) = create(&store, &account).unwrap();
+        prepare_files(&store, &id, &directory, &temp.path().join("contest"));
+        let launch = Launch {
+            adapter: AdapterKind::Gdb,
+            files: HeldFiles::open(&directory).unwrap(),
+        };
+        let handle = Owner::spawn(store, id.clone(), directory, locks, launch, limits).unwrap();
+        Self {
+            base,
+            work,
+            id,
+            account,
+            handle,
+            notices: 0,
+            _temp: temp,
+        }
+    }
+
+    fn store(&self) -> Store {
+        store(&self.base)
+    }
+
+    /// The session, opened for a moment: an open directory would keep it from being removed.
+    fn files(&self) -> SessionDir {
+        SessionDir::open(&self.store().sessions, &self.id).unwrap()
+    }
+
+    fn claim(&self) {
+        let claim = Claim {
+            session: self.id.clone(),
+            instance: INSTANCE.parse().unwrap(),
+        };
+        self.files().root.publish(CLAIM, &claim).unwrap();
+    }
+
+    fn notice(&mut self, start: u32, event: EditorEvent) {
+        self.notices += 1;
+        let notice = EditorNotice {
+            start: EditorStart(start),
+            event,
+        };
+        self.files()
+            .status
+            .publish(&format!("{}.json", self.notices), &notice)
+            .unwrap();
+    }
+
+    /// A host that holds its number and registered, with the account of the session.
+    fn host(&self, number: u32) -> Host {
+        self.host_as(number, &self.account.clone())
+    }
+
+    fn host_as(&self, number: u32, account: &Account) -> Host {
+        let host = self.unseen_host(number);
+        self.register(&host, account);
+        host
+    }
+
+    /// A host that holds its number and has not registered yet.
+    fn unseen_host(&self, number: u32) -> Host {
+        let adapter = AdapterInstanceId(number);
+        let lock = self.files().adapters.file(&bridge::adapter_lock(adapter));
+        Host {
+            adapter,
+            nonce: Nonce::random().unwrap(),
+            lock: Some(FileLock::create(&lock).unwrap()),
+            job: None,
+        }
+    }
+
+    fn register(&self, host: &Host, account: &Account) {
+        let started = HostStarted {
+            started: AdapterStarted {
+                protocol: PROTOCOL,
+                adapter: host.adapter,
+                nonce: host.nonce.clone(),
+                start: EditorStart(host.adapter.0),
+            },
+            account: account.clone(),
+        };
+        self.files()
+            .adapters
+            .publish(&numbered(host.adapter.0, "started"), &started)
+            .unwrap();
+    }
+
+    /// The host asks for generation `number`.
+    fn request(&self, host: &Host, number: u32) -> Nonce {
+        let nonce = Nonce::random().unwrap();
+        let request = GenerationRequest {
+            session: self.id.clone(),
+            adapter: host.adapter,
+            adapter_nonce: host.nonce.clone(),
+            generation: ExecutionGeneration(number),
+            nonce: nonce.clone(),
+        };
+        self.files()
+            .generations
+            .publish(&numbered(number, "request"), &request)
+            .unwrap();
+        nonce
+    }
+
+    fn read<T: serde::de::DeserializeOwned>(&self, number: u32, kind: &str) -> T {
+        let name = numbered(number, kind);
+        until(&name, || self.files().generations.read(&name).unwrap())
+    }
+
+    fn publish<T: Serialize>(&self, number: u32, kind: &str, value: &T) {
+        self.files()
+            .generations
+            .publish(&numbered(number, kind), value)
+            .unwrap();
+    }
+
+    /// The owner permitted the request of `host` for generation `number` in the job of `host`,
+    /// which the host opens.
+    fn granted(&self, host: &mut Host, number: u32, nonce: &Nonce) {
+        let ready = self.read::<Ready>(number, "ready");
+        assert_eq!(
+            (
+                &ready.session,
+                ready.adapter,
+                ready.generation.0,
+                &ready.nonce
+            ),
+            (&self.id, host.adapter, number, nonce)
+        );
+        let job = match ready.answer {
+            ReadyAnswer::Launch {
+                grant: Grant::Job { job },
+            } => job,
+            other => panic!("generation {number}: {other:?}"),
+        };
+        assert_eq!(job, job_name(&self.id, host.adapter));
+        host.job = Some(Job::open(&job).unwrap().expect("the owner made the job"));
+    }
+
+    fn refusal(&self, number: u32) -> String {
+        match self.read::<Ready>(number, "ready").answer {
+            ReadyAnswer::Refused { message } => message,
+            ReadyAnswer::Launch { .. } => panic!("request {number} was permitted"),
+        }
+    }
+
+    /// The program of a run, started in the job of `host`, recorded, with both streams open.
+    fn start(&self, host: &Host, number: u32, nonce: &Nonce) -> Program {
+        let mut program = Program::start(host.job.as_ref().unwrap());
+        self.publish(
+            number,
+            "launched",
+            &Launched {
+                nonce: nonce.clone(),
+                process: program.member.process.id(),
+            },
+        );
+        program.tell(&format!("open {}", self.id));
+        program
+    }
+
+    /// One whole start, up to the permission to run.
+    fn run(&self, host: &mut Host, number: u32) -> Program {
+        let nonce = self.request(host, number);
+        self.granted(host, number, &nonce);
+        let program = self.start(host, number, &nonce);
+        let go = self.read::<Go>(number, "go");
+        assert!(go.proceed && go.nonce == nonce, "{go:?}");
+        program
+    }
+
+    fn event(&self) -> Event {
+        until("an event", || {
+            self.handle.next_event(Duration::from_millis(10))
+        })
+    }
+
+    fn completion(&self) -> Completion {
+        until("the end", || {
+            match self.handle.next_event(Duration::from_millis(10)) {
+                Some(Event::Completed(completion)) => Some(completion),
+                _ => None,
+            }
+        })
+    }
+
+    fn output(&self, number: u32, stream: Stream) -> Option<Vec<u8>> {
+        self.handle
+            .output(ExecutionGeneration(number), stream, 0, 1 << 20)
+            .map(|chunk| chunk.bytes)
+    }
+
+    fn wait_for_output(&self, number: u32, stream: Stream, expected: &[u8]) {
+        until("output", || {
+            (self.output(number, stream)? == expected).then_some(())
+        });
+    }
+
+    fn owner_lock_is_free(&self) -> bool {
+        !is_locked(&self.files().owner_lock()).unwrap()
+    }
+
+    fn assert_everything_is_removed(&self) {
+        let store = self.store();
+        assert!(store.sessions.names().unwrap().is_empty());
+        assert!(store.partial.names().unwrap().is_empty());
+        assert!(store.requests.names().unwrap().is_empty());
+    }
+
+    fn assert_kept(&self) {
+        assert!(self.store().sessions.contains(self.id.as_str()).unwrap());
+    }
+}
+
+/// A host that the test plays.
+struct Host {
+    adapter: AdapterInstanceId,
+    nonce: Nonce,
+    lock: Option<FileLock>,
+    job: Option<Job>,
+}
+
+impl Host {
+    /// The adapter ended this way, and the host is done: it records that, closes the job, and
+    /// releases its lock. It proves nothing about the processes.
+    fn end(mut self, fixture: &Fixture, end: AdapterEnd) {
+        let result = HostResult {
+            result: AdapterResult {
+                nonce: self.nonce.clone(),
+                end,
+                left: Left::default(),
+            },
+            session: fixture.id.clone(),
+            adapter: self.adapter,
+            job: self
+                .job
+                .as_ref()
+                .map(|_| job_name(&fixture.id, self.adapter)),
+            generation: None,
+            account: fixture.account.clone(),
+            boot: boot_session().unwrap(),
+            proof: None,
+        };
+        fixture
+            .files()
+            .adapters
+            .publish(&numbered(self.adapter.0, "result"), &result)
+            .unwrap();
+        self.vanish();
+    }
+
+    /// Ends without a record, as when it is ended.
+    fn vanish(&mut self) {
+        self.job = None;
+        self.lock = None;
+    }
+}
+
+/// The program of a run: this test program, which writes to the pipes of the session when it is
+/// told to.
+struct Program {
+    member: Member,
+}
+
+impl Program {
+    fn start(job: &Job) -> Self {
+        let command = Helper::command(module_path!(), "program_helper");
+        let mut member = Member::start(job, &command);
+        member.expect("program ready");
+        Self { member }
+    }
+
+    fn tell(&mut self, line: &str) {
+        self.member.tell(line);
+        self.member.expect("program done");
+    }
+
+    fn write(&mut self, stream: Stream, text: &str) {
+        let name = match stream {
+            Stream::Stdout => "out",
+            Stream::Stderr => "err",
+        };
+        self.tell(&format!("{name} {text}"));
+    }
+
+    fn has_ended(&self) -> bool {
+        self.member.process.has_ended().unwrap()
+    }
+}
+
+/// The program of a run. With `GENERATION` set, it is started by the real host: it records itself,
+/// opens the pipes, and waits for the permission to run, as GDB and its hook do. Otherwise the test
+/// tells it each step. Then it writes what it is told to one of the pipes.
+#[test]
+#[ignore = "launched as a child process by owner tests"]
+fn program_helper() {
+    let variable = |name| std::env::var(name).ok();
+    let mut pipes: Option<(File, File)> = None;
+    let open = |session: &SessionId| {
+        let open = |stream| {
+            OpenOptions::new()
+                .write(true)
+                .open(pipe_name(session, stream))
+                .unwrap()
+        };
+        (open(Stream::Stdout), open(Stream::Stderr))
+    };
+    if let Some(generation) = variable(GENERATION) {
+        let session = variable(SESSION_ID).unwrap().parse::<SessionId>().unwrap();
+        let generation = generation.parse::<u32>().unwrap();
+        let nonce = variable(NONCE).unwrap().parse::<Nonce>().unwrap();
+        {
+            let store = store(Path::new(&variable(BASE).unwrap()));
+            let directory = SessionDir::open(&store.sessions, &session).unwrap();
+            let process = Process::with_number(std::process::id() as i32)
+                .unwrap()
+                .unwrap();
+            let launched = Launched {
+                nonce: nonce.clone(),
+                process: process.id(),
+            };
+            directory
+                .generations
+                .publish(&numbered(generation, "launched"), &launched)
+                .unwrap();
+        }
+        pipes = Some(open(&session));
+        let go = until("the permission to run", || {
+            let store = store(Path::new(&variable(BASE).unwrap()));
+            let directory = SessionDir::open(&store.sessions, &session).ok()?;
+            directory
+                .generations
+                .read::<Go>(&numbered(generation, "go"))
+                .ok()
+                .flatten()
+        });
+        if !go.proceed || go.nonce != nonce {
+            std::process::exit(3);
+        }
+        println!("program running");
+    } else {
+        println!("program ready");
+    }
+    for line in io::stdin().lines() {
+        let line = line.unwrap();
+        let (command, rest) = line.split_once(' ').unwrap_or((&line, ""));
+        match command {
+            "open" => pipes = Some(open(&rest.parse().unwrap())),
+            // A stream whose reader is gone takes nothing any more.
+            "out" => drop(writeln!(pipes.as_mut().unwrap().0, "{rest}")),
+            "err" => drop(writeln!(pipes.as_mut().unwrap().1, "{rest}")),
+            "exit" => std::process::exit(rest.parse().unwrap()),
+            other => panic!("{other}"),
+        }
+        println!("program done");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// A session from its start to its end.
+
+/// The ordinary way, with a program that ends with an exit code of its own: the session runs, and
+/// its files are removed once the owner proved that every process of the job has ended. Nothing of
+/// it is left running, and nothing holds its files.
+#[test]
+fn a_session_runs_and_is_removed_once_its_job_is_proved_to_be_empty() {
+    let _quiet = quiet();
+    let mut fixture = Fixture::new(limits());
+    assert_eq!(fixture.event(), Event::Published);
+    fixture.claim();
+    assert_eq!(fixture.event(), Event::Claimed);
+    assert!(fixture.store().requests.names().unwrap().is_empty());
+    let mut host = fixture.host(1);
+    let mut program = fixture.run(&mut host, 1);
+    let first = ExecutionGeneration::FIRST;
+    assert_eq!(
+        fixture.event(),
+        Event::Started {
+            generation: first,
+            pid: program.member.process.id().pid
+        }
+    );
+    program.write(Stream::Stdout, "out of the program");
+    program.write(Stream::Stderr, "error of the program");
+    fixture.wait_for_output(1, Stream::Stdout, b"out of the program\n");
+    fixture.wait_for_output(1, Stream::Stderr, b"error of the program\n");
+
+    fixture.notice(
+        1,
+        EditorEvent::Exited {
+            restarts: 0,
+            exit_code: 3,
+        },
+    );
+    assert_eq!(
+        fixture.event(),
+        Event::Exited {
+            generation: first,
+            exit_code: 3
+        }
+    );
+    fixture.notice(1, EditorEvent::Disconnecting);
+    // The program still runs: GDB does not take it along here, but the owner ends the job.
+    assert!(!program.has_ended());
+    host.end(&fixture, AdapterEnd::Exited { code: 0 });
+    assert_eq!(
+        fixture.completion(),
+        Completion {
+            reason: EndReason::Finished,
+            reclaim: Reclaim::Reclaimed
+        }
+    );
+    assert!(program.has_ended());
+    fixture.assert_everything_is_removed();
+}
+
+/// Every Restart is a new adapter with a job of its own. The next run is permitted only once the
+/// job before it is proved to be empty, it gets the same input but new streams, and nothing of an
+/// earlier run reaches it. At the end, the record of the session takes the proofs of every Restart
+/// (C-9), so the session is removed.
+#[test]
+fn restarts_get_jobs_and_streams_of_their_own_and_every_job_is_proved() {
+    let _quiet = quiet();
+    let mut fixture = Fixture::new(limits());
+    fixture.claim();
+    let mut host = fixture.host(1);
+    let mut program = fixture.run(&mut host, 1);
+    program.write(Stream::Stdout, "run 1");
+    fixture.wait_for_output(1, Stream::Stdout, b"run 1\n");
+    let mut earlier = Vec::new();
+    for number in 2..=4 {
+        fixture.notice(number - 1, EditorEvent::RestartRequested { restarts: 0 });
+        until("the end of the run before", || {
+            let expired = fixture.handle.next_event(Duration::from_millis(10));
+            matches!(expired, Some(Event::Expired { .. })).then_some(())
+        });
+        // The run before is expired: what it writes now reaches nobody.
+        program.member.tell("out late");
+        host.end(&fixture, AdapterEnd::Exited { code: 0 });
+        host = fixture.host(number);
+        let mut next = fixture.run(&mut host, number);
+        assert!(program.has_ended(), "run {}", number - 1);
+        next.write(Stream::Stdout, &format!("run {number}"));
+        fixture.wait_for_output(number, Stream::Stdout, format!("run {number}\n").as_bytes());
+        assert_eq!(fixture.output(number, Stream::Stderr).unwrap(), b"");
+        earlier.push(std::mem::replace(&mut program, next));
+    }
+    assert_eq!(fixture.output(3, Stream::Stdout).unwrap(), b"run 3\n");
+    assert!(earlier.iter().all(Program::has_ended));
+    fixture.notice(4, EditorEvent::Disconnecting);
+    host.end(&fixture, AdapterEnd::Exited { code: 0 });
+    let completion = fixture.completion();
+    assert_eq!(completion.reason, EndReason::Finished);
+    assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+    assert!(program.has_ended());
+    fixture.assert_everything_is_removed();
+}
+
+/// A Stop that the editor carries out, and an end without the editor.
+#[test]
+fn a_session_that_atc_ends_is_ended_with_or_without_the_editor() {
+    let _quiet = quiet();
+    for force in [false, true] {
+        let mut fixture = Fixture::new(limits());
+        fixture.claim();
+        let mut host = fixture.host(1);
+        let program = fixture.run(&mut host, 1);
+        let end = fixture.handle.end_handle();
+        if force {
+            end.force();
+            // Without the editor, the host ends its adapter once the owner lock is free.
+            until("the lock of the owner to be released", || {
+                fixture.owner_lock_is_free().then_some(())
+            });
+            host.end(
+                &fixture,
+                AdapterEnd::Stopped {
+                    cause: StopCause::OwnerGone,
+                },
+            );
+        } else {
+            end.end();
+            until("the request to stop", || {
+                fixture.files().root.contains(STOP).unwrap().then_some(())
+            });
+            fixture.notice(1, EditorEvent::Disconnecting);
+            host.end(&fixture, AdapterEnd::Exited { code: 0 });
+        }
+        let completion = fixture.completion();
+        assert_eq!(completion.reason, EndReason::Requested, "force: {force}");
+        assert_eq!(completion.reclaim, Reclaim::Reclaimed, "force: {force}");
+        assert!(program.has_ended());
+        fixture.assert_everything_is_removed();
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// What is refused.
+
+/// C-2 and N-2: the next run waits for the proof that the run before has ended, within the one
+/// deadline of the replacement. A host before it that has not ended by then keeps it from starting:
+/// the session ends, and the job before is ended and proved with the session once that host is
+/// gone. A host that is still there at the end keeps the session unconfirmed, and no new session
+/// starts while that is so.
+#[test]
+fn a_next_run_waits_for_the_proof_of_the_run_before_within_one_deadline() {
+    let _quiet = quiet();
+    for host_stays in [false, true] {
+        let mut fixture = Fixture::new(limits());
+        fixture.claim();
+        let mut first = fixture.host(1);
+        let program = fixture.run(&mut first, 1);
+        fixture.notice(1, EditorEvent::RestartRequested { restarts: 0 });
+        let mut second = fixture.host(2);
+        let nonce = fixture.request(&second, 2);
+        // The host before keeps its lock beyond the deadline of the replacement.
+        let refused = fixture.refusal(2);
+        assert!(refused.contains("not confirmed to have ended"), "{refused}");
+        assert!(refused.contains("has not ended"), "{refused}");
+        assert_eq!(fixture.read::<Ready>(2, "ready").nonce, nonce);
+        // The next host gives up, as a refused one does.
+        second.vanish();
+        let started = Instant::now();
+        if !host_stays {
+            first.vanish();
+        }
+        let completion = fixture.completion();
+        assert!(
+            matches!(&completion.reason, EndReason::LaunchFailed(message)
+                if message.contains("not confirmed to have ended")),
+            "{completion:?}"
+        );
+        if host_stays {
+            let Reclaim::Unconfirmed { directory, detail } = &completion.reclaim else {
+                panic!("{completion:?}");
+            };
+            assert!(
+                detail.contains("the host of adapter 1 has not ended"),
+                "{detail}"
+            );
+            assert!(directory.is_some());
+            assert!(started.elapsed() < WAIT);
+            fixture.assert_kept();
+            // A later atc finds the host still there, and later nothing that proves the end.
+            let store = fixture.store();
+            let limit = Duration::from_millis(200);
+            let account = standard();
+            let busy = begin(&store, &account, limit, &|| false, &mut |_| {}).unwrap_err();
+            assert!(busy.to_string().contains("has not ended yet"), "{busy}");
+            first.vanish();
+            let busy = begin(&store, &account, limit, &|| false, &mut |_| {}).unwrap_err();
+            assert!(
+                busy.to_string().contains("not confirmed to have ended"),
+                "{busy}"
+            );
+            assert!(!busy.to_string().contains("estart"), "{busy}");
+            fixture.assert_kept();
+        } else {
+            assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+            fixture.assert_everything_is_removed();
+        }
+        assert!(program.has_ended());
+    }
+}
+
+/// Failures before the permission, before the program is created, and before it may run: nothing
+/// starts, and every job that was made is proved to be empty at the end.
+#[test]
+fn failures_before_a_run_starts_leave_nothing() {
+    let _quiet = quiet();
+    // Before the permission: the host runs with other rights than the session (S-9).
+    let fixture = Fixture::new(limits());
+    fixture.claim();
+    let other = changed(&fixture.account, |value| value["logon"] = json!(1));
+    let mut host = fixture.host_as(1, &other);
+    fixture.request(&host, 1);
+    let refused = fixture.refusal(1);
+    assert!(refused.contains("different rights"), "{refused}");
+    // A host that was refused ends: until then, it keeps the session from being moved away.
+    host.vanish();
+    let completion = fixture.completion();
+    assert!(
+        matches!(completion.reason, EndReason::LaunchFailed(_)),
+        "{completion:?}"
+    );
+    assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+    assert!(
+        Job::open(&job_name(&fixture.id, host.adapter))
+            .unwrap()
+            .is_none()
+    );
+    fixture.assert_everything_is_removed();
+
+    // Before the permission: the session and its host run elevated, alike, which has not been
+    // verified (S-9). Nothing is permitted, not only nothing proved later.
+    let account = elevated(&standard());
+    let fixture = Fixture::with(limits(), account.clone());
+    fixture.claim();
+    let mut host = fixture.host_as(1, &account);
+    fixture.request(&host, 1);
+    let refused = fixture.refusal(1);
+    assert!(refused.contains("administrator"), "{refused}");
+    host.vanish();
+    let completion = fixture.completion();
+    assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+    assert!(
+        Job::open(&job_name(&fixture.id, host.adapter))
+            .unwrap()
+            .is_none()
+    );
+    fixture.assert_everything_is_removed();
+
+    // Before the program is created: the hook gave up.
+    let fixture = Fixture::new(limits());
+    fixture.claim();
+    let mut host = fixture.host(1);
+    let nonce = fixture.request(&host, 1);
+    fixture.granted(&mut host, 1, &nonce);
+    fixture.publish(
+        1,
+        "failed",
+        &Failed {
+            nonce: nonce.clone(),
+            message: "the debugger could not start the program".into(),
+            launched: false,
+            process: None,
+            pid: None,
+        },
+    );
+    host.vanish();
+    let completion = fixture.completion();
+    assert_eq!(
+        completion.reason,
+        EndReason::LaunchFailed("the debugger could not start the program".into())
+    );
+    assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+    fixture.assert_everything_is_removed();
+
+    // Before it may run: the program that was recorded is not in the job, or the streams were
+    // opened by a process outside it. It is never let run.
+    for outside in ["program", "streams"] {
+        let fixture = Fixture::new(limits());
+        fixture.claim();
+        let mut host = fixture.host(1);
+        let nonce = fixture.request(&host, 1);
+        fixture.granted(&mut host, 1, &nonce);
+        let mut program = Program::start(host.job.as_ref().unwrap());
+        // A process of this user that runs outside the job.
+        let mut stranger = idle_program().spawn().unwrap();
+        let (recorded, _pipes) = match outside {
+            "program" => {
+                program.tell(&format!("open {}", fixture.id));
+                let stranger = Process::with_number(stranger.id() as i32).unwrap().unwrap();
+                (stranger.id(), None)
+            }
+            _ => {
+                // This test process opens the streams itself.
+                let pipes = [Stream::Stdout, Stream::Stderr].map(|stream| {
+                    OpenOptions::new()
+                        .write(true)
+                        .open(pipe_name(&fixture.id, stream))
+                        .unwrap()
+                });
+                (program.member.process.id(), Some(pipes))
+            }
+        };
+        fixture.publish(
+            1,
+            "launched",
+            &Launched {
+                nonce: nonce.clone(),
+                process: recorded,
+            },
+        );
+        let go = fixture.read::<Go>(1, "go");
+        assert!(!go.proceed, "{outside}: {go:?}");
+        host.vanish();
+        drop(_pipes);
+        let completion = fixture.completion();
+        assert!(
+            matches!(&completion.reason, EndReason::LaunchFailed(message)
+                if message.contains("not in the job of its debug adapter")),
+            "{outside}: {completion:?}"
+        );
+        assert_eq!(completion.reclaim, Reclaim::Reclaimed, "{outside}");
+        assert!(program.has_ended());
+        let _ = stranger.kill();
+        let _ = stranger.wait();
+        fixture.assert_everything_is_removed();
+    }
+}
+
+/// M20 of DBG1_WC3_DESIGN.md 21.7.2: a stream counts as opened by the job only if the process that
+/// the system names for it is known, is in the job, and had started by the time that the reader saw
+/// the connection, on each of the two streams. A process that started later only took the number of
+/// the one that connected, even if it is in the job. Numbers are not reused on purpose here: the
+/// reader is made to see the connection an hour before it came, which puts the start of the real
+/// writer, a member of the job, after it. Nothing is let run then, and the job is proved empty.
+#[test]
+fn a_stream_counts_only_for_a_known_member_that_had_started_when_it_connected() {
+    let _quiet = quiet();
+    // As it always is: the program of the job opened both streams after it started.
+    let mut fixture = Fixture::new(limits());
+    fixture.claim();
+    let mut host = fixture.host(1);
+    let mut program = fixture.run(&mut host, 1);
+    program.write(Stream::Stderr, "let run");
+    fixture.wait_for_output(1, Stream::Stderr, b"let run\n");
+    fixture.notice(1, EditorEvent::Disconnecting);
+    host.end(&fixture, AdapterEnd::Exited { code: 0 });
+    assert_eq!(fixture.completion().reclaim, Reclaim::Reclaimed);
+    assert!(program.has_ended());
+    fixture.assert_everything_is_removed();
+
+    let an_hour = Duration::from_secs(3600);
+    for stream in [Stream::Stdout, Stream::Stderr] {
+        let name = match stream {
+            Stream::Stdout => "standard output",
+            Stream::Stderr => "standard error",
+        };
+        for (observed, why) in [
+            (Observed::Earlier(an_hour), "but it started after that"),
+            (Observed::Unknown, "cannot be told"),
+        ] {
+            let case = format!("{name}, {observed:?}");
+            let fixture = Fixture::new(limits());
+            observe(pipe_name(&fixture.id, stream), observed);
+            fixture.claim();
+            let mut host = fixture.host(1);
+            let nonce = fixture.request(&host, 1);
+            fixture.granted(&mut host, 1, &nonce);
+            let program = fixture.start(&host, 1, &nonce);
+            let go = fixture.read::<Go>(1, "go");
+            assert!(!go.proceed, "{case}: {go:?}");
+            host.vanish();
+            let completion = fixture.completion();
+            assert!(
+                matches!(&completion.reason, EndReason::LaunchFailed(message)
+                    if message.contains(name) && message.contains(why)),
+                "{case}: {completion:?}"
+            );
+            assert_eq!(completion.reclaim, Reclaim::Reclaimed, "{case}");
+            assert!(program.has_ended(), "{case}");
+            fixture.assert_everything_is_removed();
+        }
+    }
+}
+
+/// S-9: only the ordinary rights of a user take part, and the editor must run like atc. An
+/// elevated configuration is refused before anything is started, and when the editor checks.
+#[test]
+fn other_rights_and_elevated_configurations_are_refused_before_anything_starts() {
+    let account = standard();
+    let refused = supported(Ok(elevated(&account))).unwrap_err();
+    assert!(
+        matches!(&refused, DebuggerError::Unsupported(message) if message.contains("administrator")),
+        "{refused:?}"
+    );
+    let unreadable = supported(Err(io::Error::other("no token")));
+    assert!(matches!(unreadable, Err(DebuggerError::Unsupported(_))));
+    assert_eq!(supported(Ok(account.clone())).unwrap(), account);
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = store(temp.path());
+    let check = |recorded: &Account, editor: io::Result<Account>| {
+        let (_, directory, _locks) = create(&store, recorded).unwrap();
+        check_account(&directory, editor)
+    };
+    assert_eq!(check(&account, Ok(account.clone())), Ok(()));
+    let other = changed(&account, |value| value["logon"] = json!(1));
+    let refused = check(&account, Ok(other)).unwrap_err();
+    assert!(refused.contains("different rights"), "{refused}");
+    let refused = check(&account, Ok(elevated(&account))).unwrap_err();
+    assert!(refused.contains("different rights"), "{refused}");
+    let refused = check(&elevated(&account), Ok(elevated(&account))).unwrap_err();
+    assert!(refused.contains("administrator"), "{refused}");
+    let refused = check(&account, Err(io::Error::other("no token"))).unwrap_err();
+    assert!(refused.contains("cannot be read"), "{refused}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hosts and notices.
+
+/// L-4 and N-3: a number that a host took without registering is given up once a later host has
+/// registered, so the later one is read. A host that still holds its number is waited for, and
+/// takes its place once it registers.
+#[test]
+fn a_number_that_its_host_left_is_given_up_but_a_late_host_is_waited_for() {
+    let _quiet = quiet();
+    let fixture = Fixture::new(limits());
+    fixture.claim();
+    let mut gone = fixture.unseen_host(1);
+    gone.vanish();
+    let mut host = fixture.host(2);
+    let program = fixture.run(&mut host, 1);
+    let skipped = fixture.files().adapters.contains("1.skipped.json").unwrap();
+    assert!(skipped);
+    host.end(&fixture, AdapterEnd::Exited { code: 0 });
+    let completion = fixture.completion();
+    assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+    assert!(program.has_ended());
+    fixture.assert_everything_is_removed();
+
+    let fixture = Fixture::new(limits());
+    fixture.claim();
+    let late = fixture.unseen_host(1);
+    let other = fixture.host(2);
+    std::thread::sleep(10 * POLL);
+    assert!(!fixture.files().adapters.contains("1.skipped.json").unwrap());
+    fixture.register(&late, &fixture.account);
+    let mut late = late;
+    let program = fixture.run(&mut late, 1);
+    // The other one never becomes the current adapter.
+    drop(other);
+    late.end(&fixture, AdapterEnd::Exited { code: 0 });
+    let completion = fixture.completion();
+    assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+    assert!(program.has_ended());
+    fixture.assert_everything_is_removed();
+}
+
+/// C-6: the editor that claimed the session is held from the claim on. A host that is gone without a
+/// record or a notice went with the editor if the editor has ended by then, and was lost otherwise
+/// (DBG1_WC3_DESIGN.md 9.2, rows 5 and 7).
+#[test]
+fn an_adapter_that_ends_with_its_editor_is_told_from_a_lost_one() {
+    let _quiet = quiet();
+    for editor_ends in [true, false] {
+        let fixture = Fixture::new(limits());
+        let mut editor = idle_program().spawn().unwrap();
+        let registration = EditorRegistration {
+            protocol: PROTOCOL,
+            instance: INSTANCE.parse().unwrap(),
+            version: "test".into(),
+            pid: editor.id() as i32,
+            workspace_folders: Vec::new(),
+        };
+        fixture
+            .store()
+            .editors
+            .publish(&format!("{INSTANCE}.json"), &registration)
+            .unwrap();
+        fixture.claim();
+        let mut host = fixture.host(1);
+        let program = fixture.run(&mut host, 1);
+        if editor_ends {
+            editor.kill().unwrap();
+            editor.wait().unwrap();
+        }
+        host.vanish();
+        let completion = fixture.completion();
+        let expected = if editor_ends {
+            EndReason::EditorGone
+        } else {
+            EndReason::HostLost
+        };
+        assert_eq!(completion.reason, expected);
+        assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+        assert!(program.has_ended());
+        fixture.assert_everything_is_removed();
+        let _ = editor.kill();
+        let _ = editor.wait();
+    }
+}
+
+/// A notice that cannot be read for a moment is read later, not lost: the Stop that it announces
+/// still explains the end of the adapter.
+#[test]
+fn a_notice_that_cannot_be_read_for_a_moment_is_not_lost() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let _quiet = quiet();
+    let mut fixture = Fixture::new(limits());
+    fixture.claim();
+    let mut host = fixture.host(1);
+    let _program = fixture.run(&mut host, 1);
+    fixture.notice(1, EditorEvent::Disconnecting);
+    let path = fixture.files().status.file("1.json");
+    let kept = OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&path)
+        .unwrap();
+    std::thread::sleep(10 * POLL);
+    assert!(path.exists());
+    drop(kept);
+    until("the notice to be read", || (!path.exists()).then_some(()));
+    // Without a record: only the notice tells that the editor ended it.
+    host.vanish();
+    let completion = fixture.completion();
+    assert_eq!(completion.reason, EndReason::Finished, "{completion:?}");
+    assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+}
+
+/// DBG1_WB_REVIEW_R2.md 2.4: Restarts that come faster than hosts are seen are all kept, however
+/// many are read at once, and the last adapter runs.
+#[test]
+fn many_restarts_at_once_are_all_kept() {
+    let _quiet = quiet();
+    let mut fixture = Fixture::new(limits());
+    fixture.claim();
+    let mut first = fixture.host(1);
+    let program = fixture.run(&mut first, 1);
+    let restarts = 5;
+    let mut hosts = Vec::new();
+    for number in 2..=restarts + 1 {
+        hosts.push(fixture.host(number));
+    }
+    for start in 1..=restarts {
+        fixture.notice(start, EditorEvent::RestartRequested { restarts: 0 });
+    }
+    first.end(&fixture, AdapterEnd::Exited { code: 0 });
+    let mut last = hosts.pop().unwrap();
+    for host in hosts {
+        host.end(&fixture, AdapterEnd::Exited { code: 0 });
+    }
+    let next = fixture.run(&mut last, 2);
+    assert!(program.has_ended());
+    fixture.notice(restarts + 1, EditorEvent::Disconnecting);
+    last.end(&fixture, AdapterEnd::Exited { code: 0 });
+    let completion = fixture.completion();
+    assert_eq!(completion.reason, EndReason::Finished, "{completion:?}");
+    assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+    assert!(next.has_ended());
+    fixture.assert_everything_is_removed();
+}
+
+// ---------------------------------------------------------------------------------------------
+// What is not proved.
+
+/// R2-1: a member that nobody of this user may look at any more, and that does not end when the job
+/// is ended, keeps the end unproven. The session is not removed and says so, although a look at the
+/// job would find nothing.
+#[test]
+fn a_member_that_hides_and_does_not_end_keeps_the_session_unconfirmed() {
+    let _hiding = hiding();
+    let fixture = Fixture::new(limits());
+    fixture.claim();
+    let mut host = fixture.host(1);
+    let nonce = fixture.request(&host, 1);
+    fixture.granted(&mut host, 1, &nonce);
+    let mut debugged = Debugged::start(host.job.as_ref().unwrap());
+    // Held by the ledger of the owner before it hides.
+    std::thread::sleep(10 * POLL);
+    restrict(&debugged.child, None);
+    let end = fixture.handle.end_handle();
+    end.force();
+    until("the lock of the owner to be released", || {
+        fixture.owner_lock_is_free().then_some(())
+    });
+    host.vanish();
+    let completion = fixture.completion();
+    let Reclaim::Unconfirmed { directory, detail } = &completion.reclaim else {
+        panic!("{completion:?}");
+    };
+    assert!(directory.is_some(), "{detail}");
+    assert!(detail.contains("was not proved"), "{detail}");
+    fixture.assert_kept();
+    assert!(!fixture.files().root.contains("reclaimed.json").unwrap());
+    debugged.let_end();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Earlier sessions.
+
+/// C-4, C-5, C-8: a new session removes only the earlier ones that are proved to have stopped, keeps
+/// the others without telling to remove them or to restart Windows, and does not start while one of
+/// them may still run. What it waits for, it looks at again within the limit.
+#[test]
+fn only_earlier_sessions_that_are_proved_to_have_stopped_are_removed() {
+    let account = standard();
+    let temp = tempfile::tempdir().unwrap();
+    let store = store(temp.path());
+    let fresh = |store: &Store| create(store, &account).unwrap();
+
+    // Nothing was permitted in it, and nobody holds it.
+    let (stopped, directory, locks) = fresh(&store);
+    drop((directory, locks));
+    let (made, directory, locks) =
+        begin(&store, &account, Duration::ZERO, &|| false, &mut |_| {}).unwrap();
+    assert!(!store.sessions.contains(stopped.as_str()).unwrap());
+    drop((directory, locks));
+
+    // A start was permitted in it, and nothing proves the end: kept, and in the way.
+    let directory = SessionDir::open(&store.sessions, &made).unwrap();
+    permit(&directory, &made, &account);
+    drop(directory);
+    for _ in 0..2 {
+        let busy = begin(&store, &account, Duration::ZERO, &|| false, &mut |_| {}).unwrap_err();
+        let message = busy.to_string();
+        assert!(matches!(busy, DebuggerError::Busy(_)), "{message}");
+        assert!(message.contains("not confirmed to have ended"), "{message}");
+        assert!(message.contains("left no result"), "{message}");
+        assert!(!message.contains("estart"), "{message}");
+        assert!(!message.contains("remove"), "{message}");
+        assert!(store.sessions.contains(made.as_str()).unwrap());
+    }
+    // Its record says nothing that this version knows: kept as it is.
+    let directory = SessionDir::open(&store.sessions, &made).unwrap();
+    directory.root.remove_file(SESSION).unwrap();
+    directory
+        .root
+        .publish(
+            SESSION,
+            &json!({"protocol": 1, "session": made, "boot": "x"}),
+        )
+        .unwrap();
+    drop(directory);
+    let busy = begin(&store, &account, Duration::ZERO, &|| false, &mut |_| {}).unwrap_err();
+    assert!(busy.to_string().contains("leaves its files"), "{busy}");
+    assert!(store.sessions.contains(made.as_str()).unwrap());
+
+    // Its owner runs, or its host has not ended yet: looked at again until the limit.
+    let temp = tempfile::tempdir().unwrap();
+    let store = self::store(temp.path());
+    let (owned, directory, locks) = fresh(&store);
+    let busy = begin(&store, &account, WAIT, &|| false, &mut |_| {}).unwrap_err();
+    assert!(
+        busy.to_string()
+            .contains("another debug session is running")
+    );
+    drop((directory, locks));
+    let directory = SessionDir::open(&store.sessions, &owned).unwrap();
+    permit(&directory, &owned, &account);
+    let host = FileLock::take(
+        &directory
+            .adapters
+            .file(&bridge::adapter_lock(AdapterInstanceId(1))),
+    )
+    .unwrap();
+    drop(directory);
+    let started = Instant::now();
+    let limit = Duration::from_millis(300);
+    let mut told = Vec::new();
+    let busy = begin(&store, &account, limit, &|| false, &mut |note| {
+        told.push(note.to_owned())
+    })
+    .unwrap_err();
+    assert!(started.elapsed() >= limit);
+    assert!(busy.to_string().contains("has not ended yet"), "{busy}");
+    assert_eq!(told, ["waiting for an earlier debug session to end"]);
+    drop(host);
+
+    // Whoever holds the store lock, or keeps it open without sharing it, is waited for, and a
+    // cancellation ends the wait.
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let lock = store.root.file(Store::LOCK);
+    let held = FileLock::wait(&lock, WAIT, &|| false).unwrap();
+    let asked = std::cell::Cell::new(0);
+    let cancel = || {
+        asked.set(asked.get() + 1);
+        asked.get() > 3
+    };
+    let cancelled = begin(&store, &account, WAIT, &cancel, &mut |_| {}).unwrap_err();
+    assert!(
+        matches!(cancelled, DebuggerError::Cancelled),
+        "{cancelled:?}"
+    );
+    drop(held);
+    let kept = OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&lock)
+        .unwrap();
+    asked.set(0);
+    let cancelled = begin(&store, &account, WAIT, &cancel, &mut |_| {}).unwrap_err();
+    assert!(
+        matches!(cancelled, DebuggerError::Cancelled),
+        "{cancelled:?}"
+    );
+    drop(kept);
+}
+
+/// Records that adapter 1 of `session` registered and was permitted a start in its job, as its
+/// owner and host do.
+fn permit(directory: &SessionDir, session: &SessionId, account: &Account) {
+    let adapter = AdapterInstanceId(1);
+    directory
+        .adapters
+        .create_file(&bridge::adapter_lock(adapter), b"")
+        .unwrap();
+    let nonce = Nonce::random().unwrap();
+    let started = HostStarted {
+        started: AdapterStarted {
+            protocol: PROTOCOL,
+            adapter,
+            nonce: nonce.clone(),
+            start: EditorStart(1),
+        },
+        account: account.clone(),
+    };
+    directory
+        .adapters
+        .publish(&numbered(1, "started"), &started)
+        .unwrap();
+    let request = GenerationRequest {
+        session: session.clone(),
+        adapter,
+        adapter_nonce: nonce,
+        generation: ExecutionGeneration(1),
+        nonce: Nonce::random().unwrap(),
+    };
+    directory
+        .generations
+        .publish(&numbered(1, "request"), &request)
+        .unwrap();
+    let job = job_name(session, adapter);
+    crate::debugger::requests::answer(
+        directory,
+        session,
+        RequestNumber(1),
+        &request,
+        ReadyAnswer::Launch {
+            grant: Grant::Job { job },
+        },
+    )
+    .unwrap();
+}
+
+/// Records of the session that disappear while it runs: nothing that is left can prove the end, so
+/// the session says so, and so do later ones.
+#[test]
+fn lost_records_never_prove_that_the_processes_ended() {
+    let _quiet = quiet();
+    let fixture = Fixture::new(limits());
+    fixture.claim();
+    let mut host = fixture.host(1);
+    let program = fixture.run(&mut host, 1);
+    fixture
+        .files()
+        .generations
+        .remove_file(&numbered(1, "launched"))
+        .unwrap();
+    host.end(&fixture, AdapterEnd::Exited { code: 0 });
+    let completion = fixture.completion();
+    let Reclaim::Unconfirmed { directory, detail } = &completion.reclaim else {
+        panic!("{completion:?}");
+    };
+    assert!(detail.contains("disappeared"), "{detail}");
+    assert!(directory.is_some());
+    assert!(program.has_ended());
+    let lost = fixture.files().root.read::<Lost>(LOST).unwrap().unwrap();
+    assert!(lost.detail.contains("disappeared"), "{lost:?}");
+    let busy = begin(
+        &fixture.store(),
+        &standard(),
+        Duration::ZERO,
+        &|| false,
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert!(busy.to_string().contains("disappeared"), "{busy}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The real host, in another process.
+
+/// The host of an adapter, as `atc debugger adapter-host` runs it, with an adapter that is this test
+/// program (`program_helper`).
+#[test]
+#[ignore = "launched as a child process by owner tests"]
+fn host_helper() {
+    let variable = |name| std::env::var(name).unwrap();
+    let base = PathBuf::from(variable(BASE));
+    let session = variable(SESSION_ID).parse::<SessionId>().unwrap();
+    let adapter = StandIn {
+        base: base.clone(),
+        work: PathBuf::from(variable(WORK)),
+    };
+    let served = host::serve(host::Host {
+        store: store(&base),
+        session: &session,
+        instance: &INSTANCE.parse().unwrap(),
+        start: EditorStart(1),
+        account: Account::current(),
+        adapter: &adapter,
+        limits: host::Limits::default(),
+        reached: &|stage| eprintln!("stage {stage:?}"),
+    });
+    match served {
+        Ok(code) => eprintln!("host ended: ok {code}"),
+        Err(error) => eprintln!("host ended: error {error}"),
+    }
+}
+
+/// What the host of these tests starts in place of GDB.
+struct StandIn {
+    base: PathBuf,
+    work: PathBuf,
+}
+
+impl host::Adapter for StandIn {
+    fn program(&self, granted: &host::Granted<'_>) -> io::Result<host::Program> {
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let test = format!("{module}::program_helper");
+        Ok(host::Program {
+            path: std::env::current_exe()?,
+            arguments: ["--exact", &test, "--ignored", "--nocapture"]
+                .map(OsString::from)
+                .to_vec(),
+            directory: self.work.clone(),
+            environment: vec![
+                (BASE.into(), self.base.clone().into()),
+                (SESSION_ID.into(), granted.binding.session.as_str().into()),
+                (
+                    GENERATION.into(),
+                    granted.binding.generation.0.to_string().into(),
+                ),
+                (NONCE.into(), granted.nonce.as_str().into()),
+            ],
+        })
+    }
+}
+
+/// The owner of a session in another process, so that it can be ended. It says which session, and
+/// ends the session when its standard input ends.
+#[test]
+#[ignore = "launched as a child process by owner tests"]
+fn owner_helper() {
+    let base = PathBuf::from(std::env::var(BASE).unwrap());
+    let store = store(&base);
+    let (id, directory, locks) = create(&store, &Account::current().unwrap()).unwrap();
+    prepare_files(&store, &id, &directory, &base.with_file_name("contest"));
+    let launch = Launch {
+        adapter: AdapterKind::Gdb,
+        files: HeldFiles::open(&directory).unwrap(),
+    };
+    let handle = Owner::spawn(store, id.clone(), directory, locks, launch, limits()).unwrap();
+    println!("session {id}");
+    let _ = io::stdin().read_to_end(&mut Vec::new());
+    drop(handle);
+}
+
+/// The lines that `source` gives, as they come.
+fn lines(source: impl Read + Send + 'static) -> Receiver<String> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(source).lines() {
+            let Ok(line) = line else { break };
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    receiver
+}
+
+/// A process of this test program that plays a part.
+struct Part {
+    child: Child,
+    input: Option<ChildStdin>,
+    output: Receiver<String>,
+    errors: Receiver<String>,
+}
+
+impl Part {
+    fn start(name: &str, variables: &[(&str, &OsString)]) -> Self {
+        let mut command = Helper::command(module_path!(), name);
+        for (name, value) in variables {
+            command.env(name, value);
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        Self {
+            input: child.stdin.take(),
+            output: lines(child.stdout.take().unwrap()),
+            errors: lines(child.stderr.take().unwrap()),
+            child,
+        }
+    }
+
+    fn expect(lines: &Receiver<String>, marker: &str) -> String {
+        let deadline = Instant::now() + WAIT;
+        let mut seen = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let line = match lines.recv_timeout(left) {
+                Ok(line) => line,
+                Err(error) => panic!("no {marker:?} ({error:?}) after {seen:?}"),
+            };
+            if let Some((_, rest)) = line.split_once(marker) {
+                return rest.trim().to_owned();
+            }
+            seen.push(line);
+        }
+    }
+
+    fn expect_output(&self, marker: &str) -> String {
+        Self::expect(&self.output, marker)
+    }
+
+    fn expect_error(&self, marker: &str) -> String {
+        Self::expect(&self.errors, marker)
+    }
+
+    fn tell(&mut self, line: &str) {
+        writeln!(self.input.as_mut().unwrap(), "{line}").unwrap();
+    }
+
+    fn kill(&mut self) {
+        let _ = self.child.kill();
+        self.child.wait().unwrap();
+    }
+}
+
+impl Drop for Part {
+    fn drop(&mut self) {
+        self.input.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Starts the host of adapter 1 for the session `id` of `base`.
+fn start_host(base: &Path, work: &Path, id: &SessionId) -> Part {
+    let base = base.as_os_str().to_owned();
+    let work = work.as_os_str().to_owned();
+    let id = OsString::from(id.as_str());
+    Part::start(
+        "host_helper",
+        &[(BASE, &base), (WORK, &work), (SESSION_ID, &id)],
+    )
+}
+
+/// `atc debugger adapter-host` reaches `host::serve`: the real host registers, is permitted a start
+/// in the job that the owner made, starts its adapter there, and the owner lets the program run once
+/// it found it and its streams in that job. On a runner of the CI, which runs elevated, the start is
+/// refused before anything is made (S-9).
+#[test]
+fn the_real_host_runs_its_adapter_in_the_job_of_the_owner() {
+    let _quiet = quiet();
+    let mut fixture = Fixture::with(limits(), Account::current().unwrap());
+    fixture.claim();
+    let mut host = start_host(&fixture.base, &fixture.work, &fixture.id);
+    if !runs_standard() {
+        let refused = fixture.refusal(1);
+        assert!(refused.contains("administrator"), "{refused}");
+        assert!(host.expect_error("host ended: ").starts_with("error"));
+        let completion = fixture.completion();
+        assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+        fixture.assert_everything_is_removed();
+        return;
+    }
+    host.expect_output("program running");
+    let program = adapter_process(&fixture, 1);
+    host.tell("out from the program");
+    fixture.wait_for_output(1, Stream::Stdout, b"from the program\n");
+    fixture.notice(1, EditorEvent::Disconnecting);
+    host.tell("exit 0");
+    assert_eq!(host.expect_error("host ended: "), "ok 0");
+    let completion = fixture.completion();
+    assert_eq!(completion.reason, EndReason::Finished, "{completion:?}");
+    assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+    assert!(program.has_ended().unwrap());
+    fixture.assert_everything_is_removed();
+}
+
+/// The process that the host of `adapter` recorded as its adapter.
+fn adapter_process(fixture: &Fixture, adapter: u32) -> Process {
+    let recorded = until("the adapter process", || {
+        fixture
+            .files()
+            .adapters
+            .read::<AdapterProcess>(&numbered(adapter, "process"))
+            .unwrap()
+    });
+    Process::find(recorded.process).unwrap().unwrap()
+}
+
+/// The owner, the host, or both are ended while a program runs. The owner proves the end of a job
+/// whose host was lost; a host proves it once its owner is gone, and a later atc takes that; and if
+/// both are gone, the job ends with its last handle, but nothing proves that, so the session stays
+/// unconfirmed and no new one starts.
+#[test]
+fn forced_ends_of_the_owner_the_host_or_both_leave_nothing_unknown() {
+    let _quiet = quiet();
+    if !runs_standard() {
+        eprintln!("not tested elevated: no start is permitted there (S-9)");
+        return;
+    }
+    // The host is ended: the owner ends the job and proves it.
+    let fixture = Fixture::with(limits(), Account::current().unwrap());
+    fixture.claim();
+    let mut host = start_host(&fixture.base, &fixture.work, &fixture.id);
+    host.expect_output("program running");
+    let program = adapter_process(&fixture, 1);
+    host.kill();
+    let completion = fixture.completion();
+    assert_eq!(completion.reason, EndReason::HostLost, "{completion:?}");
+    assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+    assert!(program.has_ended().unwrap());
+    fixture.assert_everything_is_removed();
+
+    for both in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("state");
+        let work = temp.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let mut owner = Part::start("owner_helper", &[(BASE, &base.as_os_str().to_owned())]);
+        let id = owner
+            .expect_output("session ")
+            .parse::<SessionId>()
+            .unwrap();
+        let store = store(&base);
+        let directory = SessionDir::open(&store.sessions, &id).unwrap();
+        let claim = Claim {
+            session: id.clone(),
+            instance: INSTANCE.parse().unwrap(),
+        };
+        directory.root.publish(CLAIM, &claim).unwrap();
+        drop(directory);
+        let mut host = start_host(&base, &work, &id);
+        host.expect_output("program running");
+        let recorded = until("the adapter process", || {
+            let directory = SessionDir::open(&store.sessions, &id).ok()?;
+            directory
+                .adapters
+                .read::<AdapterProcess>(&numbered(1, "process"))
+                .ok()
+                .flatten()
+        });
+        let program = Process::find(recorded.process).unwrap().unwrap();
+        if both {
+            host.kill();
+        }
+        owner.kill();
+        if !both {
+            // The host ends the job once the owner is gone, proves it, and records that.
+            assert_eq!(host.expect_error("host ended: "), "ok 1");
+        }
+        assert!(program.wait(WAIT).unwrap(), "both: {both}");
+        let made = begin(
+            &store,
+            &Account::current().unwrap(),
+            WAIT,
+            &|| false,
+            &mut |_| {},
+        );
+        if both {
+            let busy = made.unwrap_err();
+            assert!(
+                busy.to_string().contains("not confirmed to have ended"),
+                "{busy}"
+            );
+            assert!(busy.to_string().contains("left no result"), "{busy}");
+            assert!(store.sessions.contains(id.as_str()).unwrap());
+        } else {
+            let (made, directory, locks) = made.unwrap();
+            assert_eq!(store.sessions.names().unwrap(), [made.to_string()]);
+            drop((directory, locks));
+        }
+    }
+}

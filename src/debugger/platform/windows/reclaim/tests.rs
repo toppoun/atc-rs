@@ -731,6 +731,191 @@ fn the_record_of_an_owner_takes_one_proof_of_its_own_for_each_start_that_it_perm
     assert!(grants.enter(&again).is_err());
 }
 
+/// C-9 of DBG1_WC3B3_REVIEW_R1.md: every Restart is a new adapter, permitted in a job of its own, and
+/// every one of them stays permitted. The proof that permitted the next generation is the one that
+/// the record of the session takes for the adapter before: with no Restart, one, or several, the
+/// proofs and the permissions are the same set. A Restart that was refused leaves its adapter to be
+/// proved at the end, with the deadline of the end; until that proof is made, there is no record.
+#[test]
+fn the_proofs_that_permitted_restarts_complete_the_record_of_the_session() {
+    let _quiet = quiet();
+    let account = account();
+    let ledger = Ledger::start().unwrap();
+    let fixture = Fixture::new();
+    let watch = |binding: &Binding| {
+        let same = SameAccount::admit(
+            &fixture.session,
+            binding.adapter,
+            &account,
+            Ok(account.clone()),
+        );
+        let job = Job::create(&binding.job()).unwrap();
+        let watched = ledger.watch(job, binding.clone(), same.unwrap()).unwrap();
+        fixture.number(binding.adapter.0);
+        let member = Member::start(watched.job(), &idle_program());
+        (watched, member)
+    };
+    let mut next = 1;
+    for restarts in [0, 1, 3] {
+        let mut grants = Grants::new(&fixture.record());
+        let mut proofs = Vec::new();
+        let mut bindings = Vec::new();
+        let mut current = None;
+        for _ in 0..=restarts {
+            let binding = fixture.binding(next, &Nonce::random().unwrap());
+            next += 1;
+            grants.enter(&binding).unwrap();
+            let (watched, member) = watch(&binding);
+            if let Some((before, _)) = current.replace((watched, member)) {
+                let lock = fixture.lock(before.adapter().0);
+                let deadline = Deadline::after(REPLACEMENT_LIMIT);
+                let ended =
+                    end_generation(Output::Done(Finished::Complete), &before, &lock, deadline);
+                let replaced = replace(ended, before.binding()).unwrap();
+                proofs.push(replaced.into_proof());
+                // The ledger lets go of the job once its end is proved.
+                drop(before);
+            }
+            bindings.push(binding);
+        }
+        let (last, member) = current.unwrap();
+        let lock = fixture.lock(last.adapter().0);
+        let ended = end_generation(
+            Output::Unknown,
+            &last,
+            &lock,
+            Deadline::after(crate::debugger::platform::windows::job::END_LIMIT),
+        );
+        let EndOfJob::Proved(proof) = ended.job else {
+            panic!("{ended:?}");
+        };
+        assert!(member.process.has_ended().unwrap());
+        proofs.push(proof);
+        let record = Reclaimed::new(grants.close(), proofs).unwrap();
+        let proved = record
+            .adapters
+            .iter()
+            .map(|proved| (proved.adapter, proved.generation, proved.members))
+            .collect::<Vec<_>>();
+        let permitted = bindings
+            .iter()
+            .map(|binding| (binding.adapter, binding.generation, 1))
+            .collect::<Vec<_>>();
+        assert_eq!(proved, permitted, "{restarts} restarts");
+    }
+
+    // A Restart that was refused: the host of adapter 1 had not ended by the deadline. Its proof
+    // is made at the end, once the host is gone; the next adapter was never permitted.
+    let first = fixture.binding(next, &Nonce::random().unwrap());
+    let mut grants = Grants::new(&fixture.record());
+    grants.enter(&first).unwrap();
+    let (watched, member) = watch(&first);
+    let lock = fixture.lock(first.adapter.0);
+    let host = FileLock::take(&lock).unwrap();
+    let ended = end_generation(
+        Output::Done(Finished::Complete),
+        &watched,
+        &lock,
+        Deadline::after(Duration::from_millis(100)),
+    );
+    let error = replace(ended, &first).unwrap_err();
+    assert!(error.contains("has not ended"), "{error}");
+    assert!(member.process.wait(LIMIT).unwrap());
+    let closed = grants.close();
+    // While its host has not ended, nothing proves it, and there is no record.
+    let ended = end_generation(
+        Output::Unknown,
+        &watched,
+        &lock,
+        Deadline::after(Duration::from_millis(100)),
+    );
+    assert!(matches!(ended.job, EndOfJob::HostRuns), "{ended:?}");
+    let error = Reclaimed::new(closed, Vec::new()).unwrap_err();
+    assert!(error.contains("was not proved"), "{error}");
+    drop(host);
+    let mut grants = Grants::new(&fixture.record());
+    grants.enter(&first).unwrap();
+    let ended = end_generation(Output::Unknown, &watched, &lock, Deadline::after(LIMIT));
+    let EndOfJob::Proved(proof) = ended.job else {
+        panic!("{ended:?}");
+    };
+    let record = Reclaimed::new(grants.close(), vec![proof]).unwrap();
+    assert_eq!(record.adapters.len(), 1);
+}
+
+/// O-3 and O-4 of DBG1_WC3B3_REVIEW_R1.md: the record, the files, and the locks of a removal belong to
+/// one session; and a record of an adapter number that no session can have contradicts the rest.
+#[test]
+fn a_removal_takes_only_the_files_and_the_locks_of_the_session_that_ended() {
+    let _quiet = quiet();
+    let account = account();
+    let ledger = Ledger::start().unwrap();
+    let proved = Fixture::new();
+    let other = Fixture::new();
+    let record = |fixture: &Fixture| {
+        let binding = fixture.binding(1, &Nonce::random().unwrap());
+        let mut grants = Grants::new(&fixture.record());
+        grants.enter(&binding).unwrap();
+        Reclaimed::new(grants.close(), owner_proofs(&ledger, &account, &[binding])).unwrap()
+    };
+    let error = record(&proved).publish(&other.dir()).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(!other.dir().root.contains(RECLAIMED).unwrap());
+    let stop = record(&proved).publish(&proved.dir()).unwrap();
+
+    // The files of another session, or a lock of another one, remove nothing.
+    let locks = |fixture: &Fixture| {
+        let directory = fixture.dir();
+        vec![FileLock::take(&directory.root.file(SessionDir::FILES_LOCK)).unwrap()]
+    };
+    let stop_again = || Stop {
+        session: proved.session.clone(),
+        why: Why::Proved,
+    };
+    for (directory, held) in [(other.dir(), locks(&proved)), (proved.dir(), locks(&other))] {
+        let removed = remove_owned(&proved.store, stop_again(), directory, held, &|| false);
+        assert!(matches!(removed, Err(Unremoved::Stayed(_))), "{removed:?}");
+    }
+    // A session of another state directory is not removed through this one.
+    let removed = remove_owned(
+        &other.store,
+        stop_again(),
+        proved.dir(),
+        locks(&proved),
+        &|| false,
+    );
+    assert!(matches!(removed, Err(Unremoved::Stayed(_))), "{removed:?}");
+    for fixture in [&proved, &other] {
+        assert!(
+            fixture
+                .store
+                .sessions
+                .contains(fixture.session.as_str())
+                .unwrap()
+        );
+    }
+    remove_owned(&proved.store, stop, proved.dir(), locks(&proved), &|| false).unwrap();
+    assert!(proved.store.sessions.names().unwrap().is_empty());
+
+    // A number beyond what a host takes is a contradiction, whatever else is there.
+    let fixture = Fixture::new();
+    let nonce = fixture.ran(1);
+    fixture.result(1, &fixture.proved(1, &nonce));
+    assert_eq!(stopped(fixture.judge()), Why::ByHosts);
+    let beyond = host::NUMBERS + 1;
+    fixture.number(beyond);
+    unconfirmed(
+        fixture.judge(),
+        Recovery::Restart,
+        &format!("records of adapter {beyond}, beyond"),
+    );
+    let never = |_: &str| -> io::Result<bool> { Ok(false) };
+    let Earlier::Unconfirmed { recovery, .. } = fixture.judge_later(&never, true) else {
+        panic!("not unconfirmed");
+    };
+    assert_eq!(recovery, Recovery::Resolve);
+}
+
 /// The record of the owner proves the end of a session that could not be removed (DBG1_WC3_DESIGN.md
 /// 6.3), but only if it fits the session and what was permitted in it exactly. One that cannot be
 /// read is not taken for a missing one.
@@ -1124,8 +1309,10 @@ fn how_an_adapter_ended_is_judged_in_the_order_of_the_table() {
 
 /// S-6 of DBG1_WC3B1_REVIEW_R1.md, N-2 of DBG1_WC3B2_REVIEW_R1.md, and DBG1_WC3_DESIGN.md 10.2 and
 /// 10.3: a next generation is permitted only on a proof of the owner's own ledger about the job
-/// before, made by the one deadline of the replacement, and only once the output before was taken
-/// completely. A host that has not ended keeps it from being proved, also once the job was ended.
+/// before, made by the one deadline of the replacement, and only once the output before is known to
+/// be taken completely. A host that has not ended keeps it from being proved, also once the job was
+/// ended. The replacement keeps to the deadline that the end was given, whatever comes later (O-1 of
+/// DBG1_WC3B3_REVIEW_R1.md), and an output that nobody said anything about is not complete (O-2).
 #[test]
 fn a_next_generation_is_permitted_only_on_a_proof_of_the_owner_in_time() {
     let _quiet = quiet();
@@ -1144,17 +1331,23 @@ fn a_next_generation_is_permitted_only_on_a_proof_of_the_owner_in_time() {
         fixture.number(number);
         (watched, fixture.lock(number))
     };
+    let complete = || Output::Done(Finished::Complete);
     let account = account();
 
-    // The host released its lock: the owner proves the end, and the next generation may start.
+    // The host released its lock: the owner proves the end, and the next generation may start. The
+    // proof goes on with the permission, for the record of the session.
     let (watched, lock) = watch(1, &account);
     let member = Member::start(watched.job(), &idle_program());
     let deadline = Deadline::after(REPLACEMENT_LIMIT);
-    let ended = end_generation(None, &watched, &lock, deadline);
-    assert!(ended.output.is_complete());
+    let ended = end_generation(complete(), &watched, &lock, deadline);
+    assert!(ended.output.as_ref().is_some_and(Finished::is_complete));
+    assert_eq!(ended.deadline, deadline);
     assert!(member.process.has_ended().unwrap());
-    let replaced = replace(ended, watched.binding(), deadline).unwrap();
+    let replaced = replace(ended, watched.binding()).unwrap();
     assert_eq!(replaced.members(), 1);
+    let proof = replaced.into_proof();
+    assert_eq!(proof.binding(), watched.binding());
+    assert_eq!(proof.members(), 1);
 
     // A host that holds its lock: the job is ended, but that settles nothing. All of it keeps to
     // the one deadline, not to 5 s for the host and more for the rest.
@@ -1163,7 +1356,7 @@ fn a_next_generation_is_permitted_only_on_a_proof_of_the_owner_in_time() {
     let host = FileLock::take(&lock).unwrap();
     let started = Instant::now();
     let deadline = Deadline::after(Duration::from_millis(300));
-    let ended = end_generation(None, &watched, &lock, deadline);
+    let ended = end_generation(complete(), &watched, &lock, deadline);
     let took = started.elapsed();
     assert!(
         took >= Duration::from_millis(280) && took < Duration::from_secs(3),
@@ -1171,7 +1364,7 @@ fn a_next_generation_is_permitted_only_on_a_proof_of_the_owner_in_time() {
     );
     assert!(matches!(ended.job, EndOfJob::HostRuns), "{ended:?}");
     assert!(member.process.wait(LIMIT).unwrap());
-    let error = replace(ended, watched.binding(), deadline).unwrap_err();
+    let error = replace(ended, watched.binding()).unwrap_err();
     assert!(error.contains("has not ended"), "{error}");
     drop(host);
 
@@ -1183,57 +1376,69 @@ fn a_next_generation_is_permitted_only_on_a_proof_of_the_owner_in_time() {
     };
     assert!(!proof.is_in_time());
     let ended = Ended {
-        output: Finished::Complete,
+        output: Some(Finished::Complete),
         job: EndOfJob::Proved(proof),
+        deadline: Deadline::after(LIMIT),
     };
-    let error = replace(ended, watched.binding(), Deadline::after(LIMIT)).unwrap_err();
+    let error = replace(ended, watched.binding()).unwrap_err();
     assert!(error.contains("only after the limit"), "{error}");
-    let past = Deadline(
-        Instant::now()
-            .checked_sub(Duration::from_millis(10))
-            .unwrap(),
-    );
 
-    // Proved in time, but the permission would come after the deadline.
+    // Proved in time, but the permission would come after the deadline of the end. Nothing gives
+    // the replacement a new one.
     let (watched, lock) = watch(4, &account);
-    let ended = end_generation(None, &watched, &lock, Deadline::after(LIMIT));
-    let error = replace(ended, watched.binding(), past).unwrap_err();
+    let deadline = Deadline::after(Duration::from_millis(300));
+    let ended = end_generation(complete(), &watched, &lock, deadline);
+    assert!(matches!(ended.job, EndOfJob::Proved(_)), "{ended:?}");
+    std::thread::sleep(deadline.left() + Duration::from_millis(10));
+    let error = replace(ended, watched.binding()).unwrap_err();
     assert!(error.contains("has passed"), "{error}");
 
-    // Output that was not taken completely, whether or not a pipe could be made again.
+    // Output that was not taken completely, whether or not a pipe could be made again, and output
+    // that nobody said anything about.
     let (watched, lock) = watch(5, &account);
-    let ended = end_generation(None, &watched, &lock, Deadline::after(LIMIT));
     let lingering = Lingering::without_readers(vec![Stream::Stdout]);
-    let ended = Ended {
-        output: Finished::Detached(lingering),
-        job: ended.job,
-    };
-    let error = replace(ended, watched.binding(), Deadline::after(LIMIT)).unwrap_err();
+    let ended = end_generation(
+        Output::Done(Finished::Detached(lingering)),
+        &watched,
+        &lock,
+        Deadline::after(LIMIT),
+    );
+    let error = replace(ended, watched.binding()).unwrap_err();
     assert!(error.contains("not taken completely"), "{error}");
+    let (watched, lock) = watch(9, &account);
+    let ended = end_generation(Output::Unknown, &watched, &lock, Deadline::after(LIMIT));
+    assert!(ended.output.is_none());
+    assert!(matches!(ended.job, EndOfJob::Proved(_)), "{ended:?}");
+    let error = replace(ended, watched.binding()).unwrap_err();
+    assert!(
+        error.contains("not known to be taken completely"),
+        "{error}"
+    );
 
     // A proof about another job, or none.
     let (watched, lock) = watch(6, &account);
-    let ended = end_generation(None, &watched, &lock, Deadline::after(LIMIT));
+    let ended = end_generation(complete(), &watched, &lock, Deadline::after(LIMIT));
     let other = Binding {
         generation: ExecutionGeneration(7),
         ..watched.binding().clone()
     };
-    let error = replace(ended, &other, Deadline::after(LIMIT)).unwrap_err();
+    let error = replace(ended, &other).unwrap_err();
     assert!(error.contains("not the owner's own"), "{error}");
     let unproven = Ended {
-        output: Finished::Complete,
+        output: Some(Finished::Complete),
         job: EndOfJob::Unproven {
             running: Vec::new(),
             unclear: vec!["a member could not be held".into()],
         },
+        deadline: Deadline::after(LIMIT),
     };
-    let error = replace(unproven, &other, Deadline::after(LIMIT)).unwrap_err();
+    let error = replace(unproven, &other).unwrap_err();
     assert!(error.contains("a member could not be held"), "{error}");
 
     // A configuration that has not been verified.
     let (watched, lock) = watch(8, &elevated(&account));
-    let ended = end_generation(None, &watched, &lock, Deadline::after(LIMIT));
-    let error = replace(ended, watched.binding(), Deadline::after(LIMIT)).unwrap_err();
+    let ended = end_generation(complete(), &watched, &lock, Deadline::after(LIMIT));
+    let error = replace(ended, watched.binding()).unwrap_err();
     assert!(error.contains("not been verified"), "{error}");
 }
 

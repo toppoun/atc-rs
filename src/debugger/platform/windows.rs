@@ -1,8 +1,7 @@
 //! Windows: access lists, `LockFileEx`, process handles, job objects, and named pipes; the accounts
 //! that processes run with, the ledgers that prove that every process of a job has ended, the
 //! adapter host, and what the owner and a later atc conclude about what is left of a session
-//! (`reclaim`). The owner itself and the debug adapter are still missing, so no session can be
-//! started yet.
+//! (`reclaim`). The debug adapter is still missing, so no session can be started yet.
 
 pub(in crate::debugger) mod access;
 pub(in crate::debugger) mod account;
@@ -16,7 +15,7 @@ pub(in crate::debugger) mod reclaim;
 pub(in crate::debugger) mod spawn;
 
 #[cfg(test)]
-mod test_support {
+pub(in crate::debugger) mod test_support {
     use std::io::{BufRead, BufReader, PipeReader, PipeWriter, Write as _};
     use std::os::windows::io::{AsHandle as _, FromRawHandle as _, OwnedHandle};
     use std::path::{Path, PathBuf};
@@ -31,14 +30,14 @@ mod test_support {
 
     /// Another process of the test program, which runs one ignored test. It is expected to end
     /// when its standard input does, so it does not outlive the test that started it.
-    pub(super) struct Helper {
-        pub(super) child: Child,
+    pub(in crate::debugger) struct Helper {
+        pub(in crate::debugger) child: Child,
         output: BufReader<ChildStdout>,
     }
 
     impl Helper {
         /// `module` is the `module_path!()` of the helper.
-        pub(super) fn command(module: &str, name: &str) -> Command {
+        pub(in crate::debugger) fn command(module: &str, name: &str) -> Command {
             let (_, module) = module.split_once("::").unwrap();
             let mut command = Command::new(std::env::current_exe().unwrap());
             command
@@ -47,7 +46,7 @@ mod test_support {
             command
         }
 
-        pub(super) fn start(command: &mut Command) -> Self {
+        pub(in crate::debugger) fn start(command: &mut Command) -> Self {
             let mut child = command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -57,13 +56,13 @@ mod test_support {
             Self { child, output }
         }
 
-        pub(super) fn tell(&mut self, line: &str) {
+        pub(in crate::debugger) fn tell(&mut self, line: &str) {
             writeln!(self.child.stdin.as_ref().unwrap(), "{line}").unwrap();
         }
 
         /// Waits for a line with `marker` and returns what follows it. The test program writes
         /// its own text around it, also on the same line.
-        pub(super) fn expect(&mut self, marker: &str) -> String {
+        pub(in crate::debugger) fn expect(&mut self, marker: &str) -> String {
             expect(&mut self.output, marker)
         }
     }
@@ -92,21 +91,21 @@ mod test_support {
     }
 
     /// A program that the production code starts in a job. Only the job ends it.
-    pub(super) struct Member {
-        pub(super) process: Process,
+    pub(in crate::debugger) struct Member {
+        pub(in crate::debugger) process: Process,
         input: PipeWriter,
         output: BufReader<PipeReader>,
     }
 
     impl Member {
-        pub(super) fn start(job: &Job, command: &Command) -> Self {
+        pub(in crate::debugger) fn start(job: &Job, command: &Command) -> Self {
             let (suspended, member) = Self::suspended(job, command);
             suspended.resume().unwrap();
             member
         }
 
         /// The standard streams of `command` are not used: this has both ends of them.
-        pub(super) fn suspended(job: &Job, command: &Command) -> (Suspended, Self) {
+        pub(in crate::debugger) fn suspended(job: &Job, command: &Command) -> (Suspended, Self) {
             let (stdin, input) = std::io::pipe().unwrap();
             let (output, stdout) = std::io::pipe().unwrap();
             let arguments = command.get_args().map(Into::into).collect::<Vec<_>>();
@@ -134,7 +133,7 @@ mod test_support {
         }
 
         /// [`Process`] has no right to change the process, which some tests have to do.
-        pub(super) fn with_every_right(&self) -> OwnedHandle {
+        pub(in crate::debugger) fn with_every_right(&self) -> OwnedHandle {
             let number = u32::try_from(self.process.id().pid).unwrap();
             // SAFETY: plain system call. A successful one returns an owned handle.
             unsafe {
@@ -144,16 +143,16 @@ mod test_support {
             }
         }
 
-        pub(super) fn tell(&mut self, line: &str) {
+        pub(in crate::debugger) fn tell(&mut self, line: &str) {
             writeln!(self.input, "{line}").unwrap();
         }
 
-        pub(super) fn expect(&mut self, marker: &str) -> String {
+        pub(in crate::debugger) fn expect(&mut self, marker: &str) -> String {
             expect(&mut self.output, marker)
         }
     }
 
-    pub(super) fn system_program(name: &str) -> PathBuf {
+    pub(in crate::debugger) fn system_program(name: &str) -> PathBuf {
         let root = std::env::var_os("SystemRoot").unwrap();
         Path::new(&root).join("System32").join(name)
     }
@@ -169,12 +168,12 @@ mod test_support {
     }
 
     /// A program of the system that runs for a minute unless it is ended, and does nothing.
-    pub(super) fn idle_program() -> Command {
+    pub(in crate::debugger) fn idle_program() -> Command {
         silent("ping.exe", &["-n", "60", "127.0.0.1"])
     }
 
     /// The same one as the child of another program.
-    pub(super) fn idle_child() -> Command {
+    pub(in crate::debugger) fn idle_child() -> Command {
         silent("cmd.exe", &["/d", "/c", "ping -n 60 127.0.0.1 > nul"])
     }
 
@@ -183,20 +182,23 @@ mod test_support {
     /// expect an end to be confirmed take it shared.
     static HIDING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
-    pub(super) fn quiet() -> std::sync::RwLockReadGuard<'static, ()> {
+    pub(in crate::debugger) fn quiet() -> std::sync::RwLockReadGuard<'static, ()> {
         HIDING
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub(super) fn hiding() -> std::sync::RwLockWriteGuard<'static, ()> {
+    pub(in crate::debugger) fn hiding() -> std::sync::RwLockWriteGuard<'static, ()> {
         HIDING
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Whether `condition` becomes true within `limit`.
-    pub(super) fn wait_until(limit: Duration, mut condition: impl FnMut() -> bool) -> bool {
+    pub(in crate::debugger) fn wait_until(
+        limit: Duration,
+        mut condition: impl FnMut() -> bool,
+    ) -> bool {
         let deadline = Instant::now() + limit;
         loop {
             if condition() {

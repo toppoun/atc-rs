@@ -599,7 +599,12 @@ fn a_host_starts_its_adapter_in_order_and_records_how_it_ended() {
         assert_eq!(host.stages(), STAGES);
         // The owner proves it as well, by itself, as it ends the generation.
         let lock = fixture.lock(1);
-        let ended = end_generation(None, &watched, &lock, reclaim::Deadline::after(LIMIT));
+        let ended = end_generation(
+            reclaim::Output::Unknown,
+            &watched,
+            &lock,
+            reclaim::Deadline::after(LIMIT),
+        );
         let EndOfJob::Proved(proof) = ended.job else {
             panic!("{ended:?}");
         };

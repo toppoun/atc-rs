@@ -1,5 +1,10 @@
 //! The owner of a session: it collects what happened, lets [`Session`] decide, and carries
 //! the decisions out on its own thread.
+//!
+//! What it does is the same on every system; how it makes sure that nothing of a session runs any
+//! more is not. On macOS it takes the word of a host that saw every process of its adapter end
+//! (`standing`). On Windows it proves that with its own ledger, and lets a later atc judge what is
+//! left with `reclaim` (`owner_windows.rs`, DBG1_WC3_DESIGN.md 20.9).
 
 use serde::Serialize;
 use std::collections::VecDeque;
@@ -11,23 +16,35 @@ use std::time::{Duration, Instant};
 
 use super::adapter::Restarts;
 use super::bridge::{
-    self, AdapterEnd, AdapterResult, AdapterStarted, CLAIM, Claim, EditorEvent, EditorNotice,
-    Failed, FileReference, GenerationRequest, Go, Grant, GuardRecord, LOST, Launched, Left, Lost,
-    NoticeReader, PROTOCOL, REQUEST, ReadyAnswer, Reply, Request, SESSION, STOP, SessionRecord,
+    self, AdapterEnd, AdapterResult, CLAIM, Claim, EditorEvent, EditorNotice, GenerationRequest,
+    Go, LOST, Lost, NoticeReader, PROTOCOL, REQUEST, ReadyAnswer, Reply, Request, SESSION, STOP,
+};
+#[cfg(target_os = "macos")]
+use super::bridge::{
+    AdapterStarted, Failed, FileReference, Grant, GuardRecord, Launched, Left, SessionRecord,
     Unguarded,
 };
 use super::output::{OutputChunk, Outputs};
-use super::platform::{self, EndEvidence, FileLock, Sinks, guard, host, is_locked};
+use super::platform::{self, EndEvidence, FileLock, is_locked};
+#[cfg(target_os = "macos")]
+use super::platform::{Sinks, guard, host};
 use super::prepare::{self, Resolved};
 use super::requests::{self, Requests};
-use super::session::{Action, Input, Limits, Session, Settled};
+#[cfg(target_os = "macos")]
+use super::session::Settled;
+use super::session::{Action, Input, Limits, Session};
 use super::store::{PrivateDir, SessionDir, Store};
 use super::types::{
     AdapterInstanceId, Completion, DebuggerError, EditorInstanceId, EditorStart, EndReason, Event,
     ExecutionGeneration, Nonce, Reclaim, RequestNumber, SessionId, StartRequest, Stream,
 };
+#[cfg(target_os = "macos")]
 use super::wording::SYSTEM;
 use super::{adapter, editor};
+
+#[cfg(windows)]
+#[path = "owner_windows.rs"]
+mod windows;
 
 /// How often the files of the session are looked at.
 const POLL: Duration = Duration::from_millis(20);
@@ -36,6 +53,7 @@ const POLL: Duration = Duration::from_millis(20);
 const LATE_HOST_LIMIT: Duration = Duration::from_secs(5);
 
 /// How long to wait for the recorded processes of a host that disappeared.
+#[cfg(target_os = "macos")]
 const RECHECK_LIMIT: Duration = Duration::from_secs(10);
 
 /// How long to wait for another process that works on the state directory.
@@ -60,6 +78,9 @@ pub(crate) fn start(
     for warning in adapter::check_environment(kind)? {
         notify(&warning);
     }
+    // Before anything is made: a configuration that is not supported is never let in (S-9).
+    #[cfg(windows)]
+    let account = windows::supported_account()?;
     let store = Store::open()?;
     editor::check(
         &store.editors,
@@ -69,7 +90,11 @@ pub(crate) fn start(
     )
     .map_err(DebuggerError::Editor)?;
 
+    #[cfg(target_os = "macos")]
     let (session, directory, locks) = begin(&store, EARLIER_LIMIT, is_cancelled, notify)?;
+    #[cfg(windows)]
+    let (session, directory, locks) =
+        windows::begin(&store, &account, EARLIER_LIMIT, is_cancelled, notify)?;
     let launch = prepare_session(
         request,
         kind,
@@ -90,8 +115,15 @@ pub(crate) fn start(
             Limits::default(),
         )?),
         Err(error) => {
-            drop(directory);
-            if let Err(error) = remove_session(&store, &session, locks) {
+            #[cfg(target_os = "macos")]
+            let removed = {
+                drop(directory);
+                remove_session(&store, &session, locks)
+            };
+            // Nothing was permitted, so the record says that nothing was started.
+            #[cfg(windows)]
+            let removed = windows::remove_unused(&store, directory, locks);
+            if let Err(error) = removed {
                 notify(&format!(
                     "the files of the session could not be removed: {error}"
                 ));
@@ -115,7 +147,12 @@ fn prepare_session(
 ) -> Result<Launch, DebuggerError> {
     // The compiler holds this lock too. If this process is killed, the lock tells the next
     // session that the directory is still written to.
+    #[cfg(target_os = "macos")]
     let build = FileLock::create_for_children(&directory.root.file(SessionDir::BUILD_LOCK))?;
+    // A lock belongs to the process that took it on Windows: a free one says only that this atc is
+    // gone, and the runner's job object ends its compiler with it.
+    #[cfg(windows)]
+    let build = FileLock::create(&directory.root.file(SessionDir::BUILD_LOCK))?;
     let prepared = prepare::materialize(request, resolved, directory, is_cancelled)?;
     drop(build);
     directory.root.remove_file(SessionDir::BUILD_LOCK)?;
@@ -124,11 +161,17 @@ fn prepare_session(
     if is_cancelled() {
         return Err(DebuggerError::Cancelled);
     }
+    #[cfg(target_os = "macos")]
     let launch = Launch {
         adapter: kind,
         restarts: kind.restarts(),
         input: reference(&directory.root.file(SessionDir::INPUT))?,
         cwd: resolved.contest_directory.clone(),
+    };
+    #[cfg(windows)]
+    let launch = Launch {
+        adapter: kind,
+        files: windows::HeldFiles::open(directory)?,
     };
     resolved.revalidate()?;
     let editor_request = editor_request(request, resolved, kind, session, prepared.source_sha256);
@@ -162,6 +205,7 @@ fn editor_request(
     }
 }
 
+#[cfg(target_os = "macos")]
 fn reference(path: &std::path::Path) -> io::Result<FileReference> {
     use std::os::unix::fs::MetadataExt as _;
 
@@ -188,6 +232,7 @@ type NewSession = (SessionId, SessionDir, Locks);
 /// Cleans up, makes sure that no earlier session of this state directory can still have a
 /// running process, and creates a new one. Waits at most for `limit` for an earlier session
 /// that may be about to end.
+#[cfg(target_os = "macos")]
 fn begin(
     store: &Store,
     limit: Duration,
@@ -227,6 +272,7 @@ fn lock_store(store: &Store, is_cancelled: &dyn Fn() -> bool) -> Result<FileLock
 /// Creates the directory of a new session and locks it. The caller holds the store lock.
 /// Nothing incomplete ever has the name of a session, and nothing unlocked has it when the
 /// store lock is released, unless this process is ended in between.
+#[cfg(target_os = "macos")]
 fn create(store: &Store) -> io::Result<NewSession> {
     let session = SessionId::random()?;
     let created = session_record(&session)
@@ -251,6 +297,7 @@ fn lock_session(store: &Store, session: &SessionId) -> io::Result<(SessionDir, L
     Ok((directory, locks))
 }
 
+#[cfg(target_os = "macos")]
 fn session_record(session: &SessionId) -> io::Result<SessionRecord> {
     Ok(SessionRecord {
         protocol: PROTOCOL,
@@ -261,6 +308,7 @@ fn session_record(session: &SessionId) -> io::Result<SessionRecord> {
 
 /// Removes a session that is over. Waits for other processes, but not without a limit. Until
 /// this process may remove the files, `locks` keeps the others from doing it.
+#[cfg(target_os = "macos")]
 fn remove_session(store: &Store, session: &SessionId, locks: Locks) -> Result<(), DebuggerError> {
     let _store_lock = lock_store(store, &|| false)?;
     drop(locks);
@@ -268,11 +316,13 @@ fn remove_session(store: &Store, session: &SessionId, locks: Locks) -> Result<()
 }
 
 /// Makes later sessions find `session` as one that is not confirmed to have ended, although
-/// its files do not show that any more, or do not exist.
-fn remember_lost_records(
+/// its files do not show that any more, or do not exist. `record` makes its record, if that is
+/// gone too.
+fn remember_lost_records<R: Serialize>(
     store: &Store,
     session: &SessionId,
     detail: String,
+    record: impl FnOnce() -> io::Result<R>,
 ) -> Result<(), DebuggerError> {
     let store = store.reopen()?;
     let _store_lock = lock_store(&store, &|| false)?;
@@ -284,7 +334,7 @@ fn remember_lost_records(
         store.partial.create_child(name)?
     };
     if !root.contains(SESSION)? {
-        root.publish(SESSION, &session_record(session)?)?;
+        root.publish(SESSION, &record()?)?;
     }
     root.publish(LOST, &Lost { detail })?;
     drop(root);
@@ -295,6 +345,7 @@ fn remember_lost_records(
 }
 
 /// The caller holds the store lock.
+#[cfg(target_os = "macos")]
 fn discard(store: &Store, session: &SessionId) -> io::Result<()> {
     store.requests.remove_file(&format!("{session}.json"))?;
     store.discard(session.as_str())
@@ -318,6 +369,7 @@ struct Obstacle {
 }
 
 /// Removes the sessions that are over. The caller holds the store lock.
+#[cfg(target_os = "macos")]
 fn sweep(store: &Store) -> io::Result<Survey> {
     let boot = platform::boot_session()?;
     let mut survey = Survey::default();
@@ -407,6 +459,7 @@ fn sweep(store: &Store) -> io::Result<Survey> {
 
 /// What an existing session is. Only one that is [`Earlier::Over`] may be removed, and only
 /// that one and [`Earlier::Building`] are known to have no running program.
+#[cfg(target_os = "macos")]
 #[derive(Debug, PartialEq, Eq)]
 enum Earlier {
     Owned,
@@ -430,6 +483,7 @@ enum Earlier {
 }
 
 /// What becomes of the files of an unconfirmed session once the system was restarted.
+#[cfg(target_os = "macos")]
 #[derive(Debug, PartialEq, Eq)]
 enum AfterRestart {
     /// The next sweep recognizes a session of the earlier system and removes it.
@@ -439,6 +493,7 @@ enum AfterRestart {
     Kept,
 }
 
+#[cfg(target_os = "macos")]
 fn classify(store: &Store, session: &SessionId, boot: &str) -> Earlier {
     let unconfirmed = |detail, after_restart| Earlier::Unconfirmed {
         detail,
@@ -493,6 +548,7 @@ fn classify(store: &Store, session: &SessionId, boot: &str) -> Earlier {
 }
 
 /// What is known about the processes of a session without an owner.
+#[cfg(target_os = "macos")]
 #[derive(Debug, PartialEq, Eq)]
 enum Standing {
     /// All of them are confirmed not to run. Ended ones can still be in the process table.
@@ -506,6 +562,7 @@ enum Standing {
     },
 }
 
+#[cfg(target_os = "macos")]
 impl Standing {
     /// For what no later look can settle.
     fn unknown(detail: impl std::fmt::Display) -> Self {
@@ -518,6 +575,7 @@ impl Standing {
 
 /// A free adapter lock is not enough. Its host must have recorded that it saw everything end,
 /// or every process that it and its hook recorded must turn out not to run now.
+#[cfg(target_os = "macos")]
 fn standing(directory: &SessionDir, host_limit: Duration, recheck_limit: Duration) -> Standing {
     let locks = match directory.adapters.names() {
         Ok(names) => bridge::numbers(&names, "lock"),
@@ -550,6 +608,7 @@ fn standing(directory: &SessionDir, host_limit: Duration, recheck_limit: Duratio
 }
 
 /// The processes of one adapter whose host is gone.
+#[cfg(target_os = "macos")]
 fn adapter_standing(
     directory: &SessionDir,
     adapter: AdapterInstanceId,
@@ -594,6 +653,7 @@ fn adapter_standing(
 }
 
 /// What every generation of a session is started with.
+#[cfg(target_os = "macos")]
 #[derive(Debug)]
 struct Launch {
     adapter: adapter::AdapterKind,
@@ -601,6 +661,27 @@ struct Launch {
     restarts: Restarts,
     input: FileReference,
     cwd: std::path::PathBuf,
+}
+
+/// What every generation of a session is started with. The program finds its input and the
+/// program itself by their paths; that they stay what was prepared is kept by holding them.
+#[cfg(windows)]
+#[derive(Debug)]
+struct Launch {
+    adapter: adapter::AdapterKind,
+    files: windows::HeldFiles,
+}
+
+impl Launch {
+    #[cfg(target_os = "macos")]
+    fn restarts(&self) -> Restarts {
+        self.restarts
+    }
+
+    #[cfg(windows)]
+    fn restarts(&self) -> Restarts {
+        self.adapter.restarts()
+    }
 }
 
 enum Command {
@@ -690,7 +771,11 @@ struct Owner {
     commands: Receiver<Command>,
     events: Sender<Event>,
     outputs: Arc<Outputs>,
+    #[cfg(target_os = "macos")]
     sinks: Option<(ExecutionGeneration, Sinks)>,
+    /// The jobs, the ledger, and the permissions of a session on Windows.
+    #[cfg(windows)]
+    windows: windows::State,
     notices: NoticeReader,
     claimed: bool,
     replies_seen: Vec<String>,
@@ -706,6 +791,9 @@ struct KnownAdapter {
     nonce: Nonce,
     start: EditorStart,
     finished: bool,
+    /// What its host recorded of its own account.
+    #[cfg(windows)]
+    account: platform::Account,
 }
 
 /// An adapter whose host released its lock, and what the host had recorded.
@@ -727,10 +815,12 @@ impl Owner {
         let (command_tx, command_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
         let outputs = Arc::new(Outputs::default());
+        #[cfg(windows)]
+        let windows = windows::State::new(&directory)?;
         let _ = event_tx.send(Event::Published);
         let owner = Self {
             store,
-            state: Session::new(id.clone(), limits, launch.restarts, Instant::now()),
+            state: Session::new(id.clone(), limits, launch.restarts(), Instant::now()),
             id,
             directory,
             locks,
@@ -738,7 +828,10 @@ impl Owner {
             commands: command_rx,
             events: event_tx,
             outputs: Arc::clone(&outputs),
+            #[cfg(target_os = "macos")]
             sinks: None,
+            #[cfg(windows)]
+            windows,
             notices: NoticeReader::new(),
             claimed: false,
             replies_seen: Vec::new(),
@@ -797,6 +890,11 @@ impl Owner {
                 && claim.session == self.id
             {
                 self.claimed = true;
+                // What ended an adapter is judged with the editor that claimed the session, held
+                // from now on (C-6 of DBG1_WC3_DESIGN.md 20.9).
+                #[cfg(windows)]
+                self.windows
+                    .hold_editor(&self.store, &self.directory, &claim);
                 self.store
                     .requests
                     .remove_file(&format!("{}.json", self.id))?;
@@ -844,7 +942,7 @@ impl Owner {
         // Nothing follows the end of a host. It was looked at before the files of the hook, so
         // none of them is missed.
         let late = late.into_iter().map(|notice| self.notice(notice));
-        match self.launch.restarts {
+        match self.launch.restarts() {
             // The editor announced the Restart before it ended the adapter, and the end must not
             // be taken for the end of the session.
             Restarts::NewAdapter => inputs.extend(late.chain(finished)),
@@ -888,17 +986,25 @@ impl Owner {
                 );
                 notice.start == adapter.start && dismisses
             });
+        // The host watches the editor itself.
+        #[cfg(target_os = "macos")]
+        let editor = None;
+        // The editor is waited for (at most `EDITOR_LIMIT`) only where its end can matter: an end
+        // that it announced is judged before it is asked (DBG1_WC3_DESIGN.md 9.2, rows 1 to 4).
+        #[cfg(windows)]
+        let editor = (!is_dismissed).then(|| self.windows.editor_state());
         Input::AdapterFinished {
             adapter: adapter.id,
             end: platform::judge_end(EndEvidence {
                 recorded: adapter.recorded,
                 is_dismissed,
-                editor: None,
+                editor,
             }),
         }
     }
 
     /// Looks at the adapters that others have replaced. Nothing is waited for here.
+    #[cfg(target_os = "macos")]
     fn collect_settling(&self, inputs: &mut VecDeque<Input>) {
         for &adapter in self.state.settling() {
             let lock = self.directory.adapters.file(&bridge::adapter_lock(adapter));
@@ -921,21 +1027,8 @@ impl Owner {
 
     /// Reports new adapters and returns the ended ones.
     fn collect_adapters(&mut self, inputs: &mut VecDeque<Input>) -> io::Result<Vec<Finished>> {
+        self.collect_registration(inputs)?;
         let files = &self.directory.adapters;
-        let next = AdapterInstanceId(self.adapters.len() as u32 + 1);
-        if let Some(started) = requests::registration(&self.directory, &self.state, next)? {
-            self.adapters.push(KnownAdapter {
-                id: next,
-                nonce: started.nonce.clone(),
-                start: started.start,
-                finished: false,
-            });
-            inputs.push_back(Input::AdapterStarted {
-                adapter: next,
-                nonce: started.nonce,
-                start: started.start,
-            });
-        }
         let mut finished = Vec::new();
         for adapter in self.adapters.iter_mut().filter(|adapter| !adapter.finished) {
             if !is_locked(&files.file(&bridge::adapter_lock(adapter.id)))? {
@@ -955,6 +1048,27 @@ impl Owner {
         Ok(finished)
     }
 
+    /// Reports the next adapter once its host registered.
+    #[cfg(target_os = "macos")]
+    fn collect_registration(&mut self, inputs: &mut VecDeque<Input>) -> io::Result<()> {
+        let next = AdapterInstanceId(self.adapters.len() as u32 + 1);
+        if let Some(started) = requests::registration(&self.directory, &self.state, next)? {
+            self.adapters.push(KnownAdapter {
+                id: next,
+                nonce: started.nonce.clone(),
+                start: started.start,
+                finished: false,
+            });
+            inputs.push_back(Input::AdapterStarted {
+                adapter: next,
+                nonce: started.nonce,
+                start: started.start,
+            });
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
     fn collect_launch(&self, inputs: &mut VecDeque<Input>) -> io::Result<()> {
         let files = &self.directory.generations;
         if let Some((generation, starting)) = self.state.launching() {
@@ -1010,7 +1124,10 @@ impl Owner {
             Action::Prepare(request) => {
                 let generation = request.generation;
                 if let Err(error) = self.prepare(&request) {
+                    #[cfg(target_os = "macos")]
                     let message = format!("the output streams could not be prepared: {error}");
+                    #[cfg(windows)]
+                    let message = format!("the run could not be prepared: {error}");
                     let _ = self.answer(
                         RequestNumber(generation.0),
                         &request,
@@ -1032,18 +1149,31 @@ impl Owner {
                 self.answer(number, &request, ReadyAnswer::Refused { message })
                     .map_err(failed)?;
             }
+            #[cfg(target_os = "macos")]
             Action::Expire(generation) => {
                 if let Some((_, sinks)) = self.sinks.take_if(|(current, _)| *current == generation)
                 {
                     sinks.finish();
                 }
             }
+            // Its readers are finished now; its job is ended once nothing may start in it any
+            // more, before the next generation or at the end of the session.
+            #[cfg(windows)]
+            Action::Expire(generation) => self.windows.expire(generation),
+            #[cfg(target_os = "macos")]
             Action::Proceed { generation, nonce } => {
                 // Both streams are connected, so nobody needs the names any more.
                 if let Some((_, sinks)) = &self.sinks {
                     sinks.unlink();
                 }
-                self.remember_launch(generation, ["launched", "guard"]);
+                self.remember_launch(generation, &["launched", "guard"]);
+                self.go(generation, nonce, true, String::new())
+                    .map_err(failed)?;
+            }
+            // The program was found in the job of its adapter instead of a guard.
+            #[cfg(windows)]
+            Action::Proceed { generation, nonce } => {
+                self.remember_launch(generation, &["launched"]);
                 self.go(generation, nonce, true, String::new())
                     .map_err(failed)?;
             }
@@ -1072,6 +1202,7 @@ impl Owner {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
     fn prepare(&mut self, request: &GenerationRequest) -> io::Result<()> {
         let output = self.outputs.add(request.generation);
         let sinks = Sinks::create(&self.directory.io, request.generation, &output)?;
@@ -1083,7 +1214,7 @@ impl Owner {
         };
         let number = RequestNumber(request.generation.0);
         self.answer(number, request, ReadyAnswer::Launch { grant })?;
-        self.remember_launch(request.generation, ["request", "ready"]);
+        self.remember_launch(request.generation, &["request", "ready"]);
         self.sinks = Some((request.generation, sinks));
         Ok(())
     }
@@ -1114,9 +1245,12 @@ impl Owner {
         )
     }
 
-    fn remember_launch(&mut self, generation: ExecutionGeneration, kinds: [&str; 2]) {
-        self.launches
-            .extend(kinds.map(|kind| bridge::numbered(generation.0, kind)));
+    fn remember_launch(&mut self, generation: ExecutionGeneration, kinds: &[&str]) {
+        self.launches.extend(
+            kinds
+                .iter()
+                .map(|kind| bridge::numbered(generation.0, kind)),
+        );
     }
 
     /// Looks for the records that this owner knows. Nothing removes one while the session
@@ -1144,6 +1278,7 @@ impl Owner {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
     fn finish(mut self, reason: EndReason) {
         // The session already asked for both; a host must never find a live owner here.
         self.sinks = None;
@@ -1185,7 +1320,8 @@ impl Owner {
                     Standing::Working(detail) => format!("{detail}; {lost}"),
                     _ => lost,
                 };
-                let remembered = remember_lost_records(&store, &id, detail.clone());
+                let remembered =
+                    remember_lost_records(&store, &id, detail.clone(), || session_record(&id));
                 drop(locks);
                 Reclaim::Unconfirmed {
                     directory: kept.filter(|_| remembered.is_ok()),
@@ -1227,6 +1363,9 @@ fn claimable(store: &Store, session: &SessionId) -> Result<(), String> {
     if !is_locked(&directory.owner_lock()).map_err(unreadable)? {
         return Err("the atc process that made the request has ended".into());
     }
+    // The editor runs this, so it runs with the account of the editor (S-9).
+    #[cfg(windows)]
+    windows::check_account(&directory, platform::Account::current())?;
     prepare::check_unchanged(&request.source, &request.source_sha256)
 }
 
@@ -1237,10 +1376,14 @@ pub(crate) fn adapter_host(
     instance: &EditorInstanceId,
     start: EditorStart,
 ) -> io::Result<u8> {
-    host::run(session, instance, start)
+    #[cfg(target_os = "macos")]
+    return host::run(session, instance, start);
+    #[cfg(windows)]
+    return windows::adapter_host(session, instance, start);
 }
 
 /// Joins and guards the process group of a program. Does not return on success.
+#[cfg(target_os = "macos")]
 pub(crate) fn group_guard(
     session: SessionId,
     generation: ExecutionGeneration,
@@ -1261,6 +1404,6 @@ pub(crate) fn group_guard(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 #[path = "owner_tests.rs"]
 mod tests;

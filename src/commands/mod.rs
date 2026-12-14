@@ -3,7 +3,7 @@ mod batch;
 mod config;
 mod contest;
 mod create;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod debugger;
 mod doctor;
 mod init;
@@ -33,7 +33,7 @@ pub(crate) use contest::contest;
 #[cfg(test)]
 pub(crate) use create::create_source_from_templates;
 pub(crate) use create::{create, create_source};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 pub(crate) use debugger::debugger;
 pub(crate) use doctor::doctor;
 pub(crate) use init::init;
@@ -82,7 +82,7 @@ use crate::template::{builtin_template, resolve_source_template_in};
 #[cfg(test)]
 use std::time::Duration;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 pub(crate) fn debugger(
     _command: crate::cli::DebuggerCommand,
 ) -> Result<std::process::ExitCode, AppError> {

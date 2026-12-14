@@ -1,6 +1,6 @@
 # DBG0: MVP の開発ロードマップ（提案）
 
-開発者向け。暫定のロードマップ（DBG0〜DBG6）を、DBG0 の結果に合わせて調整した提案です。2026-12-12 に DBG0-M（macOS 実機）と DBG0-W3（Windows の lldb-dap）の結果を反映しました。DBG0 の主要な技術調査は終了しました。アダプタと進め方の決定事項は「DBG0 の終了と DBG1 以降の決定事項」にあります。それ以外の仕様は確定していません。DBG1-M（macOS の最小縦切り）は、同日に実装とレビューを終えました。DBG1-W は、WA（実装契約）と WB（共通の状態管理。独立レビュー R1・R2 の指摘に対応済み。2026-12-13 に正式に完了。[DBG1_WB_MACOS_RESULTS.md](DBG1_WB_MACOS_RESULTS.md)）まで終えました。WC は 4 段階に分け、WC-1（アクセス制御・保存先・ロック・プロセスの同定）を 2026-12-13 に実装し、独立レビュー R1 の必須の指摘に対応しました（[DBG1_WC1_REVIEW_R1.md](DBG1_WC1_REVIEW_R1.md)）。WC-2（Job Object・プロセスの作成・名前付きパイプ）も同日に実装し、独立レビュー R1 の必須の指摘 M-1 と L-7 に対応しました。限定の再レビュー R2 で確認され、コミットが承認されました（[DBG1_WC2_REVIEW_R1.md](DBG1_WC2_REVIEW_R1.md)、[DBG1_WC2_REVIEW_R2.md](DBG1_WC2_REVIEW_R2.md)、実測は [DBG1_WC2_MEASUREMENTS.md](DBG1_WC2_MEASUREMENTS.md)）。所有者を読めない一員の見落としは解決しておらず、WC-3・WC-4 の必須の対応です。WC-3 は設計（WC-3A。承認済み）と実装（WC-3B-1〜3）に分け、WC-3B-1（権限の構成・台帳・証明）と WC-3B-2（Windows のホスト）はレビューで承認され、WC-3B-3（回収・終わり方の判定・削除・パイプの期限）は 2026-12-14 に実装してレビューを待っています。WC-4 は未着手です。Windows のアダプタは GDB DAP に確定しました（下の「Windows のアダプタの確定」）。DBG2 以降は予定です。M3〜M6、U1・U2 は保留のままです。
+開発者向け。暫定のロードマップ（DBG0〜DBG6）を、DBG0 の結果に合わせて調整した提案です。2026-12-12 に DBG0-M（macOS 実機）と DBG0-W3（Windows の lldb-dap）の結果を反映しました。DBG0 の主要な技術調査は終了しました。アダプタと進め方の決定事項は「DBG0 の終了と DBG1 以降の決定事項」にあります。それ以外の仕様は確定していません。DBG1-M（macOS の最小縦切り）は、同日に実装とレビューを終えました。DBG1-W は、WA（実装契約）と WB（共通の状態管理。独立レビュー R1・R2 の指摘に対応済み。2026-12-13 に正式に完了。[DBG1_WB_MACOS_RESULTS.md](DBG1_WB_MACOS_RESULTS.md)）まで終えました。WC は 4 段階に分け、WC-1（アクセス制御・保存先・ロック・プロセスの同定）を 2026-12-13 に実装し、独立レビュー R1 の必須の指摘に対応しました（[DBG1_WC1_REVIEW_R1.md](DBG1_WC1_REVIEW_R1.md)）。WC-2（Job Object・プロセスの作成・名前付きパイプ）も同日に実装し、独立レビュー R1 の必須の指摘 M-1 と L-7 に対応しました。限定の再レビュー R2 で確認され、コミットが承認されました（[DBG1_WC2_REVIEW_R1.md](DBG1_WC2_REVIEW_R1.md)、[DBG1_WC2_REVIEW_R2.md](DBG1_WC2_REVIEW_R2.md)、実測は [DBG1_WC2_MEASUREMENTS.md](DBG1_WC2_MEASUREMENTS.md)）。所有者を読めない一員の見落としは解決しておらず、WC-3・WC-4 の必須の対応です。WC-3 は設計（WC-3A。承認済み）と実装（WC-3B-1〜3）に分け、WC-3B-1（権限の構成・台帳・証明）、WC-3B-2（Windows のホスト）、WC-3B-3（回収・終わり方の判定・削除・パイプの期限）はレビューで承認され、WC-3 は完了しました。WC-4（所有者の統合）は 2026-12-14 に実装し、独立レビューを待っています（[DBG1_WC3_DESIGN.md](DBG1_WC3_DESIGN.md) 21 章）。Windows ではまだデバッグを開始できません（WD・WE）。Windows のアダプタは GDB DAP に確定しました（下の「Windows のアダプタの確定」）。DBG2 以降は予定です。M3〜M6、U1・U2 は保留のままです。
 
 ## 1. フェーズ
 
@@ -12,7 +12,7 @@
 | DBG0-W3（済） | Windows の lldb-dap（MSYS2 の LLDB）の比較 | [WINDOWS_LLDB_COMPARISON.md](WINDOWS_LLDB_COMPARISON.md)、`poc/` の `w3_*` の資料 | [MACOS_POC_RESULTS.md](MACOS_POC_RESULTS.md) 12.4 の 7 項目に結論が出た。Windows は GDB DAP を推奨 |
 | MVP の仕様・アダプタ選定（提案） | 両 OS のアダプタ、Restart の方式、起動フック・ガードの製品形、ビルドのフラグを決める | 仕様のメモ（OVERVIEW の更新） | 下の「DBG1 で結論を出す課題」のうち、仕様で決める事項が決まっている |
 | DBG1-M（済。実装・レビュー完了） | MVP の最小縦切りの macOS 部分 | 隠しサブコマンドでサンプル 1 件をスナップショットにし、デバッグ用ビルドを作り、開発用の拡張機能から VS Code で開始し、FIFO で出力を受ける。仕様は [DBG1_SPEC.md](DBG1_SPEC.md)、検証は [DBG1_MACOS_RESULTS.md](DBG1_MACOS_RESULTS.md)、レビューは [R1](DBG1_REVIEW_R1.md)・[R2](DBG1_REVIEW_R2.md)・[R3](DBG1_REVIEW_R3.md) | TUI なしで、サンプルの入力・停止・ステップ・出力・終了・回収が一通り動く。R3 の後に完了を承認 |
-| DBG1-W（WA: 契約と WB: 共通部分は済。WC-1 は実装と R1 の対応が済み。WC-2 は実装と R1 の M-1 の対応が済み、R2 で確認。WC-3A（設計）は追加条件付きで承認。WC-3B-1（権限の構成・台帳・証明）は実装済みで、独立レビュー R1 で承認（[記録](DBG1_WC3B1_REVIEW_R1.md)）。WC-3B-2（ホスト）は実装済みで、独立レビュー R1 で承認（[記録](DBG1_WC3B2_REVIEW_R1.md)）。WC-3B-3（回収・終わり方の判定・削除・パイプの期限）は実装済みで、独立レビュー R1 で承認（[記録](DBG1_WC3B3_REVIEW_R1.md)）。WC-3 は完了。WC-4 は未着手） | 同じ縦切りの Windows 部分。WA（終了・Restart の実測と契約）、WB（共通の状態管理）、WC（Windows の資源管理）、WD（GDB とビルド）、WE（拡張機能）、WF（通しの検証とレビュー）に分ける | 同じ契約を満たす Windows の実装（名前付きパイプ、Job Object、GDB DAP）。契約・順序・各段階の完了条件は [DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md)。申し送りは [DBG1_MACOS_RESULTS.md](DBG1_MACOS_RESULTS.md) 8 章 | Windows で同じ範囲が一通り動く。下の課題 1〜3 の結論が出ている |
+| DBG1-W（WA: 契約と WB: 共通部分は済。WC-1 は実装と R1 の対応が済み。WC-2 は実装と R1 の M-1 の対応が済み、R2 で確認。WC-3A（設計）は追加条件付きで承認。WC-3B-1（権限の構成・台帳・証明）は実装済みで、独立レビュー R1 で承認（[記録](DBG1_WC3B1_REVIEW_R1.md)）。WC-3B-2（ホスト）は実装済みで、独立レビュー R1 で承認（[記録](DBG1_WC3B2_REVIEW_R1.md)）。WC-3B-3（回収・終わり方の判定・削除・パイプの期限）は実装済みで、独立レビュー R1 で承認（[記録](DBG1_WC3B3_REVIEW_R1.md)）。WC-3 は完了。WC-4（所有者の統合）は実装済みで、独立レビュー R1 で承認（[記録](DBG1_WC4_REVIEW_R1.md)）。WC は完了。WD 以降は未着手） | 同じ縦切りの Windows 部分。WA（終了・Restart の実測と契約）、WB（共通の状態管理）、WC（Windows の資源管理）、WD（GDB とビルド）、WE（拡張機能）、WF（通しの検証とレビュー）に分ける | 同じ契約を満たす Windows の実装（名前付きパイプ、Job Object、GDB DAP）。契約・順序・各段階の完了条件は [DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md)。申し送りは [DBG1_MACOS_RESULTS.md](DBG1_MACOS_RESULTS.md) 8 章 | Windows で同じ範囲が一通り動く。下の課題 1〜3 の結論が出ている |
 | DBG2 | UI 非依存の Debugger Service | `debugger` モジュール（Command・Query・Event、状態遷移の純粋関数、準備・起動仕様・出力・回収）と単体テスト | 実際のアダプタなしで状態遷移・失効・回収をテストできる。アダプタありの統合テストは環境依存として分ける |
 | DBG3 | VS Code 連携 | 拡張機能（要求の受付、`startDebugging`、状態の通知、終了依頼）、ファイルプロトコル、配布方法 | 複数ウィンドウ、受け手なし、エディタの終了、Restart の各場合が仕様どおり。**R3-1 の修正と検証が、正式配布の前に終わっている（必須）** |
 | DBG4 | TUI 統合 | Start Debugger の操作、状態と出力の表示、終了操作 | Sample を選んで開始し、デバッグ後に通常の Watch に戻る |
@@ -94,10 +94,10 @@ DBG1-WB（共通の状態管理）は、独立レビュー（[R1](DBG1_WB_REVIEW
 | 事項 | 段階 |
 | --- | --- |
 | L-3: 終了判定の契約（`judge_end` と `EndEvidence`） | WC-3B-3（実装済み。[設計](DBG1_WC3_DESIGN.md) 20 章。所有者からの使用は WC-4） |
-| L-4: アダプタの登録の欠番 | WC-4（ホスト側と、所有者が使う `host::skip` は WC-3B-2 で実装。[設計](DBG1_WC3_DESIGN.md) 19.6） |
-| `NoticeReader` が、一時的に読めない通知も消す | WC-4 |
-| 所有者の 1 回の確認の間に Restart が 4 回以上重なると、予告が失われる（`NewAdapter` だけ） | WC-4 |
-| Windows 固有の資源管理 | WC-1（済。R1 に対応済み）、WC-2（済。R1 の M-1 に対応し、R2 で確認）、WC-3A（設計。承認済み）、WC-3B-1（実装済み。R1 で承認。組み込みの必須の条件は [R1](DBG1_WC3B1_REVIEW_R1.md) 9 章）、WC-3B-2（実装済み。R1 で承認。組み込みの必須の条件は [R1](DBG1_WC3B2_REVIEW_R1.md) 9 章）、WC-3B-3（実装済み。R1 で承認。組み込みの必須の条件は [設計](DBG1_WC3_DESIGN.md) 20.9 と [R1](DBG1_WC3B3_REVIEW_R1.md) 8 章）、WC-4（未着手）。内訳は [DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) 15 章と [DBG1_WC3_DESIGN.md](DBG1_WC3_DESIGN.md) |
+| L-4: アダプタの登録の欠番 | WC-4（実装済み。[設計](DBG1_WC3_DESIGN.md) 21 章） |
+| `NoticeReader` が、一時的に読めない通知も消す | WC-4（実装済み。両 OS） |
+| 所有者の 1 回の確認の間に Restart が 4 回以上重なると、予告が失われる（`NewAdapter` だけ） | WC-4（実装済み） |
+| Windows 固有の資源管理 | WC-1（済。R1 に対応済み）、WC-2（済。R1 の M-1 に対応し、R2 で確認）、WC-3A（設計。承認済み）、WC-3B-1（実装済み。R1 で承認。組み込みの必須の条件は [R1](DBG1_WC3B1_REVIEW_R1.md) 9 章）、WC-3B-2（実装済み。R1 で承認。組み込みの必須の条件は [R1](DBG1_WC3B2_REVIEW_R1.md) 9 章）、WC-3B-3（実装済み。R1 で承認。組み込みの必須の条件は [設計](DBG1_WC3_DESIGN.md) 20.9 と [R1](DBG1_WC3B3_REVIEW_R1.md) 8 章）、WC-4（実装済み。R1 で承認。[設計](DBG1_WC3_DESIGN.md) 21 章、[R1](DBG1_WC4_REVIEW_R1.md)）。WC は完了。内訳は [DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) 15 章と [DBG1_WC3_DESIGN.md](DBG1_WC3_DESIGN.md) |
 | L-2: `describe` の例外の後に登録が残る | WE |
 | 異常終了の後の `disconnecting` の抑制、Windows の拡張機能の問題 | WE |
 
@@ -174,6 +174,21 @@ R3-1〜R3-4 と DBG6 の確認の期限は、上の表のまま変えていま�
 | **N-5**（WC-3B-2 の R1）: 実際のエディタが標準入出力に同じハンドル（双方向のパイプなど）を渡す場合の、作成・解放・終わりの伝わり方を実環境で確かめる | WD・WF |
 | **WE の通知の修正**: 拡張機能は `onError`・`onExit` の後の `terminate`・`disconnect` を `disconnecting` として送らない。これがないと異常終了が Stop に見える。Windows のデバッガの公開の条件（仕様 2.5、設計 9.3） | WE |
 | 実際の GDB での回収未確認の頻度（S-8）。昇格した CI の runner でだけ動く管理者の構成の確認と、前回の CI の失敗の原因（`SeDebugPrivilege` の受け継ぎ）の runner での確認 | WD・WF |
+
+### DBG1-WC-4 からの申し送り
+
+実装の記録は [DBG1_WC3_DESIGN.md](DBG1_WC3_DESIGN.md) 21 章です。独立レビュー R1（[DBG1_WC4_REVIEW_R1.md](DBG1_WC4_REVIEW_R1.md)）で、製品の必須の修正なしに承認され、WC は完了しました（M20 は回帰テストで検出するようにした）。C-1〜C-9、O-1〜O-4、上の表で WC-4 とした事項（L-4・N-3・S-5・S-7・S-9、`NoticeReader`、4 回以上の Restart、`store.lock` の共有違反、世代の交代の順番、`go` の条件、R2-1）は実装しました。Windows ではまだデバッグを開始できません（`adapter::select` が拒否する）。残る事項:
+
+| 事項 | 段階 |
+| --- | --- |
+| GDB を起動するアダプタ、`AdapterKind::Gdb` の名前・環境の確認、フックが `launched` を書いて `go` を待つこと、`build.lock` と `main.exe` の保持の実機での確認、S-8・N-5 | WD |
+| 拡張機能の Windows 対応、`onError`・`onExit` の後の `disconnecting` の修正（公開の条件）、エディタの登録（C-6 の判定に要る） | WE |
+| 実際の統合ターミナルを閉じた場合、回収未確認の頻度、再起動・休止状態からの復帰と自動の削除（C-8。OS の再起動は別に承認を得る）、`ERROR_DIR_NOT_EMPTY`、古い Windows 10 の扱い | WF |
+| パイプのクライアントの照合は同一性の証明ではない（R1 の 5.3）。GDB が両方のパイプを自分で開き、ほかのプロセスが先に開いたらプログラムを作らずに失敗することの実機での確認。Q-1（`check_program` の結果を `launched` の記録に結び付ける） | WD |
+| Q-3（通常のファイルでない通知で読み取りが止まる。両 OS。通知の書き方と一緒に決める） | WE |
+| Q-2（取り下げられた要求の世代の交代の期限を使い続ける。安全側。S-8 の実測と一緒に頻度を見る） | WF |
+| `NoticeReader`（Unix のテストの `chmod 000` を含む）・`Session`・共通の所有者の変更を含めた macOS のテストの実行 | 次の macOS の確認 |
+| WC-4 の変更での最初の CI（昇格した runner）。`Fixture` を使う所有者のテストが runner で通ることは未確認 | 次の CI |
 
 ### 将来のアーキテクチャ改善の方針（2026-12-13、WC-3B-2 の指示による）
 

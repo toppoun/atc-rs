@@ -25,6 +25,50 @@ thread_local! {
     pub(super) static CANCEL_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// What a test makes the reader of a pipe observe of its writer, in place of what it saw (M20 of
+/// DBG1_WC3_DESIGN.md 21.7.2). Numbers of processes are not reused on purpose.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::debugger) enum Observed {
+    /// The connection is seen this much earlier than it came, so the process that the system names
+    /// for it started after it, as one that took the number of the writer in between would have.
+    Earlier(Duration),
+    /// The process that opened the pipe cannot be told, as when it could not be looked at.
+    Unknown,
+}
+
+/// For the next reader of a pipe with a given name, made on any thread.
+static OBSERVED: std::sync::Mutex<Vec<(String, Observed)>> = std::sync::Mutex::new(Vec::new());
+
+/// Makes the next reader of the pipe `name` observe its writer as `observed`.
+pub(in crate::debugger) fn observe(name: String, observed: Observed) {
+    OBSERVED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((name, observed));
+}
+
+/// What a reader of the pipe `name` is to observe, once.
+pub(super) fn observed(name: &str) -> Option<Observed> {
+    let mut all = OBSERVED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let index = all.iter().position(|(known, _)| known == name)?;
+    Some(all.remove(index).1)
+}
+
+/// The writer as a reader records it with `observed`.
+pub(super) fn as_observed(
+    observed: Option<Observed>,
+    process: Option<Process>,
+    at: SystemTime,
+) -> (Option<Process>, SystemTime) {
+    match observed {
+        None => (process, at),
+        Some(Observed::Earlier(by)) => (process, at - by),
+        Some(Observed::Unknown) => (None, at),
+    }
+}
+
 /// Finishes as the end of a generation does, and expects both readers to stop.
 #[track_caller]
 fn finish(sinks: Sinks) {
@@ -500,6 +544,11 @@ fn a_process_that_opens_the_name_late_gets_the_next_pipe_but_is_known() {
     third.wait_for(Stream::Stdout, |state, _| state == StreamState::Connected);
     let client = sinks.client(Stream::Stdout).unwrap();
     assert!(job.contains(client).unwrap());
+    // It had started when the connection was seen; the other stream has not been connected.
+    let at = sinks.connected_at(Stream::Stdout).unwrap();
+    assert!(client.started_by(at));
+    assert!(!client.started_by(at - Duration::from_secs(3600)));
+    assert!(sinks.connected_at(Stream::Stderr).is_none());
 }
 
 /// A debugger opens the streams, and the program inherits them.

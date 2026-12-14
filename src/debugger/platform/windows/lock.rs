@@ -16,9 +16,10 @@
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
 use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
@@ -36,6 +37,8 @@ const CREATE_LIMIT: Duration = Duration::from_secs(1);
 #[derive(Debug)]
 pub(in crate::debugger) struct FileLock {
     _file: File,
+    /// Where it was taken, for whoever has to tell whose lock it is.
+    path: PathBuf,
 }
 
 impl FileLock {
@@ -52,7 +55,7 @@ impl FileLock {
         let started = Instant::now();
         loop {
             match file.try_lock() {
-                Ok(()) => return Ok(Self { _file: file }),
+                Ok(()) => return Ok(Self::held(file, path)),
                 Err(TryLockError::Error(error)) => return Err(error),
                 Err(TryLockError::WouldBlock) => {}
             }
@@ -70,41 +73,74 @@ impl FileLock {
     /// Locks `path`, which exists and which nobody else locks. Does not wait: a held lock is an
     /// error of the kind `WouldBlock`.
     pub(in crate::debugger) fn take(path: &Path) -> io::Result<Self> {
-        Self::acquire(open(path, &mut holder())?)
+        Self::acquire(open(path, &mut holder())?, path)
     }
 
     /// Opens or creates `path` and waits for the lock, at most for `limit` (an error of the
     /// kind `TimedOut`) and only until `is_cancelled`.
+    ///
+    /// Another program that has the file open without sharing it (a backup or a virus scanner, for
+    /// example) keeps it from being opened at all. That is waited for the same way, within the same
+    /// limit and only until `is_cancelled` (O-4 of DBG1_WC1_REVIEW_R1.md): it is no other kind of
+    /// failure than a lock that another process holds. Every other error of the open ends this at
+    /// once, as before.
     pub(in crate::debugger) fn wait(
         path: &Path,
         limit: Duration,
         is_cancelled: &dyn Fn() -> bool,
     ) -> io::Result<Self> {
-        let file = open(path, holder().create(true).truncate(false))?;
         let started = Instant::now();
+        let mut file = None;
         loop {
             if is_cancelled() {
                 return Err(clean_cancellation_io_error());
             }
-            match file.try_lock() {
-                Ok(()) => return Ok(Self { _file: file }),
-                Err(TryLockError::Error(error)) => return Err(error),
-                Err(TryLockError::WouldBlock) => {}
+            if file.is_none() {
+                match open(path, holder().create(true).truncate(false)) {
+                    Ok(opened) => file = Some(opened),
+                    Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            if let Some(opened) = &file {
+                match opened.try_lock() {
+                    Ok(()) => return Ok(Self::held(file.take().unwrap(), path)),
+                    Err(TryLockError::Error(error)) => return Err(error),
+                    Err(TryLockError::WouldBlock) => {}
+                }
             }
             let left = limit.saturating_sub(started.elapsed());
             if left.is_zero() {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    format!("another process holds the lock {}", path.display()),
+                    match file {
+                        Some(_) => format!("another process holds the lock {}", path.display()),
+                        None => format!(
+                            "another program has the lock {} open without sharing it",
+                            path.display()
+                        ),
+                    },
                 ));
             }
             std::thread::sleep(left.min(RETRY));
         }
     }
 
-    fn acquire(file: File) -> io::Result<Self> {
+    fn acquire(file: File, path: &Path) -> io::Result<Self> {
         file.try_lock()?;
-        Ok(Self { _file: file })
+        Ok(Self::held(file, path))
+    }
+
+    fn held(file: File, path: &Path) -> Self {
+        Self {
+            _file: file,
+            path: path.to_path_buf(),
+        }
+    }
+
+    /// The path that the lock was taken at.
+    pub(in crate::debugger) fn path(&self) -> &Path {
+        &self.path
     }
 }
 
@@ -476,6 +512,64 @@ mod tests {
         let error = FileLock::wait(&path, LIMIT, &|| true).unwrap_err();
         assert!(crate::attempt::io_error_is_clean_cancellation(&error));
         assert!(!is_locked(&path).unwrap());
+    }
+
+    /// O-4 of DBG1_WC1_REVIEW_R1.md: another program that has the file open without sharing it is
+    /// waited for like a lock that another process holds, within the same limit and only until a
+    /// cancellation, and the lock is taken once it lets go.
+    #[test]
+    fn a_lock_file_that_another_program_keeps_open_is_waited_for_within_the_limit() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = lock_path(&temp, "store.lock");
+        drop(FileLock::wait(&path, LIMIT, &|| false).unwrap());
+        let exclusive = || {
+            OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&path)
+                .unwrap()
+        };
+
+        let kept = exclusive();
+        let started = Instant::now();
+        let limit = Duration::from_millis(100);
+        let error = FileLock::wait(&path, limit, &|| false).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+        assert!(error.to_string().contains("without sharing it"), "{error}");
+        assert!(started.elapsed() >= limit);
+        assert!(started.elapsed() < LIMIT);
+
+        let asked = std::cell::Cell::new(0);
+        let cancel = || {
+            asked.set(asked.get() + 1);
+            asked.get() > 3
+        };
+        let error = FileLock::wait(&path, LIMIT, &cancel).unwrap_err();
+        assert!(crate::attempt::io_error_is_clean_cancellation(&error));
+        assert_eq!(asked.get(), 4);
+
+        // It lets go while the lock is waited for.
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(kept);
+        });
+        let started = Instant::now();
+        let lock = FileLock::wait(&path, LIMIT, &|| false).unwrap();
+        assert!(started.elapsed() < LIMIT);
+        releaser.join().unwrap();
+        assert_eq!(lock.path(), path);
+        drop(lock);
+
+        // Other errors of the open end the wait at once.
+        let directory = lock_path(&temp, "directory");
+        std::fs::create_dir(&directory).unwrap();
+        let started = Instant::now();
+        let error = FileLock::wait(&directory, LIMIT, &|| false).unwrap_err();
+        assert_ne!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+        assert!(started.elapsed() < LIMIT / 2);
+        drop(exclusive());
     }
 
     #[test]
