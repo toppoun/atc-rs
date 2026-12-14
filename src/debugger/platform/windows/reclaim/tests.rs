@@ -19,8 +19,19 @@ use std::path::PathBuf;
 const LIMIT: Duration = Duration::from_secs(30);
 const EARLIER: &str = "an earlier start of Windows";
 
+/// The account of this process with the ordinary rights of a user, the configuration that has been
+/// verified. The records here are only data, so the tests make the configuration that they need:
+/// the runners of the CI run elevated, which is refused everywhere (S-9).
 fn account() -> Account {
-    Account::current().unwrap()
+    let account = Account::current().unwrap();
+    let user = serde_json::to_value(&account).unwrap()["user"].clone();
+    let standard = changed(&account, |value| {
+        value["integrity"] = json!(0x2000);
+        value["elevated"] = json!(false);
+        value["owner"] = user;
+    });
+    assert_eq!(standard.support(), Ok(Support::Standard));
+    standard
 }
 
 /// `account` with `change` made to its record.

@@ -9,6 +9,7 @@ use crate::debugger::bridge::{FileReference, ProcessId, REQUEST, STOP};
 use crate::debugger::platform::windows::job::Job;
 use crate::debugger::platform::windows::job::tests::restrict;
 use crate::debugger::platform::windows::ledger::{Ledger, Proof, Watched};
+use crate::debugger::platform::windows::process::tests::give_up_debugging_others;
 use crate::debugger::platform::windows::reclaim::{
     self, Earlier, EndOfJob, Recovery, Why, end_generation,
 };
@@ -588,7 +589,9 @@ fn a_host_starts_its_adapter_in_order_and_records_how_it_ended() {
                 boot: boot_session().unwrap(),
                 proof: Some(HostProof {
                     members: 1,
-                    support: Support::Standard,
+                    // The way that the host ran: ordinary rights here, elevated ones on the
+                    // runners of the CI.
+                    support: fixture.account.support().unwrap(),
                     in_time: true,
                 }),
             }
@@ -994,15 +997,28 @@ fn the_end_of_the_owner_ends_the_adapter_and_the_host_proves_it() {
     );
     assert_eq!(result.generation, Some(ExecutionGeneration(1)));
 
-    // A later atc takes this record as the proof, and removes the session.
+    // A later atc takes this record as the proof, and removes the session, if the host ran with
+    // the ordinary rights of a user. The runners of the CI run elevated, which has not been
+    // verified: there the record proves nothing, and the session stays.
     fixture.close();
     let earlier = reclaim::examine(&fixture.store, &fixture.session);
-    let Earlier::Stopped(stop) = earlier else {
-        panic!("{earlier:?}");
-    };
-    assert_eq!(stop.why(), Why::ByHosts);
-    reclaim::remove_earlier(&fixture.store, stop).unwrap();
-    assert!(fixture.store.sessions.names().unwrap().is_empty());
+    match fixture.account.support().unwrap() {
+        Support::Standard => {
+            let Earlier::Stopped(stop) = earlier else {
+                panic!("{earlier:?}");
+            };
+            assert_eq!(stop.why(), Why::ByHosts);
+            reclaim::remove_earlier(&fixture.store, stop).unwrap();
+            assert!(fixture.store.sessions.names().unwrap().is_empty());
+        }
+        Support::Elevated => match earlier {
+            Earlier::Unconfirmed { detail, recovery } => {
+                assert_eq!(recovery, Recovery::Restart);
+                assert!(detail.contains("ran elevated"), "{detail}");
+            }
+            other => panic!("{other:?}"),
+        },
+    }
 }
 
 /// The owner is gone after the adapter was recorded, but before it ran: it never runs.
@@ -1084,6 +1100,10 @@ fn when_the_owner_and_the_host_are_gone_at_once_nothing_is_proved() {
 #[test]
 fn a_host_that_cannot_prove_the_end_records_why() {
     let _hiding = hiding();
+    // The host is another process. It gets a copy of this process's token as it is when it starts,
+    // and on the runners of the CI that token may look at every process (CI run 49229799288). So it
+    // has to give that up before the host starts, not only before the member is hidden.
+    give_up_debugging_others();
     let fixture = Fixture::new();
     let mut host = fixture.start(&[(HOLD, "Running")]);
     let watched = fixture.grant(1);
@@ -1181,7 +1201,8 @@ fn only_a_proof_of_its_own_job_is_recorded() {
     let made = |in_time| {
         Some(HostProof {
             members: 0,
-            support: Support::Standard,
+            // Ordinary rights here, elevated ones on the runners of the CI.
+            support: account.support().unwrap(),
             in_time,
         })
     };
