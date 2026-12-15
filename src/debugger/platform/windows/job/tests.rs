@@ -142,7 +142,17 @@ fn held(child: &Child) -> Process {
 
 /// The processes that `parent` started, as the system recorded it. This is only true while the
 /// parent is held, and nothing but a test may rely on it.
+///
+/// The system records the number of the parent as it was when a process was made, and numbers are
+/// used again: a process that an earlier owner of the same number made (a Discord of the user, in
+/// DBG1_WD_REVIEW_R1.md chapter 6) also names it. Such a process started before `parent`, so it is
+/// left out. One whose start cannot be read is not known to be a child, and is left out as well,
+/// with a note; this list is only ever waited for, never ended.
 fn children(parent: &Process) -> Vec<Process> {
+    let born = |process: &Process| {
+        let id = process.id();
+        (id.start_seconds, id.start_microseconds)
+    };
     let mut children = Vec::new();
     // SAFETY: plain system calls on an open snapshot, with an entry of the stated size.
     unsafe {
@@ -162,7 +172,13 @@ fn children(parent: &Process) -> Vec<Process> {
     }
     children
         .into_iter()
-        .filter_map(|number| Process::with_number(number).unwrap())
+        .filter_map(|number| match Process::with_number(number) {
+            Ok(found) => found.filter(|child| born(child) >= born(parent)),
+            Err(error) => {
+                eprintln!("left out process {number}, which names the parent: {error}");
+                None
+            }
+        })
         .collect()
 }
 
