@@ -13,6 +13,7 @@ pub(in crate::debugger) mod pipe;
 pub(in crate::debugger) mod process;
 pub(in crate::debugger) mod reclaim;
 pub(in crate::debugger) mod spawn;
+pub(in crate::debugger) mod tool_path;
 
 #[cfg(test)]
 pub(in crate::debugger) mod test_support {

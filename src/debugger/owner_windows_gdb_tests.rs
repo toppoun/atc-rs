@@ -1,0 +1,2133 @@
+//! DBG1-WD on a real machine: the owner of a session, `atc debugger adapter-host` of the built
+//! atc.exe, GDB with its launch hook, and a C++ program that atc built for debugging. This test plays
+//! the editor (DBG1-WE brings the real one): it claims the session, starts the host, speaks the
+//! debug protocol with it as VS Code does, and writes the notices that the extension writes. The
+//! owner runs in this process from `start_with`, with GDB, which `adapter::select` does not choose
+//! yet; nothing here is a way around that for users.
+//!
+//! They need MSYS2's g++ and GDB on `PATH`, and an atc.exe that is newer than every source:
+//!
+//! ```text
+//! cargo build --locked --all-features
+//! cargo test --locked --all-features --bin atc gdb_ -- --ignored --test-threads=1
+//! ```
+//!
+//! Only tests whose names start with `gdb_` need them. The others here run everywhere.
+
+use super::*;
+use crate::debugger::bridge::{AdapterProcess, AdapterResult, EditorEvent, EditorNotice, Go, STOP};
+use crate::debugger::owner::{SessionHandle, start_with};
+use crate::debugger::platform::pipe_name;
+use crate::debugger::platform::test_support::quiet;
+use crate::debugger::types::{Completion, Event, StartRequest};
+use crate::model::{Contest, Problem, Sample};
+use crate::source_name::SourceName;
+use crate::workspace;
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+
+const WAIT: Duration = Duration::from_secs(60);
+const STATE: &[&str] = &["atc", "debugger"];
+const INSTANCE: &str = "gdb-test-window";
+const IGNORED: &str = "needs MSYS2's g++ and GDB and a built atc.exe; see the module";
+
+/// The program. Each sample gives it a command; the marks name lines for breakpoints.
+const SOURCE: &str = r#"#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <bits/stdc++.h>
+using namespace std;
+
+struct Early {
+    Early() {
+        if (getenv("ATC_DEBUGGER_NONCE") || getenv("ATC_DEBUGGER_SESSION")) fputs("hook variables leaked\n", stderr);
+        fputs("constructor\n", stderr); // CONSTRUCTOR
+    }
+} early;
+
+int main() { // MAIN
+    { ofstream("reached-main.txt") << GetCurrentProcessId(); }
+    string command;
+    cin >> command;
+    vector<int> numbers{1, 2, 3};
+    map<string, int> named{{"a", 1}, {"b", 2}};
+    set<int> unique{5, 6};
+    unordered_map<int, int> table{{1, 10}, {2, 20}, {3, 30}};
+    int total = 0;
+    for (int number : numbers) total += number; // BREAK
+    cout << "out " << command << ' ' << total << endl; // AFTER
+    cerr << "err " << command << endl;
+    if (command == "exit7") return 7;
+    if (command == "abort") abort();
+    if (command == "segv") { volatile int *nowhere = nullptr; *nowhere = 1; }
+    if (command == "spawn") {
+        STARTUPINFOA startup{};
+        startup.cb = sizeof startup;
+        PROCESS_INFORMATION made{};
+        char line[] = "ping -n 30 127.0.0.1";
+        if (CreateProcessA(nullptr, line, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &made)) {
+            cout << "child " << made.dwProcessId << endl;
+            CloseHandle(made.hThread);
+            CloseHandle(made.hProcess);
+        }
+    }
+    if (command == "loop") for (;;) Sleep(10);
+    return 0;
+}
+"#;
+
+/// The commands of the samples, sample 1 first.
+const SAMPLES: [&str; 6] = ["plain", "exit7", "abort", "segv", "spawn", "loop"];
+
+/// What the program writes in its working directory once it reached `main`.
+const MARK: &str = "reached-main.txt";
+
+fn line_of(mark: &str) -> u32 {
+    let index = SOURCE
+        .lines()
+        .position(|line| line.ends_with(&format!("// {mark}")))
+        .unwrap();
+    u32::try_from(index).unwrap() + 1
+}
+
+fn until<T>(what: &str, limit: Duration, mut poll: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(value) = poll() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).replace("\r\n", "\n")
+}
+
+/// The atc.exe that `cargo build` made, if it is newer than every source of it.
+fn built_atc() -> PathBuf {
+    let test = std::env::current_exe().unwrap();
+    let atc = test.parent().unwrap().parent().unwrap().join("atc.exe");
+    let modified = |path: &Path| std::fs::metadata(path).unwrap().modified().unwrap();
+    assert!(
+        atc.is_file(),
+        "{} is missing: run `cargo build --locked --all-features`",
+        atc.display()
+    );
+    let mut newest = SystemTime::UNIX_EPOCH;
+    let mut directories = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if path.is_dir() {
+                directories.push(path);
+            } else if name != "tests.rs" && !name.ends_with("_tests.rs") {
+                newest = newest.max(modified(&path));
+            }
+        }
+    }
+    assert!(
+        modified(&atc) >= newest,
+        "{} is older than the sources: run `cargo build --locked --all-features`",
+        atc.display()
+    );
+    atc
+}
+
+/// A contest with problem A, one sample for each command, and the program as `A.cpp`.
+fn make_contest(root: &Path) -> PathBuf {
+    let destination = root.join("contest");
+    std::fs::create_dir_all(destination.join(".atc")).unwrap();
+    let problem = Problem {
+        index: "A".into(),
+        title: "A".into(),
+        task_id: "abc123_a".into(),
+        url: "https://atcoder.jp/contests/abc123/tasks/abc123_a".into(),
+        sample_count: SAMPLES.len(),
+    };
+    workspace::save_metadata(
+        &destination,
+        &Contest {
+            contest_id: "abc123".into(),
+            problems: vec![problem.clone()],
+        },
+    )
+    .unwrap();
+    let samples = SAMPLES.map(|command| Sample {
+        input: format!("{command}\n"),
+        output: String::new(),
+    });
+    workspace::save_samples(&destination, &problem, &samples).unwrap();
+    std::fs::write(destination.join("A.cpp"), SOURCE).unwrap();
+    destination
+}
+
+fn start_request(destination: &Path, command: &str) -> StartRequest {
+    let contest = workspace::load_metadata(destination).unwrap();
+    let sample = SAMPLES.iter().position(|known| *known == command).unwrap() + 1;
+    let runner = crate::config::RunnerConfig {
+        compile_timeout_seconds: 120.0,
+        ..crate::config::RunnerConfig::default()
+    };
+    StartRequest {
+        target: crate::debugger::types::DebugTarget {
+            contest_directory: destination.to_path_buf(),
+            contest_id: contest.contest_id.clone(),
+            labels: vec!["A".into()],
+            problem: contest.problems[0].clone(),
+            source: SourceName::fixture(&["A"], "A.cpp"),
+        },
+        sample: NonZeroUsize::new(sample).unwrap(),
+        runner,
+    }
+}
+
+/// A machine with a contest, a state directory, and an editor window that shows the contest.
+struct Machine {
+    temp: tempfile::TempDir,
+    base: PathBuf,
+    contest: PathBuf,
+    atc: PathBuf,
+}
+
+impl Machine {
+    fn new() -> Self {
+        let atc = built_atc();
+        // A space in every path that GDB gets.
+        let temp = tempfile::Builder::new()
+            .prefix("atc gdb ")
+            .tempdir()
+            .unwrap();
+        let base = temp.path().join("state");
+        std::fs::create_dir(&base).unwrap();
+        let contest = make_contest(temp.path());
+        let machine = Self {
+            temp,
+            base,
+            contest,
+            atc,
+        };
+        machine.register_editor();
+        machine
+    }
+
+    fn store(&self) -> Store {
+        Store::open_at(&self.base, STATE).unwrap()
+    }
+
+    fn tool_contest(&self) -> PathBuf {
+        tool_path::of_existing(&self.contest).unwrap().unwrap()
+    }
+
+    /// This process is the editor window, as the extension registers it.
+    fn register_editor(&self) {
+        let registration = json!({
+            "protocol": PROTOCOL,
+            "instance": INSTANCE,
+            "version": "0.0.0-test",
+            "pid": std::process::id(),
+            "workspaceFolders": [self.tool_contest()],
+        });
+        self.store()
+            .editors
+            .publish(&format!("{INSTANCE}.json"), &registration)
+            .unwrap();
+    }
+
+    fn remove_mark(&self) {
+        let _ = std::fs::remove_file(self.contest.join(MARK));
+    }
+
+    fn reached_main(&self) -> bool {
+        self.contest.join(MARK).exists()
+    }
+
+    /// Starts a session with GDB for the sample of `command`, as `atc debugger start` does.
+    fn start(&self, command: &str) -> Session<'_> {
+        self.remove_mark();
+        let request = start_request(&self.contest, command);
+        let mut notes = Vec::new();
+        let handle = start_with(
+            &request,
+            AdapterKind::Gdb,
+            &self.base,
+            STATE,
+            &|| false,
+            &mut |note| notes.push(note.to_owned()),
+        )
+        .unwrap_or_else(|error| panic!("the session did not start: {error}"));
+        let names = self.store().requests.names().unwrap();
+        let id = names
+            .iter()
+            .find_map(|name| name.strip_suffix(".json")?.parse::<SessionId>().ok())
+            .unwrap();
+        let mut session = self.session(id);
+        session.handle = Some(handle);
+        session.notes = notes;
+        session
+    }
+
+    /// The session `id`, whose owner runs elsewhere.
+    fn session(&self, id: SessionId) -> Session<'_> {
+        Session {
+            machine: self,
+            handle: None,
+            id,
+            events: Vec::new(),
+            notices: 0,
+            starts: 0,
+            notes: Vec::new(),
+        }
+    }
+
+    /// `atc` of this build with the state of this machine.
+    fn atc(&self) -> Command {
+        let mut command = Command::new(&self.atc);
+        command
+            .env("LOCALAPPDATA", &self.base)
+            .current_dir(self.temp.path());
+        command
+    }
+}
+
+struct Session<'a> {
+    machine: &'a Machine,
+    /// None where the owner runs in another process.
+    handle: Option<SessionHandle>,
+    id: SessionId,
+    events: Vec<Event>,
+    notices: u32,
+    starts: u32,
+    notes: Vec<String>,
+}
+
+impl Session<'_> {
+    fn files(&self) -> SessionDir {
+        SessionDir::open(&self.machine.store().sessions, &self.id).unwrap()
+    }
+
+    /// The session in the form for tools, as the extension names it (`realpathSync.native`).
+    fn tool_directory(&self) -> PathBuf {
+        tool_path::of_existing(self.files().root.path())
+            .unwrap()
+            .unwrap()
+    }
+
+    /// What `atc debugger check` says, and then the claim, as the extension does.
+    fn claim(&self) {
+        let output = self
+            .machine
+            .atc()
+            .args(["debugger", "check", "--session", self.id.as_str()])
+            .output()
+            .unwrap();
+        let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(answer["status"], "ready", "{answer}");
+        let claim = Claim {
+            session: self.id.clone(),
+            instance: INSTANCE.parse().unwrap(),
+        };
+        self.files().root.publish(CLAIM, &claim).unwrap();
+    }
+
+    /// The host of the next adapter, as VS Code starts it for the extension.
+    fn adapter(&mut self) -> Adapter {
+        self.starts += 1;
+        let mut child = self
+            .machine
+            .atc()
+            .args(["debugger", "adapter-host", "--session", self.id.as_str()])
+            .args(["--instance", INSTANCE, "--start", &self.starts.to_string()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let errors = lines(child.stderr.take().unwrap());
+        let dap = Dap::new(child.stdin.take().unwrap(), child.stdout.take().unwrap());
+        Adapter {
+            child,
+            start: self.starts,
+            dap,
+            errors,
+        }
+    }
+
+    fn notice(&mut self, start: u32, event: EditorEvent) {
+        self.notices += 1;
+        let notice = EditorNotice {
+            start: EditorStart(start),
+            event,
+        };
+        self.files()
+            .status
+            .publish(&format!("{}.json", self.notices), &notice)
+            .unwrap();
+    }
+
+    /// `args` as the extension builds them (DBG1_WINDOWS_SPEC.md 5.2, item 1).
+    fn redirections(&self) -> String {
+        format!(
+            r#"< "{}" > {} 2> {}"#,
+            self.tool_directory().join(SessionDir::INPUT).display(),
+            pipe_name(&self.id, Stream::Stdout),
+            pipe_name(&self.id, Stream::Stderr)
+        )
+    }
+
+    fn program(&self) -> PathBuf {
+        self.tool_directory().join("program").join(PROGRAM)
+    }
+
+    /// Starts the program in `adapter` with `args`, with breakpoints at `lines` of `A.cpp`.
+    fn launch_with(&self, adapter: &mut Adapter, args: &str, lines: &[u32]) -> Value {
+        adapter.dap.request(
+            "initialize",
+            json!({"clientID": "atc-test", "adapterID": "atc", "linesStartAt1": true,
+                   "columnsStartAt1": true, "pathFormat": "path"}),
+        );
+        adapter.dap.event("initialized");
+        let launch = adapter.dap.send(
+            "launch",
+            json!({"program": self.program(), "args": args, "cwd": self.machine.tool_contest()}),
+        );
+        let breakpoints = adapter.set_breakpoints(&self.machine.tool_contest(), lines);
+        adapter.dap.request("configurationDone", json!({}));
+        let launched = adapter.dap.response(launch);
+        assert_eq!(launched["success"], true, "{launched}");
+        breakpoints
+    }
+
+    fn launch(&self, adapter: &mut Adapter, lines: &[u32]) -> Value {
+        self.launch_with(adapter, &self.redirections(), lines)
+    }
+
+    /// The program reported its end: the extension passes the exit code on.
+    fn exited(&mut self, adapter: &mut Adapter) -> i64 {
+        let event = adapter.dap.event("exited");
+        let exit_code = event["body"]["exitCode"].as_i64().unwrap();
+        self.notice(
+            adapter.start,
+            EditorEvent::Exited {
+                restarts: 0,
+                exit_code,
+            },
+        );
+        exit_code
+    }
+
+    /// VS Code ends the adapter after `terminated`, or for a Stop: the extension announces it first.
+    fn disconnect(&mut self, adapter: &mut Adapter) {
+        self.notice(adapter.start, EditorEvent::Disconnecting);
+        adapter.dap.send("disconnect", json!({"restart": false}));
+        adapter.wait_end();
+        self.notice(adapter.start, EditorEvent::Ended);
+    }
+
+    /// The Stop button: `terminate`, then `disconnect` once the adapter says that it is over.
+    fn stop(&mut self, adapter: &mut Adapter) {
+        self.notice(adapter.start, EditorEvent::Disconnecting);
+        adapter.dap.send("terminate", json!({}));
+        adapter.dap.event("terminated");
+        adapter.dap.send("disconnect", json!({"restart": false}));
+        adapter.wait_end();
+        self.notice(adapter.start, EditorEvent::Ended);
+    }
+
+    /// The Restart button with GDB: this adapter ends, and VS Code starts another one.
+    fn restart(&mut self, adapter: &mut Adapter) {
+        self.notice(adapter.start, EditorEvent::RestartRequested { restarts: 0 });
+        adapter.dap.send("terminate", json!({"restart": true}));
+        // The extension passes on the exit code of the run that ends; atc does not show it.
+        self.exited(adapter);
+        adapter.dap.event("terminated");
+        adapter.dap.send("disconnect", json!({"restart": false}));
+        adapter.wait_end();
+    }
+
+    /// The program ran to its end, and the editor ended its debug session.
+    fn run_to_end(&mut self, adapter: &mut Adapter) -> i64 {
+        let code = self.exited(adapter);
+        adapter.dap.event("terminated");
+        self.disconnect(adapter);
+        code
+    }
+
+    /// Waits for the end of the session, and keeps every event on the way.
+    fn completion(&mut self) -> Completion {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            match self.handle().next_event(Duration::from_millis(10)) {
+                Some(Event::Completed(completion)) => return completion,
+                Some(event) => self.events.push(event),
+                None => assert!(Instant::now() < deadline, "the session did not end"),
+            }
+        }
+    }
+
+    fn output(&self, generation: u32, stream: Stream) -> String {
+        self.handle()
+            .output(ExecutionGeneration(generation), stream, 0, 1 << 20)
+            .map(|chunk| text(&chunk.bytes))
+            .unwrap_or_default()
+    }
+
+    fn wait_for_output(&self, generation: u32, stream: Stream, expected: &str) {
+        until("output", WAIT, || {
+            self.output(generation, stream)
+                .contains(expected)
+                .then_some(())
+        });
+    }
+
+    fn end(&self) {
+        self.handle().end_handle().end();
+    }
+
+    fn handle(&self) -> &SessionHandle {
+        self.handle.as_ref().unwrap()
+    }
+
+    /// Whether atc asked the editor to stop, or the session is gone already.
+    fn stop_was_asked(&self) -> bool {
+        SessionDir::open(&self.machine.store().sessions, &self.id)
+            .map(|directory| directory.root.contains(STOP).unwrap_or(true))
+            .unwrap_or(true)
+    }
+
+    /// What the hook recorded about the first run, looking for `limit` at most: whether it recorded
+    /// the program, and why it gave up, if it did. Read while the session exists.
+    fn observe_launch(&self, limit: Duration) -> (bool, Option<String>) {
+        let deadline = Instant::now() + limit;
+        let (mut launched, mut failed) = (false, None);
+        while Instant::now() < deadline && failed.is_none() {
+            let Ok(directory) = SessionDir::open(&self.machine.store().sessions, &self.id) else {
+                break;
+            };
+            launched |= directory
+                .generations
+                .read::<Launched>(&numbered(1, "launched"))
+                .is_ok_and(|launched| launched.is_some());
+            failed = directory
+                .generations
+                .read::<Failed>(&numbered(1, "failed"))
+                .ok()
+                .flatten()
+                .map(|failed| failed.message);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        (launched, failed)
+    }
+
+    /// The editor answers the request of atc to stop, as the extension does, once it comes.
+    fn stop_when_asked(&mut self, adapter: &mut Adapter) {
+        until("the request to stop", WAIT, || {
+            self.stop_was_asked().then_some(())
+        });
+        self.notice(adapter.start, EditorEvent::Disconnecting);
+        adapter.dap.send("terminate", json!({}));
+        adapter.dap.event_within("terminated", WAIT);
+        adapter.dap.send("disconnect", json!({"restart": false}));
+        adapter.wait_end();
+        self.notice(adapter.start, EditorEvent::Ended);
+    }
+
+    /// The process that the host of `adapter` started: GDB.
+    fn gdb(&self, adapter: u32) -> Process {
+        let recorded = until("the record of GDB", WAIT, || {
+            self.files()
+                .adapters
+                .read::<AdapterProcess>(&numbered(adapter, "process"))
+                .unwrap()
+        });
+        Process::find(recorded.process).unwrap().unwrap()
+    }
+
+    fn assert_removed(&self) {
+        let store = self.machine.store();
+        assert!(store.sessions.names().unwrap().is_empty());
+        assert!(store.partial.names().unwrap().is_empty());
+        assert!(store.requests.names().unwrap().is_empty());
+    }
+}
+
+/// An adapter host that this test started as the editor.
+struct Adapter {
+    child: Child,
+    start: u32,
+    dap: Dap,
+    errors: Receiver<String>,
+}
+
+impl Adapter {
+    fn set_breakpoints(&mut self, contest: &Path, lines: &[u32]) -> Value {
+        let breakpoints = lines.iter().map(|line| json!({"line": line}));
+        let response = self.dap.request(
+            "setBreakpoints",
+            json!({"source": {"path": contest.join("A.cpp")},
+                   "breakpoints": breakpoints.collect::<Vec<_>>()}),
+        );
+        assert_eq!(response["success"], true, "{response}");
+        response
+    }
+
+    /// Waits until the adapter has stopped at `line`, and returns the event.
+    fn stopped_at(&mut self, line: u32) -> Value {
+        let stopped = self.dap.event("stopped");
+        let thread = stopped["body"]["threadId"].as_i64().unwrap();
+        let trace = self.dap.request("stackTrace", json!({"threadId": thread}));
+        let frame = &trace["body"]["stackFrames"][0];
+        assert_eq!(frame["line"], line, "{trace}");
+        stopped
+    }
+
+    fn top_frame(&mut self, thread: i64) -> Value {
+        let trace = self.dap.request("stackTrace", json!({"threadId": thread}));
+        trace["body"]["stackFrames"][0].clone()
+    }
+
+    /// The variables that `reference` names, by name.
+    fn variables(&mut self, reference: i64) -> Vec<Value> {
+        let response = self
+            .dap
+            .request("variables", json!({"variablesReference": reference}));
+        assert_eq!(response["success"], true, "{response}");
+        response["body"]["variables"].as_array().unwrap().clone()
+    }
+
+    fn proceed(&mut self, thread: i64) {
+        self.dap.request("continue", json!({"threadId": thread}));
+    }
+
+    /// The host ends after its adapter, and so does the protocol.
+    fn wait_end(&mut self) -> Option<i32> {
+        assert!(self.dap.closed(WAIT), "the adapter did not end");
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status.code();
+            }
+            assert!(Instant::now() < deadline, "the host did not end");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn host_errors(&self) -> Vec<String> {
+        self.errors.try_iter().collect()
+    }
+
+    fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for Adapter {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+fn lines(source: impl std::io::Read + Send + 'static) -> Receiver<String> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(source).lines() {
+            let Ok(line) = line else { break };
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    receiver
+}
+
+/// The debug protocol, from the side of the editor.
+struct Dap {
+    input: Option<ChildStdin>,
+    messages: Receiver<Value>,
+    seq: i64,
+    events: VecDeque<Value>,
+    responses: Vec<Value>,
+    ended: bool,
+}
+
+impl Dap {
+    fn new(input: ChildStdin, output: impl std::io::Read + Send + 'static) -> Self {
+        let (sender, messages) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut output = BufReader::new(output);
+            loop {
+                let mut length = None;
+                loop {
+                    let mut line = String::new();
+                    if output.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let line = line.trim_end();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(value) = line.strip_prefix("Content-Length: ") {
+                        length = value.parse::<usize>().ok();
+                    }
+                }
+                let mut body = vec![0; length.unwrap()];
+                if output.read_exact(&mut body).is_err() {
+                    return;
+                }
+                if sender.send(serde_json::from_slice(&body).unwrap()).is_err() {
+                    return;
+                }
+            }
+        });
+        Self {
+            input: Some(input),
+            messages,
+            seq: 0,
+            events: VecDeque::new(),
+            responses: Vec::new(),
+            ended: false,
+        }
+    }
+
+    fn send(&mut self, command: &str, arguments: Value) -> i64 {
+        self.seq += 1;
+        let message =
+            json!({"seq": self.seq, "type": "request", "command": command, "arguments": arguments});
+        let body = serde_json::to_vec(&message).unwrap();
+        if let Some(input) = self.input.as_mut() {
+            let header = format!("Content-Length: {}\r\n\r\n", body.len());
+            // An adapter that is gone takes nothing; the test sees its end elsewhere.
+            let _ = input
+                .write_all(header.as_bytes())
+                .and_then(|()| input.write_all(&body))
+                .and_then(|()| input.flush());
+        }
+        self.seq
+    }
+
+    /// Takes in what came, waiting at most `limit` for something. Whether the stream is still open.
+    fn receive(&mut self, limit: Duration) -> bool {
+        match self.messages.recv_timeout(limit) {
+            Ok(message) => {
+                match message["type"].as_str() {
+                    Some("event") => self.events.push_back(message),
+                    Some("response") => self.responses.push(message),
+                    _ => {}
+                }
+                true
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => true,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.ended = true;
+                false
+            }
+        }
+    }
+
+    fn response(&mut self, seq: i64) -> Value {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(index) = self
+                .responses
+                .iter()
+                .position(|response| response["request_seq"] == seq)
+            {
+                return self.responses.remove(index);
+            }
+            assert!(
+                self.receive(Duration::from_millis(50)),
+                "the adapter ended before it answered request {seq}"
+            );
+            assert!(Instant::now() < deadline, "no answer to request {seq}");
+        }
+    }
+
+    fn request(&mut self, command: &str, arguments: Value) -> Value {
+        let seq = self.send(command, arguments);
+        self.response(seq)
+    }
+
+    /// The next event `name`; earlier events of other names stay.
+    fn event(&mut self, name: &str) -> Value {
+        self.event_within(name, WAIT)
+            .unwrap_or_else(|| panic!("no event {name:?}: {:?}", self.events))
+    }
+
+    fn event_within(&mut self, name: &str, limit: Duration) -> Option<Value> {
+        let deadline = Instant::now() + limit;
+        loop {
+            if let Some(index) = self.events.iter().position(|event| event["event"] == name) {
+                return self.events.remove(index);
+            }
+            if !self.receive(Duration::from_millis(50)) || Instant::now() >= deadline {
+                return None;
+            }
+        }
+    }
+
+    /// Whether the adapter ended its side of the protocol within `limit`.
+    fn closed(&mut self, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        while !self.ended && Instant::now() < deadline {
+            self.receive(Duration::from_millis(50));
+        }
+        self.input.take();
+        self.ended
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Paths that the tools cannot use are refused before anything is made. These need no GDB.
+
+/// A contest outside ASCII or with a path that is too long is refused by `start_with` before the
+/// state directory, the session, or anything else exists (DBG1_WINDOWS_SPEC.md 7.1, 7.2).
+#[test]
+fn a_contest_that_the_tools_cannot_use_is_refused_before_anything_is_made() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("state");
+    for directory in [
+        temp.path().join("日本語"),
+        temp.path().join("d".repeat(200)).join("e".repeat(60)),
+    ] {
+        std::fs::create_dir_all(&directory).unwrap();
+        let contest = make_contest(&directory);
+        let error = start_with(
+            &start_request(&contest, "plain"),
+            AdapterKind::Gdb,
+            &base,
+            STATE,
+            &|| false,
+            &mut |_| {},
+        )
+        .err()
+        .unwrap();
+        let message = error.to_string();
+        assert!(
+            matches!(error, DebuggerError::Target(_)) && message.contains("contest directory"),
+            "{message}"
+        );
+        assert!(!base.exists(), "something was made: {message}");
+    }
+}
+
+/// A state directory that the tools cannot use keeps every session from being made in it.
+#[test]
+fn a_state_directory_that_the_tools_cannot_use_is_refused() {
+    let temp = tempfile::tempdir().unwrap();
+    let fitting = Store::open_at(&temp.path().join("state"), STATE).unwrap();
+    check_store_for_tools(&fitting).unwrap();
+    let store = Store::open_at(&temp.path().join("状態"), STATE).unwrap();
+    let error = check_store_for_tools(&store).unwrap_err();
+    assert!(matches!(error, DebuggerError::Unsupported(_)), "{error:?}");
+    assert!(error.to_string().contains("ASCII"), "{error}");
+    assert!(store.sessions.names().unwrap().is_empty());
+    let room = tool_path::LONGEST - fitting.sessions.path().to_str().unwrap().len();
+    let deep = temp.path().join("x".repeat(room.saturating_sub(40).max(1)));
+    std::fs::create_dir_all(&deep).unwrap();
+    if let Ok(store) = Store::open_at(&deep, STATE) {
+        let error = check_store_for_tools(&store).unwrap_err();
+        assert!(error.to_string().contains("characters long"), "{error}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The ordinary ways.
+
+/// A run with a breakpoint: the program gets its sample, stops where the user asked, shows its
+/// locals and the containers of the standard library, steps, and runs to its end. Its two streams
+/// stay apart, the hook leaves nothing in its environment, and the session is removed once its
+/// job is proved to be empty.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_a_run_stops_steps_shows_values_and_ends() {
+    let _quiet = quiet();
+    let machine = Machine::new();
+    let mut session = machine.start("plain");
+    session.claim();
+    let mut adapter = session.adapter();
+    // GDB loads the program only once the configuration is done, so the breakpoint was pending.
+    session.launch(&mut adapter, &[line_of("BREAK")]);
+
+    let stopped = adapter.stopped_at(line_of("BREAK"));
+    assert_eq!(stopped["body"]["reason"], "breakpoint", "{stopped}");
+    let thread = stopped["body"]["threadId"].as_i64().unwrap();
+    let frame = adapter.top_frame(thread);
+    assert_eq!(
+        Path::new(frame["source"]["path"].as_str().unwrap()),
+        machine.tool_contest().join("A.cpp")
+    );
+    let scopes = adapter
+        .dap
+        .request("scopes", json!({"frameId": frame["id"]}));
+    let locals = scopes["body"]["scopes"][0]["variablesReference"]
+        .as_i64()
+        .unwrap();
+    let variables = adapter.variables(locals);
+    let named = |name: &str| {
+        variables
+            .iter()
+            .find(|variable| variable["name"] == name)
+            .unwrap_or_else(|| panic!("no {name} in {variables:?}"))
+            .clone()
+    };
+    assert!(
+        named("command")["value"]
+            .as_str()
+            .unwrap()
+            .contains("plain")
+    );
+    // GDB's adapter shows a map as its keys and values in turn; every element is there (the printer
+    // of std::unordered_map would show half of them without the hook).
+    for (name, expected) in [
+        ("numbers", &["1", "2", "3"][..]),
+        ("named", &["\"a\"", "1", "\"b\"", "2"]),
+        ("unique", &["5", "6"]),
+        ("table", &["1", "10", "2", "20", "3", "30"]),
+    ] {
+        let reference = named(name)["variablesReference"].as_i64().unwrap();
+        let children = adapter.variables(reference);
+        let mut values = children
+            .iter()
+            .map(|child| child["value"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        let mut expected = expected
+            .iter()
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>();
+        // The order of an unordered map is not fixed.
+        values.sort();
+        expected.sort();
+        assert_eq!(values, expected, "{name}: {children:?}");
+    }
+
+    adapter.dap.request("next", json!({"threadId": thread}));
+    let stepped = adapter.dap.event("stopped");
+    assert_eq!(stepped["body"]["reason"], "step", "{stepped}");
+    adapter.set_breakpoints(&machine.tool_contest(), &[]);
+    adapter.proceed(thread);
+    assert_eq!(session.run_to_end(&mut adapter), 0);
+
+    let completion = session.completion();
+    assert_eq!(completion.reason, EndReason::Finished, "{completion:?}");
+    assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+    assert_eq!(session.output(1, Stream::Stdout), "out plain 6\n");
+    assert_eq!(
+        session.output(1, Stream::Stderr),
+        "constructor\nerr plain\n"
+    );
+    assert!(session.events.contains(&Event::Exited {
+        generation: ExecutionGeneration(1),
+        exit_code: 0
+    }));
+    assert!(machine.reached_main());
+    session.assert_removed();
+    eprintln!("notes: {:?}", session.notes);
+}
+
+/// The user's breakpoints in a constructor, which runs before `main`, and on the first line of
+/// `main`, where the hook checks the program, both stop. A stop of 16 s in the constructor, longer
+/// than any limit of the start, lets the program go on all the same.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_breakpoints_before_and_at_main_stop_and_a_long_stop_before_main_passes() {
+    let _quiet = quiet();
+    let machine = Machine::new();
+    let mut session = machine.start("plain");
+    session.claim();
+    let mut adapter = session.adapter();
+    session.launch(&mut adapter, &[line_of("CONSTRUCTOR"), line_of("MAIN")]);
+    let stopped = adapter.stopped_at(line_of("CONSTRUCTOR"));
+    let thread = stopped["body"]["threadId"].as_i64().unwrap();
+    std::thread::sleep(Duration::from_secs(16));
+    adapter.proceed(thread);
+    // GDB puts a breakpoint on the line of `int main() {` after the prologue, at the first statement:
+    // where the hook checks the program too.
+    let stopped = adapter.stopped_at(line_of("MAIN") + 1);
+    assert_eq!(stopped["body"]["reason"], "breakpoint", "{stopped}");
+    assert_eq!(adapter.top_frame(thread)["name"], "main");
+    assert!(!machine.reached_main());
+    adapter.proceed(thread);
+    assert_eq!(session.run_to_end(&mut adapter), 0);
+    let completion = session.completion();
+    assert_eq!(completion.reason, EndReason::Finished, "{completion:?}");
+    assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+    assert_eq!(session.output(1, Stream::Stdout), "out plain 6\n");
+    session.assert_removed();
+}
+
+/// A Restart is a new adapter with a run of its own: its output is apart from the run before, it
+/// gets the same input and program without a new build, and the exit code shown is that of the
+/// last run (7), not the one of the run that the Restart ended.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_a_restart_runs_the_same_input_and_program_and_keeps_the_output_apart() {
+    let _quiet = quiet();
+    let machine = Machine::new();
+    let mut session = machine.start("exit7");
+    session.claim();
+    let program = session.files().program.file(PROGRAM);
+    let digest = |path: &Path| std::fs::read(path).unwrap();
+    let built = digest(&program);
+    let modified = std::fs::metadata(&program).unwrap().modified().unwrap();
+    let mut first = session.adapter();
+    session.launch(&mut first, &[line_of("BREAK")]);
+    first.stopped_at(line_of("BREAK"));
+    session.restart(&mut first);
+    assert_eq!(session.output(1, Stream::Stdout), "");
+    assert_eq!(session.output(1, Stream::Stderr), "constructor\n");
+
+    let mut second = session.adapter();
+    session.launch(&mut second, &[line_of("BREAK")]);
+    let stopped = second.stopped_at(line_of("BREAK"));
+    // The same program and input, and nothing built again.
+    assert_eq!(digest(&program), built);
+    assert_eq!(
+        std::fs::metadata(&program).unwrap().modified().unwrap(),
+        modified
+    );
+    assert_eq!(session.files().program.names().unwrap(), [PROGRAM]);
+    assert_eq!(
+        std::fs::read(session.files().root.file(SessionDir::INPUT)).unwrap(),
+        b"exit7\n"
+    );
+    second.set_breakpoints(&machine.tool_contest(), &[]);
+    second.proceed(stopped["body"]["threadId"].as_i64().unwrap());
+    assert_eq!(session.run_to_end(&mut second), 7);
+    let completion = session.completion();
+    assert_eq!(completion.reason, EndReason::Finished, "{completion:?}");
+    assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+    assert_eq!(session.output(2, Stream::Stdout), "out exit7 6\n");
+    assert_eq!(
+        session.output(2, Stream::Stderr),
+        "constructor\nerr exit7\n"
+    );
+    let exits = session
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Exited {
+                generation,
+                exit_code,
+            } => Some((generation.0, *exit_code)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(exits, [(2, 7)]);
+    session.assert_removed();
+}
+
+/// atc ends a session whose program runs: the editor is asked, stops it, and the job is proved
+/// to be empty.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_atc_ends_a_session_whose_program_runs() {
+    let _quiet = quiet();
+    let machine = Machine::new();
+    let mut session = machine.start("loop");
+    session.claim();
+    let mut adapter = session.adapter();
+    session.launch(&mut adapter, &[]);
+    session.wait_for_output(1, Stream::Stdout, "out loop 6\n");
+    session.end();
+    until("the request to stop", WAIT, || {
+        session.stop_was_asked().then_some(())
+    });
+    session.stop(&mut adapter);
+    let completion = session.completion();
+    assert_eq!(completion.reason, EndReason::Requested, "{completion:?}");
+    assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+    session.assert_removed();
+}
+
+/// `abort()` stops in GDB and ends with 0xC0000409 when the user goes on; a write to NULL stops,
+/// and the Stop button ends it. Both are reclaimed.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_an_abort_and_an_access_violation_stop_and_end() {
+    let _quiet = quiet();
+    let machine = Machine::new();
+    let mut session = machine.start("abort");
+    session.claim();
+    let mut adapter = session.adapter();
+    session.launch(&mut adapter, &[]);
+    let stopped = adapter.dap.event("stopped");
+    let thread = stopped["body"]["threadId"].as_i64().unwrap();
+    eprintln!("abort stopped: {}", stopped["body"]);
+    adapter.proceed(thread);
+    let code = session.run_to_end(&mut adapter);
+    assert_eq!(code, i64::from(0xC000_0409_u32 as i32), "{code:#x}");
+    let completion = session.completion();
+    assert_eq!(completion.reason, EndReason::Finished, "{completion:?}");
+    assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+    drop(session);
+
+    let mut session = machine.start("segv");
+    session.claim();
+    let mut adapter = session.adapter();
+    session.launch(&mut adapter, &[]);
+    let stopped = adapter.dap.event("stopped");
+    eprintln!("access violation stopped: {}", stopped["body"]);
+    session.stop(&mut adapter);
+    let completion = session.completion();
+    assert_eq!(completion.reason, EndReason::Finished, "{completion:?}");
+    assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+    session.assert_removed();
+}
+
+/// A program that starts a child, lets go of its handles, and ends: the child is in the job of the
+/// adapter and ends with it, and the session is reclaimed.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_a_child_that_the_program_leaves_ends_with_the_job() {
+    let _quiet = quiet();
+    let machine = Machine::new();
+    let mut session = machine.start("spawn");
+    session.claim();
+    let mut adapter = session.adapter();
+    session.launch(&mut adapter, &[]);
+    assert_eq!(session.run_to_end(&mut adapter), 0);
+    let completion = session.completion();
+    assert_eq!(completion.reason, EndReason::Finished, "{completion:?}");
+    assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+    let output = session.output(1, Stream::Stdout);
+    let child = output
+        .lines()
+        .find_map(|line| line.strip_prefix("child "))
+        .unwrap_or_else(|| panic!("no child in {output:?}"))
+        .parse::<i32>()
+        .unwrap();
+    let left = Process::with_number(child).unwrap();
+    assert!(
+        left.is_none_or(|process| process.has_ended().unwrap()),
+        "the child {child} still runs"
+    );
+    session.assert_removed();
+}
+// ---------------------------------------------------------------------------------------------
+// What goes wrong.
+
+/// Ends `process` with `code`, as a crash would.
+fn terminate(process: &Process, code: u32) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+
+    // `process` holds a handle, so its number names it.
+    let pid = u32::try_from(process.id().pid).unwrap();
+    // SAFETY: plain system calls on a handle that is closed here.
+    unsafe {
+        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        assert!(!handle.is_null());
+        assert_ne!(TerminateProcess(handle, code), 0);
+        CloseHandle(handle);
+    }
+}
+
+/// Suspends every thread of `process`, so that it answers nothing.
+fn suspend(process: &Process) {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::{OpenThread, SuspendThread, THREAD_SUSPEND_RESUME};
+
+    let pid = u32::try_from(process.id().pid).unwrap();
+    let mut suspended = 0;
+    // SAFETY: plain system calls on handles that are closed here, and a structure of the right size.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        assert_ne!(snapshot, INVALID_HANDLE_VALUE);
+        let mut entry: THREADENTRY32 = std::mem::zeroed();
+        entry.dwSize = u32::try_from(size_of::<THREADENTRY32>()).unwrap();
+        let mut more = Thread32First(snapshot, &mut entry) != 0;
+        while more {
+            if entry.th32OwnerProcessID == pid {
+                let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                if !thread.is_null() {
+                    if SuspendThread(thread) != u32::MAX {
+                        suspended += 1;
+                    }
+                    CloseHandle(thread);
+                }
+            }
+            more = Thread32Next(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+    }
+    assert!(suspended > 0);
+}
+
+/// GDB that crashes, a host that is killed, and a GDB that answers nothing: each session ends with
+/// its own reason, and every process of its job is proved to be gone (DBG1_WINDOWS_SPEC.md 2.1).
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_a_crash_of_gdb_or_its_host_and_a_hung_gdb_are_reclaimed() {
+    let _quiet = quiet();
+    let machine = Machine::new();
+    let stopped = |session: &mut Session<'_>| {
+        session.claim();
+        let mut adapter = session.adapter();
+        session.launch(&mut adapter, &[line_of("BREAK")]);
+        adapter.stopped_at(line_of("BREAK"));
+        adapter
+    };
+
+    // GDB crashes. The program, which it debugs, ends with it.
+    let mut session = machine.start("plain");
+    let mut adapter = stopped(&mut session);
+    let gdb = session.gdb(1);
+    terminate(&gdb, 0xC000_0005);
+    adapter.wait_end();
+    eprintln!("the host said: {:?}", adapter.host_errors());
+    // The extension of DBG1-WE says nothing more about an adapter that failed than that its debug
+    // session ended (DBG1_WINDOWS_SPEC.md 2.5).
+    session.notice(adapter.start, EditorEvent::Ended);
+    let completion = session.completion();
+    assert!(
+        matches!(&completion.reason, EndReason::AdapterFailed(_)),
+        "{completion:?}"
+    );
+    assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+    eprintln!("GDB crashed: {}", completion.reason);
+    drop(session);
+
+    // The editor closes its end of the protocol without a word, and GDB ends in order (0).
+    let mut session = machine.start("plain");
+    let mut adapter = stopped(&mut session);
+    let gdb = session.gdb(1);
+    adapter.dap.input.take();
+    adapter.wait_end();
+    let completion = session.completion();
+    eprintln!("the protocol was closed: {}", completion.reason);
+    assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+    assert!(gdb.has_ended().unwrap());
+    drop(session);
+
+    // The host is killed: GDB is in the job of the owner, not in the one of the host.
+    let mut session = machine.start("plain");
+    let mut adapter = stopped(&mut session);
+    let gdb = session.gdb(1);
+    adapter.kill();
+    let completion = session.completion();
+    assert_eq!(completion.reason, EndReason::HostLost, "{completion:?}");
+    assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+    assert!(gdb.has_ended().unwrap());
+    drop(session);
+
+    // GDB hangs: atc asks the editor, which waits for an answer that does not come, and ends the
+    // session without it.
+    let mut session = machine.start("plain");
+    let mut adapter = stopped(&mut session);
+    let gdb = session.gdb(1);
+    suspend(&gdb);
+    let asked = Instant::now();
+    session.end();
+    until("the request to stop", WAIT, || {
+        session.stop_was_asked().then_some(())
+    });
+    session.notice(adapter.start, EditorEvent::Disconnecting);
+    adapter.dap.send("terminate", json!({}));
+    let completion = session.completion();
+    eprintln!(
+        "hung GDB: {} after {:?}",
+        completion.reason,
+        asked.elapsed()
+    );
+    assert_eq!(completion.reason, EndReason::Requested, "{completion:?}");
+    assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+    assert!(gdb.has_ended().unwrap());
+    adapter.wait_end();
+    session.assert_removed();
+}
+
+/// GDB stops every redirection when it cannot open one of them, and closes those that it opened
+/// (DBG1_WINDOWS_SPEC.md 5.2, item 2). The owner never sees both streams connected, so it refuses the
+/// run, and the program never gets past the start of main.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_a_redirection_that_fails_keeps_the_program_from_main() {
+    let _quiet = quiet();
+    let machine = Machine::new();
+    let mut session = machine.start("plain");
+    session.claim();
+    let mut adapter = session.adapter();
+    let missing = format!(
+        r#"< "{}" > {} 2> {}-missing"#,
+        session.tool_directory().join(SessionDir::INPUT).display(),
+        pipe_name(&session.id, Stream::Stdout),
+        pipe_name(&session.id, Stream::Stderr)
+    );
+    session.launch_with(&mut adapter, &missing, &[]);
+    let (launched, failed) = session.observe_launch(WAIT);
+    eprintln!("redirection failed: launched {launched}, hook: {failed:?}");
+    session.stop_when_asked(&mut adapter);
+    let completion = session.completion();
+    eprintln!("redirection failed: {}", completion.reason);
+    assert!(
+        matches!(&completion.reason, EndReason::LaunchFailed(_)),
+        "{completion:?}"
+    );
+    assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+    assert!(!machine.reached_main());
+    assert!(failed.is_some());
+    session.assert_removed();
+}
+
+/// Another process opens the output stream of a run before GDB does. Each pipe takes one writer, so
+/// GDB cannot open it. Measured here: whether GDB makes the program at all, and what the owner and the
+/// hook do. Whatever GDB does, the program does not get past the start of main.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_a_stream_that_another_process_opened_first_keeps_the_program_from_main() {
+    let _quiet = quiet();
+    let machine = Machine::new();
+    let mut session = machine.start("plain");
+    session.claim();
+    let mut adapter = session.adapter();
+    adapter.dap.request(
+        "initialize",
+        json!({"clientID": "atc-test", "adapterID": "atc", "pathFormat": "path"}),
+    );
+    adapter.dap.event("initialized");
+    // GDB runs, so the owner has made the pipes of its run.
+    let first = until("the output stream", WAIT, || {
+        OpenOptions::new()
+            .write(true)
+            .open(pipe_name(&session.id, Stream::Stdout))
+            .ok()
+    });
+    let launch = adapter.dap.send(
+        "launch",
+        json!({"program": session.program(), "args": session.redirections(),
+               "cwd": machine.tool_contest()}),
+    );
+    adapter.dap.request("configurationDone", json!({}));
+    let answer = adapter.dap.response(launch);
+    let (launched, failed) = session.observe_launch(WAIT);
+    eprintln!(
+        "another process first: launch answer {}, launched {launched}, hook: {failed:?}",
+        answer["success"]
+    );
+    session.stop_when_asked(&mut adapter);
+    let completion = session.completion();
+    eprintln!("another process first: {}", completion.reason);
+    assert!(completion.reason.is_failure(), "{completion:?}");
+    assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+    assert!(!machine.reached_main());
+    drop(first);
+    session.assert_removed();
+}
+
+const HELPER_BASE: &str = "ATC_TEST_GDB_BASE";
+const HELPER_CONTEST: &str = "ATC_TEST_GDB_CONTEST";
+
+/// The owner of a session with GDB in another process, so that it can be ended. It says when the
+/// session was made, and ends it when its standard input ends. Does nothing when run by itself.
+#[test]
+#[ignore = "launched as a child process by gdb tests"]
+fn owner_helper_with_gdb() {
+    let (Some(base), Some(contest)) = (
+        std::env::var_os(HELPER_BASE),
+        std::env::var_os(HELPER_CONTEST),
+    ) else {
+        return;
+    };
+    let handle = start_with(
+        &start_request(Path::new(&contest), "plain"),
+        AdapterKind::Gdb,
+        Path::new(&base),
+        STATE,
+        &|| false,
+        &mut |_| {},
+    )
+    .unwrap();
+    println!("session started");
+    let _ = std::io::stdin().read_to_end(&mut Vec::new());
+    drop(handle);
+}
+
+/// The owner is killed while the program is stopped: the host ends GDB and the program and proves
+/// it, and a later atc takes that proof and removes the session.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_the_end_of_the_owner_ends_the_run_and_a_later_atc_removes_it() {
+    let _quiet = quiet();
+    let machine = Machine::new();
+    let (_, module) = module_path!().split_once("::").unwrap();
+    let mut owner = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("{module}::owner_helper_with_gdb")])
+        .args(["--ignored", "--nocapture"])
+        .env(HELPER_BASE, &machine.base)
+        .env(HELPER_CONTEST, &machine.contest)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let output = lines(owner.stdout.take().unwrap());
+    until("the session", WAIT, || {
+        output
+            .try_iter()
+            .any(|line| line.contains("session started"))
+            .then_some(())
+    });
+    let id = machine
+        .store()
+        .requests
+        .names()
+        .unwrap()
+        .iter()
+        .find_map(|name| name.strip_suffix(".json")?.parse::<SessionId>().ok())
+        .unwrap();
+    let mut session = machine.session(id);
+    session.claim();
+    let mut adapter = session.adapter();
+    session.launch(&mut adapter, &[line_of("BREAK")]);
+    adapter.stopped_at(line_of("BREAK"));
+    let gdb = session.gdb(1);
+    let recorded = session
+        .files()
+        .generations
+        .read::<Launched>(&numbered(1, "launched"))
+        .unwrap()
+        .unwrap();
+    let program = Process::find(recorded.process).unwrap().unwrap();
+
+    owner.kill().unwrap();
+    owner.wait().unwrap();
+    adapter.wait_end();
+    assert!(gdb.has_ended().unwrap() && program.has_ended().unwrap());
+    let store = machine.store();
+    let lock = lock_store(&store, &|| false).unwrap();
+    let survey = sweep(&store).unwrap();
+    drop(lock);
+    assert!(
+        survey.obstacle.is_none(),
+        "{:?}",
+        survey.obstacle.map(|o| o.reason)
+    );
+    assert!(store.sessions.names().unwrap().is_empty());
+}
+// ---------------------------------------------------------------------------------------------
+// The hook alone: GDB, the hook of the product, and the program, with this test as the owner, which
+// answers in one way or another, or not at all.
+
+/// A session as far as the hook sees it, and a program built for debugging.
+struct Bare {
+    /// The temporary directory in the form for tools.
+    root: PathBuf,
+    directory: PathBuf,
+    id: SessionId,
+    nonce: Nonce,
+    owner: Option<FileLock>,
+    gdb: PathBuf,
+    /// The last field: the lock in it is released first, so that it can be removed.
+    temp: tempfile::TempDir,
+}
+
+impl Bare {
+    fn new() -> Self {
+        let temp = tempfile::Builder::new()
+            .prefix("atc hook ")
+            .tempdir()
+            .unwrap();
+        let root = tool_path::of_existing(temp.path()).unwrap().unwrap();
+        let directory = root.join("session");
+        std::fs::create_dir_all(directory.join("gen")).unwrap();
+        let owner = FileLock::create(&directory.join("owner.lock")).unwrap();
+        std::fs::write(root.join("A.cpp"), SOURCE).unwrap();
+        std::fs::write(root.join("in.txt"), "plain\n").unwrap();
+        let compiled = Command::new("g++")
+            .args(["-g", "-O0", "A.cpp", "-o", PROGRAM])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(compiled.status.success(), "{compiled:?}");
+        let gdb = adapter::check_environment(AdapterKind::Gdb, "g++")
+            .unwrap()
+            .program;
+        Self {
+            temp,
+            root,
+            directory,
+            id: SessionId::random().unwrap(),
+            nonce: Nonce::random().unwrap(),
+            owner: Some(owner),
+            gdb,
+        }
+    }
+
+    /// What the host gives GDB.
+    fn environment(&self) -> Vec<(OsString, OsString)> {
+        let bin = self.gdb.parent().unwrap();
+        let mut environment = vec![("PATH".into(), adapter::gdb_path_with(bin).unwrap())];
+        environment.extend(adapter::gdb_hook_environment(
+            &self.id,
+            &self.directory,
+            AdapterInstanceId(1),
+            ExecutionGeneration(1),
+            &self.nonce,
+        ));
+        environment
+    }
+
+    /// GDB with `hook`, started as the host starts it.
+    fn gdb(&self, hook: &str, environment: &[(OsString, OsString)]) -> (Child, Dap) {
+        let file = self.root.join("hook.py");
+        std::fs::write(&file, hook).unwrap();
+        let mut child = Command::new(&self.gdb)
+            .args(adapter::gdb_arguments(&file))
+            .env_remove("PATH")
+            .envs(environment.iter().map(|(name, value)| (name, value)))
+            .current_dir(&self.root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let dap = Dap::new(child.stdin.take().unwrap(), child.stdout.take().unwrap());
+        (child, dap)
+    }
+
+    /// Starts the program, with its streams in files of the temporary directory.
+    fn launch(&self, dap: &mut Dap) {
+        dap.request(
+            "initialize",
+            json!({"clientID": "atc-test", "adapterID": "atc", "pathFormat": "path"}),
+        );
+        dap.event("initialized");
+        let launch = dap.send(
+            "launch",
+            json!({"program": self.root.join(PROGRAM), "args": "< in.txt > out.txt 2> err.txt",
+                   "cwd": self.root}),
+        );
+        dap.request("configurationDone", json!({}));
+        let launched = dap.response(launch);
+        assert_eq!(launched["success"], true, "{launched}");
+    }
+
+    fn record<T: serde::de::DeserializeOwned>(&self, kind: &str) -> Option<T> {
+        let path = self.directory.join("gen").join(numbered(1, kind));
+        let bytes = std::fs::read(path).ok()?;
+        Some(serde_json::from_slice(&bytes).unwrap())
+    }
+
+    fn launched(&self) -> Launched {
+        until("the record of the program", WAIT, || {
+            self.record("launched")
+        })
+    }
+
+    /// Answers as the owner does: complete, under a name that nothing has.
+    fn go(&self, nonce: &Nonce, proceed: bool, message: &str) {
+        let generations = self.directory.join("gen");
+        let temporary = generations.join(".go.tmp");
+        let go = Go {
+            nonce: nonce.clone(),
+            proceed,
+            message: message.into(),
+        };
+        std::fs::write(&temporary, serde_json::to_vec(&go).unwrap()).unwrap();
+        std::fs::rename(&temporary, generations.join(numbered(1, "go"))).unwrap();
+    }
+
+    fn reached_main(&self) -> bool {
+        self.root.join(MARK).exists()
+    }
+
+    fn file(&self, name: &str) -> String {
+        text(&std::fs::read(self.root.join(name)).unwrap_or_default())
+    }
+}
+
+/// The hook records the program as soon as it exists, by the number and start time that atc finds
+/// it with, keeps it at the start of main until the owner lets it go, and leaves nothing of itself in
+/// the environment of the program.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_the_hook_records_the_program_as_atc_finds_it_and_waits_for_go() {
+    let _quiet = quiet();
+    let bare = Bare::new();
+    let (mut gdb, mut dap) = bare.gdb(&adapter::gdb_launch_hook(), &bare.environment());
+    bare.launch(&mut dap);
+    let launched = bare.launched();
+    assert_eq!(launched.nonce, bare.nonce);
+    let program = Process::find(launched.process)
+        .unwrap()
+        .expect("atc finds the program by the record of the hook");
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!bare.reached_main());
+    assert!(!program.has_ended().unwrap());
+    bare.go(&bare.nonce, true, "");
+    let exited = dap.event("exited");
+    assert_eq!(exited["body"]["exitCode"], 0, "{exited}");
+    assert!(bare.reached_main());
+    assert_eq!(bare.file("err.txt"), "constructor\nerr plain\n");
+    assert!(bare.record::<Failed>("failed").is_none());
+    let _ = gdb.kill();
+    let _ = gdb.wait();
+}
+
+/// Without the permission of the owner the program never gets past the start of main: the hook
+/// records why, ends the program, and keeps it stopped, also when the user goes on.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_the_hook_keeps_the_program_before_main_without_a_permission() {
+    let _quiet = quiet();
+    for (case, expected) in [
+        ("refused", "refused by the test"),
+        ("another request", "belongs to another request"),
+        ("owner gone", "atc has ended"),
+        ("no answer", "did not answer in time"),
+    ] {
+        let mut bare = Bare::new();
+        let (mut gdb, mut dap) = bare.gdb(&adapter::gdb_launch_hook(), &bare.environment());
+        bare.launch(&mut dap);
+        let launched = bare.launched();
+        let program = Process::find(launched.process).unwrap().unwrap();
+        match case {
+            "refused" => bare.go(&bare.nonce, false, "refused by the test"),
+            "another request" => bare.go(&Nonce::random().unwrap(), true, ""),
+            "owner gone" => drop(bare.owner.take()),
+            _ => {}
+        }
+        let failed = until("the reason", WAIT, || bare.record::<Failed>("failed"));
+        assert!(failed.message.contains(expected), "{case}: {failed:?}");
+        assert_eq!(failed.process, Some(launched.process), "{case}");
+        let stopped = dap.event("stopped");
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!bare.reached_main(), "{case}");
+        // The user goes on. The program was told to end while GDB held it, and it ends as soon as
+        // GDB lets it go, without running any further.
+        let thread = stopped["body"]["threadId"].as_i64().unwrap();
+        dap.send("continue", json!({"threadId": thread}));
+        let exited = dap.event("exited");
+        eprintln!("{case}: {} ({})", failed.message, exited["body"]);
+        assert!(
+            program.wait(WAIT).unwrap(),
+            "{case}: the program still runs"
+        );
+        assert!(!bare.reached_main(), "{case}");
+        let _ = gdb.kill();
+        let _ = gdb.wait();
+    }
+}
+
+/// A hook that cannot be installed for any reason ends GDB with exit code 9 before it reads the
+/// debug protocol, so the program is never made (DBG1_WINDOWS_SPEC.md 5.2, item 5).
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_a_hook_that_cannot_be_installed_ends_gdb_before_a_program_exists() {
+    let _quiet = quiet();
+    let bare = Bare::new();
+    let mut without_nonce = bare.environment();
+    without_nonce.retain(|(name, _)| name != "ATC_DEBUGGER_NONCE");
+    let mut without_session = bare.environment();
+    for (name, value) in &mut without_session {
+        if name == "ATC_DEBUGGER_SESSION_DIR" {
+            *value = bare.root.join("nowhere").into();
+        }
+    }
+    for (case, hook, environment) in [
+        (
+            "not Python",
+            adapter::gdb_launch_hook_with("this is (not Python"),
+            bare.environment(),
+        ),
+        (
+            "raises",
+            adapter::gdb_launch_hook_with("raise RuntimeError('the hook is broken')"),
+            bare.environment(),
+        ),
+        ("no nonce", adapter::gdb_launch_hook(), without_nonce),
+        ("no session", adapter::gdb_launch_hook(), without_session),
+    ] {
+        let (mut gdb, mut dap) = bare.gdb(&hook, &environment);
+        // An editor would go on with the protocol; nothing takes it.
+        dap.send(
+            "initialize",
+            json!({"clientID": "atc-test", "adapterID": "atc"}),
+        );
+        dap.send(
+            "launch",
+            json!({"program": bare.root.join(PROGRAM), "cwd": bare.root}),
+        );
+        dap.send("configurationDone", json!({}));
+        let status = until("the end of GDB", WAIT, || gdb.try_wait().unwrap());
+        assert_eq!(status.code(), Some(adapter::HOOK_FAILED), "{case}");
+        assert!(bare.record::<Launched>("launched").is_none(), "{case}");
+        assert!(!bare.reached_main(), "{case}");
+        eprintln!(
+            "{case}: GDB ended with {status:?}, failed: {:?}",
+            bare.record::<Failed>("failed")
+        );
+    }
+}
+
+/// The hook checks the program that it recorded. Another program that the same GDB starts, for
+/// example with `run` in the debug console, is not let past main.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_the_hook_lets_no_other_program_of_the_same_gdb_past_main() {
+    let _quiet = quiet();
+    let bare = Bare::new();
+    let (mut gdb, mut dap) = bare.gdb(&adapter::gdb_launch_hook(), &bare.environment());
+    bare.launch(&mut dap);
+    let first = bare.launched();
+    bare.go(&bare.nonce, true, "");
+    dap.event("exited");
+    std::fs::remove_file(bare.root.join(MARK)).unwrap();
+    let ran = dap.request("evaluate", json!({"expression": "run", "context": "repl"}));
+    eprintln!("run again: {}", ran["success"]);
+    let failed = until("the reason", WAIT, || bare.record::<Failed>("failed"));
+    assert!(failed.message.contains("did not check"), "{failed:?}");
+    assert_ne!(failed.process, Some(first.process));
+    assert!(!bare.reached_main());
+    let _ = gdb.kill();
+    let _ = gdb.wait();
+}
+// ---------------------------------------------------------------------------------------------
+// Measurements.
+
+/// Threads that keep every processor busy until they are dropped.
+struct Load {
+    running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Load {
+    fn start() -> Self {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let running = std::sync::Arc::new(AtomicBool::new(true));
+        let count = std::thread::available_parallelism().map_or(4, |count| count.get());
+        let threads = (0..count)
+            .map(|_| {
+                let running = std::sync::Arc::clone(&running);
+                std::thread::spawn(move || {
+                    let mut spin = 0_u64;
+                    while running.load(Ordering::Relaxed) {
+                        spin = std::hint::black_box(spin.wrapping_add(1));
+                    }
+                })
+            })
+            .collect();
+        Self { running, threads }
+    }
+}
+
+impl Drop for Load {
+    fn drop(&mut self) {
+        self.running
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// S-8 (DBG1_WC3B1_REVIEW_R1.md 9): how often the end of a session with GDB is not proved, for an
+/// ordinary program, one that leaves a child and lets go of its handles, the same under a load on
+/// every processor, and a Stop while the program runs; how long the end takes from the exit of the
+/// program (or the Stop) to the end of the session, which includes the end of the job, the proof
+/// of the ledger, and the removal; and whether the host's own record, which is independent of the
+/// owner's proof, said that the job was empty. `ATC_TEST_GDB_ROUNDS` sets the rounds of each kind
+/// (10 by default). Fails if a session was not reclaimed.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_measure_how_often_the_end_of_a_session_is_proved() {
+    let _quiet = quiet();
+    let rounds = std::env::var("ATC_TEST_GDB_ROUNDS")
+        .ok()
+        .and_then(|rounds| rounds.parse().ok())
+        .unwrap_or(10_usize);
+    let machine = Machine::new();
+    let mut failures = Vec::new();
+    for (kind, command, loaded) in [
+        ("ordinary", "plain", false),
+        ("child left behind", "spawn", false),
+        ("ordinary under load", "plain", true),
+        ("child under load", "spawn", true),
+        ("stop while running", "loop", false),
+    ] {
+        let load = loaded.then(Load::start);
+        let mut times = Vec::new();
+        let (mut reclaimed, mut host_proved, mut host_unproved, mut host_unseen) = (0, 0, 0, 0);
+        for _ in 0..rounds {
+            let mut session = machine.start(command);
+            session.claim();
+            let mut adapter = session.adapter();
+            session.launch(&mut adapter, &[]);
+            let ended = if command == "loop" {
+                session.wait_for_output(1, Stream::Stdout, "out loop");
+                let ended = Instant::now();
+                session.end();
+                session.stop_when_asked(&mut adapter);
+                ended
+            } else {
+                session.exited(&mut adapter);
+                let ended = Instant::now();
+                adapter.dap.event("terminated");
+                session.notice(adapter.start, EditorEvent::Disconnecting);
+                adapter.dap.send("disconnect", json!({"restart": false}));
+                adapter.wait_end();
+                ended
+            };
+            // The host published its record before it ended; the owner may have removed it since.
+            let record = SessionDir::open(&machine.store().sessions, &session.id)
+                .ok()
+                .and_then(|directory| {
+                    directory
+                        .adapters
+                        .read::<AdapterResult>(&numbered(1, "result"))
+                        .ok()
+                        .flatten()
+                });
+            match record {
+                Some(result) if result.left.reclaimed => host_proved += 1,
+                Some(_) => host_unproved += 1,
+                None => host_unseen += 1,
+            }
+            session.notice(adapter.start, EditorEvent::Ended);
+            let completion = session.completion();
+            times.push(ended.elapsed());
+            if completion.reclaim == Reclaim::Reclaimed {
+                reclaimed += 1;
+            } else {
+                failures.push(format!("{kind}: {completion:?}"));
+            }
+        }
+        drop(load);
+        times.sort();
+        eprintln!(
+            "S-8 {kind}: reclaimed {reclaimed}/{rounds}; host record reclaimed {host_proved}, \
+             not reclaimed {host_unproved}, not seen {host_unseen}; end took min {:?}, median {:?}, \
+             max {:?}",
+            times[0],
+            times[times.len() / 2],
+            times[times.len() - 1]
+        );
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// N-5 (DBG1_WC3B2_REVIEW_R1.md): an editor that gives the host one handle for its standard input
+/// and output (a pipe that goes both ways). Measured here: whether the host starts GDB and lets go of
+/// the handle once, whether GDB speaks the protocol over it, and whether the end reaches the editor.
+/// Whatever GDB does with it, the session ends and its job is proved to be empty. VS Code gives
+/// separate pipes, so what is particular to it stays for DBG1-WF.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_measure_one_handle_for_the_input_and_the_output_of_the_host() {
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
+    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE};
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING, PIPE_ACCESS_DUPLEX};
+    use windows_sys::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
+        PeekNamedPipe,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CREATE_UNICODE_ENVIRONMENT, CreateProcessW, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
+        STARTUPINFOW,
+    };
+
+    let _quiet = quiet();
+    let machine = Machine::new();
+    let mut session = machine.start("plain");
+    session.claim();
+    let wide = |text: &std::ffi::OsStr| text.encode_wide().chain([0]).collect::<Vec<u16>>();
+
+    // A pipe that goes both ways, and its other end for the host, which it inherits once.
+    let name = format!(
+        r"\\.\pipe\atc-test-one-handle-{}",
+        Nonce::random().unwrap().as_str()
+    );
+    let inherit = SECURITY_ATTRIBUTES {
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap(),
+        lpSecurityDescriptor: std::ptr::null_mut(),
+        bInheritHandle: 1,
+    };
+    // SAFETY: plain system calls; every handle is owned or closed here.
+    let (server, client) = unsafe {
+        let server = CreateNamedPipeW(
+            wide(name.as_ref()).as_ptr(),
+            PIPE_ACCESS_DUPLEX,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            1,
+            65536,
+            65536,
+            0,
+            std::ptr::null(),
+        );
+        assert!(!server.is_null() && server as isize != -1);
+        let client = CreateFileW(
+            wide(name.as_ref()).as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            &inherit,
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        );
+        assert!(!client.is_null() && client as isize != -1);
+        ConnectNamedPipe(server, std::ptr::null_mut());
+        (
+            File::from_raw_handle(server),
+            OwnedHandle::from_raw_handle(client),
+        )
+    };
+    let errors = machine.temp.path().join("host-errors.txt");
+    let errors_file = File::create(&errors).unwrap();
+    let errors_handle = {
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut copy = std::ptr::null_mut();
+        // SAFETY: plain system call; the copy is closed below.
+        unsafe {
+            assert_ne!(
+                DuplicateHandle(
+                    GetCurrentProcess(),
+                    errors_file.as_raw_handle(),
+                    GetCurrentProcess(),
+                    &mut copy,
+                    0,
+                    1,
+                    DUPLICATE_SAME_ACCESS,
+                ),
+                0
+            );
+        }
+        copy
+    };
+    let mut line = wide(
+        format!(
+            r#""{}" debugger adapter-host --session {} --instance {INSTANCE} --start 1"#,
+            machine.atc.display(),
+            session.id
+        )
+        .as_ref(),
+    );
+    let mut variables = std::env::vars_os()
+        .filter(|(name, _)| !name.eq_ignore_ascii_case("LOCALAPPDATA"))
+        .collect::<Vec<_>>();
+    variables.push(("LOCALAPPDATA".into(), machine.base.clone().into()));
+    variables.sort_by_key(|(name, _)| name.to_ascii_uppercase());
+    let mut environment = Vec::new();
+    for (name, value) in variables {
+        let mut variable = name;
+        variable.push("=");
+        variable.push(value);
+        environment.extend(wide(&variable));
+    }
+    environment.push(0);
+    let directory = wide(machine.temp.path().as_os_str());
+    use std::os::windows::io::AsRawHandle as _;
+    let shared = client.as_raw_handle();
+    let mut startup = STARTUPINFOW {
+        cb: u32::try_from(size_of::<STARTUPINFOW>()).unwrap(),
+        dwFlags: STARTF_USESTDHANDLES,
+        hStdInput: shared,
+        hStdOutput: shared,
+        hStdError: errors_handle,
+        // SAFETY: the rest of the structure may be zero.
+        ..unsafe { std::mem::zeroed() }
+    };
+    let mut made = PROCESS_INFORMATION::default();
+    // SAFETY: every pointer refers to a value that lives during the call.
+    let created = unsafe {
+        CreateProcessW(
+            std::ptr::null(),
+            line.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+            CREATE_UNICODE_ENVIRONMENT,
+            environment.as_ptr().cast(),
+            directory.as_ptr(),
+            &raw mut startup,
+            &mut made,
+        )
+    };
+    assert_ne!(created, 0);
+    // SAFETY: the handles were made for this process by the call, and are closed here.
+    let host = unsafe {
+        CloseHandle(made.hThread);
+        CloseHandle(errors_handle);
+        OwnedHandle::from_raw_handle(made.hProcess)
+    };
+    drop(client);
+
+    // One thread at a time on our end: a request, then what comes until its answer.
+    let mut server = server;
+    let readable = |server: &File| {
+        use std::os::windows::io::AsRawHandle as _;
+        let mut available = 0_u32;
+        // SAFETY: plain system call on an open handle.
+        let ok = unsafe {
+            PeekNamedPipe(
+                server.as_raw_handle(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                &mut available,
+                std::ptr::null_mut(),
+            )
+        };
+        (ok != 0).then_some(available)
+    };
+    let mut buffer = Vec::new();
+    let mut seq = 0;
+    let mut exchange =
+        |server: &mut File, command: &str, arguments: Value, until: &str, limit: Duration| {
+            seq += 1;
+            let body =
+                serde_json::to_vec(&json!({"seq": seq, "type": "request", "command": command,
+                                              "arguments": arguments}))
+                .unwrap();
+            let written = server
+                .write_all(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes())
+                .and_then(|()| server.write_all(&body));
+            if written.is_err() {
+                return Err("the pipe is closed".to_owned());
+            }
+            let deadline = Instant::now() + limit;
+            loop {
+                match readable(server) {
+                    None => return Err("the other end closed the pipe".to_owned()),
+                    Some(0) if Instant::now() >= deadline => {
+                        return Err(format!("no {until} within {limit:?}"));
+                    }
+                    Some(0) => std::thread::sleep(Duration::from_millis(10)),
+                    Some(count) => {
+                        let mut chunk = vec![0; count as usize];
+                        server.read_exact(&mut chunk).unwrap();
+                        buffer.extend(chunk);
+                        if String::from_utf8_lossy(&buffer).contains(until) {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        };
+    let initialized = exchange(
+        &mut server,
+        "initialize",
+        json!({"clientID": "atc-test", "adapterID": "atc", "pathFormat": "path"}),
+        "\"initialized\"",
+        Duration::from_secs(20),
+    );
+    let started = session
+        .files()
+        .adapters
+        .read::<AdapterProcess>(&numbered(1, "process"))
+        .unwrap()
+        .is_some();
+    eprintln!("N-5 GDB started: {started}; initialize: {initialized:?}");
+    let mut ran = Err("not tried".to_owned());
+    if initialized.is_ok() {
+        let launched = exchange(
+            &mut server,
+            "launch",
+            json!({"program": session.program(), "args": session.redirections(),
+                   "cwd": machine.tool_contest()}),
+            "\"seq\"",
+            Duration::from_secs(1),
+        );
+        let _ = launched;
+        ran = exchange(
+            &mut server,
+            "configurationDone",
+            json!({}),
+            "\"exited\"",
+            Duration::from_secs(30),
+        );
+        eprintln!("N-5 run to the end: {ran:?}");
+    }
+    // The extension passes the end on, and ends its debug session; GDB ends with the protocol.
+    if ran.is_ok() {
+        session.notice(
+            1,
+            EditorEvent::Exited {
+                restarts: 0,
+                exit_code: 0,
+            },
+        );
+        session.notice(1, EditorEvent::Disconnecting);
+        let ended = exchange(
+            &mut server,
+            "disconnect",
+            json!({"restart": false}),
+            "\"disconnect\"",
+            Duration::from_secs(20),
+        );
+        eprintln!("N-5 disconnect: {ended:?}");
+    } else {
+        session.end();
+    }
+    // Whether the end of GDB reaches the editor: the other end closes once nothing has it open.
+    let closed = until(
+        "the end of the pipe or a limit",
+        Duration::from_secs(30),
+        || Some(readable(&server).is_none()),
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while readable(&server).is_some() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    eprintln!(
+        "N-5 the editor saw the end: {} (first look {closed})",
+        readable(&server).is_none()
+    );
+    session.notice(1, EditorEvent::Ended);
+    let completion = session.completion();
+    eprintln!(
+        "N-5 session: {}; host: {}",
+        completion.reason,
+        std::fs::read_to_string(&errors).unwrap_or_default().trim()
+    );
+    assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+    if ran.is_ok() {
+        assert_eq!(session.output(1, Stream::Stdout), "out plain 6\n");
+    }
+    // SAFETY: plain system call on an open handle.
+    let finished = unsafe {
+        windows_sys::Win32::System::Threading::WaitForSingleObject(host.as_raw_handle(), 30_000)
+    };
+    assert_eq!(finished, 0, "the host did not end");
+}
+
+/// A state directory that the tools cannot use is refused on the way of a real start, after GDB was
+/// checked and before a session is made.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_a_state_directory_that_the_tools_cannot_use_stops_the_start_before_a_session() {
+    let _quiet = quiet();
+    let machine = Machine::new();
+    let base = machine.temp.path().join("状態");
+    std::fs::create_dir(&base).unwrap();
+    let error = start_with(
+        &start_request(&machine.contest, "plain"),
+        AdapterKind::Gdb,
+        &base,
+        STATE,
+        &|| false,
+        &mut |_| {},
+    )
+    .err()
+    .unwrap();
+    assert!(
+        matches!(&error, DebuggerError::Unsupported(message) if message.contains("ASCII")),
+        "{error:?}"
+    );
+    let store = Store::open_at(&base, STATE).unwrap();
+    assert!(store.sessions.names().unwrap().is_empty());
+    assert!(store.requests.names().unwrap().is_empty());
+}

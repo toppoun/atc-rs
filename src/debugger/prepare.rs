@@ -19,6 +19,9 @@ use crate::workspace::{self, ContestTaskSnapshot, SourceFileCheck};
 
 mod cpp;
 
+#[cfg(windows)]
+pub(super) use cpp::PROGRAM;
+
 /// A checked request. Reading it again later gives the same input.
 #[derive(Debug)]
 pub(super) struct Resolved {
@@ -66,6 +69,54 @@ pub(super) fn resolve(request: &StartRequest) -> Result<Resolved, DebuggerError>
     })
 }
 
+/// How the compiler, the debugger, the debug information, and the editor name the contest
+/// directory and the source (DBG1_WINDOWS_SPEC.md 7.1). Identities are still checked with the
+/// canonical paths of [`Resolved`]. On macOS both are the same.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ToolPaths {
+    pub(super) contest_directory: PathBuf,
+    pub(super) source: PathBuf,
+}
+
+/// The paths of `resolved` for tools. On Windows, one that a tool cannot use is refused here, and
+/// the caller makes nothing before this succeeded.
+pub(super) fn tool_paths(resolved: &Resolved) -> Result<ToolPaths, DebuggerError> {
+    #[cfg(windows)]
+    {
+        use super::platform::tool_path;
+
+        let refused = |what: &str, path: &Path, unfit: &dyn std::fmt::Display| {
+            DebuggerError::Target(format!(
+                "the debugger cannot use {what} {}: {unfit}\nTo debug it, move the contest to a \
+                 directory whose path is short and has only ASCII characters. Every other atc \
+                 command works where it is.",
+                tool_path::shown(path)
+            ))
+        };
+        let contest_directory =
+            tool_path::tool_path(&resolved.contest_directory).map_err(|unfit| {
+                refused("the contest directory", &resolved.contest_directory, &unfit)
+            })?;
+        let source = match tool_path::of_existing(&resolved.source)? {
+            Ok(source) if source.parent() == Some(contest_directory.as_path()) => source,
+            Ok(_) => {
+                let unfit = "it is not where the contest directory says";
+                return Err(refused("the source", &resolved.source, &unfit));
+            }
+            Err(unfit) => return Err(refused("the source", &resolved.source, &unfit)),
+        };
+        Ok(ToolPaths {
+            contest_directory,
+            source,
+        })
+    }
+    #[cfg(not(windows))]
+    Ok(ToolPaths {
+        contest_directory: resolved.contest_directory.clone(),
+        source: resolved.source.clone(),
+    })
+}
+
 /// The requested source and no other: the name must still mean the same problem, language,
 /// and variant, and the file must be one that `atc` runs.
 fn check_source(target: &DebugTarget, directory: &Path) -> Result<PathBuf, DebuggerError> {
@@ -102,10 +153,11 @@ pub(super) struct Prepared {
     pub(super) source_sha256: String,
 }
 
-/// Writes the input and prepares the program.
+/// Writes the input and prepares the program. Tools get the paths of `tools`.
 pub(super) fn materialize(
     request: &StartRequest,
     resolved: &Resolved,
+    tools: &ToolPaths,
     directory: &SessionDir,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<Prepared, DebuggerError> {
@@ -114,7 +166,7 @@ pub(super) fn materialize(
         .create_file(SessionDir::INPUT, resolved.input.as_bytes())?;
     check_source(&request.target, &resolved.contest_directory)?;
     let source_sha256 = sha256(&resolved.source)?;
-    let notes = program(request, resolved, directory, is_cancelled)?;
+    let notes = program(request, tools, directory, is_cancelled)?;
     if sha256(&resolved.source)? != source_sha256 {
         return Err(DebuggerError::Build {
             message: "the source changed while it was compiled; run the command again".into(),
@@ -161,12 +213,12 @@ fn sha256(source: &Path) -> io::Result<String> {
 
 fn program(
     request: &StartRequest,
-    resolved: &Resolved,
+    tools: &ToolPaths,
     directory: &SessionDir,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<String>, DebuggerError> {
     match request.target.source.language() {
-        Language::Cpp => cpp::build(&request.runner, resolved, directory, is_cancelled),
+        Language::Cpp => cpp::build(&request.runner, tools, directory, is_cancelled),
         // `adapter::select` already refused the request.
         Language::Python => Err(DebuggerError::Unsupported(
             "Python sources cannot be debugged yet".into(),
@@ -188,7 +240,12 @@ pub(super) mod tests {
 
     /// A contest with problem A (two samples) and problem B (no samples).
     pub(in crate::debugger) fn contest(root: &Path) -> PathBuf {
-        let destination = root.join("abc 日本語");
+        contest_named(root, "abc 日本語")
+    }
+
+    /// The same in the directory `name`.
+    pub(in crate::debugger) fn contest_named(root: &Path, name: &str) -> PathBuf {
+        let destination = root.join(name);
         fs::create_dir_all(destination.join(".atc")).unwrap();
         let problem = |index: &str, sample_count| Problem {
             index: index.into(),
@@ -346,6 +403,42 @@ pub(super) mod tests {
         assert!(check_unchanged(&source, &built).is_err());
         fs::create_dir(&source).unwrap();
         assert!(check_unchanged(&source, &built).is_err());
+    }
+
+    /// Tools get the contest and the source without the prefix of a canonical path, and a contest
+    /// that they cannot use is refused with what to do about it (DBG1_WINDOWS_SPEC.md 7.2).
+    #[cfg(windows)]
+    #[test]
+    fn tools_get_paths_that_they_can_use_or_the_start_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let destination = contest_named(temp.path(), "abc 123");
+        let resolved = resolve(&request(&destination, "A.cpp", 1)).unwrap();
+        let tools = tool_paths(&resolved).unwrap();
+        let canonical = resolved.contest_directory.to_str().unwrap();
+        assert_eq!(
+            tools.contest_directory.to_str().unwrap(),
+            canonical.strip_prefix(r"\\?\").unwrap()
+        );
+        assert_eq!(tools.source, tools.contest_directory.join("A.cpp"));
+
+        let destination = contest(temp.path());
+        let resolved = resolve(&request(&destination, "A.cpp", 1)).unwrap();
+        let DebuggerError::Target(message) = tool_paths(&resolved).unwrap_err() else {
+            panic!("not a refusal of the target");
+        };
+        assert!(message.contains("ASCII"), "{message}");
+        assert!(
+            message.contains("Every other atc command works"),
+            "{message}"
+        );
+        assert!(!message.contains(r"\\?\"), "{message}");
+
+        let deep = temp.path().join("d".repeat(200)).join("e".repeat(60));
+        std::fs::create_dir_all(&deep).unwrap();
+        let destination = contest_named(&deep, "abc");
+        let resolved = resolve(&request(&destination, "A.cpp", 1)).unwrap();
+        let message = tool_paths(&resolved).unwrap_err().to_string();
+        assert!(message.contains("characters long"), "{message}");
     }
 
     #[cfg(unix)]

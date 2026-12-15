@@ -96,6 +96,7 @@ impl Adapter for StandIn {
                 GENERATION.into(),
                 granted.binding.generation.0.to_string().into(),
             )],
+            held: Vec::new(),
         })
     }
 }
@@ -1356,6 +1357,7 @@ fn what_a_host_starts_shows_no_values_of_variables() {
         arguments: vec!["-i=dap".into()],
         directory: r"C:\contest".into(),
         environment: vec![("ATC_TEST_NAME".into(), "secret value".into())],
+        held: Vec::new(),
     };
     let shown = format!("{program:?}");
     assert!(

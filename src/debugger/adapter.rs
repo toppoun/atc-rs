@@ -8,6 +8,8 @@ use super::types::DebuggerError;
 use super::wording;
 use crate::language::Language;
 
+#[cfg(windows)]
+mod gdb;
 #[cfg(target_os = "macos")]
 mod lldb;
 
@@ -15,10 +17,10 @@ mod lldb;
 pub(crate) enum AdapterKind {
     /// Apple's `lldb-dap` from the Command Line Tools or Xcode.
     LldbDap,
-    /// GDB's own debug adapter (DBG1_WINDOWS_SPEC.md 1). The owner of a session works with it, but
-    /// nothing selects it before DBG1-WD, which brings what starts it.
+    /// GDB's own debug adapter (DBG1_WINDOWS_SPEC.md 1). Everything that starts and checks it is
+    /// there, but [`select`] does not choose it until the editor extension supports Windows (DBG1-WE)
+    /// and the checks of DBG1-WF are done; until then only tests start sessions with it.
     #[cfg(windows)]
-    #[cfg_attr(not(test), allow(dead_code))]
     Gdb,
 }
 
@@ -143,20 +145,25 @@ pub(super) use system::{
     check_environment, hook_environment, launch_hook, locate, lost_its_program,
 };
 
-/// What DBG1-WD fills in. Until then nothing selects an adapter on Windows, so these are never asked
-/// in a session that a user started.
+/// Windows has GDB, which [`select`] does not choose yet (see [`AdapterKind::Gdb`]).
 #[cfg(windows)]
 mod system {
-    use super::{AdapterKind, DebuggerError, wording};
+    use super::{AdapterKind, DebuggerError, gdb, wording};
 
-    /// Nothing is checked yet, so nothing may start.
+    /// Finds the adapter for programs that `compiler` builds, and checks what it can do, before
+    /// anything is made.
     pub(in crate::debugger) fn check_environment(
-        _kind: AdapterKind,
-    ) -> Result<Vec<String>, DebuggerError> {
-        Err(DebuggerError::Unsupported(wording::UNAVAILABLE.into()))
+        kind: AdapterKind,
+        compiler: &str,
+    ) -> Result<gdb::Gdb, DebuggerError> {
+        match kind {
+            AdapterKind::Gdb => gdb::check(compiler),
+            AdapterKind::LldbDap => Err(DebuggerError::Unsupported(wording::UNAVAILABLE.into())),
+        }
     }
 
-    /// No exit code of GDB is known to mean that it lost its program; DBG1-WD decides that.
+    /// GDB has no exit code that means that it lost its program: a program can end with any code,
+    /// also a negative one, and GDB reports nothing when it fails itself (DBG1_WINDOWS_SPEC.md 2.1).
     pub(in crate::debugger) fn lost_its_program(_kind: AdapterKind, _exit_code: i64) -> bool {
         false
     }
@@ -164,6 +171,16 @@ mod system {
 
 #[cfg(windows)]
 pub(super) use system::{check_environment, lost_its_program};
+
+#[cfg(windows)]
+pub(super) use gdb::{
+    GdbRecord, RECORD as GDB_RECORD, arguments as gdb_arguments,
+    hook_environment as gdb_hook_environment, launch_hook as gdb_launch_hook,
+    path_with as gdb_path_with, recorded_program as recorded_gdb,
+};
+
+#[cfg(all(test, windows))]
+pub(super) use gdb::{HOOK_FAILED, tests::launch_hook_with as gdb_launch_hook_with};
 
 #[cfg(test)]
 mod tests {

@@ -1,6 +1,6 @@
 # DBG1-W: Windows のインタラクティブデバッガの実装契約
 
-開発者向け。DBG1-WA（2026-12-12、基準は `feat/interactive-debugger` の `0accad9`）で、既存の PoC と現在の GDB・VS Code を使って測った結果と、それに基づく実装前の契約です。WA の時点では製品コードを変えていません。共通部分は DBG1-WB で実装し、独立レビュー R1・R2 の指摘と、R2 の後の確認で見つかった要求の番号の不整合に対応しました（14 章、[DBG1_WB_REVIEW_R1.md](DBG1_WB_REVIEW_R1.md)、[DBG1_WB_REVIEW_R2.md](DBG1_WB_REVIEW_R2.md)）。macOS 実機の回帰検証と両 OS の CI も成功しました（[DBG1_WB_MACOS_RESULTS.md](DBG1_WB_MACOS_RESULTS.md)）。**WB は 2026-12-13 に正式に完了しました。** WC は WC-1〜WC-4 の 4 段階に分け、WC-1（アクセス制御・保存先・ロック・プロセスの同定）を同日に実装しました（15 章）。独立レビュー R1 の必須の指摘に対応済みです（[DBG1_WC1_REVIEW_R1.md](DBG1_WC1_REVIEW_R1.md)）。WC-2（Job Object・プロセスの作成・名前付きパイプ）も同日に実装しました（15.8、実測は [DBG1_WC2_MEASUREMENTS.md](DBG1_WC2_MEASUREMENTS.md)）。独立レビュー R1 の必須の指摘 M-1 に対応し、限定の再レビュー R2 で確認されました（[DBG1_WC2_REVIEW_R1.md](DBG1_WC2_REVIEW_R1.md)、[DBG1_WC2_REVIEW_R2.md](DBG1_WC2_REVIEW_R2.md)）。所有者を読めない一員の見落としは `Job::end` では解決しておらず、WC-3・WC-4 の必須の対応（15.6 の R2-1）として持ち越しました。WC-3 は設計（WC-3A。[DBG1_WC3_DESIGN.md](DBG1_WC3_DESIGN.md)、2026-12-13 に追加条件付きで承認）と実装（WC-3B-1〜3）に分け、WC-3B-1（権限の構成・台帳・回収の証明）を実装し、独立レビュー R1 で承認されました（15.9、[DBG1_WC3B1_REVIEW_R1.md](DBG1_WC3B1_REVIEW_R1.md)）。WC-3B-2（Windows のホスト）を実装し、独立レビュー R1 で承認されました（15.10、[DBG1_WC3B2_REVIEW_R1.md](DBG1_WC3B2_REVIEW_R1.md)）。WC-3B-3（回収の判定・終わり方の判定・削除・パイプの期限付きの終了）を 2026-12-14 に実装し、独立レビュー R1 で承認されました（15.11、[DBG1_WC3B3_REVIEW_R1.md](DBG1_WC3B3_REVIEW_R1.md)）。これで WC-3 は完了しました。2.5・3.2〜3.4・6.4 は、承認された設計（[DBG1_WC3_DESIGN.md](DBG1_WC3_DESIGN.md) の 0.1・6・7・9・10 章）に合わせて改めました。WC-4（所有者の統合）を 2026-12-14 に実装し、独立レビュー R1 で、製品の必須の修正なしに承認されました（15.12、[DBG1_WC4_REVIEW_R1.md](DBG1_WC4_REVIEW_R1.md)）。これで WC は完了しました。Windows ではまだデバッグを開始できません（アダプタは WD、拡張機能は WE）。macOS の現行の動作は [DBG1_SPEC.md](DBG1_SPEC.md) が正本です。
+開発者向け。DBG1-WA（2026-12-12、基準は `feat/interactive-debugger` の `0accad9`）で、既存の PoC と現在の GDB・VS Code を使って測った結果と、それに基づく実装前の契約です。WA の時点では製品コードを変えていません。共通部分は DBG1-WB で実装し、独立レビュー R1・R2 の指摘と、R2 の後の確認で見つかった要求の番号の不整合に対応しました（14 章、[DBG1_WB_REVIEW_R1.md](DBG1_WB_REVIEW_R1.md)、[DBG1_WB_REVIEW_R2.md](DBG1_WB_REVIEW_R2.md)）。macOS 実機の回帰検証と両 OS の CI も成功しました（[DBG1_WB_MACOS_RESULTS.md](DBG1_WB_MACOS_RESULTS.md)）。**WB は 2026-12-13 に正式に完了しました。** WC は WC-1〜WC-4 の 4 段階に分け、WC-1（アクセス制御・保存先・ロック・プロセスの同定）を同日に実装しました（15 章）。独立レビュー R1 の必須の指摘に対応済みです（[DBG1_WC1_REVIEW_R1.md](DBG1_WC1_REVIEW_R1.md)）。WC-2（Job Object・プロセスの作成・名前付きパイプ）も同日に実装しました（15.8、実測は [DBG1_WC2_MEASUREMENTS.md](DBG1_WC2_MEASUREMENTS.md)）。独立レビュー R1 の必須の指摘 M-1 に対応し、限定の再レビュー R2 で確認されました（[DBG1_WC2_REVIEW_R1.md](DBG1_WC2_REVIEW_R1.md)、[DBG1_WC2_REVIEW_R2.md](DBG1_WC2_REVIEW_R2.md)）。所有者を読めない一員の見落としは `Job::end` では解決しておらず、WC-3・WC-4 の必須の対応（15.6 の R2-1）として持ち越しました。WC-3 は設計（WC-3A。[DBG1_WC3_DESIGN.md](DBG1_WC3_DESIGN.md)、2026-12-13 に追加条件付きで承認）と実装（WC-3B-1〜3）に分け、WC-3B-1（権限の構成・台帳・回収の証明）を実装し、独立レビュー R1 で承認されました（15.9、[DBG1_WC3B1_REVIEW_R1.md](DBG1_WC3B1_REVIEW_R1.md)）。WC-3B-2（Windows のホスト）を実装し、独立レビュー R1 で承認されました（15.10、[DBG1_WC3B2_REVIEW_R1.md](DBG1_WC3B2_REVIEW_R1.md)）。WC-3B-3（回収の判定・終わり方の判定・削除・パイプの期限付きの終了）を 2026-12-14 に実装し、独立レビュー R1 で承認されました（15.11、[DBG1_WC3B3_REVIEW_R1.md](DBG1_WC3B3_REVIEW_R1.md)）。これで WC-3 は完了しました。2.5・3.2〜3.4・6.4 は、承認された設計（[DBG1_WC3_DESIGN.md](DBG1_WC3_DESIGN.md) の 0.1・6・7・9・10 章）に合わせて改めました。WC-4（所有者の統合）を 2026-12-14 に実装し、独立レビュー R1 で、製品の必須の修正なしに承認されました（15.12、[DBG1_WC4_REVIEW_R1.md](DBG1_WC4_REVIEW_R1.md)）。これで WC は完了しました。DBG1-WD（GDB・起動フック・デバッグ用ビルド・ツール用のパス）を 2026-12-14 に実装し、実際の GDB と製品の `atc.exe` で確かめました（16 章）。2026-12-15 の独立レビュー R1 で、製品の必須の修正なしに承認されました（16.15、[DBG1_WD_REVIEW_R1.md](DBG1_WD_REVIEW_R1.md)）。これで WD は完了しました。一般の利用者は Windows でまだデバッグを開始できません（`adapter::select` は GDB を選ばない。拡張機能は WE、総合検証は WF）。macOS の現行の動作は [DBG1_SPEC.md](DBG1_SPEC.md) が正本です。
 
 表記: **[実測]** は今回この環境で測った結果、**[W2]**・**[W3]** は以前の調査の結果、**[コード]** は現行コード・GDB・VS Code の読解、**[推定]** は未確認の推論、**[契約]** は DBG1-WB 以降で守る決定、**[提案]** は実装時に変えてよい手段です。再現手順は [poc/README.md](poc/README.md) の「DBG1-WA」にあります。
 
@@ -321,7 +321,7 @@ a の要求を受け付けるかどうかは、[DBG1_SPEC.md](DBG1_SPEC.md) 4.1 
 ### 5.2 契約
 
 1. `args` は文字列で、拡張機能が組み立てる: `< "<セッション>\input" > \\.\pipe\atc-debugger-<SessionId>-out 2> …-err`。設定は最初の 1 回しか評価されないので、パイプ名に世代を入れない。世代の分離は、古い世代の受け口を閉じてから `FILE_FLAG_FIRST_PIPE_INSTANCE` で作り直すことで行う [W2・実測]。
-2. 所有者は、`launched` を受けてから、両方のパイプが「接続されていて、まだ閉じていない」ことを確かめる。GDB は 1 つでも開けないと、エラーを出さずに全部のリダイレクトをやめる。この場合、接続した側もすぐ閉じる [W3]。
+2. 所有者は、`launched` を受けてから、両方のパイプが「接続されていて、まだ閉じていない」ことを確かめる。GDB は 1 つでも開けないと、エラーを出さずに全部のリダイレクトをやめる。この場合、接続した側もすぐ閉じる [W3]。**それでも GDB はプログラムを作る**（リダイレクトの一部の失敗と、別のプロセスが先にパイプを開いた場合の両方で `launched` が書かれた [WD 実測、16.6]）。所有者が拒否し、フックが `main` の前で止めて終わらせる。
 3. 実測では、どちらの確認もプロセスができてから 3〜5 ms で済み、`main` に着く前に `go` が置かれる。**利用者がコンストラクタの中で何分止まっていても、期限には掛からない**（7 s の停止で確認）。
 4. `go` がない・拒否なら、内部ブレークポイントはプログラムを `main` で止めたままにし、`failed` を書く。所有者がセッションを終える。stdin がない・stderr がない・所有者が答えない場合のすべてで、`main` より先に進まなかった。
 5. **フックを設置できなければ、GDB 自身を終わらせる**（終了コード 9、`failed` に理由）。GDB はスクリプトのエラーを無視して先へ進み、確認なしで最後まで実行してしまう。PoC で設置の時期を誤ったとき、実際にそうなった [実測]。所有者も、`launched` が来ない世代を Active にしない。
@@ -332,7 +332,7 @@ a の要求を受け付けるかどうかは、[DBG1_SPEC.md](DBG1_SPEC.md) 4.1 
 
 **利用者のコードが動く前の確認ではありません。** `main` に着く前に、グローバル変数の初期化・コンストラクタ・DLL の初期化が動いています。コンストラクタが行った入出力は、リダイレクトに失敗していても止められません（失敗時、その出力は Debug Console に出る）。
 
-内部ブレークポイントを `mainCRTStartup` に置くと、コンストラクタより前に確認できました [実測、1 構成]。静的リンクや別の CRT では確かめていないので、契約は `main` のままとし、DBG1-WD で採るかどうかを決めます。採っても、上の「保証しない」は変えません。
+内部ブレークポイントを `mainCRTStartup` に置くと、コンストラクタより前に確認できました [実測、1 構成]。静的リンクや別の CRT では確かめていないので、契約は `main` のままとし、DBG1-WD で採るかどうかを決めます。採っても、上の「保証しない」は変えません。**DBG1-WD では採らず、`main` のままにしました**（16.4）。
 
 ## 6. セッションの公開・ロック・削除
 
@@ -429,6 +429,8 @@ Windows 用には WC で次を加えます。最後の 2 件は WC-1 で加え�
 | `the_state_directory_gives_nothing_to_others`（Windows） | 保護された DACL、継承、緩い DACL・別の所有者・リパースポイントの拒否 |
 
 ## 7. パスと保存先
+
+7.1・7.2 は DBG1-WD で実装しました（`platform/windows/tool_path.rs`、16.5）。
 
 ### 7.1 使い分け [契約]
 
@@ -556,7 +558,7 @@ Windows 用には WC で次を加えます。最後の 2 件は WC-1 で加え�
 | --- | --- | --- |
 | **DBG1-WB** 共通の状態管理 | 1. `protocol: 2` と `start`（Rust と拡張機能を同時に）　2. `Restarts`・`Between`・`disconnect_by`　3. 作成の順番　4. 終わり方の判定の差し込み口（macOS はそのまま返す）　5. 期限付きの削除　6. 文言の分離 | `session.rs` に `NewAdapter` のテストがあり、`WithinAdapter` の既存テストは変更なしで通る。両 OS の CI が成功。Windows の動作はまだ変わらない（未対応と表示）。**macOS 実機の `check.py`・`vscode.py`（ゾンビを残さないもの）を、WC へ進む前に 1 回通す**（2026-12-12 に成功。[DBG1_WB_MACOS_RESULTS.md](DBG1_WB_MACOS_RESULTS.md)） |
 | **DBG1-WC** Windows の資源 | 1. `access`・保存先　2. `lock`・`process`　3. `job` と確認の手順　4. `pipe`　5. `host`（偽のアダプタで）　6. `reclaim` と 3.4 の判定　7. `owner.rs` を Windows で有効にする | 6.5 のテストと、`owner_tests.rs` の契約が Windows で通る。所有者・ホスト・両方の強制終了の各点で、残るプロセスが 0。GDB・VS Code は使わない |
-| **DBG1-WD** GDB | 1. GDB の発見と確認　2. ツール用のパスと拒否　3. デバッグ用ビルド　4. フック（設置の失敗を含む）　5. DAP の代役を通した起動・Restart・終了 | 2 章と 5 章の表が、製品のバイナリで再現する。非 ASCII・UNC・長いパスは、何も作らずに拒否する。フックを壊すとプログラムが動かない |
+| **DBG1-WD** GDB | 1. GDB の発見と確認　2. ツール用のパスと拒否　3. デバッグ用ビルド　4. フック（設置の失敗を含む）　5. DAP の代役を通した起動・Restart・終了 | 2 章と 5 章の表が、製品のバイナリで再現する。非 ASCII・UNC・長いパスは、何も作らずに拒否する。フックを壊すとプログラムが動かない。**2026-12-14 に実装し、実機で確認（16 章。UNC は単体テストだけ）。2026-12-15 に独立レビュー R1 で承認され、完了** |
 | **DBG1-WE** 拡張機能 | 1. 8.1 の変更　2. テストの移植と追加　3. CI に Node.js のテストを追加（両 OS） | 両 OS で全件成功（飛ばしたものがない）。今の製品の問題を戻すと失敗する |
 | **DBG1-WF** 通しの検証 | 1. `tools/debugger-check` の Windows 対応　2. 実 VS Code で 2・4・5 章の全経路　3. 下の未確認事項　4. macOS の実機の回帰　5. 独立レビュー　6. `DBG1_SPEC.md`・`INVARIANTS.md`・`ARCHITECTURE.md` への統合 | [ロードマップ](DEVELOPMENT_ROADMAP.md) の DBG1-W の完了条件。残るプロセス・ファイルが 0。レビューの承認 |
 
@@ -566,8 +568,8 @@ WB は macOS の実機で確かめられない環境（Windows）で書くこと
 
 | 判断 | 時期 |
 | --- | --- |
-| 内部ブレークポイントを `mainCRTStartup` に置くか（5.3） | DBG1-WD |
-| GDB の版の扱い。17.2 は確認済み、18.1 はソースだけ確認 [W3]、14 未満は DAP がないので拒否。15・16 は未確認 | DBG1-WD |
+| 内部ブレークポイントを `mainCRTStartup` に置くか（5.3） | DBG1-WD で決定: 置かない（`main` のまま。16.4） |
+| GDB の版の扱い。17.2 は確認済み、18.1 はソースだけ確認 [W3]、14 未満は DAP がないので拒否。15・16 は未確認 | DBG1-WD で決定: 機能（`gdb.dap` など）がなければ拒否、あれば 17.2 以外は警告付きで使う（16.3） |
 | 非 ASCII のユーザー名への対応（保存先の設定など） | DBG3 |
 
 ## 13. 未確認事項と既知の制限
@@ -592,6 +594,7 @@ WB は macOS の実機で確かめられない環境（Windows）で書くこと
 - 利用者が Debug Console から GDB の `kill` などを実行した場合は、終了コード 0 の正常終了に見える。
 - Windows で日本語などを含む Contest のパス・ユーザー名、UNC、ジャンクション経由で開いたウィンドウは使えない。
 - `%LOCALAPPDATA%` が違う環境どうしでは、同時に 1 セッションの制限が及ばない（macOS の `XDG_STATE_HOME` と同じ）。
+- 標準入力と標準出力に同じ同期のハンドル（双方向のパイプ）を渡すエディタでは、GDB が DAP に答えない（16.10。セッションは安全に終わる）。VS Code は別々のパイプを渡す。
 
 ## 14. DBG1-WB の実装状況
 
@@ -1084,3 +1087,223 @@ Windows のホスト（`platform/windows/host.rs`）を実装しました。実�
 | 通知 | 一時的に読めない通知は消さず、番号も進めない（両 OS）。予告された Restart の後のアダプタについての予告は、連なる限り 64 個先まで保持する |
 | `store.lock` | ほかのプログラムが共有なしで開いている間も、期限（5 s）と取消の中で待つ |
 | コンソールの終了 | `CTRL_CLOSE_EVENT` などで、エディタを待たずに終わらせ、最大 4 s 待つ。実際の統合ターミナルでの確認は WF |
+
+
+## 16. DBG1-WD の実装状況（2026-12-14）
+
+基準は `2902442`（origin と一致、作業ツリーは変更なしで開始）。この章は実装担当の記録です。2026-12-15 の独立レビュー R1 で、製品の必須の修正なしに承認されました（16.15、[DBG1_WD_REVIEW_R1.md](DBG1_WD_REVIEW_R1.md)）。GDB と起動フックとデバッグ用ビルドを製品の経路に組み込み、実際の GCC 16.1.0・GDB 17.2 と製品の `atc.exe` で 2 章と 5 章の表を確かめました。**一般の利用者は今までどおり Windows でデバッグを開始できません**: `adapter::select` は Windows で GDB を選ばず（`tests/debugger_cli.rs` の `other_systems_say_that_there_is_no_debugger_and_create_nothing` も変えていない）、実機の検証はテストだけが通る `start_with` を使いました。公開の条件（WE の拡張機能と通知の修正、WF の総合検証）と `REMOVES_AFTER_RESTART = false` は変えていません。`runner.rs` は変えておらず、共通の基盤への整理、管理者としての実行、OS の再起動、GDB・GCC の更新、commit・push はしていません。
+
+### 16.1 開始時の確認
+
+| 項目 | 結果 |
+| --- | --- |
+| HEAD・origin | どちらも `2902442cdb556df966580654947bb9ead7910aa3`。作業ツリーは変更なし |
+| CI（[49293382900](https://github.com/toppoun/atc-rs/actions/runs/49293382900)） | 完了・成功（メタデータの検証、macOS、Windows）。Windows の単体テストは成功 2760、失敗 0、無視 31。WC-4 の所有者のテスト（`debugger::owner::windows::tests` の 19 件。うち 3 件は子プロセス用の無視）は昇格した runner ですべて成功。実際のホストを使うテストは、その runner では許可の前の拒否を確かめる形（S-9）。21.9 の「昇格した CI の runner での WC-4 の実行」はこれで確認済み |
+
+### 16.2 実装したもの
+
+| 場所 | 内容 |
+| --- | --- |
+| `adapter/gdb.rs`（新規） | GDB の発見（設定のコンパイラと同じディレクトリ → `PATH`）、`gdb -nh -q -batch -ex "python …"` による機能の確認（版、`gdb.dap`、`gdb.Inferior.arguments`、`gdb.events.new_thread`、登録済みのプリンタ）、判定、セッションの記録 `gdb.json`、起動の引数、フックの包み（16.3）、フックの環境変数、`PATH` の先頭への GDB の `bin` の追加、記録された GDB の再確認 |
+| `adapter/gdb_launch.py`（新規） | 起動フックの本体（16.4） |
+| `adapter.rs` | `AdapterKind::Gdb`（`select` は選ばない）。Windows の `check_environment(kind, compiler)` は GDB を見つけて確かめた結果を返す。`lost_its_program` は GDB では常に偽（2.1） |
+| `platform/windows/tool_path.rs`（新規） | ツール用のパスを作る唯一の場所（7.1、16.5） |
+| `prepare.rs`・`prepare/cpp.rs` | `ToolPaths` と `tool_paths`（Windows では拒否を含む。macOS では正規化したパスそのまま）。Windows のビルドは `program\main.exe` を名前ごと指定し、ソース・出力・`TMP`・cwd をツール用のパスで渡し、`.debug_info` を PE のセクション表から確かめる。開いたままの `tmp` を消そうとして共有違反（32）で失敗していたので、閉じてから消す（macOS の動作は変わらない） |
+| `owner.rs` | `start` は `select` の後に `start_with(kind, base, components)` を呼ぶ。`start_with` はテストだけが別の `kind` で呼ぶ。Windows の順番: 解決 → ツール用のパス → GDB の確認 → 権限 → 状態ディレクトリ → 保存先のパスの確認 → エディタの確認（ツール用のパス）→ `begin` → ビルド（`build.lock`）→ `HeldFiles` → `gdb.json` → 要求（ツール用のパス） |
+| `owner_windows.rs` | ホストのアダプタ `Gdb`（以前の `Unavailable` の代わり）、`check_store_for_tools`、Q-1（16.7） |
+| `platform/windows/host.rs` | `Program.held`: アダプタが終わるまでホストが開いておくファイル（フック） |
+| テスト | `tool_path.rs`・`adapter/gdb.rs`・`prepare.rs`・`prepare/cpp.rs` の単体テスト、`owner_windows_tests.rs` の Q-1、実機の `owner_windows_gdb_tests.rs`（新規。16.8） |
+
+### 16.3 GDB アダプタ [契約]
+
+| 事項 | 契約 |
+| --- | --- |
+| 発見 | 設定の `runner.cpp_compiler` を `PATH` の規則で探し（名前にディレクトリがあればそのまま、拡張子がなければ `.exe` も）、同じディレクトリの `gdb.exe`、なければ `PATH` の最初の `gdb.exe`。見つかったパスは正規化してツール用のパスにする。使えない（非 ASCII など）なら拒否。コンパイラの隣でなければ、プログラムが GDB のディレクトリの C++ ランタイムで動くことを警告する |
+| 版と機能 | 版番号だけでは安全性を決めない。`gdb.dap` がない・14 未満は「デバッグアダプタがない」として拒否。`gdb.Inferior.arguments`・`gdb.events.new_thread` がなければ拒否。Python がなければ拒否。すべてあって 17.2 でなければ、「atc が必要とするものはあり、毎回の確認もするが、停止・値の表示・終了コードの動作は確かめていない」と警告して使う。libstdc++ のプリンタが登録されていなければ警告 |
+| 記録 | 所有者は確かめた GDB を `gdb.json`（`GdbRecord`）としてセッションに公開し、要求より前に置く。ホストはこれだけを使う（要求は実行ファイルを名指ししない）。ホストは、名前が `gdb.exe`、通常のファイル（リパースポイントでない）、ツール用のパスが記録と同じことを確かめてから起動する |
+| 起動 | `gdb -nh -q -x <セッション>\adapters\<a>.hook.py -i=dap`。cwd は GDB の `bin`（セッションの外）。`PATH` の先頭に GDB の `bin`。要求のアダプタが `gdb` でなければ起動しない |
+| フックの包み | `-x` のファイルは、フックの本体を 16 進の文字列として持ち、`compile`・`exec` して、何であれ例外なら `os._exit(9)` する数行だけ。本体が古い Python で構文として読めない場合も、GDB は先へ進まずに終わる。ホストはフックのファイルを読み取り共有だけで開いたまま GDB の終わりまで持つので、GDB が読む前に変えられない |
+| 終了コード | GDB の終了コードは 2.1 のとおり。`lost_its_program` は常に偽 |
+
+### 16.4 起動フック [契約]
+
+内部のブレークポイントは、承認済みの `main` に置きます（`mainCRTStartup` は採らない。12 章の判断）。
+
+| 事項 | 契約 |
+| --- | --- |
+| 環境変数 | `ATC_DEBUGGER_SESSION`・`_SESSION_DIR`（ツール用のパス）・`_ADAPTER`・`_GENERATION`・`_NONCE`（世代の要求の nonce）。形が違えば設置の失敗。すべて `unset environment` でプログラムの環境から外す（実機で確認: コンストラクタが変数を見つけたら書く印が出ない） |
+| プリンタ | 失敗したプリンタはその値を `<error: …>` にする（W2）。`map` のヒントを持つプリンタは要素の数を隠す（GCC 16 の `std::unordered_map` が半分しか見えない問題、W3）。GDB の DAP は map の要素を鍵と値の交互の子として見せる（実測） |
+| `launched` | 最初のスレッドができた時点（`new_thread`）で、`gen/<n>.launched.json` に nonce と `ProcessId`（`GetProcessTimes` の生成時刻を 15.4 の整数の式で変換）を公開する。Rust の `Process::find` がこの記録でプログラムを見つけることを実機で確認した。同時に、`main` のブレークポイントが保留のまま（`main` がない）なら失敗にする |
+| `go` | プログラムが `main` に着いたときだけ、`gen/<n>.go.json` を最大 10 s 待つ。nonce が要求のものと同じで `proceed` が真なら黙って続ける（エディタには停止が見えない）。拒否、別の nonce、所有者のロックが空いた（`LockFileEx` の共有の試行）、期限切れ、記録したプロセスと違うプロセスが `main` に着いた、確認中の例外は、すべて失敗 |
+| 失敗 | 1 回だけ `gen/<n>.failed.json`（理由、記録したプロセス）を公開し、そのプロセスを番号と生成時刻を確かめてから `TerminateProcess` し、ブレークポイントで止めたままにする。GDB が止めている間は終了が完了しないが、利用者が Continue してもそれ以上は動かず、終了コード 1 で終わる（実測） |
+| 設置の失敗 | 本体が例外を出す前に、書ければ `failed` を公開する。包みが GDB を終了コード 9 で終わらせる（実測: 構文の誤り、設置中の例外、nonce の変数がない、セッションのディレクトリがない、の 4 通りすべてで 9 で終わり、プログラムは作られない） |
+| 同じ GDB の 2 つ目のプログラム | Debug Console の `run` などで同じ GDB が別のプログラムを作っても、記録したプロセスと違うので `main` より先へ進めない（実測） |
+| 保証しないこと | `main` より前のグローバル変数の初期化・コンストラクタ・DLL の初期化は確認の前に動く（5.3 のまま）。利用者のコードがすべて確認の後に動くとは言わない |
+
+利用者のブレークポイントは飛ばされません。`int main() {` の行のブレークポイントは、GDB が序文の後の最初の文（フックと同じ番地）に置き、そこで止まりました。コンストラクタの中のブレークポイントでも止まり、そこで 16 s 止めてから続けても（起動のどの期限より長い）、`main` で許可を確かめて正常に終わりました。
+
+### 16.5 パスとデバッグ用ビルド [契約]
+
+| 事項 | 契約 |
+| --- | --- |
+| ツール用のパス | `tool_path` は `\\?\C:\…` だけを受け取り、接頭辞を外したパスが ASCII だけ、259 文字以内で、もう一度正規化すると元と同じときだけ成功する。UNC（`\\?\UNC\…`）・デバイス・正規化されていないパスは対象外。末尾の点・空白、デバイス名（`nul`）は「別のパスとして読まれる」として拒否する。まだないパスは、ある親のツール用のパスと名前から確かめる（`with_name`） |
+| 開始の前の拒否 | Contest のディレクトリとソースは、状態ディレクトリにも触れる前に拒否する（実測: 非 ASCII と長すぎるパスで、状態ディレクトリが作られない）。保存先（`sessions`）は、状態ディレクトリを開いた後、セッションを作る前に、セッションの名前と最も深い中身（`adapters\` と 32 文字の名前）を足した長さで確かめる。状態ディレクトリ自体は作られることがあるが、セッションは作られない |
+| 使う場所 | 同一性の確認（メタデータ、SHA-256、`check_source`）は正規化したパス。g++ のソース・出力・`TMP`・cwd、要求の `contestDirectory`・`source`、エディタの登録との照合、GDB の引数・フック・cwd はツール用のパス。デバッグ情報はツール用のパスでソースを記録する（実測: スタックの `source.path` が Contest のツール用のパスの `A.cpp`） |
+| 通常の実行 | Test・Watch・Stress・提出のパスの扱いは変えていない |
+| ビルド | `main.exe`。`-g -O0 -fno-lto` を利用者のフラグの後に付け、`-s` などのデバッグ情報を消すフラグは今までどおり外す。`.debug_info` が中身のある PE のセクションとして残っていなければ失敗（応答ファイルの `-Wl,-S` で確認）。`build.lock` はビルドの間だけ持つ。ビルドの後、入力と `main.exe` を `HeldFiles`（読み取り共有だけ）で持ったまま、GDB は `main.exe` を読み、プログラムを起動できた（全実機テスト） |
+| Restart | 同じ入力と同じ `main.exe`（中身・更新時刻・`program` の中身が同じ）で、ビルドし直さない（実測） |
+| プログラムの cwd | Contest のディレクトリ（エディタの `launch` の `cwd`。実測: プログラムが cwd に書く印が Contest に出る） |
+
+### 16.6 パイプと入出力 [実測]
+
+`args` は文字列で、拡張機能（ここではテスト）が `< "<セッション>\input" > \\.\pipe\atc-debugger-<SessionId>-out 2> \\.\pipe\atc-debugger-<SessionId>-err` と組み立てます（パイプ名は `pipe_name`。世代を入れない）。セッションのパスは空白を含むツール用のパスでも動きました。
+
+| 確かめたこと | 結果 |
+| --- | --- |
+| GDB が両方のパイプを開き、標準出力と標準エラーが別々に届く | 届いた。所有者のクライアントの照合（Job の一員で、接続を見た時刻までに始まっていた）を通り、`go` が許可された |
+| 古いパイプの回収 → Job の終了の証明 → 新しいパイプ | Restart で、世代 1 の出力（`constructor` だけ）と世代 2 の出力が混ざらない |
+| リダイレクトの一部の失敗（標準エラーを誰も作っていないパイプ名にした） | **GDB はプログラムを作った**（`launched` あり）。標準出力のパイプは接続の直後に閉じられ、所有者は両方の接続を見ないので 5 s（`connect`）で拒否し（`its output could not be connected`）、フックは `main` で止めて終わらせた。セッションは `LaunchFailed`、完全回収。`main` に着かない |
+| 別のプロセス（テスト）が先に標準出力のパイプを開いた | **GDB はプログラムを作った**（同上）。以前の想定（WC-4 レビュー 5.3「GDB は開けず、プログラムを作らない」）と違う。所有者は両方の接続を見ず（標準エラーはつながらないか、すぐ閉じられた。どちらかは確かめていない）、同じく拒否、フックが `main` の前で止めて終わらせ、完全回収。先に開いたプロセスは Job の外なので、接続が見えたとしてもクライアントの照合で拒否される |
+| 確かめられない状態での `go` | 上の 2 つと、フックだけの試験（拒否・別の nonce・所有者の消失・答えなし）のすべてで、`go` は許可されず、プログラムは `main` に着かなかった |
+
+想定との違いへの対処: 安全性の契約（両方のパイプの接続とクライアントの照合が済むまで `main` より先へ進めない、拒否したプログラムは終わらせる、回収は台帳の証明だけで決める）はそのままで満たされるので、製品の判定は変えていません。リダイレクトに失敗したプログラムが `main` の前（コンストラクタ）に書いたものの行き先は、5.3 の以前の実測では Debug Console でした。WD では確かめていません。どちらにしても 5.3 の「保証しない」の範囲です。
+
+### 16.7 Q-1 [契約]
+
+`Permitted::check_program` は、最初に調べた `launched` の記録と結果の組を持ちます。許可した要求の nonce と違う記録は、Job の一員でも調べずに失敗。調べた記録と違う記録（番号・生成時刻・nonce のどれか）は、以前の結果を使わずに失敗です。回帰テスト `what_was_found_out_about_a_program_belongs_to_its_record_alone`。Q-2 は WF、Q-3 は WE のままです。
+
+### 16.8 製品のバイナリによる実機の検証
+
+`owner_windows_gdb_tests.rs` の `gdb_` で始まるテストは、MSYS2 の g++・GDB と、ソースより新しい `target\debug\atc.exe` を使います（古ければ失敗して作り直しを求める）。所有者はテストのプロセスの中で `start_with` から動き、ホストは製品の `atc.exe debugger adapter-host`（`LOCALAPPDATA` をテストの状態ディレクトリに向ける）、拡張機能の役はテストが DAP と通知で演じます（通知の順番は 2.2 と今の拡張機能の `track` に合わせ、異常終了の後に `disconnecting` を送らない WE の修正後の形）。`#[ignore]` なので CI では動きません。
+
+```text
+cargo build --locked --all-features
+cargo test --locked --all-features --bin atc gdb_ -- --ignored --test-threads=1
+```
+
+| テスト | 確かめたこと | 結果 |
+| --- | --- | --- |
+| `gdb_a_run_stops_steps_shows_values_and_ends` | サンプル入力、ブレークポイント、スタックのソースのパス、ローカル変数、`vector`・`map`・`set`・`unordered_map` の全要素、ステップ、終了コード 0、標準出力と標準エラーの分離、フックの変数が残らない、`Finished`・完全回収・削除 | 成功 |
+| `gdb_breakpoints_before_and_at_main_stop_and_a_long_stop_before_main_passes` | コンストラクタと `main` の利用者のブレークポイント、コンストラクタで 16 s 止めた後の続行 | 成功 |
+| `gdb_a_restart_runs_the_same_input_and_program_and_keeps_the_output_apart` | Restart（`terminate` の `restart: true` → 新しいアダプタ）、出力の分離、同じ入力と `main.exe`、表示する終了コードは最後の世代の 7 だけ | 成功 |
+| `gdb_atc_ends_a_session_whose_program_runs` | 実行中に atc から終了（`stop.json` → Stop） | `Requested`・完全回収 |
+| `gdb_an_abort_and_an_access_violation_stop_and_end` | `abort()` → `stopped`（`signal`）→ 続行 → 0xC0000409。NULL への書き込み → `stopped`（`signal`）→ Stop | どちらも `Finished`・完全回収 |
+| `gdb_a_child_that_the_program_leaves_ends_with_the_job` | 子（`ping`）を作ってハンドルを閉じて終わるプログラム | 子も終わり、完全回収 |
+| `gdb_a_crash_of_gdb_or_its_host_and_a_hung_gdb_are_reclaimed` | GDB の異常終了（0xC0000005）、エディタが DAP の入力を閉じる（GDB は 0 で終わる）、ホストの強制終了、GDB の無応答（全スレッドを停止）と atc からの終了 | それぞれ `AdapterFailed`（-1073741819）・`Finished`・`HostLost`・`Requested`（約 5.1 s）。すべて完全回収 |
+| `gdb_a_redirection_that_fails_keeps_the_program_from_main` | 16.6 | `LaunchFailed`・完全回収 |
+| `gdb_a_stream_that_another_process_opened_first_keeps_the_program_from_main` | 16.6 | 失敗の終了・完全回収 |
+| `gdb_the_end_of_the_owner_ends_the_run_and_a_later_atc_removes_it` | 停止中に所有者（別のプロセス）を強制終了 | ホストが GDB とプログラムを終わらせて証明し、後の atc の `sweep` がセッションを消した |
+| `gdb_the_hook_records_the_program_as_atc_finds_it_and_waits_for_go` | フックだけ（所有者はテスト）: 記録の生成時刻の換算、`go` までの待機、プログラムの環境 | 成功 |
+| `gdb_the_hook_keeps_the_program_before_main_without_a_permission` | 拒否・別の nonce・所有者の消失・答えなし（10 s） | 4 通りとも `failed`、`main` に着かず、続行しても終了コード 1 で終わる |
+| `gdb_a_hook_that_cannot_be_installed_ends_gdb_before_a_program_exists` | 16.4 の設置の失敗 4 通り | GDB は 9 で終わり、プログラムは作られない |
+| `gdb_the_hook_lets_no_other_program_of_the_same_gdb_past_main` | 同じ GDB での 2 つ目のプログラム | `main` より先へ進まない |
+| `gdb_measure_how_often_the_end_of_a_session_is_proved` | S-8（16.9） | 成功 |
+| `gdb_measure_one_handle_for_the_input_and_the_output_of_the_host` | N-5（16.10） | 成功（安全側の終了） |
+| `gdb_a_state_directory_that_the_tools_cannot_use_stops_the_start_before_a_session` | 非 ASCII の状態ディレクトリで、GDB の確認の後、セッションを作る前に拒否 | 成功 |
+
+GDB を使わないテスト（同じファイル）: `a_contest_that_the_tools_cannot_use_is_refused_before_anything_is_made`（非 ASCII と長すぎるパスで、`start_with` が状態ディレクトリにも触れずに拒否）、`a_state_directory_that_the_tools_cannot_use_is_refused`。UNC は単体テスト（`tool_path`）だけで、実際の共有は使っていない。
+
+2 章の表のうち、この検証で製品のバイナリで再現したもの: 0 と 7 の終了、`abort()`、NULL への書き込みの後の Stop、Stop、Restart、DAP の入力が閉じた場合（GDB は 0）、GDB の異常終了、ホストの強制終了、GDB の無応答、子を残すプログラム。所有者の消失は 3.4 の経路で再現した。終わり方の判定と回収の結果は、どの場合も別々に確かめた。
+
+### 16.9 S-8 [実測]
+
+`gdb_measure_how_often_the_end_of_a_session_is_proved`、各 10 回（この PC、ほかの作業なし）。「終わり」は、プログラムの終了（`exited`）または atc からの終了の依頼から、セッションの完了（Job の終了、台帳の証明、`reclaimed.json`、削除を含む）まで。ホストの記録は、ホストが終わった直後に読めた `result` の `left.reclaimed`（所有者の証明とは独立）。
+
+| 条件 | 完全回収 | ホストの記録 | 終わりまで（最小・中央・最大） |
+| --- | --- | --- | --- |
+| 通常 | 10/10 | 10 回とも reclaimed | 67・69・71 ms |
+| 子を作ってすぐハンドルを閉じる | 10/10 | 10 回とも reclaimed | 64・65・67 ms |
+| 通常、全プロセッサに負荷 | 10/10 | 10 回とも reclaimed | 305・532・984 ms |
+| 子を作る、全プロセッサに負荷 | 10/10 | 10 回とも reclaimed | 186・278・469 ms |
+| 実行中に atc から終了 | 10/10 | 10 回とも reclaimed | 56・74・77 ms |
+
+最後の木でもう一度 50 回を測ると、やはりすべて完全回収で、ホストの記録もすべて reclaimed でした（終わりの中央値は 72・66・385・442・71 ms、最大は負荷のある通常の場合の 2.17 s）。合わせて 100 回のうち回収未確認は 0 回でした。通常の利用で頻繁に回収未確認になることはなく、公開の前の改善は要りません。負荷のある状態では終わりが最大 2 s 程度に延びます。通知の多い場合の台帳の破棄の時間は、ここでは終わり全体の時間に含めて測り、個別には測っていません。数百回の繰り返しはしていません（指示による）。
+
+### 16.10 N-5 [実測]
+
+`gdb_measure_one_handle_for_the_input_and_the_output_of_the_host`: 双方向の名前付きパイプの片方（同期のハンドル 1 つ）を、ホストの標準入力と標準出力に同じ値で渡しました。ホストは GDB を起動し（`process` の記録あり）、ハンドルを 1 度だけ手放しましたが、GDB は 20 s たっても `initialize` に答えませんでした。同期のハンドルの 1 つのファイルオブジェクトでは、GDB の読み取りのスレッドが書き込みを待たせるためと見ています [推定]。atc からセッションを終えると、Job が終わってエディタ側にもパイプの終わりが届き、完全回収になりました。安全性の問題はなく、そのような渡し方をするエディタでは GDB が動かないという制限です。VS Code は標準入力と標準出力に別々のパイプを渡すので、この形にはなりません。VS Code に固有の確認は WF です。
+
+### 16.11 macOS への影響
+
+macOS の動作は変えていません [コード]。
+
+- `owner.rs`: `start` を `start_with` に分けた（`Store::open()` は `Store::open_at(paths::debugger_state_location())` と同じ）。`prepare_session` の引数を構造体にまとめた。要求とエディタの照合は `ToolPaths` を使うが、macOS では正規化したパスそのもの。
+- `prepare/cpp.rs`: `PROGRAM` は macOS では `main` のまま。`for_tools` は macOS ではパスをそのまま返す。`tmp` を消す前に閉じる（Unix では開いていても消せるので、結果は同じ）。PE の解析は Windows とテストだけ。
+- `adapter.rs`: macOS の `system` は変えていない。
+
+`aarch64-apple-darwin` 向けの `check`・`clippy` は 16.12。macOS のテストの実行は NOT RUN（CI か実機）。
+
+### 16.12 テストと検証
+
+すべて PowerShell から、kill-on-close の Job に先に入るスクリプトで、期限を付け、出力をファイルに書いて実行しました。
+
+新しい通常のテスト（CI でも動く）:
+
+| 場所 | テスト | 確かめること |
+| --- | --- | --- |
+| `tool_path.rs` | 5 件 | 接頭辞だけを外す、非 ASCII・UNC・デバイス・正規化していない形の拒否、末尾の点・空白・`nul` の拒否、259 文字の境界、まだない名前 |
+| `adapter/gdb.rs` | 7 件 | 版の読み取り、機能による判定と未検証の版の警告、コンパイラの隣 → `PATH` の順、ツールが使えない GDB の拒否、起動の引数と環境変数、フックの包み（本体は 16 進の中だけ、失敗で 9）、記録された GDB の再確認 |
+| `prepare.rs` | `tools_get_paths_that_they_can_use_or_the_start_is_refused` | ツール用のパス、非 ASCII と長すぎる Contest の拒否と文言 |
+| `prepare/cpp.rs` | `debug_information_is_found_by_the_long_name_of_its_section`（両 OS）、`build_on_windows` の 2 件（g++ がなければ飛ばす） | PE のセクション表の読み取り、`main.exe` と `.debug_info`、デバッグ情報のないビルドの拒否 |
+| `owner_windows_tests.rs` | `what_was_found_out_about_a_program_belongs_to_its_record_alone` | Q-1 |
+| `owner_windows_gdb_tests.rs` | 2 件 | 16.8 の GDB を使わないもの |
+
+| 検証 | 結果 |
+| --- | --- |
+| `cargo fmt --all -- --check` | 成功 |
+| `cargo check --locked --all-features` | 成功（警告なし） |
+| `cargo clippy --locked --all-targets --all-features` | 成功。警告 12 件は WC-4 と同じく、変更していないファイル（`commands/stress.rs`・`commands/watch_tui.rs`・`stress.rs`・`tui/view.rs`・`workspace.rs`）の既存のもの |
+| `aarch64-apple-darwin` 向けの `cargo check`・`clippy`（`--all-targets --all-features`。C コンパイラの代わりを使う） | 成功。`check` の警告は macOS だけの既存の `settings_store.rs:223` だけ。`clippy` は上の 12 件とそれの 13 件。デバッガのコードに警告はない |
+| デバッガの単体テスト（`debugger`） | 成功 290、失敗 0、無視 32 |
+| 全体のテスト（`cargo test --locked --all-features --no-fail-fast`）、1 回目（実機のテストを 1 件加える前） | 単体テストは成功 2779、失敗 0、無視 48（以前の 31 と、実機のテスト 16 件、子プロセス用 1 件）。結合テストはすべて成功（`debugger_cli.rs` の Windows の拒否を含む） |
+| 同、2 回目（最後の木） | 単体テストは成功 2778、失敗 1、無視 49。失敗は `tui::global_home::tests::global_home_production_loop_keeps_authentication_paste_out_of_path_input` で、以前から基準のコミットでも失敗が記録されている TUI のテスト（デバッガのコードを使わない）。単独で 3 回続けて実行すると 3 回とも成功。結合テストはすべて成功 |
+| 実機のテスト（16.8 の 17 件） | すべて成功。最後の木で、16 件をまとめてもう一度実行して成功（子プロセス用の 1 件も単独で何もせず成功）。最後に加えた状態ディレクトリの 1 件は単独で成功 |
+| `git diff --check`（新しいファイルを含む） | 成功 |
+| 後始末 | テストが起動した GDB・プログラム・`ping`・`atc`・`cargo` は残っていない。フックだけのテストの一時ディレクトリは、所有者のロックを持ったまま先に消そうとしていたため 16 個残っていた。フィールドの順番を直して、以後は残らないことを 4 件の再実行で確かめ、残っていたもの（テストの記録と `main.exe` だけ）を消した。実際の `%LOCALAPPDATA%\atc\debugger` にはセッションを作っていない |
+
+変異テストは、WC の低レイヤーの基盤については再実行していません（指示による）。統合で新しく生じた契約の確認は 16.8 の実機のテストと上の単体テストで行い、主要な契約の変異を下に記します。
+
+#### 変異テスト
+
+統合で新しく生じた契約のうち主要な 6 件です。1 件ずつ作業ツリーに入れ、関係するテストだけを kill-on-close の Job の中で実行し、ファイルをバイト単位で元に戻しました（戻したことを確かめた）。
+
+| 番号 | 変異 | 結果 |
+| --- | --- | --- |
+| M1 | Q-1: 許可した要求と違う nonce の `launched` も調べる | 検出（Q-1 のテスト） |
+| M2 | Q-1: 調べた記録と違う記録にも以前の結果を使う | 検出（同上） |
+| M3 | フックの包みが、設置の失敗で GDB を終わらせない | 検出（実機。GDB が終わらず、プログラムを作り得る状態のまま） |
+| M4 | フックが、拒否の `go` でも続ける | 検出（実機。`failed` が書かれない） |
+| M5 | ツール用のパスが ASCII を確かめない | 検出（`tool_path` のテスト） |
+| M6 | フックが自分の環境変数をプログラムから外さない | 検出（実機。プログラムが変数を見つけて書いた印） |
+
+### 16.13 残る制限と NOT RUN
+
+- **一般の利用者は Windows で開始できない**（`select`、WE、WF）。実機の検証は `start_with` を使うテストだけで、拡張機能・VS Code は使っていない（WE・WF）。
+- GDB 18.1・GCC 16.2 は導入せず、確かめていない（13 章のまま）。17.2 以外の版は警告付きで使う。
+- UNC のパスは単体テストだけで、実際の共有での拒否は確かめていない。
+- リダイレクトに失敗したプログラムの、`main` より前の出力の行き先は確かめていない（16.6）。
+- 通知の多いときの台帳の破棄の時間は、終わり全体の時間としてだけ測った（16.9）。
+- N-5 で GDB が答えない原因は推定（16.10）。
+- フックが失敗を記録した後に、止めたプロセスを特定できない場合（`OpenProcess`・`GetProcessTimes` の失敗）は、自分では終わらせられず、止めたままにする。所有者が `failed` を読んでセッションを終え、Job ごと終わらせる。その間に利用者が続行すると `main` より先へ進み得る（起こしていない。同じ利用者の自分のプロセスなので、通常は起きない）。`failed` の公開も失敗した場合は、所有者は失敗を知らず、続行で `main` より先へ進み得る（二重の失敗。R1 の R-5）。
+- GDB は `-x` のファイルを読めないと、警告だけで続ける（R1 の実測）。包みはこの場合を扱えない。製品の経路では、ホストがフックを作って読み取り共有だけで開いたまま GDB を起動するので、消す・置き換える・書く・共有なしで開くことはできず、起きない。多重の防御（`-x` の後の `-ex` で設置の印を確かめる）は R1 の任意の改善 R-1。
+- 管理者としての実行、OS の再起動・休止状態からの復帰、実際の統合ターミナルを閉じる操作は行っていない。
+
+### 16.14 WE・WF への申し送り
+
+| 段階 | 事項 |
+| --- | --- |
+| WE | `adapters.js` の `gdb`: `program` は `<セッション>\program\main.exe`、`args` は 16.6 の文字列（セッションは `realpathSync.native` の形）、`cwd` は要求の `contestDirectory`、`sourceMap` は使わない。`describe` の cwd をセッションの外に（ホストはセッションの中の cwd を拒否する）。`onError`・`onExit` の後の `disconnecting` を送らない（2.5、公開の条件）。Restart の後の `exited` の通知はそのままでよい（atc は表示しない）。Q-3 |
+| WE | `setBreakpoints` は `configurationDone` の前には未確認（保留）で返る。GDB がプログラムを読み込んだ後で確認される |
+| WF | 実際の VS Code で 2・4・5 章の全経路。統合ターミナルを閉じた場合。S-8 を実際のエディタで。Q-2。N-5 の VS Code に固有の部分。GDB 18.1・GCC 16.2（導入は別に承認を得る）。再起動・休止状態（C-8） |
+### 16.15 独立レビュー R1（2026-12-15）
+
+記録は [DBG1_WD_REVIEW_R1.md](DBG1_WD_REVIEW_R1.md) です。**製品の必須の修正はなく、WD は完了しました。** 公開の条件（`select` は GDB を選ばない、`REMOVES_AFTER_RESTART = false`、WE の異常終了の後の `disconnecting` の抑制）は変えていません。
+
+| 事項 | 結果 |
+| --- | --- |
+| GDB・パス・ビルド | 発見の順番、機能の確認、`gdb.json` とホストの対応、ツール用のパスの拒否、`main.exe`・`.debug_info`、`build.lock`・`HeldFiles`、Restart、`tmp` の削除の修正は契約どおり |
+| 起動フック | 包みは本体の構文の誤りを含めて GDB を 9 で終わらせる。GDB が `-x` のファイルを読めないと警告だけで続けることを実測したが、ホストがファイルを開いたまま起動するので製品の経路では起きない（任意の改善 R-1） |
+| リダイレクトの失敗・先に開かれたパイプ | GDB はプログラムを作るが、所有者は `go` を拒否し、フックが `main` の前で止めて終わらせ、完全回収になる（レビューでも再現） |
+| Q-1・S-8・N-5 | Q-1 のテストと変異 2 件は妥当。S-8 は各条件 3 回を再実行して回収未確認 0、公開の前の改善は不要。N-5 は安全に終わる。VS Code に固有の確認は WF |
+| 任意の改善 | R-1（`-x` の後の設置の印の確認）、R-2（`gdb.json` の中身の同一性）、R-3（機能の確認の取消）、R-4（ホストの cwd の検査のパスの形）、R-5（二重の失敗の制限と、フックだけの実機テストの後始末）。WE・WF への申し送りはレビューの 9 章 |
+| 全体のテストの 1 件の失敗 | WC-2 の `job` のテストの補助 `children` が、親のプロセス番号の受け継ぎで無関係なプロセス（Discord）を子に数えた。テストの誤りで、製品の問題でも WD の回帰でもない（レビューの 6 章） |

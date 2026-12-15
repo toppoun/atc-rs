@@ -1,0 +1,455 @@
+"""The launch hook of GDB for one adapter of an atc debug session on Windows.
+
+GDB runs it before it reads the debug protocol (`gdb -nh -q -x <hook> -i=dap`, see `gdb.rs`, which
+wraps it), and every adapter runs one generation of the program. It
+
+1. removes the variables of the hook from the environment of the program,
+2. makes the printers of values safe: one that fails shows an error as its value instead of failing
+   the whole request, and a map shows all of its elements,
+3. records the program in `gen/<n>.launched.json` as soon as it exists, with its number and start
+   time, so that the owner can find it in the job of the adapter,
+4. stops it at the start of `main`, in a breakpoint that the editor never sees, and lets it go on
+   only once the owner has answered this request with `go`. Without that answer, with a refusal,
+   when the owner is gone, or for any process other than the one that it recorded, it records why
+   in `gen/<n>.failed.json`, ends that process, and keeps it stopped where it is: the program never
+   runs past the start of `main` without the permission.
+
+A breakpoint of the user at the same place still stops, and so do breakpoints in constructors,
+which run before `main`. The answer is looked for only once `main` is reached, so a long stop
+before it does not count against its limit. What runs before `main` is not checked
+(DBG1_WINDOWS_SPEC.md 5.3).
+
+GDB goes on after an error in a script that it runs, and it would run the program without the
+check. So whatever keeps this from being installed is raised, after it was recorded if it could be,
+and the wrapper ends GDB at once.
+
+The host passes the session in ATC_DEBUGGER_* variables.
+"""
+import ctypes
+import json
+import os
+import stat
+import time
+from ctypes import wintypes
+
+import gdb
+
+PREFIX = "ATC_DEBUGGER_"
+GO_SECONDS = 10
+POLL_SECONDS = 0.005
+# How many polls for the answer go by between two looks at the lock of the owner.
+OWNER_EVERY = 4
+MAX_FILE_BYTES = 64 * 1024
+# The exit code of a program that the hook ends before it ran.
+ENDED = 1
+# 1601-01-01 to 1970-01-01 in units of 100 ns, as Rust has it (`process.rs`, `since_epoch`).
+EPOCH = 116444736000000000
+
+GENERIC_READ = 0x80000000
+SHARE_ALL = 0x7
+OPEN_EXISTING = 3
+FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+LOCKFILE_FAIL_IMMEDIATELY = 0x1
+ERROR_LOCK_VIOLATION = 33
+PROCESS_TERMINATE = 0x0001
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+
+class HookError(Exception):
+    pass
+
+
+def describe(error):
+    return str(error) or type(error).__name__
+
+
+# ---------------------------------------------------------------------------------------------
+# The system.
+
+HANDLE = ctypes.c_void_p
+INVALID_HANDLE = ctypes.c_void_p(-1).value
+
+
+class FileTime(ctypes.Structure):
+    _fields_ = [("low", wintypes.DWORD), ("high", wintypes.DWORD)]
+
+
+class Overlapped(ctypes.Structure):
+    _fields_ = [
+        ("internal", ctypes.c_size_t),
+        ("internal_high", ctypes.c_size_t),
+        ("offset", wintypes.DWORD),
+        ("offset_high", wintypes.DWORD),
+        ("event", HANDLE),
+    ]
+
+
+KERNEL32 = ctypes.WinDLL("kernel32", use_last_error=True)
+KERNEL32.CreateFileW.argtypes = [
+    wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+    wintypes.DWORD, HANDLE,
+]
+KERNEL32.CreateFileW.restype = HANDLE
+KERNEL32.LockFileEx.argtypes = [
+    HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+    ctypes.POINTER(Overlapped),
+]
+KERNEL32.LockFileEx.restype = wintypes.BOOL
+KERNEL32.UnlockFileEx.argtypes = [
+    HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(Overlapped),
+]
+KERNEL32.UnlockFileEx.restype = wintypes.BOOL
+KERNEL32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+KERNEL32.OpenProcess.restype = HANDLE
+KERNEL32.GetProcessTimes.argtypes = [HANDLE] + [ctypes.POINTER(FileTime)] * 4
+KERNEL32.GetProcessTimes.restype = wintypes.BOOL
+KERNEL32.TerminateProcess.argtypes = [HANDLE, wintypes.UINT]
+KERNEL32.TerminateProcess.restype = wintypes.BOOL
+KERNEL32.CloseHandle.argtypes = [HANDLE]
+KERNEL32.CloseHandle.restype = wintypes.BOOL
+
+
+def failure(what):
+    return HookError("%s (error %d)" % (what, ctypes.get_last_error()))
+
+
+def owner_lives(path):
+    """The owner holds an exclusive lock on this file for as long as it lives and wants the session."""
+    handle = KERNEL32.CreateFileW(
+        path, GENERIC_READ, SHARE_ALL, None, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, None)
+    if handle is None or handle == INVALID_HANDLE:
+        raise failure("the lock of atc cannot be looked at")
+    try:
+        overlapped = Overlapped()
+        whole = 0xFFFFFFFF
+        if KERNEL32.LockFileEx(
+                handle, LOCKFILE_FAIL_IMMEDIATELY, 0, whole, whole, ctypes.byref(overlapped)):
+            KERNEL32.UnlockFileEx(handle, 0, whole, whole, ctypes.byref(overlapped))
+            return False
+        if ctypes.get_last_error() == ERROR_LOCK_VIOLATION:
+            return True
+        raise failure("the lock of atc cannot be looked at")
+    finally:
+        KERNEL32.CloseHandle(handle)
+
+
+def start_time(handle):
+    times = [FileTime() for _ in range(4)]
+    if not KERNEL32.GetProcessTimes(handle, *[ctypes.byref(time) for time in times]):
+        raise failure("the start time of the program cannot be read")
+    # Integers only, rounded down, exactly as Rust does: the identity has to match to the unit.
+    ticks = ((times[0].high << 32) | times[0].low) - EPOCH
+    if ticks < 0:
+        raise HookError("the start time of the program is not valid")
+    return ticks // 10000000, (ticks % 10000000) // 10
+
+
+def identify(pid):
+    """The number and the start time of a process, as `bridge::ProcessId` has them."""
+    handle = KERNEL32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        raise failure("the program (process %d) cannot be looked at" % pid)
+    try:
+        seconds, microseconds = start_time(handle)
+    finally:
+        KERNEL32.CloseHandle(handle)
+    return {"pid": pid, "startSeconds": seconds, "startMicroseconds": microseconds}
+
+
+def end(identity):
+    """Ends the process that `identity` names, if it is still that one."""
+    handle = KERNEL32.OpenProcess(
+        PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, False, identity["pid"])
+    if not handle:
+        return
+    try:
+        seconds, microseconds = start_time(handle)
+        if (seconds, microseconds) == (identity["startSeconds"], identity["startMicroseconds"]):
+            KERNEL32.TerminateProcess(handle, ENDED)
+    finally:
+        KERNEL32.CloseHandle(handle)
+
+
+# ---------------------------------------------------------------------------------------------
+# The session.
+
+
+def is_token(text):
+    return len(text) == 32 and all(character in "0123456789abcdef" for character in text)
+
+
+def is_number(text):
+    return 0 < len(text) <= 4 and all(character in "0123456789" for character in text) \
+        and 0 < int(text) <= 1000
+
+
+class Session:
+    def __init__(self, environment):
+        def value(name, is_valid):
+            text = environment.get(PREFIX + name, "")
+            if not is_valid(text):
+                raise HookError("the variable %s%s is missing or not valid" % (PREFIX, name))
+            return text
+
+        self.id = value("SESSION", is_token)
+        self.directory = value("SESSION_DIR", os.path.isabs)
+        self.adapter = int(value("ADAPTER", is_number))
+        self.generation = int(value("GENERATION", is_number))
+        self.nonce = value("NONCE", is_token)
+        self.generations = os.path.join(self.directory, "gen")
+        self.owner_lock = os.path.join(self.directory, "owner.lock")
+        if not os.path.isdir(self.generations):
+            raise HookError("the session has no directory %s" % self.generations)
+
+    def path(self, kind):
+        return os.path.join(self.generations, "%d.%s.json" % (self.generation, kind))
+
+    def publish(self, kind, **value):
+        """Writes a complete file under a name that nothing has yet. Raises if one has it."""
+        value["nonce"] = self.nonce
+        temporary = os.path.join(self.generations, ".%s.tmp" % os.urandom(16).hex())
+        with open(temporary, "x", encoding="utf-8") as file:
+            json.dump(value, file)
+        try:
+            os.rename(temporary, self.path(kind))  # Never replaces a file on Windows.
+        except BaseException:
+            os.remove(temporary)
+            raise
+
+    def read(self, kind):
+        """A published file, or None while there is none."""
+        try:
+            file = open(self.path(kind), "rb")
+        except FileNotFoundError:
+            return None
+        with file:
+            status = os.fstat(file.fileno())
+            if not stat.S_ISREG(status.st_mode) or status.st_size > MAX_FILE_BYTES:
+                raise HookError("not a file of atc: %s" % self.path(kind))
+            return json.loads(file.read().decode("utf-8"))
+
+
+# ---------------------------------------------------------------------------------------------
+# The check.
+
+
+class Launch:
+    def __init__(self, session):
+        self.session = session
+        self.program = None  # Its identity, once it is recorded.
+        self.passed = False
+        self.failure = None
+        self.gate = None
+
+    def fail(self, message, identity=None):
+        """Records why the program may not run, once, and ends the process. It stays stopped."""
+        if self.failure is None:
+            self.failure = message
+            recorded = identity or self.program
+            try:
+                self.session.publish(
+                    "failed", message=message, launched=recorded is not None, process=recorded,
+                    pid=recorded["pid"] if recorded else None)
+            except BaseException:  # noqa: BLE001 - the owner also notices a missing answer
+                pass
+            gdb.write("atc: the program may not run: %s\n" % message, gdb.STDERR)
+        if identity is not None:
+            try:
+                end(identity)
+            except BaseException:  # noqa: BLE001 - the program stays stopped all the same
+                pass
+
+    def created(self, event):
+        """The first thread of the program exists, before any of its code ran."""
+        gdb.events.new_thread.disconnect(self.created)
+        identity = None
+        try:
+            identity = identify(event.inferior_thread.inferior.pid)
+            self.session.publish("launched", process=identity)
+            self.program = identity
+            # A program without `main` would never be stopped.
+            if self.gate is None or self.gate.pending:
+                self.fail("the program has no function main at which atc can check it", identity)
+        except BaseException as error:  # noqa: BLE001 - an event handler must not raise
+            self.fail("the program could not be recorded: %s" % describe(error), identity)
+
+    def at_main(self):
+        """Whether the program has to stay stopped at the start of main."""
+        current = identify(gdb.selected_inferior().pid)
+        if self.program is None:
+            self.fail("the program was not recorded before it reached main", current)
+            return True
+        if current != self.program:
+            # The adapter runs one program. Another one, started again in the same GDB, is not
+            # checked by the owner.
+            self.fail("a program that atc did not check reached main", current)
+            return True
+        if self.passed:
+            return False
+        if self.failure is not None:
+            self.fail(self.failure, current)
+            return True
+        deadline = time.monotonic() + GO_SECONDS
+        looks = 0
+        while True:
+            go = self.session.read("go")
+            if go is not None:
+                if go.get("nonce") != self.session.nonce:
+                    self.fail("the answer of atc belongs to another request", current)
+                    return True
+                if go.get("proceed") is True:
+                    self.passed = True
+                    return False
+                self.fail(go.get("message") or "atc refused to run the program", current)
+                return True
+            if looks % OWNER_EVERY == 0 and not owner_lives(self.session.owner_lock):
+                self.fail("atc has ended", current)
+                return True
+            if time.monotonic() > deadline:
+                self.fail("atc did not answer in time", current)
+                return True
+            looks += 1
+            time.sleep(POLL_SECONDS)
+
+
+class Gate(gdb.Breakpoint):
+    """The internal breakpoint at the start of main. GDB goes on silently where it returns False."""
+
+    def __init__(self, launch):
+        super().__init__("main", internal=True, qualified=True)
+        self.launch = launch
+
+    def stop(self):
+        try:
+            return self.launch.at_main()
+        except BaseException as error:  # noqa: BLE001 - stopping is the safe answer
+            try:
+                self.launch.fail("the program could not be checked: %s" % describe(error),
+                                 identify(gdb.selected_inferior().pid))
+            except BaseException:  # noqa: BLE001
+                self.launch.fail("the program could not be checked: %s" % describe(error))
+            return True
+
+
+# ---------------------------------------------------------------------------------------------
+# Printers. GDB's debug adapter fails a whole request for variables when one printer raises.
+
+
+def error_text(error):
+    return "<error: %s>" % describe(error)
+
+
+def wrap_printer(inner):
+    members = {}
+
+    def to_string(self):
+        try:
+            return self._inner.to_string() if hasattr(self._inner, "to_string") else None
+        except Exception as error:  # noqa: BLE001 - every failure of a printer becomes a value
+            return error_text(error)
+
+    members["to_string"] = to_string
+    if hasattr(inner, "display_hint"):
+        def display_hint(self):
+            try:
+                return self._inner.display_hint()
+            except Exception:  # noqa: BLE001
+                return None
+        members["display_hint"] = display_hint
+    if hasattr(inner, "children"):
+        def children(self):
+            try:
+                for item in self._inner.children():
+                    yield item
+            except Exception as error:  # noqa: BLE001
+                yield ("<error>", error_text(error))
+        members["children"] = children
+    if hasattr(inner, "child"):
+        def child(self, index):
+            try:
+                return self._inner.child(index)
+            except Exception as error:  # noqa: BLE001
+                return ("<error>", error_text(error))
+        members["child"] = child
+    try:
+        is_map = hasattr(inner, "num_children") and inner.display_hint() == "map"
+    except Exception:  # noqa: BLE001
+        is_map = False
+    # The printer of std::unordered_map in GCC 16 counts elements, but its children are a key and
+    # a value for each, so the adapter would show half of them. Without the count, GDB counts.
+    if hasattr(inner, "num_children") and not is_map:
+        def num_children(self):
+            try:
+                return self._inner.num_children()
+            except Exception:  # noqa: BLE001
+                return None
+        members["num_children"] = num_children
+    base = gdb.ValuePrinter if isinstance(inner, getattr(gdb, "ValuePrinter", ())) else object
+    kind = type("Safe" + type(inner).__name__, (base,), members)
+    wrapped = kind.__new__(kind)
+    wrapped._inner = inner
+    return wrapped
+
+
+class SafeLookup:
+    """A lookup that keeps the name and the switch of the one that it wraps."""
+
+    def __init__(self, inner):
+        object.__setattr__(self, "_inner", inner)
+
+    def __call__(self, value):
+        try:
+            printer = self._inner(value)
+        except Exception:  # noqa: BLE001 - a lookup that fails finds no printer
+            return None
+        return None if printer is None else wrap_printer(printer)
+
+    def __getattr__(self, name):
+        return getattr(object.__getattribute__(self, "_inner"), name)
+
+    def __setattr__(self, name, value):
+        setattr(object.__getattribute__(self, "_inner"), name, value)
+
+
+def wrap_list(printers):
+    for index, lookup in enumerate(printers):
+        if not isinstance(lookup, SafeLookup):
+            printers[index] = SafeLookup(lookup)
+
+
+def wrap_all(event=None):
+    wrap_list(gdb.pretty_printers)
+    for space in gdb.progspaces():
+        wrap_list(space.pretty_printers)
+    for objfile in gdb.objfiles():
+        wrap_list(objfile.pretty_printers)
+
+
+# ---------------------------------------------------------------------------------------------
+
+
+def install():
+    session = None
+    try:
+        session = Session(os.environ)
+        for name in [name for name in os.environ if name.startswith(PREFIX)]:
+            gdb.execute("unset environment %s" % name, to_string=True)
+        wrap_all()
+        gdb.events.new_objfile.connect(wrap_all)
+        launch = Launch(session)
+        # Pending until the debug adapter loads the program.
+        launch.gate = Gate(launch)
+        gdb.events.new_thread.connect(launch.created)
+        return launch
+    except BaseException as error:
+        if session is not None:
+            try:
+                session.publish(
+                    "failed", message="the launch hook of GDB could not be installed: %s"
+                    % describe(error), launched=False, process=None, pid=None)
+            except BaseException:  # noqa: BLE001
+                pass
+        raise
+
+
+LAUNCH = install()

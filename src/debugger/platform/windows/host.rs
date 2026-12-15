@@ -106,6 +106,9 @@ pub(in crate::debugger) struct Program {
     pub(in crate::debugger) directory: PathBuf,
     /// Added to the variables of the host, or in place of those with the same name.
     pub(in crate::debugger) environment: Vec<(OsString, OsString)>,
+    /// Files that the host keeps open, and so unchanged, until the program has ended: the launch
+    /// hook of GDB. The program does not inherit them.
+    pub(in crate::debugger) held: Vec<File>,
 }
 
 impl fmt::Debug for Program {
@@ -122,6 +125,7 @@ impl fmt::Debug for Program {
                     .map(|(name, _)| name)
                     .collect::<Vec<_>>(),
             )
+            .field("held", &self.held.len())
             .finish()
     }
 }

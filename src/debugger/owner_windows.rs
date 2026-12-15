@@ -45,17 +45,20 @@ use super::{
     EARLIER_POLL, Input, KnownAdapter, LATE_HOST_LIMIT, Locks, NewSession, Obstacle, Owner, POLL,
     Survey, lock_session, lock_store, remember_lost_records,
 };
+use crate::debugger::adapter::{self, AdapterKind};
 use crate::debugger::bridge::{
     self, CLAIM, Claim, EditorRegistration, Failed, GenerationRequest, Grant, Launched, PROTOCOL,
     ReadyAnswer, SESSION, SessionRecord, numbered,
 };
 use crate::debugger::platform::host::{self, HostStarted, SessionAccount, Skip};
+use crate::debugger::platform::tool_path;
 use crate::debugger::platform::{
     Account, Binding, Deadline, EDITOR_LIMIT, END_LIMIT, Earlier, EditorProcess, EditorState,
     EndOfJob, FINISH_LIMIT, FileLock, Grants, Job, Ledger, Output, Process, Proof,
     REPLACEMENT_LIMIT, Reclaimed, Recovery, SameAccount, Sinks, Support, Watched, boot_session,
     end_generation, examine, is_locked, remove_earlier, remove_owned, replace,
 };
+use crate::debugger::prepare::PROGRAM;
 use crate::debugger::session::Settled;
 use crate::debugger::store::{SessionDir, Store};
 use crate::debugger::types::{
@@ -63,12 +66,30 @@ use crate::debugger::types::{
     ExecutionGeneration, Nonce, Reclaim, RequestNumber, SessionId, Stream,
 };
 
-/// What the build of a C++ source makes in `program/` (`prepare::cpp`): the compiler adds the
-/// extension.
-const PROGRAM: &str = "main.exe";
-
 // ---------------------------------------------------------------------------------------------
 // Before a session.
+
+/// The longest path below `sessions/` that a tool gets: the name of a session, one of its
+/// directories, and a file name with room for those that the compiler gives its temporary files.
+fn deepest() -> String {
+    format!(r"{}\adapters\{}", "0".repeat(32), "x".repeat(32))
+}
+
+/// Whether the tools can use the paths of a session of `store` (DBG1_WINDOWS_SPEC.md 7.2), checked
+/// before a session is made. The state directory is the same for every contest, so a path that does
+/// not fit keeps this account from debugging until it changes.
+pub(super) fn check_store_for_tools(store: &Store) -> Result<(), DebuggerError> {
+    let refused = |unfit: tool_path::Unfit| {
+        DebuggerError::Unsupported(format!(
+            "the debugger cannot be used in this Windows account: its state directory {} cannot \
+             be given to GDB and the compiler, since {unfit}. Every other atc command works.",
+            tool_path::shown(store.sessions.path())
+        ))
+    };
+    let sessions = tool_path::of_existing(store.sessions.path())?.map_err(refused)?;
+    tool_path::with_name(&sessions, &deepest()).map_err(refused)?;
+    Ok(())
+}
 
 /// The account of this atc, if the debugger runs with it (S-9). Read once, before anything is made.
 pub(super) fn supported_account() -> Result<Account, DebuggerError> {
@@ -303,15 +324,59 @@ pub(super) fn check_account(
     }
 }
 
-/// What the host starts until DBG1-WD brings GDB.
-struct Unavailable;
+/// GDB, which the owner found and recorded for the session (`adapter::gdb`), with the launch hook.
+/// The host writes the hook into the session and holds it open, so that nobody changes it, until
+/// GDB has ended. Every path that GDB gets is in the form for tools.
+pub(super) struct Gdb;
 
-impl host::Adapter for Unavailable {
-    fn program(&self, _granted: &host::Granted<'_>) -> io::Result<host::Program> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "the debug adapter for Windows is not available yet",
-        ))
+impl host::Adapter for Gdb {
+    fn program(&self, granted: &host::Granted<'_>) -> io::Result<host::Program> {
+        let invalid = |message: String| io::Error::new(io::ErrorKind::InvalidInput, message);
+        if granted.request.adapter != AdapterKind::Gdb.name() {
+            return Err(invalid(format!(
+                "the session is for the debug adapter {:?}, and on Windows the host runs GDB",
+                granted.request.adapter
+            )));
+        }
+        let directory = granted.directory;
+        let record = directory
+            .root
+            .read::<adapter::GdbRecord>(adapter::GDB_RECORD)?
+            .ok_or_else(|| invalid("the session records no GDB".into()))?;
+        let program = adapter::recorded_gdb(&record)?;
+        let unfit = |what: &str, unfit: tool_path::Unfit| {
+            invalid(format!("{what} cannot be given to GDB: {unfit}"))
+        };
+        let session = tool_path::of_existing(directory.root.path())?
+            .map_err(|reason| unfit("the session directory", reason))?;
+        let number = granted.binding.adapter;
+        let name = format!("{number}.hook.py");
+        directory
+            .adapters
+            .create_file(&name, adapter::gdb_launch_hook().as_bytes())?;
+        let file = directory.adapters.file(&name);
+        let held = hold(&file)?;
+        let hook =
+            tool_path::of_existing(&file)?.map_err(|reason| unfit("the launch hook", reason))?;
+        let bin = program
+            .parent()
+            .ok_or_else(|| invalid("GDB has no directory".into()))?
+            .to_path_buf();
+        let mut environment = vec![("PATH".into(), adapter::gdb_path_with(&bin)?)];
+        environment.extend(adapter::gdb_hook_environment(
+            &granted.binding.session,
+            &session,
+            number,
+            granted.binding.generation,
+            granted.nonce,
+        ));
+        Ok(host::Program {
+            path: program,
+            arguments: adapter::gdb_arguments(&hook),
+            directory: bin,
+            environment,
+            held: vec![held],
+        })
     }
 }
 
@@ -327,7 +392,7 @@ pub(super) fn adapter_host(
         instance,
         start,
         account: Account::current(),
-        adapter: &Unavailable,
+        adapter: &Gdb,
         limits: host::Limits::default(),
         reached: &|_| {},
     })
@@ -361,8 +426,8 @@ struct Permitted {
     watched: Option<Watched>,
     output: Output,
     replacement: Replacement,
-    /// Whether the program that was recorded is in the job, once that was looked at.
-    program: Option<Result<(), String>>,
+    /// The first record of the program that was looked at, and whether that program is in the job.
+    program: Option<(Launched, Result<(), String>)>,
 }
 
 /// How far the end of a job is, before the next generation.
@@ -440,13 +505,30 @@ impl State {
 
 impl Permitted {
     /// Whether the program that the hook of the adapter recorded is in the job of the adapter
-    /// (DBG1_WINDOWS_SPEC.md 4.4 d): there is no guard on Windows. Looked at once.
+    /// (DBG1_WINDOWS_SPEC.md 4.4 d): there is no guard on Windows. Looked at once, and the answer is
+    /// only about that record (Q-1 of DBG1_WC4_REVIEW_R1.md): a record of another request is never
+    /// looked at, and a record that differs from the one that was looked at fails, whatever the
+    /// answer was. The hook writes its record once and nothing replaces a published file, so a
+    /// different one means that somebody changed the private files of the session.
     fn check_program(&mut self, launched: &Launched) -> Result<(), String> {
-        if let Some(checked) = &self.program {
-            return checked.clone();
+        if let Some((seen, checked)) = &self.program {
+            return if seen == launched {
+                checked.clone()
+            } else {
+                Err("the record of the program changed after it was looked at".into())
+            };
+        }
+        let checked = self.look_at_program(launched);
+        self.program = Some((launched.clone(), checked.clone()));
+        checked
+    }
+
+    fn look_at_program(&self, launched: &Launched) -> Result<(), String> {
+        if launched.nonce != self.nonce {
+            return Err("the record of the program belongs to another request".into());
         }
         let pid = launched.process.pid;
-        let checked = match (&self.watched, Process::find(launched.process)) {
+        match (&self.watched, Process::find(launched.process)) {
             (None, _) => Err("the job of the debug adapter is gone".into()),
             (Some(watched), Ok(Some(process))) => match watched.job().contains(&process) {
                 Ok(true) => Ok(()),
@@ -464,9 +546,7 @@ impl Permitted {
             (Some(_), Err(error)) => Err(format!(
                 "the program (process {pid}) cannot be looked at: {error}"
             )),
-        };
-        self.program = Some(checked.clone());
-        checked
+        }
     }
 }
 
@@ -873,3 +953,7 @@ fn wait_for_hosts(directory: &SessionDir, limit: Duration) {
 #[cfg(test)]
 #[path = "owner_windows_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "owner_windows_gdb_tests.rs"]
+mod gdb_tests;

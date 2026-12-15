@@ -1,18 +1,23 @@
 //! The debug build of a C++ source.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::Resolved;
+use super::ToolPaths;
 use crate::config::RunnerConfig;
 use crate::debugger::store::SessionDir;
 use crate::debugger::types::DebuggerError;
 use crate::runner::{self, ExecutionOutcome};
 
-/// The program in the session's `program` directory. The editor extension's `lldb-dap`
-/// configuration uses the same name.
-const PROGRAM: &str = "main";
+/// The program in the session's `program` directory. The launch configurations of the editor
+/// extension use the same name.
+#[cfg(not(windows))]
+pub(in crate::debugger) const PROGRAM: &str = "main";
+/// The program in the session's `program` directory. The compiler is given the whole name, so that
+/// it does not depend on the driver adding the extension.
+#[cfg(windows)]
+pub(in crate::debugger) const PROGRAM: &str = "main.exe";
 
 const TEMP: &str = "tmp";
 
@@ -60,29 +65,30 @@ fn debug_flags(flags: &[String]) -> (Vec<String>, Vec<String>) {
 }
 
 /// Builds the source into the session. A failed or cancelled build leaves files only in the
-/// session directory, which the caller removes.
+/// session directory, which the caller removes. The compiler runs in the contest directory and
+/// gets every path in the form for tools, which the debug information keeps.
 pub(super) fn build(
     runner: &RunnerConfig,
-    resolved: &Resolved,
+    tools: &ToolPaths,
     directory: &SessionDir,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<String>, DebuggerError> {
     let failed = |message: String, output: String| Err(DebuggerError::Build { message, output });
     let (flags, removed) = debug_flags(&runner.cpp_flags);
     let temp = directory.root.create_child(TEMP)?;
-    let program = directory.program.file(PROGRAM);
+    let program = for_tools(directory.program.path())?.join(PROGRAM);
     let timeout = Duration::try_from_secs_f64(runner.compile_timeout_seconds)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
 
     let result = runner::compile_cpp_with_temp_dir_in(
-        &resolved.source,
+        &tools.source,
         &program,
         &runner.cpp_compiler,
         &flags,
         timeout,
-        temp.path(),
+        &for_tools(temp.path())?,
         is_cancelled,
-        &resolved.contest_directory,
+        &tools.contest_directory,
     )
     .map_err(|error| match DebuggerError::from(error) {
         DebuggerError::Io(error) => DebuggerError::Build {
@@ -110,6 +116,8 @@ pub(super) fn build(
         }
     }
     check_debug_information(&program, &result.stderr)?;
+    // Windows does not remove a directory that is open.
+    drop(temp);
     directory.root.remove_child(TEMP)?;
 
     let mut notes = Vec::new();
@@ -148,9 +156,94 @@ fn check_debug_information(program: &Path, output: &str) -> Result<(), DebuggerE
     })
 }
 
-#[cfg(not(target_os = "macos"))]
+/// On Windows the debug information is in the program itself, in the section `.debug_info`. Some
+/// flags (for example from a response file) leave it out without an error.
+#[cfg(windows)]
+fn check_debug_information(program: &Path, output: &str) -> Result<(), DebuggerError> {
+    if std::fs::read(program).is_ok_and(|image| has_debug_information(&image)) {
+        return Ok(());
+    }
+    Err(DebuggerError::Build {
+        message: "the compiler produced no debug information; check runner.cpp_flags".into(),
+        output: output.to_owned(),
+    })
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 fn check_debug_information(_program: &Path, _output: &str) -> Result<(), DebuggerError> {
     Ok(())
+}
+
+/// A directory of the session as the compiler is to get it.
+#[cfg(windows)]
+fn for_tools(directory: &Path) -> Result<PathBuf, DebuggerError> {
+    use crate::debugger::platform::tool_path;
+
+    tool_path::of_existing(directory)?.map_err(|unfit| {
+        DebuggerError::Unsupported(format!(
+            "the debugger cannot use its directory {}: {unfit}",
+            directory.display()
+        ))
+    })
+}
+
+#[cfg(not(windows))]
+fn for_tools(directory: &Path) -> Result<PathBuf, DebuggerError> {
+    Ok(directory.to_path_buf())
+}
+
+/// Whether a PE image has a section `.debug_info` with content. MinGW keeps the long names of
+/// sections in the string table of the COFF symbols, as `/<offset>` (PE/COFF specification 3.1).
+#[cfg(any(windows, test))]
+fn has_debug_information(image: &[u8]) -> bool {
+    sections(image).is_some_and(|sections| {
+        sections
+            .iter()
+            .any(|(name, size)| name == ".debug_info" && *size > 0)
+    })
+}
+
+/// The names of the sections of a PE image, and how many bytes each has in the file.
+#[cfg(any(windows, test))]
+fn sections(image: &[u8]) -> Option<Vec<(String, u32)>> {
+    let u16_at = |at: usize| Some(u16::from_le_bytes(image.get(at..at + 2)?.try_into().ok()?));
+    let u32_at = |at: usize| Some(u32::from_le_bytes(image.get(at..at + 4)?.try_into().ok()?));
+    if image.get(..2)? != b"MZ" {
+        return None;
+    }
+    let signature = usize::try_from(u32_at(0x3c)?).ok()?;
+    if image.get(signature..signature.checked_add(4)?)? != b"PE\0\0" {
+        return None;
+    }
+    let header = signature + 4;
+    let count = usize::from(u16_at(header + 2)?);
+    let symbols = usize::try_from(u32_at(header + 8)?).ok()?;
+    let symbol_count = usize::try_from(u32_at(header + 12)?).ok()?;
+    let strings = symbols.checked_add(symbol_count.checked_mul(18)?)?;
+    let table = header + 20 + usize::from(u16_at(header + 16)?);
+    let text = |bytes: &[u8]| {
+        let end = bytes
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap_or(bytes.len());
+        String::from_utf8(bytes[..end].to_vec()).ok()
+    };
+    (0..count)
+        .map(|index| {
+            let start = table.checked_add(index.checked_mul(40)?)?;
+            let section = image.get(start..start.checked_add(40)?)?;
+            let short = &section[..8];
+            let name = match short.strip_prefix(b"/") {
+                Some(offset) => {
+                    let start = strings.checked_add(text(offset)?.parse().ok()?)?;
+                    let rest = image.get(start..)?;
+                    text(&rest[..rest.len().min(256)])?
+                }
+                None => text(short)?,
+            };
+            Some((name, u32::from_le_bytes(section[16..20].try_into().ok()?)))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -215,11 +308,127 @@ mod tests {
         assert_eq!(removed.len(), 6);
     }
 
+    /// A PE image with the sections `.text` and, by a long name, `name` of `size` bytes.
+    fn image(name: &str, size: u32) -> Vec<u8> {
+        let mut image = vec![0_u8; 0x40];
+        image[..2].copy_from_slice(b"MZ");
+        image[0x3c..0x40].copy_from_slice(&0x40_u32.to_le_bytes());
+        image.extend(b"PE\0\0");
+        let header = image.len();
+        image.resize(header + 20, 0);
+        image[header + 2..header + 4].copy_from_slice(&2_u16.to_le_bytes());
+        let table = header + 20;
+        let strings = table + 2 * 40;
+        image[header + 8..header + 12].copy_from_slice(&(strings as u32).to_le_bytes());
+        let mut section = |short: &[u8], size: u32| {
+            let mut entry = [0_u8; 40];
+            entry[..short.len()].copy_from_slice(short);
+            entry[16..20].copy_from_slice(&size.to_le_bytes());
+            image.extend(entry);
+        };
+        section(b".text", 512);
+        section(b"/4", size);
+        // The string table starts with its own length, which offsets count.
+        let mut table = (4 + name.len() as u32 + 1).to_le_bytes().to_vec();
+        table.extend(name.as_bytes());
+        table.push(0);
+        image.extend(table);
+        image
+    }
+
+    #[test]
+    fn debug_information_is_found_by_the_long_name_of_its_section() {
+        assert!(has_debug_information(&image(".debug_info", 4096)));
+        assert_eq!(
+            sections(&image(".debug_info", 4096)).unwrap(),
+            [(".text".to_owned(), 512), (".debug_info".to_owned(), 4096)]
+        );
+        assert!(!has_debug_information(&image(".debug_info", 0)));
+        assert!(!has_debug_information(&image(".debug_line", 4096)));
+        let whole = image(".debug_info", 4096);
+        for cut in [0, 2, 0x40, 0x44, 0x60, whole.len() - 20] {
+            assert!(!has_debug_information(&whole[..cut]), "{cut}");
+        }
+        assert!(!has_debug_information(b"#!/bin/sh\n"));
+    }
+
+    /// The debug build on Windows with the compiler on `PATH`, in a contest whose path tools can use.
+    #[cfg(windows)]
+    mod build_on_windows {
+        use super::super::*;
+        use crate::debugger::prepare::tests::{contest_named, request};
+        use crate::debugger::prepare::{materialize, resolve, tool_paths};
+        use crate::debugger::store::Store;
+        use crate::debugger::types::{SessionId, StartRequest};
+        use std::fs;
+
+        /// The build, and the session directory that it made, or `None` without a compiler.
+        fn build(
+            flags: &[&str],
+        ) -> Option<(
+            tempfile::TempDir,
+            SessionDir,
+            Result<Vec<String>, DebuggerError>,
+        )> {
+            let compiler = std::process::Command::new("g++").arg("--version").output();
+            if !compiler.is_ok_and(|output| output.status.success()) {
+                eprintln!("skipped: no C++ compiler");
+                return None;
+            }
+            let temp = tempfile::tempdir().unwrap();
+            let destination = contest_named(temp.path(), "abc 123");
+            let store = Store::open_at(&temp.path().join("state"), &["atc", "debugger"]).unwrap();
+            let directory =
+                SessionDir::create(&store.sessions, &SessionId::random().unwrap()).unwrap();
+            let mut request: StartRequest = request(&destination, "A.cpp", 1);
+            request.runner.compile_timeout_seconds = 120.0;
+            request
+                .runner
+                .cpp_flags
+                .extend(flags.iter().copied().map(String::from));
+            let resolved = resolve(&request).unwrap();
+            let tools = tool_paths(&resolved).unwrap();
+            let built = materialize(&request, &resolved, &tools, &directory, &|| false)
+                .map(|prepared| prepared.notes);
+            Some((temp, directory, built))
+        }
+
+        #[test]
+        fn a_debug_build_makes_main_exe_with_its_debug_information() {
+            let Some((_temp, directory, built)) = build(&["-s", "-flto"]) else {
+                return;
+            };
+            let notes = built.unwrap();
+            assert!(notes[0].contains("-s"), "{notes:?}");
+            let image = fs::read(directory.program.file("main.exe")).unwrap();
+            assert!(has_debug_information(&image));
+            assert!(!directory.root.contains(TEMP).unwrap());
+        }
+
+        #[test]
+        fn a_build_without_debug_information_is_an_error() {
+            // atc does not look into response files, so only the result shows the problem.
+            let flags = tempfile::tempdir().unwrap();
+            let response = flags.path().join("flags.txt");
+            fs::write(&response, "-Wl,-S\n").unwrap();
+            let Some((_temp, directory, built)) = build(&[&format!("@{}", response.display())])
+            else {
+                return;
+            };
+            let error = built.unwrap_err();
+            assert!(
+                error.to_string().contains("no debug information"),
+                "{error}"
+            );
+            assert!(directory.program.contains("main.exe").unwrap());
+        }
+    }
+
     #[cfg(target_os = "macos")]
     mod build {
         use super::super::*;
         use crate::debugger::prepare::tests::{contest, request};
-        use crate::debugger::prepare::{materialize, resolve};
+        use crate::debugger::prepare::{materialize, resolve, tool_paths};
         use crate::debugger::store::Store;
         use crate::debugger::types::{SessionId, StartRequest};
         use std::fs;
@@ -267,7 +476,8 @@ mod tests {
                 is_cancelled: &dyn Fn() -> bool,
             ) -> Result<Vec<String>, DebuggerError> {
                 let resolved = resolve(request).unwrap();
-                materialize(request, &resolved, &self.directory, is_cancelled)
+                let tools = tool_paths(&resolved).unwrap();
+                materialize(request, &resolved, &tools, &self.directory, is_cancelled)
                     .map(|prepared| prepared.notes)
             }
 

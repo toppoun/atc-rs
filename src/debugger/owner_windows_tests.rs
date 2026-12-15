@@ -508,6 +508,77 @@ fn program_helper() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// The record of the program.
+
+/// What the owner found out about the program of a run is about the record that it looked at, and no
+/// other one (Q-1 of DBG1_WC4_REVIEW_R1.md): a record of another request is never looked at, also
+/// for a member of the job, and a record that differs from the one that was looked at is refused,
+/// also once a member of the job was accepted.
+#[test]
+fn what_was_found_out_about_a_program_belongs_to_its_record_alone() {
+    let _quiet = quiet();
+    let session = SessionId::random().unwrap();
+    let adapter = AdapterInstanceId(1);
+    let account = Account::current().unwrap();
+    let same = SameAccount::admit(&session, adapter, &account, Ok(account.clone())).unwrap();
+    let binding = Binding {
+        session,
+        adapter,
+        nonce: Nonce::random().unwrap(),
+        generation: ExecutionGeneration(1),
+        boot: boot_session().unwrap(),
+    };
+    let ledger = Ledger::start().unwrap();
+    let job = Job::create(&binding.job()).unwrap();
+    let watched = ledger.watch(job, binding.clone(), same).unwrap();
+    let member = Member::start(watched.job(), &idle_program());
+    let mut stranger = idle_program().spawn().unwrap();
+    let stranger_id = Process::with_number(stranger.id() as i32)
+        .unwrap()
+        .unwrap()
+        .id();
+    let request = Nonce::random().unwrap();
+    let permitted = |watched| Permitted {
+        binding: binding.clone(),
+        nonce: request.clone(),
+        watched: Some(watched),
+        output: Output::Unknown,
+        replacement: Replacement::NotBegun,
+        program: None,
+    };
+    let launched = |nonce: &Nonce, process| Launched {
+        nonce: nonce.clone(),
+        process,
+    };
+
+    let mut first = permitted(watched);
+    let recorded = launched(&request, member.process.id());
+    assert_eq!(first.check_program(&recorded), Ok(()));
+    assert_eq!(first.check_program(&recorded), Ok(()));
+    // The answer about a member is not taken for a record that replaced the one looked at.
+    for replaced in [
+        launched(&request, stranger_id),
+        launched(&Nonce::random().unwrap(), member.process.id()),
+    ] {
+        let refused = first.check_program(&replaced).unwrap_err();
+        assert!(refused.contains("changed"), "{refused}");
+    }
+    assert_eq!(first.check_program(&recorded), Ok(()));
+
+    // A record of another request is not looked at, even for a member of the job, and the right
+    // record afterwards is not taken either.
+    let mut second = permitted(first.watched.take().unwrap());
+    let other = launched(&Nonce::random().unwrap(), member.process.id());
+    let refused = second.check_program(&other).unwrap_err();
+    assert!(refused.contains("another request"), "{refused}");
+    let refused = second.check_program(&recorded).unwrap_err();
+    assert!(refused.contains("changed"), "{refused}");
+
+    let _ = stranger.kill();
+    let _ = stranger.wait();
+}
+
+// ---------------------------------------------------------------------------------------------
 // A session from its start to its end.
 
 /// The ordinary way, with a program that ends with an exit code of its own: the session runs, and
@@ -1359,6 +1430,7 @@ impl host::Adapter for StandIn {
                 ),
                 (NONCE.into(), granted.nonce.as_str().into()),
             ],
+            held: Vec::new(),
         })
     }
 }

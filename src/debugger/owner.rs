@@ -28,7 +28,7 @@ use super::output::{OutputChunk, Outputs};
 use super::platform::{self, EndEvidence, FileLock, is_locked};
 #[cfg(target_os = "macos")]
 use super::platform::{Sinks, guard, host};
-use super::prepare::{self, Resolved};
+use super::prepare::{self, Resolved, ToolPaths};
 use super::requests::{self, Requests};
 #[cfg(target_os = "macos")]
 use super::session::Settled;
@@ -74,17 +74,41 @@ pub(crate) fn start(
     notify: &mut dyn FnMut(&str),
 ) -> Result<SessionHandle, DebuggerError> {
     let kind = adapter::select(request.target.source.language())?;
+    let (base, components) = crate::paths::debugger_state_location().map_err(io::Error::other)?;
+    start_with(request, kind, &base, components, is_cancelled, notify)
+}
+
+/// [`start`] with `kind`, whatever `adapter::select` would choose, and the state directory in
+/// `base`. Only `start` and tests use it: on Windows, tests start sessions with GDB here before
+/// `select` chooses it (DBG1-WD).
+fn start_with(
+    request: &StartRequest,
+    kind: adapter::AdapterKind,
+    base: &std::path::Path,
+    components: &'static [&'static str],
+    is_cancelled: &dyn Fn() -> bool,
+    notify: &mut dyn FnMut(&str),
+) -> Result<SessionHandle, DebuggerError> {
     let resolved = prepare::resolve(request)?;
+    // Paths that the tools cannot use are refused before anything is made (DBG1_WINDOWS_SPEC.md 7).
+    let tools = prepare::tool_paths(&resolved)?;
+    #[cfg(target_os = "macos")]
     for warning in adapter::check_environment(kind)? {
         notify(&warning);
     }
+    #[cfg(windows)]
+    let gdb = adapter::check_environment(kind, &request.runner.cpp_compiler)?;
+    #[cfg(windows)]
+    gdb.warnings.iter().for_each(|warning| notify(warning));
     // Before anything is made: a configuration that is not supported is never let in (S-9).
     #[cfg(windows)]
     let account = windows::supported_account()?;
-    let store = Store::open()?;
+    let store = Store::open_at(base, components)?;
+    #[cfg(windows)]
+    windows::check_store_for_tools(&store)?;
     editor::check(
         &store.editors,
-        &resolved.contest_directory,
+        &tools.contest_directory,
         platform::process_number_in_use,
         editor::is_installed,
     )
@@ -95,10 +119,16 @@ pub(crate) fn start(
     #[cfg(windows)]
     let (session, directory, locks) =
         windows::begin(&store, &account, EARLIER_LIMIT, is_cancelled, notify)?;
+    let checked = Checked {
+        kind,
+        resolved: &resolved,
+        tools: &tools,
+        #[cfg(windows)]
+        gdb: &gdb.program,
+    };
     let launch = prepare_session(
         request,
-        kind,
-        &resolved,
+        &checked,
         &store,
         &session,
         &directory,
@@ -133,18 +163,32 @@ pub(crate) fn start(
     }
 }
 
+/// What a session is prepared with, once it was checked.
+struct Checked<'a> {
+    kind: adapter::AdapterKind,
+    resolved: &'a Resolved,
+    tools: &'a ToolPaths,
+    /// The GDB that every host of the session starts, in the form for tools.
+    #[cfg(windows)]
+    gdb: &'a std::path::Path,
+}
+
 /// Builds the program and publishes the request.
-#[allow(clippy::too_many_arguments)]
 fn prepare_session(
     request: &StartRequest,
-    kind: adapter::AdapterKind,
-    resolved: &Resolved,
+    checked: &Checked<'_>,
     store: &Store,
     session: &SessionId,
     directory: &SessionDir,
     is_cancelled: &dyn Fn() -> bool,
     notify: &mut dyn FnMut(&str),
 ) -> Result<Launch, DebuggerError> {
+    let Checked {
+        kind,
+        resolved,
+        tools,
+        ..
+    } = *checked;
     // The compiler holds this lock too. If this process is killed, the lock tells the next
     // session that the directory is still written to.
     #[cfg(target_os = "macos")]
@@ -153,7 +197,7 @@ fn prepare_session(
     // gone, and the runner's job object ends its compiler with it.
     #[cfg(windows)]
     let build = FileLock::create(&directory.root.file(SessionDir::BUILD_LOCK))?;
-    let prepared = prepare::materialize(request, resolved, directory, is_cancelled)?;
+    let prepared = prepare::materialize(request, resolved, tools, directory, is_cancelled)?;
     drop(build);
     directory.root.remove_file(SessionDir::BUILD_LOCK)?;
 
@@ -173,8 +217,16 @@ fn prepare_session(
         adapter: kind,
         files: windows::HeldFiles::open(directory)?,
     };
+    // Every host of the session starts this GDB, whatever `PATH` the editor gives it.
+    #[cfg(windows)]
+    directory.root.publish(
+        adapter::GDB_RECORD,
+        &adapter::GdbRecord {
+            program: checked.gdb.to_path_buf(),
+        },
+    )?;
     resolved.revalidate()?;
-    let editor_request = editor_request(request, resolved, kind, session, prepared.source_sha256);
+    let editor_request = editor_request(request, tools, kind, session, prepared.source_sha256);
     directory.root.publish(REQUEST, &editor_request)?;
     store
         .requests
@@ -182,9 +234,10 @@ fn prepare_session(
     Ok(launch)
 }
 
+/// The request names the paths as tools and the editor do (DBG1_WINDOWS_SPEC.md 7.1).
 fn editor_request(
     request: &StartRequest,
-    resolved: &Resolved,
+    tools: &ToolPaths,
     kind: adapter::AdapterKind,
     session: &SessionId,
     source_sha256: String,
@@ -199,8 +252,8 @@ fn editor_request(
         ),
         language: request.target.source.language().extension().to_owned(),
         adapter: kind.name().to_owned(),
-        contest_directory: resolved.contest_directory.clone(),
-        source: resolved.source.clone(),
+        contest_directory: tools.contest_directory.clone(),
+        source: tools.source.clone(),
         source_sha256,
     }
 }

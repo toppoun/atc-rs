@@ -1,6 +1,6 @@
 # DBG0: MVP の開発ロードマップ（提案）
 
-開発者向け。暫定のロードマップ（DBG0〜DBG6）を、DBG0 の結果に合わせて調整した提案です。2026-12-12 に DBG0-M（macOS 実機）と DBG0-W3（Windows の lldb-dap）の結果を反映しました。DBG0 の主要な技術調査は終了しました。アダプタと進め方の決定事項は「DBG0 の終了と DBG1 以降の決定事項」にあります。それ以外の仕様は確定していません。DBG1-M（macOS の最小縦切り）は、同日に実装とレビューを終えました。DBG1-W は、WA（実装契約）と WB（共通の状態管理。独立レビュー R1・R2 の指摘に対応済み。2026-12-13 に正式に完了。[DBG1_WB_MACOS_RESULTS.md](DBG1_WB_MACOS_RESULTS.md)）まで終えました。WC は 4 段階に分け、WC-1（アクセス制御・保存先・ロック・プロセスの同定）を 2026-12-13 に実装し、独立レビュー R1 の必須の指摘に対応しました（[DBG1_WC1_REVIEW_R1.md](DBG1_WC1_REVIEW_R1.md)）。WC-2（Job Object・プロセスの作成・名前付きパイプ）も同日に実装し、独立レビュー R1 の必須の指摘 M-1 と L-7 に対応しました。限定の再レビュー R2 で確認され、コミットが承認されました（[DBG1_WC2_REVIEW_R1.md](DBG1_WC2_REVIEW_R1.md)、[DBG1_WC2_REVIEW_R2.md](DBG1_WC2_REVIEW_R2.md)、実測は [DBG1_WC2_MEASUREMENTS.md](DBG1_WC2_MEASUREMENTS.md)）。所有者を読めない一員の見落としは解決しておらず、WC-3・WC-4 の必須の対応です。WC-3 は設計（WC-3A。承認済み）と実装（WC-3B-1〜3）に分け、WC-3B-1（権限の構成・台帳・証明）、WC-3B-2（Windows のホスト）、WC-3B-3（回収・終わり方の判定・削除・パイプの期限）はレビューで承認され、WC-3 は完了しました。WC-4（所有者の統合）は 2026-12-14 に実装し、独立レビューを待っています（[DBG1_WC3_DESIGN.md](DBG1_WC3_DESIGN.md) 21 章）。Windows ではまだデバッグを開始できません（WD・WE）。Windows のアダプタは GDB DAP に確定しました（下の「Windows のアダプタの確定」）。DBG2 以降は予定です。M3〜M6、U1・U2 は保留のままです。
+開発者向け。暫定のロードマップ（DBG0〜DBG6）を、DBG0 の結果に合わせて調整した提案です。2026-12-12 に DBG0-M（macOS 実機）と DBG0-W3（Windows の lldb-dap）の結果を反映しました。DBG0 の主要な技術調査は終了しました。アダプタと進め方の決定事項は「DBG0 の終了と DBG1 以降の決定事項」にあります。それ以外の仕様は確定していません。DBG1-M（macOS の最小縦切り）は、同日に実装とレビューを終えました。DBG1-W は、WA（実装契約）と WB（共通の状態管理。独立レビュー R1・R2 の指摘に対応済み。2026-12-13 に正式に完了。[DBG1_WB_MACOS_RESULTS.md](DBG1_WB_MACOS_RESULTS.md)）まで終えました。WC は 4 段階に分け、WC-1（アクセス制御・保存先・ロック・プロセスの同定）を 2026-12-13 に実装し、独立レビュー R1 の必須の指摘に対応しました（[DBG1_WC1_REVIEW_R1.md](DBG1_WC1_REVIEW_R1.md)）。WC-2（Job Object・プロセスの作成・名前付きパイプ）も同日に実装し、独立レビュー R1 の必須の指摘 M-1 と L-7 に対応しました。限定の再レビュー R2 で確認され、コミットが承認されました（[DBG1_WC2_REVIEW_R1.md](DBG1_WC2_REVIEW_R1.md)、[DBG1_WC2_REVIEW_R2.md](DBG1_WC2_REVIEW_R2.md)、実測は [DBG1_WC2_MEASUREMENTS.md](DBG1_WC2_MEASUREMENTS.md)）。所有者を読めない一員の見落としは解決しておらず、WC-3・WC-4 の必須の対応です。WC-3 は設計（WC-3A。承認済み）と実装（WC-3B-1〜3）に分け、WC-3B-1（権限の構成・台帳・証明）、WC-3B-2（Windows のホスト）、WC-3B-3（回収・終わり方の判定・削除・パイプの期限）はレビューで承認され、WC-3 は完了しました。WC-4（所有者の統合）は 2026-12-14 に実装し、独立レビュー R1 で承認され、WC は完了しました（[DBG1_WC3_DESIGN.md](DBG1_WC3_DESIGN.md) 21 章、[DBG1_WC4_REVIEW_R1.md](DBG1_WC4_REVIEW_R1.md)）。WD（GDB・起動フック・デバッグ用ビルド・ツール用のパス）は同日に実装し、2026-12-15 の独立レビュー R1 で承認され、完了しました（[DBG1_WD_REVIEW_R1.md](DBG1_WD_REVIEW_R1.md)）。一般の利用者は Windows でまだデバッグを開始できません（WE・WF）。Windows のアダプタは GDB DAP に確定しました（下の「Windows のアダプタの確定」）。DBG2 以降は予定です。M3〜M6、U1・U2 は保留のままです。
 
 ## 1. フェーズ
 
@@ -12,7 +12,7 @@
 | DBG0-W3（済） | Windows の lldb-dap（MSYS2 の LLDB）の比較 | [WINDOWS_LLDB_COMPARISON.md](WINDOWS_LLDB_COMPARISON.md)、`poc/` の `w3_*` の資料 | [MACOS_POC_RESULTS.md](MACOS_POC_RESULTS.md) 12.4 の 7 項目に結論が出た。Windows は GDB DAP を推奨 |
 | MVP の仕様・アダプタ選定（提案） | 両 OS のアダプタ、Restart の方式、起動フック・ガードの製品形、ビルドのフラグを決める | 仕様のメモ（OVERVIEW の更新） | 下の「DBG1 で結論を出す課題」のうち、仕様で決める事項が決まっている |
 | DBG1-M（済。実装・レビュー完了） | MVP の最小縦切りの macOS 部分 | 隠しサブコマンドでサンプル 1 件をスナップショットにし、デバッグ用ビルドを作り、開発用の拡張機能から VS Code で開始し、FIFO で出力を受ける。仕様は [DBG1_SPEC.md](DBG1_SPEC.md)、検証は [DBG1_MACOS_RESULTS.md](DBG1_MACOS_RESULTS.md)、レビューは [R1](DBG1_REVIEW_R1.md)・[R2](DBG1_REVIEW_R2.md)・[R3](DBG1_REVIEW_R3.md) | TUI なしで、サンプルの入力・停止・ステップ・出力・終了・回収が一通り動く。R3 の後に完了を承認 |
-| DBG1-W（WA: 契約と WB: 共通部分は済。WC-1 は実装と R1 の対応が済み。WC-2 は実装と R1 の M-1 の対応が済み、R2 で確認。WC-3A（設計）は追加条件付きで承認。WC-3B-1（権限の構成・台帳・証明）は実装済みで、独立レビュー R1 で承認（[記録](DBG1_WC3B1_REVIEW_R1.md)）。WC-3B-2（ホスト）は実装済みで、独立レビュー R1 で承認（[記録](DBG1_WC3B2_REVIEW_R1.md)）。WC-3B-3（回収・終わり方の判定・削除・パイプの期限）は実装済みで、独立レビュー R1 で承認（[記録](DBG1_WC3B3_REVIEW_R1.md)）。WC-3 は完了。WC-4（所有者の統合）は実装済みで、独立レビュー R1 で承認（[記録](DBG1_WC4_REVIEW_R1.md)）。WC は完了。WD 以降は未着手） | 同じ縦切りの Windows 部分。WA（終了・Restart の実測と契約）、WB（共通の状態管理）、WC（Windows の資源管理）、WD（GDB とビルド）、WE（拡張機能）、WF（通しの検証とレビュー）に分ける | 同じ契約を満たす Windows の実装（名前付きパイプ、Job Object、GDB DAP）。契約・順序・各段階の完了条件は [DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md)。申し送りは [DBG1_MACOS_RESULTS.md](DBG1_MACOS_RESULTS.md) 8 章 | Windows で同じ範囲が一通り動く。下の課題 1〜3 の結論が出ている |
+| DBG1-W（WA: 契約と WB: 共通部分は済。WC-1 は実装と R1 の対応が済み。WC-2 は実装と R1 の M-1 の対応が済み、R2 で確認。WC-3A（設計）は追加条件付きで承認。WC-3B-1（権限の構成・台帳・証明）は実装済みで、独立レビュー R1 で承認（[記録](DBG1_WC3B1_REVIEW_R1.md)）。WC-3B-2（ホスト）は実装済みで、独立レビュー R1 で承認（[記録](DBG1_WC3B2_REVIEW_R1.md)）。WC-3B-3（回収・終わり方の判定・削除・パイプの期限）は実装済みで、独立レビュー R1 で承認（[記録](DBG1_WC3B3_REVIEW_R1.md)）。WC-3 は完了。WC-4（所有者の統合）は実装済みで、独立レビュー R1 で承認（[記録](DBG1_WC4_REVIEW_R1.md)）。WC は完了。WD（GDB とビルド）は実装済みで、独立レビュー R1 で承認（[記録](DBG1_WD_REVIEW_R1.md)）。WD は完了。WE 以降は未着手） | 同じ縦切りの Windows 部分。WA（終了・Restart の実測と契約）、WB（共通の状態管理）、WC（Windows の資源管理）、WD（GDB とビルド）、WE（拡張機能）、WF（通しの検証とレビュー）に分ける | 同じ契約を満たす Windows の実装（名前付きパイプ、Job Object、GDB DAP）。契約・順序・各段階の完了条件は [DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md)。申し送りは [DBG1_MACOS_RESULTS.md](DBG1_MACOS_RESULTS.md) 8 章 | Windows で同じ範囲が一通り動く。下の課題 1〜3 の結論が出ている |
 | DBG2 | UI 非依存の Debugger Service | `debugger` モジュール（Command・Query・Event、状態遷移の純粋関数、準備・起動仕様・出力・回収）と単体テスト | 実際のアダプタなしで状態遷移・失効・回収をテストできる。アダプタありの統合テストは環境依存として分ける |
 | DBG3 | VS Code 連携 | 拡張機能（要求の受付、`startDebugging`、状態の通知、終了依頼）、ファイルプロトコル、配布方法 | 複数ウィンドウ、受け手なし、エディタの終了、Restart の各場合が仕様どおり。**R3-1 の修正と検証が、正式配布の前に終わっている（必須）** |
 | DBG4 | TUI 統合 | Start Debugger の操作、状態と出力の表示、終了操作 | Sample を選んで開始し、デバッグ後に通常の Watch に戻る |
@@ -189,6 +189,23 @@ R3-1〜R3-4 と DBG6 の確認の期限は、上の表のまま変えていま�
 | Q-2（取り下げられた要求の世代の交代の期限を使い続ける。安全側。S-8 の実測と一緒に頻度を見る） | WF |
 | `NoticeReader`（Unix のテストの `chmod 000` を含む）・`Session`・共通の所有者の変更を含めた macOS のテストの実行 | 次の macOS の確認 |
 | WC-4 の変更での最初の CI（昇格した runner）。`Fixture` を使う所有者のテストが runner で通ることは未確認 | 次の CI |
+
+### DBG1-WD の実装と申し送り（2026-12-14 に実装、2026-12-15 に独立レビュー R1 で承認。WD は完了）
+
+実装の記録は [DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) 16 章です。GDB の発見と確認、ツール用のパスと開始の前の拒否、デバッグ用ビルド（`main.exe`・`.debug_info`）、起動フック（`launched`・`go`・失敗の記録とプログラムの終了・設置の失敗で GDB を 9 で終わらせる包み）、ホストが GDB を起動する部分、Q-1 を実装し、実際の GDB 17.2・GCC 16.1 と製品の `atc.exe` で 2 章・5 章の経路を確かめました。上の表で WD とした事項（GDB のアダプタ、`build.lock` と `main.exe` の保持の実機での確認、GDB の実際のリダイレクトの失敗、Q-1、S-8、N-5）はすべて扱いました。`adapter::select` は Windows で GDB をまだ選ばず、一般の利用者は開始できません。
+
+| 事項 | 結果・段階 |
+| --- | --- |
+| S-8 | 実測済み: 5 条件 × 10 回で回収未確認 0。終わりは通常 65〜75 ms 前後、全プロセッサの負荷で最大 2 s 程度（2 回、計 100 回）。公開の前の改善は不要（16.9）。実際のエディタでの再確認は WF |
+| N-5 | 実測済み: 標準入出力に同じ同期のハンドルを渡すと GDB は DAP に答えないが、セッションは安全に終わる（16.10）。VS Code に固有の確認は WF |
+| ほかのプロセスが先にパイプを開いた場合 | 以前の想定と違い、GDB はプログラムを作る。所有者の拒否とフックで `main` の前に止まり、完全回収になる（16.6）。製品の判定は変えていない |
+| 拡張機能の `gdb` の起動設定、`describe` の cwd、`onError`・`onExit` の後の `disconnecting`、Q-3 | WE（16.14） |
+| 実際の VS Code での全経路、統合ターミナル、Q-2、GDB 18.1・GCC 16.2（導入は別に承認）、再起動・休止状態（C-8） | WF |
+| 独立レビュー R1（[記録](DBG1_WD_REVIEW_R1.md)）: 製品の必須の修正なし。S-8 は各条件 3 回の再実行でも回収未確認 0 | 完了 |
+| R1 の R-1: GDB は `-x` のファイルを読めないと警告だけで続ける。製品の経路では起きないが、`-x` の後の `-ex` で設置の印を確かめる多重の防御を、公開の前に入れるか決める。`launch` に `env` を渡さない（GDB はプログラムの環境を空にしてから設定する） | WE |
+| R1 の R-2（`gdb.json` の中身の同一性）、Restart の交代を負荷の下で測る（`REPLACEMENT_LIMIT` との余裕） | WF |
+| R1 の R-3（機能の確認の取消）・R-4（ホストの cwd の検査のパスの形） | WE 以降（任意） |
+| WC-2 の `job` のテストの補助 `children` が、親のプロセス番号の受け継ぎで無関係なプロセスを子に数える（R1 の 6 章）。テストだけの修正 | 段階を問わない |
 
 ### 将来のアーキテクチャ改善の方針（2026-12-13、WC-3B-2 の指示による）
 
