@@ -91,6 +91,23 @@ pub(super) fn check_store_for_tools(store: &Store) -> Result<(), DebuggerError> 
     Ok(())
 }
 
+/// The state directory of `store` in the form for tools, for the editor extension. One that the
+/// tools cannot use is refused for the same reason as at the start of a session.
+pub(super) fn state_directory(store: &Store) -> Result<std::path::PathBuf, String> {
+    check_store_for_tools(store).map_err(|error| error.to_string())?;
+    match tool_path::of_existing(store.root.path()) {
+        Ok(Ok(directory)) => Ok(directory),
+        Ok(Err(unfit)) => Err(format!(
+            "the debugger state {} cannot be used, since {unfit}",
+            tool_path::shown(store.root.path())
+        )),
+        Err(error) => Err(format!(
+            "the debugger state {} cannot be read: {error}",
+            tool_path::shown(store.root.path())
+        )),
+    }
+}
+
 /// The account of this atc, if the debugger runs with it (S-9). Read once, before anything is made.
 pub(super) fn supported_account() -> Result<Account, DebuggerError> {
     supported(Account::current())

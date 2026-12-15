@@ -25,15 +25,15 @@ mod store;
 mod types;
 mod wording;
 
-// On Windows the owner runs, but no session can be started yet: there is no debug adapter until
-// DBG1-WD, and `adapter::select` refuses every language there.
+// On Windows the owner runs, but no session can be started yet: `adapter::select` refuses every
+// language there until the checks of DBG1-WF are done.
 #[cfg(any(target_os = "macos", windows))]
 mod owner;
 
 #[cfg(target_os = "macos")]
 pub(crate) use owner::group_guard;
 #[cfg(any(target_os = "macos", windows))]
-pub(crate) use owner::{SessionHandle, adapter_host, check_request, start};
+pub(crate) use owner::{SessionHandle, adapter_host, check_request, start, state_answer};
 pub(crate) use types::DebuggerError;
 #[cfg(all(test, any(target_os = "macos", windows)))]
 pub(crate) use types::EndReason;

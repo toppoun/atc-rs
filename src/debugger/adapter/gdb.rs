@@ -10,11 +10,15 @@
 //! was tried on a real machine ([`VERIFIED`]) is used with a warning that says so; the hook still
 //! checks every run, and keeps the program from running when it cannot.
 //!
-//! The host starts it as `gdb -nh -q -x <hook> -i=dap` ([`arguments`]). `-nh` leaves out only the
-//! initialization file of the user: the one of the system registers the printers of libstdc++ in
-//! MSYS2, which `-nx` would leave out. GDB goes on after an error in a script that it runs, and would
-//! then run the program without the check, so the hook is wrapped ([`launch_hook`]): if it cannot be
-//! installed for any reason, also if it cannot be compiled, GDB ends at once with [`HOOK_FAILED`].
+//! The host starts it as `gdb -nh -q -x <hook> -ex <check> -i=dap` ([`arguments`]). `-nh` leaves out
+//! only the initialization file of the user: the one of the system registers the printers of
+//! libstdc++ in MSYS2, which `-nx` would leave out. GDB goes on after an error in a script that it
+//! runs, and would then run the program without the check, so the hook is wrapped ([`launch_hook`]):
+//! if it cannot be installed for any reason, also if it cannot be compiled, GDB ends at once with
+//! [`HOOK_FAILED`]. GDB also goes on with only a warning when it cannot read the file at all, which
+//! no wrapper can catch, so the hook marks its complete installation as its last step, and the
+//! command after it ([`INSTALLED`]) ends GDB with the same code without the mark (R-1 of
+//! DBG1_WD_REVIEW_R1.md). The host keeps the file open, so that nobody changes it, besides.
 
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
@@ -31,8 +35,27 @@ use crate::runner::{self, ExecutionOutcome};
 /// The hook itself; [`launch_hook`] wraps it.
 const BODY: &str = include_str!("gdb_launch.py");
 
-/// The exit code of GDB when its launch hook could not be installed.
+/// The exit code of GDB when its launch hook could not be installed, or could not keep a program
+/// that may not run from running past the start of `main` (`gdb_launch.py`).
 pub(in crate::debugger) const HOOK_FAILED: i32 = 9;
+
+/// The attribute of the module `gdb` in which the hook leaves the nonce of the request once it is
+/// installed completely (`MARK` in `gdb_launch.py`).
+const MARK: &str = "atc_launch_hook";
+
+/// What GDB runs after the hook: Python that ends GDB with [`HOOK_FAILED`] unless the hook left its
+/// mark with the nonce of this request. A command that fails makes GDB only print an error, so
+/// everything that can fail is caught inside; `os` is loaded before Python runs anything.
+fn installed() -> String {
+    format!(
+        "python exec(\"import os\\ntry:\\n    import gdb\\n    installed = \
+         getattr(gdb, '{MARK}', None) == os.environ['{NONCE}']\\nexcept BaseException:\\n    \
+         installed = False\\nif not installed:\\n    os._exit({HOOK_FAILED})\\n\")"
+    )
+}
+
+/// The variable with the nonce of the request, which the hook checks and marks.
+const NONCE: &str = "ATC_DEBUGGER_NONCE";
 
 /// The version that was tried with atc on a real machine (DBG1_WINDOWS_SPEC.md 12).
 pub(in crate::debugger) const VERIFIED: (u32, u32) = (17, 2);
@@ -67,11 +90,15 @@ pub(in crate::debugger) struct Gdb {
     pub(in crate::debugger) warnings: Vec<String>,
 }
 
-/// Finds GDB for programs that `compiler` builds, and checks what it can do.
-pub(in crate::debugger) fn check(compiler: &str) -> Result<Gdb, DebuggerError> {
+/// Finds GDB for programs that `compiler` builds, and checks what it can do. `is_cancelled` ends the
+/// check early (Ctrl+C): the process that answers is ended and waited for all the same.
+pub(in crate::debugger) fn check(
+    compiler: &str,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<Gdb, DebuggerError> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let found = locate(compiler, &path)?;
-    let probe = probe(&found.program)?;
+    let probe = probe(&found.program, is_cancelled)?;
     let mut warnings = judge(&found.program, &probe).map_err(DebuggerError::Environment)?;
     if let Some(compiler) = found.compiler.filter(|_| !found.beside_compiler) {
         warnings.push(format!(
@@ -175,7 +202,9 @@ const PROBE: &str = "import gdb, json, importlib.util as u; print('atc-gdb-probe
      'threads': hasattr(gdb.events, 'new_thread'), \
      'printers': [str(getattr(p, 'name', '')) for p in gdb.pretty_printers]}))";
 
-fn probe(program: &Path) -> Result<Probe, DebuggerError> {
+/// Asks `program` what it can do, for at most [`PROBE_TIMEOUT`] or until `is_cancelled`. The runner
+/// keeps the process and whatever it starts in a tree that it ends and waits for in every case.
+fn probe(program: &Path, is_cancelled: &dyn Fn() -> bool) -> Result<Probe, DebuggerError> {
     let directory = program.parent().unwrap_or(Path::new("."));
     let arguments = ["-nh", "-q", "-batch", "-ex", &format!("python {PROBE}")]
         .map(OsString::from)
@@ -186,8 +215,21 @@ fn probe(program: &Path) -> Result<Probe, DebuggerError> {
             program.display()
         ))
     };
-    let result = runner::execute_in(program, &arguments, "", PROBE_TIMEOUT, directory)
-        .map_err(|error| failed(error.to_string()))?;
+    let result = runner::execute_with_cancel_in(
+        program,
+        &arguments,
+        "",
+        PROBE_TIMEOUT,
+        is_cancelled,
+        directory,
+    )
+    .map_err(|error| {
+        if crate::attempt::io_error_is_clean_cancellation(&error) {
+            DebuggerError::Cancelled
+        } else {
+            failed(error.to_string())
+        }
+    })?;
     if let Some(line) = result
         .stdout
         .lines()
@@ -298,10 +340,13 @@ fn wrap(body: &str) -> String {
     )
 }
 
-/// The arguments of GDB, with `hook` in the form for tools.
+/// The arguments of GDB, with `hook` in the form for tools. GDB runs `-x` and `-ex` in their order,
+/// before it reads the debug protocol.
 pub(in crate::debugger) fn arguments(hook: &Path) -> Vec<OsString> {
     let mut arguments = ["-nh", "-q", "-x"].map(OsString::from).to_vec();
     arguments.push(hook.as_os_str().to_owned());
+    arguments.push("-ex".into());
+    arguments.push(installed().into());
     arguments.push("-i=dap".into());
     arguments
 }
@@ -320,7 +365,7 @@ pub(in crate::debugger) fn hook_environment(
         ("ATC_DEBUGGER_SESSION_DIR", directory.as_os_str().to_owned()),
         ("ATC_DEBUGGER_ADAPTER", adapter.to_string().into()),
         ("ATC_DEBUGGER_GENERATION", generation.0.to_string().into()),
-        ("ATC_DEBUGGER_NONCE", nonce.as_str().into()),
+        (NONCE, nonce.as_str().into()),
     ]
     .map(|(name, value)| (OsString::from(name), value))
     .to_vec()
@@ -367,6 +412,11 @@ pub(in crate::debugger) mod tests {
     /// The wrapper with another body, for tests of a hook that fails.
     pub(in crate::debugger) fn launch_hook_with(body: &str) -> String {
         wrap(body)
+    }
+
+    /// The body of the product, for tests that change a part of it.
+    pub(in crate::debugger) fn launch_hook_body() -> &'static str {
+        BODY
     }
 
     fn probe(version: &str) -> Probe {
@@ -488,7 +538,16 @@ pub(in crate::debugger) mod tests {
         let arguments = arguments(Path::new(r"C:\s\adapters\1.hook.py"));
         assert_eq!(
             arguments,
-            ["-nh", "-q", "-x", r"C:\s\adapters\1.hook.py", "-i=dap"].map(OsString::from)
+            [
+                "-nh",
+                "-q",
+                "-x",
+                r"C:\s\adapters\1.hook.py",
+                "-ex",
+                &installed(),
+                "-i=dap"
+            ]
+            .map(OsString::from)
         );
         let session = SessionId::random().unwrap();
         let nonce = Nonce::random().unwrap();
@@ -530,6 +589,84 @@ pub(in crate::debugger) mod tests {
             .map(|at| u8::from_str_radix(&hexadecimal[at..at + 2], 16).unwrap())
             .collect::<Vec<_>>();
         assert_eq!(String::from_utf8(bytes).unwrap(), BODY);
+    }
+
+    /// The command after the hook ends GDB unless the hook left the mark of this request, which it
+    /// does as the last step of its installation (R-1 of DBG1_WD_REVIEW_R1.md). GDB runs it on a
+    /// real machine in `owner_windows_gdb_tests.rs`.
+    #[test]
+    fn gdb_ends_after_the_hook_unless_the_hook_marked_its_installation() {
+        let command = installed();
+        assert!(command.starts_with("python exec(\""), "{command}");
+        for part in [
+            "getattr(gdb, 'atc_launch_hook', None) == os.environ['ATC_DEBUGGER_NONCE']",
+            "except BaseException:",
+            "os._exit(9)",
+        ] {
+            assert!(command.contains(part), "{part}: {command}");
+        }
+        // The hook names the same mark and code, and sets the mark after everything else.
+        assert!(BODY.contains(&format!("\nMARK = \"{MARK}\"\n")));
+        assert!(BODY.contains(&format!("\nHOOK_FAILED = {HOOK_FAILED}\n")));
+        let install = &BODY[BODY.find("\ndef install():").unwrap()..];
+        let marked = install.find("setattr(gdb, MARK, session.nonce)").unwrap();
+        for step in [
+            "unset environment",
+            "wrap_all()",
+            "Gate(launch)",
+            "new_thread.connect",
+        ] {
+            assert!(install.find(step).unwrap() < marked, "{step}");
+        }
+        assert_eq!(
+            install[marked..].lines().nth(1).map(str::trim),
+            Some("return launch")
+        );
+    }
+
+    /// Ctrl+C ends the question to GDB at once rather than after its limit, and the process that
+    /// was asked is gone when the check returns (R-3 of DBG1_WD_REVIEW_R1.md).
+    #[test]
+    fn a_check_of_gdb_ends_when_it_is_cancelled_and_leaves_no_process() {
+        let compiler = std::process::Command::new("g++").arg("--version").output();
+        if !compiler.is_ok_and(|output| output.status.success()) {
+            eprintln!("skipped: no C++ compiler");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        // A GDB that never answers. It runs in its own directory and says that it started there.
+        std::fs::write(
+            temp.path().join("hang.cpp"),
+            "#include <windows.h>\n#include <cstdio>\n\
+             int main() { FILE *f = fopen(\"started\", \"w\"); if (f) fclose(f); Sleep(INFINITE); }\n",
+        )
+        .unwrap();
+        let built = std::process::Command::new("g++")
+            .args(["-static", "hang.cpp", "-o", PROGRAM])
+            .current_dir(temp.path())
+            .output()
+            .unwrap();
+        assert!(built.status.success(), "{built:?}");
+        let program = temp.path().join(PROGRAM);
+        let started = temp.path().join("started");
+
+        let begun = std::time::Instant::now();
+        let error = super::probe(&program, &|| started.exists()).unwrap_err();
+        assert!(matches!(error, DebuggerError::Cancelled), "{error:?}");
+        assert!(begun.elapsed() < PROBE_TIMEOUT / 2, "{:?}", begun.elapsed());
+        // Windows keeps the file of a program that runs. Others (a virus scanner) may hold it for
+        // a moment.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while let Err(error) = std::fs::remove_file(&program) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "still in use: {error}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // Cancelled before it starts: nothing is started.
+        let error = super::probe(&program, &|| true).unwrap_err();
+        assert!(matches!(error, DebuggerError::Cancelled), "{error:?}");
     }
 
     #[test]

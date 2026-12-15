@@ -66,6 +66,61 @@ fn other_systems_say_that_there_is_no_debugger_and_create_nothing() {
     assert!(!fixture.temp.path().join("state").exists());
 }
 
+/// The extension on Windows takes the state directory from atc, which makes and checks it as every
+/// command of the debugger does, and names it in the form that GDB gets (DBG1_WINDOWS_SPEC.md 8.1).
+#[cfg(windows)]
+#[test]
+fn the_state_directory_is_made_checked_and_reported_for_the_extension() {
+    let fixture = Fixture::new();
+    let answer = |output: Output| -> serde_json::Value {
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let first = answer(fixture.debugger(&["state"]));
+    assert_eq!(first["status"], "ready", "{first}");
+    assert_eq!(first["protocol"], 2);
+    let directory = PathBuf::from(first["directory"].as_str().unwrap());
+    let canonical = fs::canonicalize(fixture.temp.path().join(r"state\atc\debugger")).unwrap();
+    assert_eq!(
+        directory.to_str().unwrap(),
+        canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap()
+    );
+    for name in ["editors", "requests", "sessions"] {
+        assert!(directory.join(name).is_dir(), "{name}");
+    }
+    // The same place again, checked and not made anew.
+    assert_eq!(answer(fixture.debugger(&["state"])), first);
+
+    // A place that GDB cannot use is refused with the reason, as a start would be.
+    let japanese = fixture.temp.path().join("状態");
+    let output = Command::new(env!("CARGO_BIN_EXE_atc"))
+        .args(["debugger", "state"])
+        .env("LOCALAPPDATA", &japanese)
+        .output()
+        .unwrap();
+    let refused = answer(output);
+    assert_eq!(refused["status"], "rejected", "{refused}");
+    assert!(
+        refused["message"].as_str().unwrap().contains("ASCII"),
+        "{refused}"
+    );
+
+    // A link in place of the directory is not followed: the answer is a refusal.
+    let other = fixture.temp.path().join("other");
+    fs::create_dir(&other).unwrap();
+    let place = fixture.temp.path().join(r"state\atc\debugger\sessions");
+    fs::remove_dir(&place).unwrap();
+    let made = Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .args([&place, &other])
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let refused = answer(fixture.debugger(&["state"]));
+    assert_eq!(refused["status"], "rejected", "{refused}");
+    assert!(fs::read_dir(&other).unwrap().next().is_none());
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
     use super::*;
@@ -154,6 +209,15 @@ mod macos {
             "1",
         ]);
         assert!(!error.is_empty());
+        // The extension on macOS finds the state itself; atc names the same place.
+        let output = fixture.debugger(&["state"]);
+        assert!(output.status.success());
+        let answer: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(answer["status"], "ready", "{answer}");
+        assert_eq!(
+            PathBuf::from(answer["directory"].as_str().unwrap()),
+            fixture.temp.path().join("state/atc/debugger")
+        );
         // The editor counts the adapters of a session from 1. Anything else is a usage error,
         // which has its own exit code.
         let output = fixture.debugger(&[

@@ -97,7 +97,7 @@ fn start_with(
         notify(&warning);
     }
     #[cfg(windows)]
-    let gdb = adapter::check_environment(kind, &request.runner.cpp_compiler)?;
+    let gdb = adapter::check_environment(kind, &request.runner.cpp_compiler, is_cancelled)?;
     #[cfg(windows)]
     gdb.warnings.iter().for_each(|warning| notify(warning));
     // Before anything is made: a configuration that is not supported is never let in (S-9).
@@ -1407,6 +1407,54 @@ pub(crate) fn check_request(session: &SessionId) -> String {
         },
     };
     serde_json::to_string(&answer).expect("strings and numbers serialize")
+}
+
+/// Tells an editor extension where the state directory of the debugger is, or why it cannot be used.
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+enum State {
+    Ready {
+        protocol: u32,
+        directory: std::path::PathBuf,
+    },
+    Rejected {
+        protocol: u32,
+        message: String,
+    },
+}
+
+/// The JSON answer of `atc debugger state`. It opens the state directory as every other command of
+/// the debugger does: what is missing is created, and what is there is checked and never repaired.
+/// On Windows the extension takes the directory from this answer and does not decide the place, the
+/// creation, or the access itself, which Node.js cannot check (DBG1_WINDOWS_SPEC.md 8.1).
+pub(crate) fn state_answer() -> String {
+    let directory = Store::open()
+        .map_err(|error| format!("the debugger state cannot be used: {error}"))
+        .and_then(|store| reported_state(&store));
+    let answer = match directory {
+        Ok(directory) => State::Ready {
+            protocol: PROTOCOL,
+            directory,
+        },
+        Err(message) => State::Rejected {
+            protocol: PROTOCOL,
+            message,
+        },
+    };
+    serde_json::to_string(&answer).expect("strings and numbers serialize")
+}
+
+/// The state directory as the extension is to name it.
+#[cfg(target_os = "macos")]
+fn reported_state(store: &Store) -> Result<std::path::PathBuf, String> {
+    Ok(store.root.path().to_path_buf())
+}
+
+/// The state directory as the extension is to name it: in the form for tools, which is the form that
+/// the extension's `realpathSync.native` gives and the one that GDB is given.
+#[cfg(windows)]
+fn reported_state(store: &Store) -> Result<std::path::PathBuf, String> {
+    windows::state_directory(store)
 }
 
 fn claimable(store: &Store, session: &SessionId) -> Result<(), String> {

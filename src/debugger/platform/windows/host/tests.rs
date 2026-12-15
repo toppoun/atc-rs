@@ -39,8 +39,11 @@ const GO: &str = "ATC_TEST_HOST_GO";
 const ACCOUNT: &str = "ATC_TEST_HOST_ACCOUNT";
 /// How long the host waits for the owner, in milliseconds.
 const READY: &str = "ATC_TEST_HOST_READY_MS";
-/// `missing`: the adapter is a file that does not exist. `session`: it runs in the session.
+/// `missing`: the adapter is a file that does not exist. `session`: it runs in the session, also
+/// named otherwise. `nowhere`: it runs in a directory that does not exist.
 const PROGRAM: &str = "ATC_TEST_HOST_PROGRAM";
+/// A junction in the temporary directory to the state base.
+const JUNCTION: &str = "state through a junction";
 /// The working directory of the adapter.
 const WORK: &str = "ATC_TEST_HOST_WORK";
 /// What the adapter is told of its generation.
@@ -81,8 +84,18 @@ impl Adapter for StandIn {
             Some("missing") => self.work.join("missing.exe"),
             _ => std::env::current_exe()?,
         };
+        let session = granted.directory.root.path();
+        let temp = self.work.parent().unwrap();
         let directory = match self.program.as_deref() {
-            Some("session") => granted.directory.root.path().to_path_buf(),
+            Some("session") => session.to_path_buf(),
+            // The same directory, named otherwise (R-4 of DBG1_WD_REVIEW_R1.md).
+            Some("session in other letters") => {
+                PathBuf::from(session.to_str().unwrap().to_uppercase()).join("io")
+            }
+            Some("session through a junction") => temp
+                .join(JUNCTION)
+                .join(session.strip_prefix(temp.join("state")).unwrap()),
+            Some("nowhere") => self.work.join("nowhere"),
             _ => self.work.clone(),
         };
         let test = format!("{module}::adapter_helper");
@@ -366,6 +379,17 @@ impl Fixture {
     }
 
     fn start(&self, options: &[(&str, &str)]) -> Started {
+        Started::spawn(self.command(options))
+    }
+
+    /// A host that the editor starts in `directory`.
+    fn start_in(&self, options: &[(&str, &str)], directory: &Path) -> Started {
+        let mut command = self.command(options);
+        command.current_dir(directory);
+        Started::spawn(command)
+    }
+
+    fn command(&self, options: &[(&str, &str)]) -> Command {
         let mut command = Helper::command(module_path!(), "host_helper");
         command
             .env(BASE, &self.base)
@@ -375,7 +399,17 @@ impl Fixture {
         for (name, value) in options {
             command.env(name, value);
         }
-        Started::spawn(command)
+        command
+    }
+
+    /// The state base, also through a junction (`JUNCTION`).
+    fn make_junction(&self) {
+        let made = Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([self.temp.path().join(JUNCTION), self.base.clone()])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
     }
 
     /// Lets a host that waits at a stage go on.
@@ -670,6 +704,31 @@ fn a_host_whose_session_does_not_fit_takes_no_number() {
     let fixture = Fixture::new();
     fixture.dir().root.publish(STOP, &json!({})).unwrap();
     refused(&fixture, &[], "ending");
+
+    // A host that works in the session, also when the editor names it otherwise (R-4 of
+    // DBG1_WD_REVIEW_R1.md).
+    let fixture = Fixture::new();
+    fixture.make_junction();
+    let session = fixture.dir().root.path().to_path_buf();
+    let state = fixture.temp.path().join("state");
+    for working in [
+        session.clone(),
+        PathBuf::from(session.to_str().unwrap().to_uppercase()).join("io"),
+        fixture
+            .temp
+            .path()
+            .join(JUNCTION)
+            .join(session.strip_prefix(&state).unwrap()),
+    ] {
+        let mut host = fixture.start_in(&[], &working);
+        let error = host.ended().unwrap_err();
+        assert!(
+            error.contains("would run in the directory of the session"),
+            "{working:?}: {error}"
+        );
+        assert!(fixture.dir().adapters.names().unwrap().is_empty());
+        assert!(host.stages().is_empty());
+    }
 }
 
 /// Answers `request` with a permission in its job, after `change`.
@@ -906,12 +965,23 @@ fn a_host_that_cannot_use_its_job_starts_nothing() {
     assert_eq!(not_started(&fixture, &mut host, "was changed").job, None);
     assert_eq!(proven(fixture.settle(&watched)).members(), 0);
 
-    // The adapter cannot be started, or would run in the session directory: the job was open.
+    // The adapter cannot be started, or would run in the session directory, however it is named, or
+    // in one that cannot be compared with it: the job was open.
     for (program, expected) in [
         ("missing", "cannot be started"),
-        ("session", "in the session directory"),
+        ("session", "in the directory of the session"),
+        (
+            "session in other letters",
+            "in the directory of the session",
+        ),
+        (
+            "session through a junction",
+            "in the directory of the session",
+        ),
+        ("nowhere", "cannot be shown to run outside"),
     ] {
         let fixture = Fixture::new();
+        fixture.make_junction();
         let mut host = fixture.start(&[(PROGRAM, program)]);
         let watched = fixture.grant(1);
         let result = not_started(&fixture, &mut host, expected);

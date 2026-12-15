@@ -19,15 +19,21 @@ const SCAN_INTERVAL = 2000;
 /** How often a running session looks for the request to stop. */
 const STOP_INTERVAL = 200;
 
+/** How long atc may take to answer `check` and `state`. */
 const CHECK_TIMEOUT = 10000;
 
 /** How long VS Code may take to start the next adapter of a Restart. atc waits as long. */
 const RESTART_LIMIT = 20000;
 
+/** The systems on which atc has a debugger. */
+const SYSTEMS = ["darwin", "win32"];
+
 /**
  * @typedef {object} Session
  * @property {protocol.Notices} notices
  * @property {string} directory
+ * @property {string} adapter The kind of debug adapter that the request named.
+ * @property {adapters.Place} place
  * @property {number} starts Adapters that VS Code started for the session so far.
  * @property {boolean} replacing VS Code ends the current adapter for a Restart and starts another one.
  * @property {NodeJS.Timeout} [restartTimer] Ends the session if the next adapter does not come.
@@ -36,18 +42,97 @@ const RESTART_LIMIT = 20000;
  * @property {boolean} stopping
  */
 
+/**
+ * Runs `atc` with `args`. On Windows a name without a directory is looked for in the working
+ * directory before `PATH`, so it runs in the system's directory there, as the host does.
+ * @param {string} executable
+ * @param {string[]} args
+ * @returns {Promise<{ error: Error | null, stdout: string }>}
+ */
+function runAtc(executable, args) {
+  const options = process.platform === "win32" ? { cwd: adapters.systemDirectory() } : {};
+  return new Promise((resolve) => {
+    execFile(executable, args, { timeout: CHECK_TIMEOUT, ...options }, (error, stdout) =>
+      resolve({ error, stdout: String(stdout) }),
+    );
+  });
+}
+
+/** @param {string} executable */
+function missingAtc(executable) {
+  return `VS Code cannot find ${JSON.stringify(executable)}; set "atc.executablePath" to the absolute path of atc`;
+}
+
+/** @param {string} executable */
+function otherAtc(executable) {
+  return `${JSON.stringify(executable)} does not match this version of the extension; check "atc.executablePath"`;
+}
+
+/** Why atc could not be used; the user is told, since the setting of atc may be the cause. */
+class AtcUnusable extends Error {}
+
+/**
+ * Opens the state directory of the debugger on `platform`. On macOS this extension makes and checks
+ * it. On Windows atc does (`atc debugger state`, DBG1_WINDOWS_SPEC.md 8.1), and this takes the place
+ * that atc names: it decides neither the place nor who may use it.
+ * @param {string} platform
+ * @param {string} executable
+ * @param {{ environment?: NodeJS.ProcessEnv, home?: string }} [options]
+ * @returns {Promise<protocol.State>}
+ */
+async function openStateFor(platform, executable, { environment, home } = {}) {
+  if (platform !== "win32") return protocol.openState(protocol.stateDirectory(environment, home));
+  const { error, stdout } = await runAtc(executable, ["debugger", "state"]);
+  if (protocol.codeOf(error) === "ENOENT") throw new AtcUnusable(missingAtc(executable));
+  let answer;
+  try {
+    answer = JSON.parse(stdout);
+  } catch {
+    // An atc without this command prints a usage error instead.
+  }
+  if (error || answer?.protocol !== protocol.PROTOCOL) throw new AtcUnusable(otherAtc(executable));
+  if (answer.status !== "ready" || typeof answer.directory !== "string") {
+    throw new AtcUnusable(`atc cannot use the state of its debugger: ${answer.message}`);
+  }
+  return protocol.adoptState(answer.directory);
+}
+
+/** Whether `inner` is `outer` or inside it, as paths of this system compare. @param {string} outer @param {string} inner */
+function contains(outer, inner) {
+  const relative = path.relative(outer, inner);
+  return relative === "" || (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`));
+}
+
+/** @param {string} left @param {string} right */
+function samePath(left, right) {
+  return path.relative(left, right) === "";
+}
+
+/**
+ * Whether `file` exists, without following it. `undefined` when that cannot be told.
+ * @param {string} file
+ */
+function exists(file) {
+  try {
+    fs.lstatSync(file);
+    return true;
+  } catch (error) {
+    return protocol.codeOf(error) === "ENOENT" ? false : undefined;
+  }
+}
+
 class Receiver {
   /**
    * @param {typeof import("vscode")} vscode
-   * @param {{ version: string, location?: ReturnType<typeof protocol.stateDirectory>, log?: (line: string) => void, restartLimit?: number }} options
+   * @param {{ version: string, state: protocol.State, log?: (line: string) => void, restartLimit?: number }} options
    */
-  constructor(vscode, { version, location = protocol.stateDirectory(), log = () => {}, restartLimit = RESTART_LIMIT }) {
+  constructor(vscode, { version, state, log = () => {}, restartLimit = RESTART_LIMIT }) {
     this.vscode = vscode;
     this.version = version;
     this.log = log;
     this.restartLimit = restartLimit;
     this.instance = `${process.pid}-${crypto.randomBytes(8).toString("hex")}`;
-    this.state = protocol.openState(location);
+    this.state = state;
     /** @type {Map<string, Session>} Sessions that this window claimed and that have not ended. */
     this.sessions = new Map();
     /** @type {Set<string>} Requests that were answered or belong to another window. */
@@ -135,10 +220,14 @@ class Receiver {
       });
   }
 
-  /** The innermost folder that contains the contest. @param {string} contestDirectory */
+  /**
+   * The innermost folder that contains the contest. Paths are compared as the system does, so
+   * neither another drive nor a directory with a longer name counts, and on Windows letter case
+   * does not matter. @param {string} contestDirectory
+   */
   folderOf(contestDirectory) {
     return this.folders()
-      .filter(({ real }) => contestDirectory === real || contestDirectory.startsWith(real.replace(/\/*$/, "/")))
+      .filter(({ real }) => contains(real, contestDirectory))
       .sort((left, right) => right.real.length - left.real.length)[0];
   }
 
@@ -163,12 +252,27 @@ class Receiver {
 
   /** @param {string} id */
   async receive(id) {
-    const request = protocol.parseRequest(protocol.read(path.join(this.state.requests, `${id}.json`)), id);
-    const place = request && this.folderOf(request.contestDirectory);
+    let value;
+    try {
+      value = protocol.read(path.join(this.state.requests, `${id}.json`));
+    } catch (error) {
+      // A request that cannot be read now is read again at the next look.
+      if (!(error instanceof protocol.InvalidFile)) this.seen.delete(id);
+      throw error;
+    }
+    const request = protocol.parseRequest(value, id);
+    const folder = request && this.folderOf(request.contestDirectory);
     // Not a request of this version, or one for another window.
-    if (!request || !place) return;
+    if (!request || !folder) return;
 
     const directory = path.join(this.state.sessions, id);
+    /** @type {adapters.Place} */
+    const place = {
+      session: id,
+      sessionDirectory: directory,
+      contestDirectory: request.contestDirectory,
+      shownDirectory: path.join(folder.shown, path.relative(folder.real, request.contestDirectory)),
+    };
     const problem = this.problemOf(request, place) ?? (await this.check(id));
     if (problem !== undefined) {
       this.log(`request ${id} refused: ${problem}`);
@@ -181,26 +285,25 @@ class Receiver {
     const session = {
       notices: new protocol.Notices(directory),
       directory,
+      adapter: request.adapter,
+      place,
       starts: 0,
       replacing: false,
       stopping: false,
       timer: setInterval(() => this.stopIfAsked(id), STOP_INTERVAL),
     };
     this.sessions.set(id, session);
-    const configuration = adapters.configuration(request, {
-      sessionDirectory: directory,
-      contestDirectory: request.contestDirectory,
-      shownDirectory: place.shown + request.contestDirectory.slice(place.real.length),
-    });
+    const configuration = adapters.configuration(request, place);
     let message = "VS Code did not start the debug session";
     let started = false;
     try {
       // The program was built already, so saving files now would only make them differ.
-      started = await this.vscode.debug.startDebugging(place.folder, configuration, { suppressSaveBeforeStart: true });
+      started = await this.vscode.debug.startDebugging(folder.folder, configuration, { suppressSaveBeforeStart: true });
     } catch (error) {
       message = String(error);
     }
-    if (!started) {
+    // Unless the session was ended meanwhile, which said so already.
+    if (!started && this.sessions.get(id) === session) {
       session.notices.send(session.starts, "startFailed", { message });
       this.forget(id);
     }
@@ -209,21 +312,23 @@ class Receiver {
   /**
    * Why this window cannot run a request that belongs to it.
    * @param {protocol.Request} request
-   * @param {{ shown: string, real: string }} place
+   * @param {adapters.Place} place
    */
   problemOf(request, place) {
     if (!adapters.isKnown(request.adapter)) {
       return `this version of the extension does not know the debug adapter ${JSON.stringify(request.adapter)}`;
     }
-    const shown = place.shown + request.source.slice(place.real.length);
+    const problem = adapters.problemOf(request, place);
+    if (problem !== undefined) return problem;
+    const shown = path.join(place.shownDirectory, path.basename(request.source));
     const unsaved = this.vscode.workspace.textDocuments.some(
-      (document) => document.isDirty && [shown, request.source].includes(document.uri.fsPath),
+      (document) => document.isDirty && [shown, request.source].some((file) => samePath(file, document.uri.fsPath)),
     );
     return unsaved ? `${path.basename(request.source)} has unsaved changes in VS Code; save it first` : undefined;
   }
 
   executable() {
-    return this.vscode.workspace.getConfiguration("atc").get("executablePath", "atc") || "atc";
+    return executableOf(this.vscode);
   }
 
   /**
@@ -232,27 +337,18 @@ class Receiver {
    * @param {string} id
    * @returns {Promise<string | undefined>}
    */
-  check(id) {
+  async check(id) {
     const executable = this.executable();
-    return new Promise((resolve) => {
-      execFile(executable, ["debugger", "check", "--session", id], { timeout: CHECK_TIMEOUT }, (error, stdout) => {
-        if (protocol.codeOf(error) === "ENOENT") {
-          resolve(`VS Code cannot find ${JSON.stringify(executable)}; set "atc.executablePath" to the absolute path of atc`);
-          return;
-        }
-        let answer;
-        try {
-          answer = JSON.parse(stdout);
-        } catch {
-          // An atc without the debugger prints a usage error instead.
-        }
-        if (error || answer?.protocol !== protocol.PROTOCOL) {
-          resolve(`${JSON.stringify(executable)} does not match this version of the extension; check "atc.executablePath"`);
-        } else {
-          resolve(answer.status === "ready" ? undefined : String(answer.message));
-        }
-      });
-    });
+    const { error, stdout } = await runAtc(executable, ["debugger", "check", "--session", id]);
+    if (protocol.codeOf(error) === "ENOENT") return missingAtc(executable);
+    let answer;
+    try {
+      answer = JSON.parse(stdout);
+    } catch {
+      // An atc without the debugger prints a usage error instead.
+    }
+    if (error || answer?.protocol !== protocol.PROTOCOL) return otherAtc(executable);
+    return answer.status === "ready" ? undefined : String(answer.message);
   }
 
   /** Only sessions of atc can be started. @param {import("vscode").DebugConfiguration} configuration */
@@ -264,7 +360,7 @@ class Receiver {
 
   /**
    * Starts the host of an adapter: for the debug session, and again for each Restart in which VS Code
-   * replaces the adapter.
+   * replaces the adapter. Each call is the next adapter of the session.
    * @param {import("vscode").DebugSession} debugSession
    */
   describe(debugSession) {
@@ -273,15 +369,25 @@ class Receiver {
     if (!session) throw new Error("this debug session was not started by atc");
     clearTimeout(session.restartTimer);
     session.replacing = false;
-    // VS Code ignores a Stop between two adapters, so atc's request to stop is carried out here.
-    if (session.stopping || this.isAskedToStop(session)) throw new Error("atc ended the debug session");
-    session.debugSession = debugSession;
-    session.starts += 1;
-    return new this.vscode.DebugAdapterExecutable(
-      this.executable(),
-      ["debugger", "adapter-host", "--session", id, "--instance", this.instance, "--start", String(session.starts)],
-      { cwd: session.directory },
-    );
+    try {
+      // VS Code ignores a Stop between two adapters, so atc's request to stop is carried out here.
+      // What cannot be looked at cannot show that the session goes on.
+      if (session.stopping || this.isAskedToStop(session) !== false) throw new Error("atc ended the debug session");
+      const adapter = new this.vscode.DebugAdapterExecutable(
+        this.executable(),
+        ["debugger", "adapter-host", "--session", id, "--instance", this.instance, "--start", String(session.starts + 1)],
+        { cwd: adapters.hostDirectory(session.adapter, session.place) },
+      );
+      session.debugSession = debugSession;
+      session.starts += 1;
+      return adapter;
+    } catch (error) {
+      // No adapter comes any more, and VS Code does not always say that its debug session ended:
+      // nothing of the session stays here (L-2 of DBG1_WB_REVIEW_R1.md).
+      session.notices.send(session.starts + 1, "ended");
+      this.forget(id);
+      throw error;
+    }
   }
 
   /**
@@ -298,9 +404,13 @@ class Receiver {
     let restarts = 0;
     let disconnecting = false;
     let replaced = false;
+    // The adapter failed or ended by itself (its host, or GDB). What the editor asks of it afterwards
+    // is how VS Code cleans up, not a Stop or a Restart, and atc must not take it for one: an end
+    // that was a failure would look like a Stop (DBG1_WINDOWS_SPEC.md 2.5).
+    let failed = false;
     return {
       onWillReceiveMessage: (message) => {
-        if (message.type !== "request" || replaced) return;
+        if (message.type !== "request" || replaced || failed) return;
         if (message.command === "restart") {
           // The adapter starts the program again itself.
           restarts += 1;
@@ -321,19 +431,32 @@ class Receiver {
           session.notices.send(start, "exited", { restarts, exitCode: message.body?.exitCode ?? 0 });
         }
       },
+      onError: () => {
+        failed = true;
+      },
+      onExit: () => {
+        failed = true;
+      },
     };
   }
 
-  /** @param {Session} session */
+  /**
+   * Whether atc asked to end the session: with a file, or by being gone together with the session.
+   * `undefined` when that cannot be told.
+   * @param {Session} session
+   */
   isAskedToStop(session) {
-    return fs.existsSync(path.join(session.directory, "stop.json")) || !fs.existsSync(session.directory);
+    const stop = exists(path.join(session.directory, "stop.json"));
+    const there = exists(session.directory);
+    if (stop === true || there === false) return true;
+    return stop === undefined || there === undefined ? undefined : false;
   }
 
-  /** atc asks with a file, or by being gone together with the session. @param {string} id */
+  /** @param {string} id */
   stopIfAsked(id) {
     const session = this.sessions.get(id);
     if (!session?.debugSession || session.stopping) return;
-    if (this.isAskedToStop(session)) {
+    if (this.isAskedToStop(session) === true) {
       session.stopping = true;
       Promise.resolve(this.vscode.debug.stopDebugging(session.debugSession)).catch((error) => this.log(`stop: ${error}`));
     }
@@ -370,4 +493,54 @@ class Receiver {
   }
 }
 
-module.exports = { Receiver };
+/** @param {typeof import("vscode")} vscode */
+function executableOf(vscode) {
+  return vscode.workspace.getConfiguration("atc").get("executablePath", "atc") || "atc";
+}
+
+/**
+ * Receives the requests of atc in this window once the state directory is open. If it cannot be
+ * opened, says why, and tries again when `atc.executablePath` changes.
+ * @param {typeof import("vscode")} vscode
+ * @param {{ version: string, log: (line: string) => void, error: (line: string) => void, platform?: string,
+ *   environment?: NodeJS.ProcessEnv, restartLimit?: number }} options
+ */
+function activate(vscode, { version, log, error, platform = process.platform, environment, restartLimit }) {
+  /** @type {Receiver | undefined} */
+  let receiver;
+  /** @type {Promise<void> | undefined} */
+  let opening;
+  let disposed = false;
+  const open = async () => {
+    const executable = executableOf(vscode);
+    try {
+      const state = await openStateFor(platform, executable, { environment });
+      if (disposed || receiver) return;
+      receiver = new Receiver(vscode, { version, state, log, restartLimit });
+      receiver.start();
+    } catch (failure) {
+      error(`atc debug requests cannot be received: ${/** @type {Error} */ (failure).message}`);
+      if (failure instanceof AtcUnusable) void vscode.window.showWarningMessage(`atc Debugger: ${failure.message}`);
+    }
+  };
+  const begin = () => {
+    opening ??= open().finally(() => {
+      opening = undefined;
+    });
+    return opening;
+  };
+  const watch = vscode.workspace.onDidChangeConfiguration((event) => {
+    if (!receiver && event.affectsConfiguration("atc.executablePath")) void begin();
+  });
+  return {
+    ready: SYSTEMS.includes(platform) ? begin() : Promise.resolve(),
+    receiver: () => receiver,
+    dispose() {
+      disposed = true;
+      watch.dispose();
+      receiver?.dispose();
+    },
+  };
+}
+
+module.exports = { Receiver, activate, contains, openStateFor };

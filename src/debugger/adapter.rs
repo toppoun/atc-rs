@@ -18,8 +18,8 @@ pub(crate) enum AdapterKind {
     /// Apple's `lldb-dap` from the Command Line Tools or Xcode.
     LldbDap,
     /// GDB's own debug adapter (DBG1_WINDOWS_SPEC.md 1). Everything that starts and checks it is
-    /// there, but [`select`] does not choose it until the editor extension supports Windows (DBG1-WE)
-    /// and the checks of DBG1-WF are done; until then only tests start sessions with it.
+    /// there, and the editor extension supports it (DBG1-WE), but [`select`] does not choose it until
+    /// the checks of DBG1-WF are done; until then only tests start sessions with it.
     #[cfg(windows)]
     Gdb,
 }
@@ -151,13 +151,14 @@ mod system {
     use super::{AdapterKind, DebuggerError, gdb, wording};
 
     /// Finds the adapter for programs that `compiler` builds, and checks what it can do, before
-    /// anything is made.
+    /// anything is made. `is_cancelled` ends the check early.
     pub(in crate::debugger) fn check_environment(
         kind: AdapterKind,
         compiler: &str,
+        is_cancelled: &dyn Fn() -> bool,
     ) -> Result<gdb::Gdb, DebuggerError> {
         match kind {
-            AdapterKind::Gdb => gdb::check(compiler),
+            AdapterKind::Gdb => gdb::check(compiler, is_cancelled),
             AdapterKind::LldbDap => Err(DebuggerError::Unsupported(wording::UNAVAILABLE.into())),
         }
     }
@@ -180,7 +181,10 @@ pub(super) use gdb::{
 };
 
 #[cfg(all(test, windows))]
-pub(super) use gdb::{HOOK_FAILED, tests::launch_hook_with as gdb_launch_hook_with};
+pub(super) use gdb::{
+    HOOK_FAILED,
+    tests::{launch_hook_body as gdb_launch_hook_body, launch_hook_with as gdb_launch_hook_with},
+};
 
 #[cfg(test)]
 mod tests {

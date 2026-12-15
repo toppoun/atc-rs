@@ -1449,7 +1449,7 @@ impl Bare {
             .output()
             .unwrap();
         assert!(compiled.status.success(), "{compiled:?}");
-        let gdb = adapter::check_environment(AdapterKind::Gdb, "g++")
+        let gdb = adapter::check_environment(AdapterKind::Gdb, "g++", &|| false)
             .unwrap()
             .program;
         Self {
@@ -1481,8 +1481,13 @@ impl Bare {
     fn gdb(&self, hook: &str, environment: &[(OsString, OsString)]) -> (Child, Dap) {
         let file = self.root.join("hook.py");
         std::fs::write(&file, hook).unwrap();
+        self.gdb_with(&file, environment)
+    }
+
+    /// GDB with whatever has the path `file`, started as the host starts it.
+    fn gdb_with(&self, file: &Path, environment: &[(OsString, OsString)]) -> (Child, Dap) {
         let mut child = Command::new(&self.gdb)
-            .args(adapter::gdb_arguments(&file))
+            .args(adapter::gdb_arguments(file))
             .env_remove("PATH")
             .envs(environment.iter().map(|(name, value)| (name, value)))
             .current_dir(&self.root)
@@ -1497,6 +1502,15 @@ impl Bare {
 
     /// Starts the program, with its streams in files of the temporary directory.
     fn launch(&self, dap: &mut Dap) {
+        let (launch, done) = self.begin(dap);
+        dap.response(done);
+        let launched = dap.response(launch);
+        assert_eq!(launched["success"], true, "{launched}");
+    }
+
+    /// Asks for the start of the program without waiting for the answers: the numbers of `launch`
+    /// and of `configurationDone`.
+    fn begin(&self, dap: &mut Dap) -> (i64, i64) {
         dap.request(
             "initialize",
             json!({"clientID": "atc-test", "adapterID": "atc", "pathFormat": "path"}),
@@ -1507,9 +1521,7 @@ impl Bare {
             json!({"program": self.root.join(PROGRAM), "args": "< in.txt > out.txt 2> err.txt",
                    "cwd": self.root}),
         );
-        dap.request("configurationDone", json!({}));
-        let launched = dap.response(launch);
-        assert_eq!(launched["success"], true, "{launched}");
+        (launch, dap.send("configurationDone", json!({})))
     }
 
     fn record<T: serde::de::DeserializeOwned>(&self, kind: &str) -> Option<T> {
@@ -1620,10 +1632,14 @@ fn gdb_the_hook_keeps_the_program_before_main_without_a_permission() {
 }
 
 /// A hook that cannot be installed for any reason ends GDB with exit code 9 before it reads the
-/// debug protocol, so the program is never made (DBG1_WINDOWS_SPEC.md 5.2, item 5).
+/// debug protocol, so the program is never made (DBG1_WINDOWS_SPEC.md 5.2, item 5). That includes a
+/// hook that GDB cannot read at all, which GDB itself only warns about, and one that did everything
+/// but leave its mark: the command after it ends GDB then (R-1 of DBG1_WD_REVIEW_R1.md).
 #[test]
 #[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
 fn gdb_a_hook_that_cannot_be_installed_ends_gdb_before_a_program_exists() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
     let _quiet = quiet();
     let bare = Bare::new();
     let mut without_nonce = bare.environment();
@@ -1634,21 +1650,60 @@ fn gdb_a_hook_that_cannot_be_installed_ends_gdb_before_a_program_exists() {
             *value = bare.root.join("nowhere").into();
         }
     }
+    let body = adapter::gdb_launch_hook_body();
+    let mark = "setattr(gdb, MARK, session.nonce)";
+    assert_eq!(body.matches(mark).count(), 1);
+    let unmarked = adapter::gdb_launch_hook_with(&body.replace(mark, "pass"));
+    // The mark of another request is no mark of this one.
+    let other = adapter::gdb_launch_hook_with(&body.replace(mark, "setattr(gdb, MARK, 'f' * 32)"));
+    let missing = bare.root.join("missing.py");
+    let directory = bare.root.join("directory.py");
+    std::fs::create_dir(&directory).unwrap();
+    let locked = bare.root.join("locked.py");
+    std::fs::write(&locked, adapter::gdb_launch_hook()).unwrap();
     for (case, hook, environment) in [
         (
             "not Python",
-            adapter::gdb_launch_hook_with("this is (not Python"),
+            Some(adapter::gdb_launch_hook_with("this is (not Python")),
             bare.environment(),
         ),
         (
             "raises",
-            adapter::gdb_launch_hook_with("raise RuntimeError('the hook is broken')"),
+            Some(adapter::gdb_launch_hook_with(
+                "raise RuntimeError('the hook is broken')",
+            )),
             bare.environment(),
         ),
-        ("no nonce", adapter::gdb_launch_hook(), without_nonce),
-        ("no session", adapter::gdb_launch_hook(), without_session),
+        ("no nonce", Some(adapter::gdb_launch_hook()), without_nonce),
+        (
+            "no session",
+            Some(adapter::gdb_launch_hook()),
+            without_session,
+        ),
+        ("no mark", Some(unmarked), bare.environment()),
+        (
+            "the mark of another request",
+            Some(other),
+            bare.environment(),
+        ),
+        ("missing", None, bare.environment()),
+        ("a directory", None, bare.environment()),
+        ("cannot be read", None, bare.environment()),
     ] {
-        let (mut gdb, mut dap) = bare.gdb(&hook, &environment);
+        // Nobody else may open it while GDB starts.
+        let _held = (case == "cannot be read").then(|| {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&locked)
+                .unwrap()
+        });
+        let (mut gdb, mut dap) = match (case, hook) {
+            (_, Some(hook)) => bare.gdb(&hook, &environment),
+            ("missing", None) => bare.gdb_with(&missing, &environment),
+            ("a directory", None) => bare.gdb_with(&directory, &environment),
+            _ => bare.gdb_with(&locked, &environment),
+        };
         // An editor would go on with the protocol; nothing takes it.
         dap.send(
             "initialize",
@@ -1661,12 +1716,95 @@ fn gdb_a_hook_that_cannot_be_installed_ends_gdb_before_a_program_exists() {
         dap.send("configurationDone", json!({}));
         let status = until("the end of GDB", WAIT, || gdb.try_wait().unwrap());
         assert_eq!(status.code(), Some(adapter::HOOK_FAILED), "{case}");
+        // GDB never spoke the debug protocol.
+        assert!(dap.closed(WAIT), "{case}");
+        assert!(
+            dap.responses.is_empty() && dap.events.is_empty(),
+            "{case}: {:?} {:?}",
+            dap.responses,
+            dap.events
+        );
         assert!(bare.record::<Launched>("launched").is_none(), "{case}");
         assert!(!bare.reached_main(), "{case}");
         eprintln!(
             "{case}: GDB ended with {status:?}, failed: {:?}",
             bare.record::<Failed>("failed")
         );
+    }
+}
+
+/// A hook that must keep a program from running but can neither identify it nor have it ended ends
+/// GDB, also when it cannot write why either (R-5 of DBG1_WD_REVIEW_R1.md). The faults are put into
+/// the hook of the product, which runs as it is otherwise.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_a_hook_that_cannot_end_a_program_ends_gdb_also_without_a_record() {
+    let _quiet = quiet();
+    let body = adapter::gdb_launch_hook_body();
+    let last = "\nLAUNCH = install()\n";
+    assert!(body.ends_with(last));
+    // No process can be opened (to identify it or to end it), or only none to end it. And no
+    // record of the failure can be written.
+    let faults = |refused: &str| {
+        format!(
+            "\nclass Refusing:\n    def __getattr__(self, name):\n        return getattr(REAL, name)\n\
+             \n    def OpenProcess(self, access, inherit, pid):\n        \
+             return None if access & ({refused}) else REAL.OpenProcess(access, inherit, pid)\n\
+             \n\nREAL = KERNEL32\nKERNEL32 = Refusing()\nPUBLISH = Session.publish\n\
+             \n\ndef publish(self, kind, **value):\n    if kind == 'failed':\n        \
+             raise OSError('injected: the record cannot be written')\n    \
+             return PUBLISH(self, kind, **value)\n\n\nSession.publish = publish\n"
+        )
+    };
+    for (case, refused) in [
+        // It fails when the program exists, before it was recorded.
+        (
+            "unidentified",
+            "PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE",
+        ),
+        // It is recorded; the owner refuses it, and it cannot be ended.
+        ("not ended", "PROCESS_TERMINATE"),
+    ] {
+        let bare = Bare::new();
+        let hook = format!(
+            "{}{}{last}",
+            &body[..body.len() - last.len()],
+            faults(refused)
+        );
+        let (mut gdb, mut dap) =
+            bare.gdb(&adapter::gdb_launch_hook_with(&hook), &bare.environment());
+        // GDB may end before it answers.
+        bare.begin(&mut dap);
+        let program = if case == "not ended" {
+            let launched = bare.launched();
+            let program = Process::find(launched.process).unwrap().unwrap();
+            bare.go(&bare.nonce, false, "refused by the test");
+            Some(program)
+        } else {
+            None
+        };
+        let status = until("the end of GDB", WAIT, || gdb.try_wait().unwrap());
+        assert_eq!(status.code(), Some(adapter::HOOK_FAILED), "{case}");
+        assert!(bare.record::<Failed>("failed").is_none(), "{case}");
+        assert_eq!(
+            bare.record::<Launched>("launched").is_some(),
+            case == "not ended",
+            "{case}"
+        );
+        // The system ends the program with its debugger. Nothing depends on that: atc's job of the
+        // adapter proves the end, which these tests leave out. A program that went on would have
+        // reached main.
+        if let Some(program) = program {
+            let ended = program.wait(WAIT).unwrap();
+            if !ended {
+                terminate(&program, 1);
+            }
+            assert!(ended, "{case}: the program still runs");
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!bare.reached_main(), "{case}");
+        assert!(dap.closed(WAIT), "{case}");
+        eprintln!("{case}: GDB ended with {status:?}");
     }
 }
 

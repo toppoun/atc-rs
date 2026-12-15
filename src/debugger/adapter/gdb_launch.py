@@ -12,7 +12,9 @@ wraps it), and every adapter runs one generation of the program. It
    only once the owner has answered this request with `go`. Without that answer, with a refusal,
    when the owner is gone, or for any process other than the one that it recorded, it records why
    in `gen/<n>.failed.json`, ends that process, and keeps it stopped where it is: the program never
-   runs past the start of `main` without the permission.
+   runs past the start of `main` without the permission. If that process cannot be identified or
+   the system does not take the order to end it, GDB ends at once instead, whether or not the
+   record could be written.
 
 A breakpoint of the user at the same place still stops, and so do breakpoints in constructors,
 which run before `main`. The answer is looked for only once `main` is reached, so a long stop
@@ -21,7 +23,9 @@ before it does not count against its limit. What runs before `main` is not check
 
 GDB goes on after an error in a script that it runs, and it would run the program without the
 check. So whatever keeps this from being installed is raised, after it was recorded if it could be,
-and the wrapper ends GDB at once.
+and the wrapper ends GDB at once. GDB also goes on when it cannot read this file at all, so the last
+step of the installation is a mark, and the command that GDB runs after this file ends it without
+the mark (`INSTALLED` in `gdb.rs`).
 
 The host passes the session in ATC_DEBUGGER_* variables.
 """
@@ -35,6 +39,9 @@ from ctypes import wintypes
 import gdb
 
 PREFIX = "ATC_DEBUGGER_"
+# The attribute of the module `gdb` that says that the hook was installed completely, with the nonce
+# of the request (`INSTALLED` in `gdb.rs` checks it).
+MARK = "atc_launch_hook"
 GO_SECONDS = 10
 POLL_SECONDS = 0.005
 # How many polls for the answer go by between two looks at the lock of the owner.
@@ -42,6 +49,9 @@ OWNER_EVERY = 4
 MAX_FILE_BYTES = 64 * 1024
 # The exit code of a program that the hook ends before it ran.
 ENDED = 1
+# The exit code of GDB when the hook cannot keep a program from running past the start of main
+# (`HOOK_FAILED` in `gdb.rs`, the same as when the hook cannot be installed).
+HOOK_FAILED = 9
 # 1601-01-01 to 1970-01-01 in units of 100 ns, as Rust has it (`process.rs`, `since_epoch`).
 EPOCH = 116444736000000000
 
@@ -157,15 +167,17 @@ def identify(pid):
 
 
 def end(identity):
-    """Ends the process that `identity` names, if it is still that one."""
+    """Tells the process that `identity` names to end, if it is still that one. Whether the system
+    took that order: only then can the process run no further, also when GDB lets it go on."""
     handle = KERNEL32.OpenProcess(
         PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, False, identity["pid"])
     if not handle:
-        return
+        return False
     try:
         seconds, microseconds = start_time(handle)
-        if (seconds, microseconds) == (identity["startSeconds"], identity["startMicroseconds"]):
-            KERNEL32.TerminateProcess(handle, ENDED)
+        if (seconds, microseconds) != (identity["startSeconds"], identity["startMicroseconds"]):
+            return False
+        return bool(KERNEL32.TerminateProcess(handle, ENDED))
     finally:
         KERNEL32.CloseHandle(handle)
 
@@ -240,9 +252,17 @@ class Launch:
         self.passed = False
         self.failure = None
         self.gate = None
+        self.ended = set()  # The processes that the system was told to end.
 
     def fail(self, message, identity=None):
-        """Records why the program may not run, once, and ends the process. It stays stopped."""
+        """Records why the program may not run, once, and ends the process. It stays stopped.
+
+        The record is published if it can be, but nothing depends on it. What keeps the program
+        from running past this point when the user goes on is that the system took the order to end
+        it. If the process cannot be identified, or the order was not taken, GDB ends at once, and
+        the system ends the program with its debugger. That is no proof that it is gone: atc's job
+        of the adapter proves it, as for every end (DBG1_WINDOWS_SPEC.md 17).
+        """
         if self.failure is None:
             self.failure = message
             recorded = identity or self.program
@@ -250,14 +270,22 @@ class Launch:
                 self.session.publish(
                     "failed", message=message, launched=recorded is not None, process=recorded,
                     pid=recorded["pid"] if recorded else None)
-            except BaseException:  # noqa: BLE001 - the owner also notices a missing answer
+            except BaseException:  # noqa: BLE001 - nothing depends on the record
                 pass
-            gdb.write("atc: the program may not run: %s\n" % message, gdb.STDERR)
-        if identity is not None:
             try:
-                end(identity)
-            except BaseException:  # noqa: BLE001 - the program stays stopped all the same
+                gdb.write("atc: the program may not run: %s\n" % message, gdb.STDERR)
+            except BaseException:  # noqa: BLE001
                 pass
+        key = None if identity is None else (
+            identity["pid"], identity["startSeconds"], identity["startMicroseconds"])
+        if key is not None and key not in self.ended:
+            try:
+                if end(identity):
+                    self.ended.add(key)
+            except BaseException:  # noqa: BLE001 - not ended, which is handled below
+                pass
+        if key is None or key not in self.ended:
+            os._exit(HOOK_FAILED)
 
     def created(self, event):
         """The first thread of the program exists, before any of its code ran."""
@@ -440,6 +468,9 @@ def install():
         # Pending until the debug adapter loads the program.
         launch.gate = Gate(launch)
         gdb.events.new_thread.connect(launch.created)
+        # The very last step. GDB goes on when it cannot read this file at all, so the command after
+        # it ends GDB unless it finds this mark of the request (`INSTALLED` in `gdb.rs`).
+        setattr(gdb, MARK, session.nonce)
         return launch
     except BaseException as error:
         if session is not None:

@@ -20,7 +20,21 @@ const MAX_PENDING_NOTICES = 64;
 const SESSION_ID = /^[0-9a-f]{32}$/;
 
 /**
- * Where atc keeps the state of the debugger. Must match `paths::debugger_state_location`.
+ * What a file is opened with. Windows has neither flag: there `read` checks what it opened instead.
+ */
+const OPEN_FLAGS = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+
+/**
+ * Something that has the name of a protocol file but is none: a link, a directory or anything
+ * else that is no regular file, a file that is too large, or one that is no JSON. Files appear
+ * complete and are never replaced, so it never becomes one. Every other error of `read` says only
+ * that the file cannot be read now.
+ */
+class InvalidFile extends Error {}
+
+/**
+ * Where atc keeps the state of the debugger on macOS. Must match `paths::debugger_state_location`.
+ * On Windows atc names it (`atc debugger state`).
  * @param {NodeJS.ProcessEnv} environment
  * @param {string} home
  */
@@ -40,8 +54,16 @@ function checkDirectory(directory, isPrivate) {
 }
 
 /**
- * Opens the state directory, creating missing private parts of it.
+ * @typedef {object} State
+ * @property {string} editors
+ * @property {string} requests
+ * @property {string} sessions
+ */
+
+/**
+ * Opens the state directory on macOS, creating missing private parts of it.
  * @param {{ base: string, components: string[] }} location
+ * @returns {State}
  */
 function openState({ base, components }) {
   fs.mkdirSync(base, { recursive: true });
@@ -66,30 +88,86 @@ function openState({ base, components }) {
   };
 }
 
+/**
+ * Takes the state directory that atc made and checked on Windows (`atc debugger state`). Node.js
+ * can check neither the owner nor the access list of a directory there, and nothing here claims
+ * to: that atc did is what makes the directory private. This only refuses a place that is no
+ * directory or is a link (Node.js shows a junction as one), and creates nothing.
+ * @param {string} directory
+ * @returns {State}
+ */
+function adoptState(directory) {
+  const directoryOf = (/** @type {string} */ place) => {
+    const status = fs.lstatSync(place);
+    if (!status.isDirectory()) throw new Error(`not a directory of atc: ${place}`);
+    return place;
+  };
+  if (!path.isAbsolute(directory)) throw new Error(`atc named no absolute directory: ${directory}`);
+  directoryOf(directory);
+  return {
+    editors: directoryOf(path.join(directory, "editors")),
+    requests: directoryOf(path.join(directory, "requests")),
+    sessions: directoryOf(path.join(directory, "sessions")),
+  };
+}
+
 /** @param {unknown} error @returns {string | undefined} */
 function codeOf(error) {
   return /** @type {NodeJS.ErrnoException} */ (error)?.code;
 }
 
+/** @param {fs.BigIntStats} status @param {string} file */
+function checkFile(status, file) {
+  if (!status.isFile()) throw new InvalidFile(`not a regular file: ${file}`);
+  if (status.size > MAX_FILE_BYTES) throw new InvalidFile(`larger than ${MAX_FILE_BYTES} bytes: ${file}`);
+}
+
 /**
- * Reads a published file. `undefined` when there is none.
+ * Reads a published file. `undefined` when there is none. A link is never followed: what has the
+ * name is looked at first (`lstat`), and what was opened has to be that same file (`fstat`).
+ * Throws `InvalidFile` for what never becomes a protocol file, and the error as it is when the file
+ * cannot be read now.
  * @param {string} file
  * @returns {unknown}
  */
 function read(file) {
-  let descriptor;
+  let named;
   try {
-    descriptor = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    named = fs.lstatSync(file, { bigint: true });
   } catch (error) {
     if (codeOf(error) === "ENOENT") return undefined;
     throw error;
   }
+  checkFile(named, file);
+  let descriptor;
   try {
-    const status = fs.fstatSync(descriptor);
-    if (!status.isFile() || status.size > MAX_FILE_BYTES) throw new Error(`not a protocol file: ${file}`);
-    return JSON.parse(fs.readFileSync(descriptor, "utf8"));
+    descriptor = fs.openSync(file, OPEN_FLAGS);
+  } catch (error) {
+    if (codeOf(error) === "ENOENT") return undefined;
+    throw error;
+  }
+  let text;
+  try {
+    const opened = fs.fstatSync(descriptor, { bigint: true });
+    checkFile(opened, file);
+    // Something else took the name in between, which a later look tells apart.
+    if (opened.dev !== named.dev || opened.ino !== named.ino) throw new Error(`changed while it was opened: ${file}`);
+    const buffer = Buffer.alloc(MAX_FILE_BYTES + 1);
+    let length = 0;
+    while (length < buffer.length) {
+      const count = fs.readSync(descriptor, buffer, length, buffer.length - length, null);
+      if (count === 0) break;
+      length += count;
+    }
+    if (length > MAX_FILE_BYTES) throw new InvalidFile(`larger than ${MAX_FILE_BYTES} bytes: ${file}`);
+    text = buffer.subarray(0, length).toString("utf8");
   } finally {
     fs.closeSync(descriptor);
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new InvalidFile(`not JSON: ${file}`);
   }
 }
 
@@ -100,7 +178,11 @@ function write(file, value, install) {
   try {
     install(temporary);
   } finally {
-    fs.rmSync(temporary, { force: true });
+    try {
+      fs.rmSync(temporary, { force: true });
+    } catch {
+      // Whether the file was installed decides, not this: nothing reads a temporary name.
+    }
   }
 }
 
@@ -168,11 +250,31 @@ class Notices {
     try {
       const pending = fs.readdirSync(this.directory).length;
       if (pending >= MAX_PENDING_NOTICES) return;
-      if (publish(path.join(this.directory, `${this.next}.json`), { start, event, ...details })) this.next += 1;
+      // A number whose name is taken already holds nothing that this window sent. atc reads it in
+      // its turn, and passes over what is no notice (Q-3), so this goes under the next free number.
+      for (let tries = 0; tries < MAX_PENDING_NOTICES; tries += 1) {
+        const sent = publish(path.join(this.directory, `${this.next}.json`), { start, event, ...details });
+        this.next += 1;
+        if (sent) return;
+      }
     } catch {
-      // atc removes the directory when the session is over. Nobody is left to be told.
+      // atc removes the directory when the session is over. Nobody is left to be told. Any other
+      // error leaves the number to the next notice.
     }
   }
 }
 
-module.exports = { Notices, PROTOCOL, SESSION_ID, codeOf, openState, parseRequest, publish, read, replace, stateDirectory };
+module.exports = {
+  InvalidFile,
+  Notices,
+  PROTOCOL,
+  SESSION_ID,
+  adoptState,
+  codeOf,
+  openState,
+  parseRequest,
+  publish,
+  read,
+  replace,
+  stateDirectory,
+};

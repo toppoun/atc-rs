@@ -1,8 +1,8 @@
 //! `atc debugger`: a provisional front end of the debugger. It resolves what to debug, shows
 //! what happens, and turns Ctrl+C into requests to end the session.
 //!
-//! On Windows, `adapter-host` and `check` work for the editor extension, and `start` is refused
-//! until there is a debug adapter (DBG1-WD); the rest is ready for it.
+//! On Windows, `adapter-host`, `check`, and `state` work for the editor extension, and `start` is
+//! refused until the checks of DBG1-WF are done; the rest is ready for it.
 
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -55,6 +55,10 @@ pub(crate) fn debugger(command: DebuggerCommand) -> Result<ExitCode, AppError> {
         DebuggerCommand::Check { session } => {
             let session = identifier(&session, "session")?;
             println!("{}", debugger::check_request(&session));
+            Ok(ExitCode::SUCCESS)
+        }
+        DebuggerCommand::State => {
+            println!("{}", debugger::state_answer());
             Ok(ExitCode::SUCCESS)
         }
     }

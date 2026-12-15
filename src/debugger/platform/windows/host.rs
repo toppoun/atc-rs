@@ -423,10 +423,8 @@ fn check(
     let own = account?;
     // A process whose working directory is in the session keeps it from being removed.
     let working = std::env::current_dir()?;
-    if working.starts_with(directory.root.path()) {
-        return Err(refused(
-            "the host of the adapter runs in the directory of the session".into(),
-        ));
+    if let Some(problem) = outside_of_session(&working, directory) {
+        return Err(refused(format!("the host of the adapter {problem}")));
     }
     Ok(Checked {
         request,
@@ -434,6 +432,25 @@ fn check(
         own,
         boot,
     })
+}
+
+/// Why a process may not work in `working`, if it may not: it is the session directory or in it, or
+/// that cannot be told. Both are compared as the system resolves them (`fs::canonicalize`), so that
+/// another case of letters, a short name, a junction, or a substituted drive does not make another
+/// place of the same one (R-4 of DBG1_WD_REVIEW_R1.md). A path that cannot be resolved is not taken
+/// for one outside.
+fn outside_of_session(working: &std::path::Path, directory: &SessionDir) -> Option<String> {
+    let resolved = std::fs::canonicalize(working).and_then(|working| {
+        let session = std::fs::canonicalize(directory.root.path())?;
+        Ok(working.starts_with(session))
+    });
+    match resolved {
+        Ok(false) => None,
+        Ok(true) => Some("would run in the directory of the session".into()),
+        Err(error) => Some(format!(
+            "cannot be shown to run outside the directory of the session: {error}"
+        )),
+    }
 }
 
 /// Step 2: takes the first number that no host has used, by creating its lock. The lock of a new
@@ -715,8 +732,8 @@ impl Run<'_> {
                 return not_started(format!("the debug adapter cannot be found: {error}"));
             }
         };
-        if program.directory.starts_with(self.directory.root.path()) {
-            return not_started("the debug adapter would run in the session directory".into());
+        if let Some(problem) = outside_of_session(&program.directory, self.directory) {
+            return not_started(format!("the debug adapter {problem}"));
         }
         let (stdin, stdout, stderr) = (io::stdin(), io::stdout(), io::stderr());
         let launch = Launch {

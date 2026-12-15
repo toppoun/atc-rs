@@ -376,6 +376,11 @@ pub enum DebuggerCommand {
         #[arg(long)]
         session: String,
     },
+
+    /// Create and check the state directory of the debugger, and report it as JSON (used by the
+    /// editor extension on Windows)
+    #[command(hide = true)]
+    State,
 }
 
 #[derive(Args, Debug)]

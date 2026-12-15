@@ -36,11 +36,22 @@ impl fmt::Display for EditorUnavailable {
                 "  code --extensionDevelopmentPath=<atc-rs>/extensions/vscode <contest directory>\n",
                 "Then run this command again.",
             )),
-            Self::NotRunning => formatter.write_str(concat!(
-                "the atc debugger extension is installed, but no VS Code window is running it\n",
-                "Open the contest directory in VS Code, trust the workspace, and run this ",
-                "command again.",
-            )),
+            Self::NotRunning => {
+                formatter.write_str(concat!(
+                    "the atc debugger extension is installed, but no VS Code window is running it\n",
+                    "Open the contest directory in VS Code, trust the workspace, and run this ",
+                    "command again.",
+                ))?;
+                // There the extension runs atc to find the state of the debugger, and it cannot
+                // register without it (DBG1_WINDOWS_SPEC.md 8.1).
+                #[cfg(windows)]
+                formatter.write_str(concat!(
+                    "\nIf VS Code cannot find atc, the extension says so in its output ",
+                    "(\"atc Debugger\"): set \"atc.executablePath\" in the VS Code user settings to ",
+                    "the absolute path of atc.exe, then run this command again.",
+                ))?;
+                Ok(())
+            }
             Self::OtherWorkspace { contest } => write!(
                 formatter,
                 "no VS Code window with the atc debugger extension shows this contest\n\
@@ -193,6 +204,22 @@ mod tests {
         );
         register(&store, "parent", 3, PROTOCOL, &[root]);
         assert_eq!(check(false), Ok(()));
+    }
+
+    /// On Windows the extension needs atc to register, so a window that seems to be missing may be
+    /// one whose VS Code cannot find atc.
+    #[test]
+    fn a_missing_window_names_the_setting_for_atc_only_where_the_extension_needs_atc() {
+        let message = EditorUnavailable::NotRunning.to_string();
+        assert!(
+            message.contains("no VS Code window is running it"),
+            "{message}"
+        );
+        assert_eq!(
+            message.contains("\"atc.executablePath\""),
+            cfg!(windows),
+            "{message}"
+        );
     }
 
     #[test]

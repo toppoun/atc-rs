@@ -158,6 +158,39 @@ impl PrivateDir {
         }
     }
 
+    /// Whether `name` is a regular file, looked at without following a link: not a link, a
+    /// directory, or anything else, and on Windows no reparse point either. `None` when nothing
+    /// has the name.
+    pub(super) fn is_regular_file(&self, name: &str) -> io::Result<Option<bool>> {
+        let metadata = match self.dir.symlink_metadata(name) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        #[cfg(windows)]
+        let is_reparse_point = {
+            use cap_std::fs::MetadataExt as _;
+            metadata.file_attributes() & 0x400 != 0
+        };
+        #[cfg(not(windows))]
+        let is_reparse_point = false;
+        Ok(Some(metadata.is_file() && !is_reparse_point))
+    }
+
+    /// Removes whatever has `name`: a file, a link but never what it names, or a directory with
+    /// everything in it. A missing entry is not an error.
+    pub(super) fn remove_entry(&self, name: &str) -> io::Result<()> {
+        let removed = match self.dir.symlink_metadata(name) {
+            Ok(metadata) if metadata.is_dir() => self.dir.remove_dir_all(name),
+            Ok(_) => self.dir.remove_file_or_symlink(name),
+            Err(error) => Err(error),
+        };
+        match removed {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    }
+
     /// Removes a child directory and everything in it, without following links. Succeeds
     /// only when nothing has this name afterwards.
     pub(super) fn remove_child(&self, name: &str) -> io::Result<()> {

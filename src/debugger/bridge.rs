@@ -408,10 +408,16 @@ impl NoticeReader {
     /// The notices that are there, in order, up to the first that is not there yet.
     ///
     /// Files appear complete, so one whose content is no notice of this version never becomes
-    /// one: it is removed and passed over, as one that carries nothing the session depends on.
+    /// one: it is removed and passed over, as one that carries nothing the session depends on. The
+    /// same holds for whatever has the name of a notice but is no regular file (a link, a
+    /// directory, a reparse point): the extension writes nothing else, and no such entry turns
+    /// into a file under the same name. It is looked at without following it, and removed
+    /// without touching what it names (Q-3 of DBG1_WC4_REVIEW_R1.md).
+    ///
     /// Every other error says nothing about the notice (it may be open in another program for a
     /// moment): it stays, its number stays the next one, and it is read again the next time, like
-    /// a request for a generation (`requests::Requests::read`). Nothing after it is read before it.
+    /// a request for a generation (`requests::Requests::read`). Nothing after it is read before it,
+    /// and nothing that was passed over counts as anything the editor said.
     pub(super) fn read(&mut self, directory: &SessionDir) -> io::Result<Vec<EditorNotice>> {
         let mut notices = Vec::new();
         for _ in 0..MAX_PENDING_STATUS {
@@ -420,7 +426,16 @@ impl NoticeReader {
                 Ok(None) => break,
                 Ok(Some(notice)) => Some(notice),
                 Err(error) if error.kind() == io::ErrorKind::InvalidData => None,
-                Err(_) => break,
+                // What it is decides, not the error, which differs between systems.
+                Err(_) => match directory.status.is_regular_file(&name) {
+                    Ok(Some(false)) => {
+                        directory.status.remove_entry(&name)?;
+                        self.next += 1;
+                        continue;
+                    }
+                    // A file that cannot be read now, or something that cannot be looked at.
+                    Ok(Some(true) | None) | Err(_) => break,
+                },
             };
             directory.status.remove_file(&name)?;
             self.next += 1;
@@ -666,6 +681,88 @@ mod tests {
             [notice(EditorEvent::Ended)]
         );
         assert!(directory.status.names().unwrap().is_empty());
+    }
+
+    /// Whatever has the name of a notice but is no regular file never becomes a notice, and it no
+    /// longer keeps every later notice from being read (Q-3 of DBG1_WC4_REVIEW_R1.md). It is not
+    /// followed: what a link names is neither read nor removed.
+    #[test]
+    fn what_is_no_file_is_passed_over_without_following_it() {
+        let (temp, _id, directory) = session();
+        let mut reader = NoticeReader::new();
+        let status = directory.status.path().to_path_buf();
+        // A complete notice outside, which a link names, and a directory outside.
+        let outside = temp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let named = outside.join("notice.json");
+        std::fs::write(&named, br#"{"start": 1, "event": "disconnecting"}"#).unwrap();
+        std::fs::write(outside.join("kept"), b"").unwrap();
+
+        // A directory with something in it.
+        std::fs::create_dir(status.join("1.json")).unwrap();
+        std::fs::write(status.join("1.json").join("inside"), b"").unwrap();
+        // A link to a file, and one to a directory.
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(&named, status.join("2.json")).unwrap();
+            let made = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .args([status.join("3.json"), outside.clone()])
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&named, status.join("2.json")).unwrap();
+            std::os::unix::fs::symlink(&outside, status.join("3.json")).unwrap();
+        }
+        directory
+            .status
+            .publish("4.json", &json!({"start": 1, "event": "ended"}))
+            .unwrap();
+        #[cfg(unix)]
+        {
+            // A named pipe, which nobody writes to.
+            let path = std::ffi::CString::new(status.join("5.json").to_str().unwrap()).unwrap();
+            // SAFETY: a valid path that nothing has yet.
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+            directory
+                .status
+                .publish("6.json", &json!({"start": 1, "event": "ended"}))
+                .unwrap();
+        }
+
+        let ended = EditorNotice {
+            start: EditorStart(1),
+            event: EditorEvent::Ended,
+        };
+        let expected = if cfg!(unix) {
+            vec![ended.clone(), ended]
+        } else {
+            vec![ended]
+        };
+        assert_eq!(reader.read(&directory).unwrap(), expected);
+        assert!(directory.status.names().unwrap().is_empty());
+        // What the links named is still there, and only the extension's notice was read.
+        assert!(named.is_file());
+        assert!(outside.join("kept").is_file());
+        // The numbers go on after them.
+        let next = if cfg!(unix) { 7 } else { 5 };
+        directory
+            .status
+            .publish(
+                &format!("{next}.json"),
+                &json!({"start": 1, "event": "disconnecting"}),
+            )
+            .unwrap();
+        assert_eq!(
+            reader.read(&directory).unwrap(),
+            [EditorNotice {
+                start: EditorStart(1),
+                event: EditorEvent::Disconnecting
+            }]
+        );
     }
 
     /// Keeps `path` from being read until the value is dropped.

@@ -83,6 +83,19 @@ jobs:
       - name: Test
         run: cargo test --locked --all-features --no-fail-fast
 
+      # The VS Code extension of the debugger (extensions/vscode). It has no dependencies and no
+      # build step. It runs also when a Rust step failed, and neither hides the other's result.
+      - name: Install Node.js
+        if: ${{ !cancelled() }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Test VS Code extension
+        if: ${{ !cancelled() }}
+        working-directory: extensions/vscode
+        run: node --test
+
       - name: Build
         env:
           RUSTFLAGS: -C target-feature=+crt-static
@@ -158,6 +171,19 @@ jobs:
 
       - name: Test
         run: cargo test --locked --all-features --no-fail-fast
+
+      # The VS Code extension of the debugger (extensions/vscode). It has no dependencies and no
+      # build step. It runs also when a Rust step failed, and neither hides the other's result.
+      - name: Install Node.js
+        if: ${{ !cancelled() }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Test VS Code extension
+        if: ${{ !cancelled() }}
+        working-directory: extensions/vscode
+        run: node --test
 
       - name: Build
         run: cargo build --release --locked --target aarch64-apple-darwin
