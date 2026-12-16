@@ -605,7 +605,12 @@ pub(in crate::debugger) mod tests {
         ] {
             assert!(command.contains(part), "{part}: {command}");
         }
-        // The hook names the same mark and code, and sets the mark after everything else.
+        // The hook names the same mark and code, and sets the mark after everything else. Its lines
+        // end with LF on every checkout (`.gitattributes`), so atc embeds the same bytes everywhere.
+        assert!(
+            !BODY.contains('\r'),
+            "gdb_launch.py was checked out with CR LF; see .gitattributes"
+        );
         assert!(BODY.contains(&format!("\nMARK = \"{MARK}\"\n")));
         assert!(BODY.contains(&format!("\nHOOK_FAILED = {HOOK_FAILED}\n")));
         let install = &BODY[BODY.find("\ndef install():").unwrap()..];
