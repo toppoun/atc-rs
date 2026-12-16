@@ -309,8 +309,20 @@ struct Session<'a> {
 }
 
 impl Session<'_> {
+    /// The directories of the session, opened again for each look. Another program can keep one of
+    /// them from being opened for a moment (a sharing violation, seen once in DBG1-WF): the test
+    /// looks again, briefly. The owner keeps its own handles and never opens them again.
     fn files(&self) -> SessionDir {
-        SessionDir::open(&self.machine.store().sessions, &self.id).unwrap()
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match SessionDir::open(&self.machine.store().sessions, &self.id) {
+                Ok(files) => return files,
+                Err(error) if error.raw_os_error() == Some(32) && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => panic!("the session cannot be opened: {error}"),
+            }
+        }
     }
 
     /// The session in the form for tools, as the extension names it (`realpathSync.native`).
@@ -1901,6 +1913,8 @@ fn gdb_measure_how_often_the_end_of_a_session_is_proved() {
             session.claim();
             let mut adapter = session.adapter();
             session.launch(&mut adapter, &[]);
+            // `stop_when_asked` gives the notice of the end itself: once it is read, the owner may
+            // remove the session, so a second one could find nothing to write to.
             let ended = if command == "loop" {
                 session.wait_for_output(1, Stream::Stdout, "out loop");
                 let ended = Instant::now();
@@ -1931,7 +1945,9 @@ fn gdb_measure_how_often_the_end_of_a_session_is_proved() {
                 Some(_) => host_unproved += 1,
                 None => host_unseen += 1,
             }
-            session.notice(adapter.start, EditorEvent::Ended);
+            if command != "loop" {
+                session.notice(adapter.start, EditorEvent::Ended);
+            }
             let completion = session.completion();
             times.push(ended.elapsed());
             if completion.reclaim == Reclaim::Reclaimed {
