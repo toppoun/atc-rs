@@ -3,7 +3,10 @@
 //! A session finds its GDB once, when it starts ([`check`]): in the directory of the configured
 //! compiler, or else on `PATH`. It asks that GDB what it can do before anything is made, and records
 //! where it is in the session ([`GdbRecord`]), so that every host of the session starts the same
-//! one, whatever `PATH` the editor has. A request never names it.
+//! one, whatever `PATH` the editor has. A request never names it. The record also tells the checked
+//! file from another one at that path ([`FileStamp`]): a host that finds GDB replaced or changed,
+//! as an update of MSYS2 during a session does, starts nothing (R-2 of DBG1_WD_REVIEW_R1.md). That
+//! is about `gdb.exe` alone, not the libraries and Python files that it loads.
 //!
 //! The version alone decides nothing about safety. A GDB without a debug adapter (before 14) or
 //! without what the launch hook needs is refused. One that has all of it but is not the version that
@@ -75,11 +78,24 @@ pub(in crate::debugger) const RECORD: &str = "gdb.json";
 const INSTALL: &str = "install MSYS2's GDB with `pacman -S mingw-w64-ucrt-x86_64-gdb` (in the \
                        same environment as the compiler) and run the command again";
 
-/// `gdb.json`: the GDB that every host of the session starts, in the form for tools.
+/// `gdb.json`: the GDB that every host of the session starts, in the form for tools, and the file
+/// that the owner checked there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::debugger) struct GdbRecord {
     pub(in crate::debugger) program: PathBuf,
+    pub(in crate::debugger) file: FileStamp,
+}
+
+/// What tells one file from another one at the same path: replacing a file or writing to it
+/// changes at least one of these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(in crate::debugger) struct FileStamp {
+    volume: u32,
+    index: u64,
+    size: u64,
+    written: u64,
 }
 
 /// The GDB of a new session, and what the user is to be told about it.
@@ -87,7 +103,19 @@ pub(in crate::debugger) struct GdbRecord {
 pub(in crate::debugger) struct Gdb {
     /// In the form for tools.
     pub(in crate::debugger) program: PathBuf,
+    /// The file that was checked.
+    pub(in crate::debugger) file: FileStamp,
     pub(in crate::debugger) warnings: Vec<String>,
+}
+
+impl Gdb {
+    /// What the session records about it for its hosts.
+    pub(in crate::debugger) fn record(&self) -> GdbRecord {
+        GdbRecord {
+            program: self.program.clone(),
+            file: self.file,
+        }
+    }
 }
 
 /// Finds GDB for programs that `compiler` builds, and checks what it can do. `is_cancelled` ends the
@@ -98,7 +126,18 @@ pub(in crate::debugger) fn check(
 ) -> Result<Gdb, DebuggerError> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let found = locate(compiler, &path)?;
+    // What is asked is the file that is recorded: nobody changes it until the answer is in.
+    let (checked, file) = open_unchanging(&found.program)
+        .and_then(|checked| Ok((stamp(&checked)?, checked)))
+        .map(|(file, checked)| (checked, file))
+        .map_err(|error| {
+            DebuggerError::Environment(format!(
+                "GDB at {} cannot be opened: {error}",
+                found.program.display()
+            ))
+        })?;
     let probe = probe(&found.program, is_cancelled)?;
+    drop(checked);
     let mut warnings = judge(&found.program, &probe).map_err(DebuggerError::Environment)?;
     if let Some(compiler) = found.compiler.filter(|_| !found.beside_compiler) {
         warnings.push(format!(
@@ -110,7 +149,52 @@ pub(in crate::debugger) fn check(
     }
     Ok(Gdb {
         program: found.program,
+        file,
         warnings,
+    })
+}
+
+/// Opens the regular file at `program` so that nobody writes, moves, or removes it while the handle
+/// is open; others may read and run it. A link is not followed.
+fn open_unchanging(program: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+    };
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(program)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "GDB is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+fn stamp(file: &std::fs::File) -> std::io::Result<FileStamp> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    let mut information = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` keeps the handle valid for the call, and the buffer is writable.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let joined = |high: u32, low: u32| (u64::from(high) << 32) | u64::from(low);
+    let written = information.ftLastWriteTime;
+    Ok(FileStamp {
+        volume: information.dwVolumeSerialNumber,
+        index: joined(information.nFileIndexHigh, information.nFileIndexLow),
+        size: joined(information.nFileSizeHigh, information.nFileSizeLow),
+        written: joined(written.dwHighDateTime, written.dwLowDateTime),
     })
 }
 
@@ -380,9 +464,12 @@ pub(in crate::debugger) fn path_with(directory: &Path) -> std::io::Result<OsStri
     std::env::join_paths(directories).map_err(std::io::Error::other)
 }
 
-/// The recorded program, if it is still a regular file named `gdb.exe` whose form for tools is
-/// unchanged.
-pub(in crate::debugger) fn recorded_program(record: &GdbRecord) -> std::io::Result<PathBuf> {
+/// The recorded program, if it is still the regular file named `gdb.exe` that the owner checked, at
+/// a path whose form for tools is unchanged. The file comes open so that it stays that one until a
+/// process of it was made: then the handle can go, and an update may replace the file again.
+pub(in crate::debugger) fn recorded_program(
+    record: &GdbRecord,
+) -> std::io::Result<(PathBuf, std::fs::File)> {
     use std::os::windows::fs::MetadataExt as _;
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
@@ -399,10 +486,18 @@ pub(in crate::debugger) fn recorded_program(record: &GdbRecord) -> std::io::Resu
     if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(invalid("the GDB of the session is not a regular file"));
     }
-    match tool_path::of_existing(program)? {
-        Ok(same) if same == *program => Ok(same),
-        _ => Err(invalid("the GDB of the session is not where it was")),
+    let same = match tool_path::of_existing(program)? {
+        Ok(same) if same == *program => same,
+        _ => return Err(invalid("the GDB of the session is not where it was")),
+    };
+    let file = open_unchanging(&same)?;
+    if stamp(&file)? != record.file {
+        return Err(invalid(
+            "GDB was replaced or changed after the debug session checked it (an update of \
+             MSYS2?); start a new debug session",
+        ));
     }
+    Ok((same, file))
 }
 
 #[cfg(test)]
@@ -680,10 +775,12 @@ pub(in crate::debugger) mod tests {
         let program = temp.path().join(PROGRAM);
         std::fs::write(&program, b"").unwrap();
         let tool = tool_path::of_existing(&program).unwrap().unwrap();
+        let file = stamp(&open_unchanging(&tool).unwrap()).unwrap();
         let record = |program: &Path| GdbRecord {
             program: program.to_path_buf(),
+            file,
         };
-        assert_eq!(recorded_program(&record(&tool)).unwrap(), tool);
+        assert_eq!(recorded_program(&record(&tool)).unwrap().0, tool);
         let other = temp.path().join("other.exe");
         std::fs::write(&other, b"").unwrap();
         for refused in [
@@ -697,5 +794,60 @@ pub(in crate::debugger) mod tests {
         std::fs::remove_file(&program).unwrap();
         std::fs::create_dir(&program).unwrap();
         assert!(recorded_program(&record(&tool)).is_err());
+    }
+
+    /// GDB that was replaced or written to after the owner checked it, as an update of MSYS2 during
+    /// a session does, is not started by a later host (R-2 of DBG1_WD_REVIEW_R1.md). The file that
+    /// was compared stays as it is until the host lets it go, after the process was made.
+    #[test]
+    fn a_gdb_that_changed_after_the_check_is_not_started() {
+        let temp = tempfile::tempdir().unwrap();
+        let program = temp.path().join(PROGRAM);
+        std::fs::write(&program, b"checked").unwrap();
+        let tool = tool_path::of_existing(&program).unwrap().unwrap();
+        let record = GdbRecord {
+            program: tool.clone(),
+            file: stamp(&open_unchanging(&tool).unwrap()).unwrap(),
+        };
+        let (_, held) = recorded_program(&record).unwrap();
+        // Nobody replaces, removes, or writes to it while the host holds it; others may read it.
+        let replacement = temp.path().join("new.exe");
+        std::fs::write(&replacement, b"updated").unwrap();
+        assert!(std::fs::rename(&replacement, &tool).is_err());
+        assert!(std::fs::remove_file(&tool).is_err());
+        assert!(std::fs::OpenOptions::new().write(true).open(&tool).is_err());
+        assert_eq!(std::fs::read(&tool).unwrap(), b"checked");
+        drop(held);
+
+        let refused = |what: &str| {
+            let error = recorded_program(&record).unwrap_err();
+            assert!(
+                error.to_string().contains("start a new debug session"),
+                "{what}: {error}"
+            );
+        };
+        // Replaced by another file, also one with the same contents and time.
+        let modified = std::fs::metadata(&tool).unwrap().modified().unwrap();
+        std::fs::write(&replacement, b"checked").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        std::fs::rename(&replacement, &tool).unwrap();
+        refused("replaced");
+        // Written to in place.
+        let record = GdbRecord {
+            program: tool.clone(),
+            file: stamp(&open_unchanging(&tool).unwrap()).unwrap(),
+        };
+        assert!(recorded_program(&record).is_ok());
+        std::fs::write(&tool, b"written").unwrap();
+        let error = recorded_program(&record).unwrap_err();
+        assert!(
+            error.to_string().contains("start a new debug session"),
+            "{error}"
+        );
     }
 }

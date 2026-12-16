@@ -767,6 +767,23 @@ impl Dap {
         self.response(seq)
     }
 
+    /// The answer to request `seq` if it comes within `limit`.
+    fn response_within(&mut self, seq: i64, limit: Duration) -> Option<Value> {
+        let deadline = Instant::now() + limit;
+        loop {
+            if let Some(index) = self
+                .responses
+                .iter()
+                .position(|response| response["request_seq"] == seq)
+            {
+                return Some(self.responses.remove(index));
+            }
+            if !self.receive(Duration::from_millis(20)) || Instant::now() >= deadline {
+                return None;
+            }
+        }
+    }
+
     /// The next event `name`; earlier events of other names stay.
     fn event(&mut self, name: &str) -> Value {
         self.event_within(name, WAIT)
@@ -1034,6 +1051,88 @@ fn gdb_a_restart_runs_the_same_input_and_program_and_keeps_the_output_apart() {
         .collect::<Vec<_>>();
     assert_eq!(exits, [(2, 7)]);
     session.assert_removed();
+}
+
+/// F-3 of DBG1-WF: the editor ends the adapter with `terminate` (as for a Stop, and for a Restart,
+/// which is the same request to GDB) while the program runs, soon after atc let it run. Like VS
+/// Code, the test asks for the threads right after `configurationDone`: GDB 17.2 can leave that
+/// request, and every later one, waiting until the program stops. Every `terminate` is answered
+/// all the same, at the latest once the owner ended the program of the adapter that the editor ends
+/// (`DISMISSED_PROGRAM_LIMIT`). `ATC_TEST_GDB_ROUNDS` sets the rounds (10).
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_a_terminate_soon_after_the_run_started_is_answered() {
+    let _quiet = quiet();
+    let rounds = std::env::var("ATC_TEST_GDB_ROUNDS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(10);
+    let machine = Machine::new();
+    let mut unanswered = Vec::new();
+    for round in 0..rounds {
+        let mut session = machine.start("loop");
+        session.claim();
+        let mut adapter = session.adapter();
+        adapter.dap.request(
+            "initialize",
+            json!({"clientID": "atc-test", "adapterID": "atc", "linesStartAt1": true,
+                   "columnsStartAt1": true, "pathFormat": "path"}),
+        );
+        adapter.dap.event("initialized");
+        let launch = adapter.dap.send(
+            "launch",
+            json!({"program": session.program(), "args": session.redirections(),
+                   "cwd": machine.tool_contest()}),
+        );
+        let done = adapter.dap.send("configurationDone", json!({}));
+        adapter.dap.send("threads", json!({}));
+        assert_eq!(adapter.dap.response(done)["success"], true);
+        assert_eq!(adapter.dap.response(launch)["success"], true);
+        let deadline = Instant::now() + WAIT;
+        loop {
+            match session.handle().next_event(Duration::from_millis(5)) {
+                Some(event @ Event::Started { .. }) => {
+                    session.events.push(event);
+                    break;
+                }
+                Some(event) => session.events.push(event),
+                None => assert!(Instant::now() < deadline, "the run did not start"),
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20 * (round % 8)));
+        session.notice(adapter.start, EditorEvent::Disconnecting);
+        let sent = Instant::now();
+        let seq = adapter.dap.send("terminate", json!({}));
+        let answer = adapter.dap.response_within(seq, Duration::from_secs(10));
+        eprintln!(
+            "round {round}: terminate {} after {:?}",
+            if answer.is_some() {
+                "answered"
+            } else {
+                "NOT answered"
+            },
+            sent.elapsed()
+        );
+        if answer.is_some() && sent.elapsed() > Duration::from_secs(1) {
+            eprintln!("round {round}: answered once the owner ended the program");
+        }
+        if answer.is_none() {
+            unanswered.push(round);
+            // What VS Code does next: it ends the host, and with it GDB and the program.
+            session.end();
+        } else {
+            let _ = adapter.dap.event_within("terminated", WAIT);
+            adapter.dap.send("disconnect", json!({"restart": false}));
+        }
+        adapter.wait_end();
+        session.notice(adapter.start, EditorEvent::Ended);
+        let completion = session.completion();
+        assert_eq!(completion.reclaim, Reclaim::Reclaimed, "{completion:?}");
+    }
+    assert!(
+        unanswered.is_empty(),
+        "rounds without an answer: {unanswered:?}"
+    );
 }
 
 /// atc ends a session whose program runs: the editor is asked, stops it, and the job is proved
@@ -1594,6 +1693,49 @@ fn gdb_the_hook_records_the_program_as_atc_finds_it_and_waits_for_go() {
     assert!(bare.reached_main());
     assert_eq!(bare.file("err.txt"), "constructor\nerr plain\n");
     assert!(bare.record::<Failed>("failed").is_none());
+    let _ = gdb.kill();
+    let _ = gdb.wait();
+}
+
+/// atc moves its answer to its name with a handle that may delete it. The hook reads the answer while
+/// that handle is still open: Python's `open` did not share deleting, failed with a sharing violation,
+/// and the hook ended the program, which stopped Restarts in a real VS Code (F-1 of DBG1-WF).
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_the_hook_reads_the_answer_while_its_move_still_holds_it() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let _quiet = quiet();
+    let bare = Bare::new();
+    let (mut gdb, mut dap) = bare.gdb(&adapter::gdb_launch_hook(), &bare.environment());
+    bare.launch(&mut dap);
+    bare.launched();
+    // The answer gets its name with a handle that may delete it still open, as right after a move.
+    let generations = bare.directory.join("gen");
+    let temporary = generations.join(".go.tmp");
+    let go = Go {
+        nonce: bare.nonce.clone(),
+        proceed: true,
+        message: String::new(),
+    };
+    std::fs::write(&temporary, serde_json::to_vec(&go).unwrap()).unwrap();
+    let held = std::fs::OpenOptions::new()
+        .access_mode(DELETE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .open(&temporary)
+        .unwrap();
+    std::fs::rename(&temporary, generations.join(numbered(1, "go"))).unwrap();
+    let exited = dap.event("exited");
+    assert_eq!(exited["body"]["exitCode"], 0, "{exited}");
+    assert!(bare.reached_main());
+    assert!(
+        bare.record::<Failed>("failed").is_none(),
+        "the hook gave up"
+    );
+    drop(held);
     let _ = gdb.kill();
     let _ = gdb.wait();
 }

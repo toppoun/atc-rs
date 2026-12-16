@@ -25,6 +25,17 @@ const CHECK_TIMEOUT = 10000;
 /** How long VS Code may take to start the next adapter of a Restart. atc waits as long. */
 const RESTART_LIMIT = 20000;
 
+/**
+ * How long a `disconnect` that says nothing about a Restart waits to be explained, at most: by the
+ * next adapter of an overlapping Restart, or by the end of the adapter (`hold`).
+ */
+const DISMISSAL_LIMIT = 1000;
+
+/** When a window tries again to receive requests after it failed for another reason than atc, at
+ * first. Each further failure doubles it, up to `RETRY_LIMIT`. */
+const RETRY_DELAY = 2000;
+const RETRY_LIMIT = 60000;
+
 /** The systems on which atc has a debugger. */
 const SYSTEMS = ["darwin", "win32"];
 
@@ -36,10 +47,19 @@ const SYSTEMS = ["darwin", "win32"];
  * @property {adapters.Place} place
  * @property {number} starts Adapters that VS Code started for the session so far.
  * @property {boolean} replacing VS Code ends the current adapter for a Restart and starts another one.
+ * @property {boolean} byRestart The current adapter was started for a Restart.
+ * @property {Dismissal} [dismissal] A `disconnect` of the current adapter that is not explained yet.
  * @property {NodeJS.Timeout} [restartTimer] Ends the session if the next adapter does not come.
  * @property {import("vscode").DebugSession} [debugSession]
  * @property {NodeJS.Timeout} timer
  * @property {boolean} stopping
+ */
+
+/**
+ * @typedef {object} Dismissal
+ * @property {number} start The adapter.
+ * @property {number} restarts
+ * @property {NodeJS.Timeout} timer
  */
 
 /**
@@ -141,31 +161,40 @@ class Receiver {
     this.disposables = [];
   }
 
+  /** Each part is kept as soon as it exists, so that `dispose` also ends a start that failed midway. */
   start() {
     const { debug, workspace } = this.vscode;
+    const keep = (/** @type {import("vscode").Disposable} */ disposable) => void this.disposables.push(disposable);
     this.removeDeadRegistrations();
     this.register();
-    this.disposables.push(
+    keep(
       workspace.onDidChangeWorkspaceFolders(() => {
         this.seen.clear();
         this.register();
         this.scan();
       }),
+    );
+    keep(
       debug.registerDebugConfigurationProvider("atc", {
         resolveDebugConfiguration: (_folder, configuration) => this.resolve(configuration),
       }),
+    );
+    keep(
       debug.registerDebugAdapterDescriptorFactory("atc", {
         createDebugAdapterDescriptor: (session) => this.describe(session),
       }),
+    );
+    keep(
       debug.registerDebugAdapterTrackerFactory("atc", {
         createDebugAdapterTracker: (session) => this.track(session),
       }),
-      debug.onDidTerminateDebugSession((session) => this.ended(session.configuration.atcSession)),
     );
+    keep(debug.onDidTerminateDebugSession((session) => this.ended(session.configuration.atcSession)));
     const watcher = fs.watch(this.state.requests, () => this.scan());
+    keep({ dispose: () => watcher.close() });
     watcher.on("error", (error) => this.log(`cannot watch for requests: ${error.message}`));
     const timer = setInterval(() => this.scan(), SCAN_INTERVAL);
-    this.disposables.push({ dispose: () => watcher.close() }, { dispose: () => clearInterval(timer) });
+    keep({ dispose: () => clearInterval(timer) });
     this.scan();
   }
 
@@ -289,6 +318,7 @@ class Receiver {
       place,
       starts: 0,
       replacing: false,
+      byRestart: false,
       stopping: false,
       timer: setInterval(() => this.stopIfAsked(id), STOP_INTERVAL),
     };
@@ -368,11 +398,17 @@ class Receiver {
     const session = this.sessions.get(id);
     if (!session) throw new Error("this debug session was not started by atc");
     clearTimeout(session.restartTimer);
+    const replacing = session.replacing;
     session.replacing = false;
     try {
       // VS Code ignores a Stop between two adapters, so atc's request to stop is carried out here.
       // What cannot be looked at cannot show that the session goes on.
-      if (session.stopping || this.isAskedToStop(session) !== false) throw new Error("atc ended the debug session");
+      const asked = session.stopping || this.isAskedToStop(session) !== false;
+      // VS Code closed the adapter that a Restart had just started with a bare `disconnect`, and now
+      // starts the next one: a second Restart overlapped the first (F-4 of DBG1-WF). Unless atc ends
+      // the session, that `disconnect` was part of the Restart.
+      const overlapped = this.explain(session, !asked);
+      if (asked) throw new Error("atc ended the debug session");
       const adapter = new this.vscode.DebugAdapterExecutable(
         this.executable(),
         ["debugger", "adapter-host", "--session", id, "--instance", this.instance, "--start", String(session.starts + 1)],
@@ -380,6 +416,7 @@ class Receiver {
       );
       session.debugSession = debugSession;
       session.starts += 1;
+      session.byRestart = replacing || overlapped;
       return adapter;
     } catch (error) {
       // No adapter comes any more, and VS Code does not always say that its debug session ended:
@@ -401,9 +438,12 @@ class Receiver {
     if (!session) return undefined;
     // VS Code makes the tracker of an adapter right after its descriptor.
     const start = session.starts;
+    const byRestart = session.byRestart;
     let restarts = 0;
     let disconnecting = false;
     let replaced = false;
+    // The adapter said that its debug session is over (the program ended).
+    let terminated = false;
     // The adapter failed or ended by itself (its host, or GDB). What the editor asks of it afterwards
     // is how VS Code cleans up, not a Stop or a Restart, and atc must not take it for one: an end
     // that was a failure would look like a Stop (DBG1_WINDOWS_SPEC.md 2.5).
@@ -423,21 +463,61 @@ class Receiver {
           session.notices.send(start, "restartRequested", { restarts });
         } else if (["disconnect", "terminate"].includes(message.command) && !disconnecting) {
           disconnecting = true;
-          session.notices.send(start, "disconnecting");
+          if (message.command === "disconnect" && byRestart && !terminated && adapters.isReplacedByRestart(session.adapter)) {
+            // VS Code ends with `terminate` what the user stops. A first `disconnect` without a word
+            // of a Restart, before the program ended, to an adapter that a Restart started, is VS Code
+            // closing it: for a Restart that overlapped that one, or to stop the session. Which one
+            // shows within a moment (`explain`).
+            this.hold(session, start, restarts);
+          } else {
+            session.notices.send(start, "disconnecting");
+          }
         }
       },
       onDidSendMessage: (message) => {
         if (message.type === "event" && message.event === "exited") {
           session.notices.send(start, "exited", { restarts, exitCode: message.body?.exitCode ?? 0 });
         }
+        if (message.type === "event" && message.event === "terminated") terminated = true;
       },
       onError: () => {
+        if (session.dismissal?.start === start) this.explain(session, false);
         failed = true;
       },
       onExit: () => {
+        if (session.dismissal?.start === start) this.explain(session, false);
         failed = true;
       },
     };
+  }
+
+  /**
+   * Keeps a `disconnect` of adapter `start` that may be part of an overlapping Restart until it is
+   * explained, at most for `DISMISSAL_LIMIT`.
+   * @param {Session} session @param {number} start @param {number} restarts
+   */
+  hold(session, start, restarts) {
+    clearTimeout(session.dismissal?.timer);
+    session.dismissal = { start, restarts, timer: setTimeout(() => this.explain(session, false), DISMISSAL_LIMIT) };
+  }
+
+  /**
+   * Tells atc what the `disconnect` that is held was: a Restart of that adapter if `isRestart` (VS
+   * Code starts the next adapter of the session for it right away), else a Stop. Returns whether
+   * it told atc of a Restart.
+   * @param {Session} session @param {boolean} isRestart
+   */
+  explain(session, isRestart) {
+    const dismissal = session.dismissal;
+    if (!dismissal) return false;
+    clearTimeout(dismissal.timer);
+    session.dismissal = undefined;
+    if (isRestart && dismissal.start === session.starts) {
+      session.notices.send(dismissal.start, "restartRequested", { restarts: dismissal.restarts });
+      return true;
+    }
+    session.notices.send(dismissal.start, "disconnecting");
+    return false;
   }
 
   /**
@@ -469,6 +549,7 @@ class Receiver {
   ended(id) {
     const session = this.sessions.get(id);
     if (!session) return;
+    this.explain(session, false);
     if (!session.replacing) {
       session.notices.send(session.starts, "ended");
       this.forget(id);
@@ -488,6 +569,7 @@ class Receiver {
     if (session) {
       clearInterval(session.timer);
       clearTimeout(session.restartTimer);
+      clearTimeout(session.dismissal?.timer);
     }
     this.sessions.delete(id);
   }
@@ -499,34 +581,65 @@ function executableOf(vscode) {
 }
 
 /**
- * Receives the requests of atc in this window once the state directory is open. If it cannot be
- * opened, says why, and tries again when `atc.executablePath` changes.
+ * Receives the requests of atc in this window once the state directory is open. If atc cannot be
+ * used, says why, and tries again when `atc.executablePath` changes. If anything else failed, also
+ * midway through the start of the receiver, nothing of that attempt stays, and it tries again after
+ * a while.
  * @param {typeof import("vscode")} vscode
  * @param {{ version: string, log: (line: string) => void, error: (line: string) => void, platform?: string,
- *   environment?: NodeJS.ProcessEnv, restartLimit?: number }} options
+ *   environment?: NodeJS.ProcessEnv, restartLimit?: number, retryDelay?: number }} options
  */
-function activate(vscode, { version, log, error, platform = process.platform, environment, restartLimit }) {
+function activate(
+  vscode,
+  { version, log, error, platform = process.platform, environment, restartLimit, retryDelay = RETRY_DELAY },
+) {
   /** @type {Receiver | undefined} */
   let receiver;
   /** @type {Promise<void> | undefined} */
   let opening;
+  /** @type {NodeJS.Timeout | undefined} */
+  let retry;
+  let delay = retryDelay;
   let disposed = false;
+  /** Returns whether the setting that it used is still the current one. */
   const open = async () => {
     const executable = executableOf(vscode);
     try {
       const state = await openStateFor(platform, executable, { environment });
-      if (disposed || receiver) return;
-      receiver = new Receiver(vscode, { version, state, log, restartLimit });
-      receiver.start();
+      if (disposed || receiver) return true;
+      const started = new Receiver(vscode, { version, state, log, restartLimit });
+      try {
+        started.start();
+      } catch (failure) {
+        // What it registered goes, so that the next attempt starts from nothing (E-3).
+        started.dispose();
+        throw failure;
+      }
+      receiver = started;
+      delay = retryDelay;
     } catch (failure) {
       error(`atc debug requests cannot be received: ${/** @type {Error} */ (failure).message}`);
-      if (failure instanceof AtcUnusable) void vscode.window.showWarningMessage(`atc Debugger: ${failure.message}`);
+      if (failure instanceof AtcUnusable) {
+        void vscode.window.showWarningMessage(`atc Debugger: ${failure.message}`);
+      } else if (!disposed) {
+        retry = setTimeout(() => void begin(), delay);
+        delay = Math.min(delay * 2, RETRY_LIMIT);
+      }
     }
+    return executableOf(vscode) === executable;
   };
   const begin = () => {
-    opening ??= open().finally(() => {
-      opening = undefined;
-    });
+    clearTimeout(retry);
+    opening ??= open()
+      .finally(() => {
+        opening = undefined;
+      })
+      .then((current) => {
+        // The setting changed while atc was asked with the one before, which a change during that
+        // time only joined (E-1): ask again with this one.
+        if (!current && !disposed && !receiver) return begin();
+        return undefined;
+      });
     return opening;
   };
   const watch = vscode.workspace.onDidChangeConfiguration((event) => {
@@ -537,6 +650,7 @@ function activate(vscode, { version, log, error, platform = process.platform, en
     receiver: () => receiver,
     dispose() {
       disposed = true;
+      clearTimeout(retry);
       watch.dispose();
       receiver?.dispose();
     },

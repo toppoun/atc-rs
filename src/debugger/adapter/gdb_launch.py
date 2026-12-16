@@ -31,6 +31,7 @@ The host passes the session in ATC_DEBUGGER_* variables.
 """
 import ctypes
 import json
+import msvcrt
 import os
 import stat
 import time
@@ -60,6 +61,9 @@ SHARE_ALL = 0x7
 OPEN_EXISTING = 3
 FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
 LOCKFILE_FAIL_IMMEDIATELY = 0x1
+ERROR_FILE_NOT_FOUND = 2
+ERROR_PATH_NOT_FOUND = 3
+ERROR_SHARING_VIOLATION = 32
 ERROR_LOCK_VIOLATION = 33
 PROCESS_TERMINATE = 0x0001
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -229,12 +233,26 @@ class Session:
             raise
 
     def read(self, kind):
-        """A published file, or None while there is none."""
+        """A published file, or None while there is none or it cannot be opened yet.
+
+        atc moves a file to its name with a handle that may delete it. Python's `open` does not
+        share deleting, so right after the move it failed with a sharing violation, and only an
+        errno that tells nothing apart (seen in DBG1-WF). This opens it sharing everything, as atc
+        does. A sharing violation that is left (another program holds the file) is "not yet":
+        whoever waits for the file looks again until its deadline."""
+        handle = KERNEL32.CreateFileW(
+            self.path(kind), GENERIC_READ, SHARE_ALL, None, OPEN_EXISTING, 0, None)
+        if handle is None or handle == INVALID_HANDLE:
+            error = ctypes.get_last_error()
+            if error in (ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION):
+                return None
+            raise HookError("%s cannot be opened (error %d)" % (self.path(kind), error))
         try:
-            file = open(self.path(kind), "rb")
-        except FileNotFoundError:
-            return None
-        with file:
+            descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+        except BaseException:
+            KERNEL32.CloseHandle(handle)
+            raise
+        with os.fdopen(descriptor, "rb") as file:
             status = os.fstat(file.fileno())
             if not stat.S_ISREG(status.st_mode) or status.st_size > MAX_FILE_BYTES:
                 raise HookError("not a file of atc: %s" % self.path(kind))

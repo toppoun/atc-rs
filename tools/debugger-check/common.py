@@ -3,7 +3,8 @@ processes, and a stand-in for the editor that speaks the debug protocol.
 
 Everything lives in one new temporary directory. The state and configuration of the user's
 atc and VS Code are not used. A process is only signalled when it was started by this run
-and its start time still matches.
+and its start time still matches; on Windows it also has to be in the job of the run
+(`winproc.py`).
 """
 import contextlib
 import json
@@ -16,6 +17,10 @@ import subprocess
 import tempfile
 import threading
 import time
+
+WINDOWS = os.name == "nt"
+if WINDOWS:
+    import winproc
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPOSITORY = os.path.normpath(os.path.join(HERE, "..", ".."))
@@ -49,6 +54,8 @@ def until(what, poll, limit=LIMIT, interval=0.02):
 
 def processes():
     """{(pid, start time): (parent, command, whether it has ended)} of the process table."""
+    if WINDOWS:
+        return winproc.table()
     output = subprocess.run(["/bin/ps", "-axww", "-o", "pid=,ppid=,stat=,lstart=,command="],
                             capture_output=True, text=True, errors="replace", env={"LC_ALL": "C"}).stdout
     table = {}
@@ -65,6 +72,8 @@ class Watcher:
 
     def __init__(self):
         self.roots = set()
+        # On Windows a number names a process only together with its start time.
+        self.root_keys = set()
         self.seen = {}
         self.lock = threading.Lock()
         self.stopped = threading.Event()
@@ -74,9 +83,14 @@ class Watcher:
     def add(self, pid):
         with self.lock:
             self.roots.add(pid)
+            if WINDOWS:
+                # The caller still holds the process, so its number is not used again yet.
+                self.root_keys.add((pid, winproc.start_of(pid)))
 
     def look(self):
         table = processes()
+        if WINDOWS:
+            return self._look_windows(table)
         with self.lock:
             known = {pid for pid, _ in self.seen} | self.roots
             found = True
@@ -86,6 +100,31 @@ class Watcher:
                     if (parent in known or pid in self.roots) and (pid, start) not in self.seen:
                         self.seen[pid, start] = command
                         known.add(pid)
+                        found = True
+        return table
+
+    def _look_windows(self, table):
+        """A process is a descendant when its parent is one, started no later than it, and no other
+        running process took the parent's number in between: numbers are used again on Windows,
+        and a process keeps the number of its parent after the parent has ended."""
+        holders = {}
+        for pid, start in table:
+            holders.setdefault(pid, []).append(start)
+        with self.lock:
+            found = True
+            while found:
+                found = False
+                starts = {}
+                for pid, start in list(self.seen) + list(self.root_keys):
+                    starts.setdefault(pid, []).append(start)
+                for (pid, start), (parent, command, _) in table.items():
+                    key = pid, start
+                    if key in self.seen:
+                        continue
+                    child = any(known <= start and not any(known < other <= start for other in holders.get(parent, ()))
+                                for known in starts.get(parent, ()))
+                    if key in self.root_keys or child:
+                        self.seen[key] = command
                         found = True
         return table
 
@@ -100,23 +139,32 @@ class Watcher:
                     if key in table and not table[key][2] and re.search(pattern, table[key][1])}
 
     def zombies(self):
-        """Ended processes of this run that nobody will wait for any more."""
+        """Ended processes of this run that nobody will wait for any more. Windows keeps none."""
+        if WINDOWS:
+            return {}
         table = self.look()
         with self.lock:
             return {key: self.seen[key] for key in self.seen if key in table and table[key][2] and table[key][0] == 1}
 
     def pid(self, pattern):
         """The only running process of this run whose command matches."""
-        found = until("a process that matches %r" % pattern, lambda: self.alive(pattern))
+        return self.key(pattern)[0]
+
+    def key(self, pattern, limit=LIMIT):
+        """(number, start time) of the only running process of this run whose command matches."""
+        found = until("a process that matches %r" % pattern, lambda: self.alive(pattern), limit)
         expect(len(found) == 1, "expected one process", pattern, found)
-        return next(iter(found))[0]
+        return next(iter(found))
 
     def kill_all(self):
         self.kill_all_but()
 
     def kill_all_but(self, *spared):
-        for pid, _ in self.alive():
+        for pid, start in self.alive():
             if pid not in spared:
+                if WINDOWS:
+                    winproc.terminate((pid, start))
+                    continue
                 with contextlib.suppress(ProcessLookupError):
                     os.kill(pid, signal.SIGKILL)
 
@@ -133,6 +181,9 @@ SAMPLES = {
     "B": ["stay\n", "leave\n", "exit\n"],
     "C": ["forever\n", "once\n"],
 }
+if WINDOWS:
+    PROBLEMS = {**PROBLEMS, "B": "spawn_windows.cpp", "D": "crash.cpp", "E": "spin.cpp"}
+    SAMPLES = {**SAMPLES, "D": ["abort\n", "null\n"], "E": ["quiet\n"]}
 
 
 class Place:
@@ -141,7 +192,8 @@ class Place:
     def __init__(self, atc, flags=None, compiler=None):
         self.atc = os.path.realpath(atc)
         self.root = os.path.realpath(tempfile.mkdtemp(prefix="adc-"))
-        self.workspace = os.path.join(self.root, "work 日本語")
+        # GDB and the compiler get only ASCII paths on Windows (DBG1_WINDOWS_SPEC.md 16.5).
+        self.workspace = os.path.join(self.root, "work space" if WINDOWS else "work 日本語")
         self.contest = os.path.join(self.workspace, "abc001")
         self.state = os.path.join(self.root, "state", "atc", "debugger")
         self.watcher = Watcher()
@@ -183,6 +235,11 @@ class Place:
         self.write(os.path.join(self.root, "config", "atc", "config.toml"), "\n".join(lines) + "\n")
 
     def environment(self, **extra):
+        if WINDOWS:
+            # atc keeps its debugger state under %LOCALAPPDATA% and its configuration under %APPDATA%.
+            kept = {name: value for name, value in os.environ.items() if not name.upper().startswith("ATC_")}
+            return {**kept, "LOCALAPPDATA": os.path.join(self.root, "state"),
+                    "APPDATA": os.path.join(self.root, "config"), **extra}
         kept = {name: value for name, value in os.environ.items() if not name.startswith(("XDG_", "ATC_"))}
         return {**kept, "XDG_STATE_HOME": os.path.join(self.root, "state"),
                 "XDG_CONFIG_HOME": os.path.join(self.root, "config"),
@@ -232,10 +289,15 @@ class Cli:
     """`atc debugger start` with what it printed."""
 
     def __init__(self, place, arguments, read=True, environment=None):
+        # On Windows, Ctrl+Break reaches only a group of its own (`signal`).
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP if WINDOWS else 0
         self.process = subprocess.Popen([place.atc, *arguments], cwd=place.contest, stdin=subprocess.DEVNULL,
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                        env=place.environment(**(environment or {})))
+                                        env=place.environment(**(environment or {})), creationflags=flags)
         place.watcher.add(self.process.pid)
+        self.started = time.monotonic()
+        # When each piece of the output came, to measure how long things took.
+        self.arrivals = []
         self.out, self.err = bytearray(), bytearray()
         self.readers = [threading.Thread(target=self._read, args=item, daemon=True) for item in
                         ((self.process.stdout, self.out), (self.process.stderr, self.err))]
@@ -246,10 +308,19 @@ class Cli:
         for reader in self.readers:
             reader.start()
 
-    @staticmethod
-    def _read(stream, into):
+    def _read(self, stream, into):
         while chunk := os.read(stream.fileno(), 65536):
             into.extend(chunk)
+            self.arrivals.append((time.monotonic(), id(into), len(into)))
+
+    def when(self, text):
+        """When `text` had come completely in stdout or stderr, or None."""
+        for into in (self.out, self.err):
+            position = bytes(into).find(text.encode("utf-8"))
+            if position >= 0:
+                end = position + len(text.encode("utf-8"))
+                return next(at for at, stream, length in self.arrivals if stream == id(into) and length >= end)
+        return None
 
     def stdout(self):
         return bytes(self.out).decode("utf-8")
@@ -267,7 +338,10 @@ class Cli:
 
         until("output %r (got %r)" % (text, self.stderr()[-400:]), poll, limit)
 
-    def signal(self, number=signal.SIGINT):
+    def signal(self, number=None):
+        """Ctrl+C on macOS. On Windows Ctrl+Break, which atc takes for an interrupt as well."""
+        if number is None:
+            number = signal.CTRL_BREAK_EVENT if WINDOWS else signal.SIGINT
         self.process.send_signal(number)
 
     def finish(self, limit=LIMIT):
@@ -326,6 +400,19 @@ class Window:
                                 capture_output=True, text=True, env=self.place.environment())
         return json.loads(result.stdout)
 
+    def described(self):
+        """What the extension gives VS Code for this request (`extensions/vscode/lib/adapters.js`):
+        the launch configuration and where the adapter host runs."""
+        script = ("const [extension, request, directory] = process.argv.slice(1); const value = JSON.parse(request);"
+                  "const adapters = require(extension + '/lib/adapters.js');"
+                  "const place = { session: value.session, sessionDirectory: directory,"
+                  " contestDirectory: value.contestDirectory, shownDirectory: value.contestDirectory };"
+                  "console.log(JSON.stringify({ configuration: adapters.configuration(value, place),"
+                  " hostDirectory: adapters.hostDirectory(value.adapter, place) }));")
+        result = subprocess.run(["node", "-e", script, EXTENSION, json.dumps(self.request_file), self.directory],
+                                capture_output=True, text=True, check=True, timeout=20)
+        return json.loads(result.stdout)
+
     def claim(self):
         publish(os.path.join(self.directory, "claim.json"), {"session": self.session, "instance": self.instance})
 
@@ -336,13 +423,7 @@ class Window:
                     {"start": self.starts, "event": event, **details})
 
     def configuration(self):
-        script = ("const [extension, request, directory] = process.argv.slice(1); const value = JSON.parse(request);"
-                  "const place = { sessionDirectory: directory, contestDirectory: value.contestDirectory,"
-                  " shownDirectory: value.contestDirectory };"
-                  "console.log(JSON.stringify(require(extension + '/lib/adapters.js').configuration(value, place)));")
-        result = subprocess.run(["node", "-e", script, EXTENSION, json.dumps(self.request_file), self.directory],
-                                capture_output=True, text=True, check=True, timeout=20)
-        return json.loads(result.stdout)
+        return self.described()["configuration"]
 
     def start_host(self, atc=None, **environment):
         self.starts += 1
@@ -350,7 +431,7 @@ class Window:
         self.adapter = subprocess.Popen(
             [atc or self.place.atc, "debugger", "adapter-host", "--session", self.session, "--instance", self.instance,
              "--start", str(self.starts)],
-            cwd=self.directory, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            cwd=self.described()["hostDirectory"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=self.place.environment(**environment))
         self.place.watcher.add(self.adapter.pid)
         threading.Thread(target=self._read_messages, daemon=True).start()
@@ -481,10 +562,18 @@ def publish(path, value):
 
 
 def register(place, instance="check-1", protocol=PROTOCOL, folders=None, pid=None):
-    for name in ("editors", "requests", "sessions"):
-        os.makedirs(os.path.join(place.state, name), exist_ok=True)
-    for name in ("", "debugger", "debugger/editors", "debugger/requests", "debugger/sessions"):
-        os.chmod(os.path.join(place.root, "state", "atc", name), 0o700)
+    if WINDOWS:
+        # atc makes the state directory with its access list and names it (`atc debugger state`).
+        result = subprocess.run([place.atc, "debugger", "state"], capture_output=True, text=True, timeout=20,
+                                env=place.environment(), cwd=os.path.join(os.environ["SystemRoot"], "System32"))
+        answer = json.loads(result.stdout)
+        expect(answer.get("status") == "ready" and os.path.normcase(answer["directory"]) == os.path.normcase(place.state),
+               "state", answer)
+    else:
+        for name in ("editors", "requests", "sessions"):
+            os.makedirs(os.path.join(place.state, name), exist_ok=True)
+        for name in ("", "debugger", "debugger/editors", "debugger/requests", "debugger/sessions"):
+            os.chmod(os.path.join(place.root, "state", "atc", name), 0o700)
     path = os.path.join(place.state, "editors", instance + ".json")
     with contextlib.suppress(FileNotFoundError):
         os.unlink(path)

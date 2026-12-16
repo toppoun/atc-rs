@@ -360,7 +360,7 @@ impl host::Adapter for Gdb {
             .root
             .read::<adapter::GdbRecord>(adapter::GDB_RECORD)?
             .ok_or_else(|| invalid("the session records no GDB".into()))?;
-        let program = adapter::recorded_gdb(&record)?;
+        let (program, unchanging) = adapter::recorded_gdb(&record)?;
         let unfit = |what: &str, unfit: tool_path::Unfit| {
             invalid(format!("{what} cannot be given to GDB: {unfit}"))
         };
@@ -393,6 +393,7 @@ impl host::Adapter for Gdb {
             directory: bin,
             environment,
             held: vec![held],
+            kept_until_created: vec![unchanging],
         })
     }
 }
@@ -445,7 +446,16 @@ struct Permitted {
     replacement: Replacement,
     /// The first record of the program that was looked at, and whether that program is in the job.
     program: Option<(Launched, Result<(), String>)>,
+    /// When the session first knew that the editor ends this adapter (Stop or Restart), and
+    /// whether its program was ended since (`end_programs_left_running`).
+    dismissed: Option<(Instant, bool)>,
 }
+
+/// How long an adapter that the editor ends may take to end its program before the owner does
+/// (F-3 of DBG1-WF). GDB 17.2 can leave a request that VS Code sends right after the start (`threads`)
+/// waiting until the program stops, and every later one behind it, also the `terminate` of a Stop or
+/// a Restart: GDB answers once the program has ended.
+const DISMISSED_PROGRAM_LIMIT: Duration = Duration::from_secs(2);
 
 /// How far the end of a job is, before the next generation.
 #[derive(Debug, Clone, Copy)]
@@ -734,6 +744,31 @@ impl Owner {
         }
     }
 
+    /// Ends the program of an adapter that the editor ends (Stop or Restart) but that has not ended
+    /// after [`DISMISSED_PROGRAM_LIMIT`]: the program that its hook recorded and that was found in
+    /// its job, by number and start time, once, and nothing else of the job (F-3 of DBG1-WF). GDB is
+    /// left to end as the editor asked; the end of the job is proved as for any end.
+    pub(super) fn end_programs_left_running(&mut self) {
+        let now = Instant::now();
+        for permitted in &mut self.windows.permitted {
+            let adapter = permitted.binding.adapter;
+            if !self.state.is_dismissed(adapter) {
+                continue;
+            }
+            let (since, ended) = permitted.dismissed.get_or_insert((now, false));
+            if *ended || now.duration_since(*since) < DISMISSED_PROGRAM_LIMIT {
+                continue;
+            }
+            *ended = true;
+            let lock = self.directory.adapters.file(&bridge::adapter_lock(adapter));
+            if let (Some(watched), Some((launched, Ok(()))), Ok(true)) =
+                (&permitted.watched, &permitted.program, is_locked(&lock))
+            {
+                let _ = watched.job().end_member(launched.process);
+            }
+        }
+    }
+
     /// What the hook of the current generation recorded, and whether its streams are connected.
     /// There is no guard: the program is let run only once the owner found it, and the processes
     /// that opened its streams, in the job of its adapter (15.8.8).
@@ -839,6 +874,7 @@ impl Owner {
             output: Output::Open(sinks),
             replacement: Replacement::NotBegun,
             program: None,
+            dismissed: None,
         });
         let number = RequestNumber(generation.0);
         let grant = Grant::Job { job };

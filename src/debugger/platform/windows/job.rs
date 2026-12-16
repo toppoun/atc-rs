@@ -31,7 +31,9 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::SystemServices::{
     JOB_OBJECT_ASSIGN_PROCESS, JOB_OBJECT_QUERY, JOB_OBJECT_SET_ATTRIBUTES, JOB_OBJECT_TERMINATE,
 };
-use windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
+use windows_sys::Win32::System::Threading::{
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess,
+};
 
 use super::access;
 use super::process::{self, Process};
@@ -272,6 +274,22 @@ impl Job {
             return Err(io::Error::last_os_error());
         }
         Ok(limits)
+    }
+
+    /// Tells the recorded process to end with exit code 1, if it is still that one (number and
+    /// start time) and a member of this job; nothing else in the job. Whether the system took that
+    /// order. That proves nothing about its end: only the ledger does (`ledger::Proof`).
+    pub(in crate::debugger) fn end_member(&self, id: ProcessId) -> io::Result<bool> {
+        let access = PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+        let Some(handle) = process::open(id.pid, access)? else {
+            return Ok(false);
+        };
+        let found = Process::from_handle(handle)?;
+        if found.id() != id || !self.contains(&found)? {
+            return Ok(false);
+        }
+        // SAFETY: an open handle with the right to end the process.
+        Ok(unsafe { TerminateProcess(found.handle().as_raw_handle(), 1) } != 0)
     }
 
     /// Whether the process is or was in this job. A process never leaves one.

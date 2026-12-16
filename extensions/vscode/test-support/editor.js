@@ -163,17 +163,23 @@ function setUp(t, { answer = { protocol: 2, status: "ready" }, folder = (contest
   fs.writeFileSync(path.join(root, "answer"), typeof answer === "string" ? answer : JSON.stringify(answer));
   const windows = [];
   const logged = [];
-  /** A window with `folders`, whose extension has started, or tried to. */
-  const open = async (folders = [folder(contest)], command = executable) => {
+  /**
+   * A window with `folders`, whose extension has started, or tried to. `prepare` changes the window
+   * before the extension starts, and `meanwhile` acts while it starts.
+   */
+  const open = async (folders = [folder(contest)], command = executable, { prepare, meanwhile, retryDelay } = {}) => {
     const editor = new FakeEditor(folders, command);
+    prepare?.(editor);
     const activation = receiver.activate(editor.vscode, {
       version: "0.0.1",
       log: (line) => logged.push(line),
       error: (line) => logged.push(line),
       environment,
       restartLimit,
+      retryDelay,
     });
     windows.push(activation);
+    meanwhile?.(editor);
     await activation.ready;
     editor.activation = activation;
     // Also once it starts later.

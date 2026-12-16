@@ -12,7 +12,7 @@
 | DBG0-W3（済） | Windows の lldb-dap（MSYS2 の LLDB）の比較 | [WINDOWS_LLDB_COMPARISON.md](WINDOWS_LLDB_COMPARISON.md)、`poc/` の `w3_*` の資料 | [MACOS_POC_RESULTS.md](MACOS_POC_RESULTS.md) 12.4 の 7 項目に結論が出た。Windows は GDB DAP を推奨 |
 | MVP の仕様・アダプタ選定（提案） | 両 OS のアダプタ、Restart の方式、起動フック・ガードの製品形、ビルドのフラグを決める | 仕様のメモ（OVERVIEW の更新） | 下の「DBG1 で結論を出す課題」のうち、仕様で決める事項が決まっている |
 | DBG1-M（済。実装・レビュー完了） | MVP の最小縦切りの macOS 部分 | 隠しサブコマンドでサンプル 1 件をスナップショットにし、デバッグ用ビルドを作り、開発用の拡張機能から VS Code で開始し、FIFO で出力を受ける。仕様は [DBG1_SPEC.md](DBG1_SPEC.md)、検証は [DBG1_MACOS_RESULTS.md](DBG1_MACOS_RESULTS.md)、レビューは [R1](DBG1_REVIEW_R1.md)・[R2](DBG1_REVIEW_R2.md)・[R3](DBG1_REVIEW_R3.md) | TUI なしで、サンプルの入力・停止・ステップ・出力・終了・回収が一通り動く。R3 の後に完了を承認 |
-| DBG1-W（WA: 契約と WB: 共通部分は済。WC-1 は実装と R1 の対応が済み。WC-2 は実装と R1 の M-1 の対応が済み、R2 で確認。WC-3A（設計）は追加条件付きで承認。WC-3B-1（権限の構成・台帳・証明）は実装済みで、独立レビュー R1 で承認（[記録](DBG1_WC3B1_REVIEW_R1.md)）。WC-3B-2（ホスト）は実装済みで、独立レビュー R1 で承認（[記録](DBG1_WC3B2_REVIEW_R1.md)）。WC-3B-3（回収・終わり方の判定・削除・パイプの期限）は実装済みで、独立レビュー R1 で承認（[記録](DBG1_WC3B3_REVIEW_R1.md)）。WC-3 は完了。WC-4（所有者の統合）は実装済みで、独立レビュー R1 で承認（[記録](DBG1_WC4_REVIEW_R1.md)）。WC は完了。WD（GDB とビルド）は実装済みで、独立レビュー R1 で承認（[記録](DBG1_WD_REVIEW_R1.md)）。WD は完了。WE（拡張機能）は実装済みで、独立レビュー R1 で承認（[記録](DBG1_WE_REVIEW_R1.md)）。WE は完了。WF は未着手） | 同じ縦切りの Windows 部分。WA（終了・Restart の実測と契約）、WB（共通の状態管理）、WC（Windows の資源管理）、WD（GDB とビルド）、WE（拡張機能）、WF（通しの検証とレビュー）に分ける | 同じ契約を満たす Windows の実装（名前付きパイプ、Job Object、GDB DAP）。契約・順序・各段階の完了条件は [DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md)。申し送りは [DBG1_MACOS_RESULTS.md](DBG1_MACOS_RESULTS.md) 8 章 | Windows で同じ範囲が一通り動く。下の課題 1〜3 の結論が出ている |
+| DBG1-W（WA: 契約と WB: 共通部分は済。WC-1 は実装と R1 の対応が済み。WC-2 は実装と R1 の M-1 の対応が済み、R2 で確認。WC-3A（設計）は追加条件付きで承認。WC-3B-1（権限の構成・台帳・証明）は実装済みで、独立レビュー R1 で承認（[記録](DBG1_WC3B1_REVIEW_R1.md)）。WC-3B-2（ホスト）は実装済みで、独立レビュー R1 で承認（[記録](DBG1_WC3B2_REVIEW_R1.md)）。WC-3B-3（回収・終わり方の判定・削除・パイプの期限）は実装済みで、独立レビュー R1 で承認（[記録](DBG1_WC3B3_REVIEW_R1.md)）。WC-3 は完了。WC-4（所有者の統合）は実装済みで、独立レビュー R1 で承認（[記録](DBG1_WC4_REVIEW_R1.md)）。WC は完了。WD（GDB とビルド）は実装済みで、独立レビュー R1 で承認（[記録](DBG1_WD_REVIEW_R1.md)）。WD は完了。WE（拡張機能）は実装済みで、独立レビュー R1 で承認（[記録](DBG1_WE_REVIEW_R1.md)）。WE は完了。WF は Windows 実機の総合検証と F-1〜F-4 の対応が済み、Windows 側は 2026-12-16 の独立レビュー R1 で承認（[記録](DBG1_WF_WINDOWS_REVIEW_R1.md)）。macOS 実機の回帰は後続） | 同じ縦切りの Windows 部分。WA（終了・Restart の実測と契約）、WB（共通の状態管理）、WC（Windows の資源管理）、WD（GDB とビルド）、WE（拡張機能）、WF（通しの検証とレビュー）に分ける | 同じ契約を満たす Windows の実装（名前付きパイプ、Job Object、GDB DAP）。契約・順序・各段階の完了条件は [DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md)。申し送りは [DBG1_MACOS_RESULTS.md](DBG1_MACOS_RESULTS.md) 8 章 | Windows で同じ範囲が一通り動く。下の課題 1〜3 の結論が出ている |
 | DBG2 | UI 非依存の Debugger Service | `debugger` モジュール（Command・Query・Event、状態遷移の純粋関数、準備・起動仕様・出力・回収）と単体テスト | 実際のアダプタなしで状態遷移・失効・回収をテストできる。アダプタありの統合テストは環境依存として分ける |
 | DBG3 | VS Code 連携 | 拡張機能（要求の受付、`startDebugging`、状態の通知、終了依頼）、ファイルプロトコル、配布方法 | 複数ウィンドウ、受け手なし、エディタの終了、Restart の各場合が仕様どおり。**R3-1 の修正と検証が、正式配布の前に終わっている（必須）** |
 | DBG4 | TUI 統合 | Start Debugger の操作、状態と出力の表示、終了操作 | Sample を選んで開始し、デバッグ後に通常の Watch に戻る |
@@ -219,8 +219,21 @@ R3-1〜R3-4 と DBG6 の確認の期限は、上の表のまま変えていま�
 | R-2（`gdb.json` の中身の同一性）、Q-2、GDB 18.1・GCC 16.2（導入は別に承認）、再起動・休止状態（C-8。別に承認） | WF |
 | macOS 実機の回帰（WE の共通の変更: `NoticeReader`、拡張機能の通知・読み取り・L-2・異常終了の後の抑制）。macOS の CI で `node --test` と Rust のテストが通ることの確認 | WF（CI は次の push） |
 | `tools/debugger-check` の Windows 対応（`common.py` は `place` に `session` を渡していない）。実際の VS Code での Restart の終わりと次のアダプタの順番。以前から残っている macOS のテスト固有の競合（WC-3B-2 レビュー 7 章） | WF |
-| R1 の任意の改善 E-1（開いている最中の `atc.executablePath` の変更が失われる）、E-2（状態ディレクトリの上位のジャンクション）、E-3（`Receiver.start()` の途中の失敗で窓が受け付けなくなる） | WF 以降（任意） |
+| R1 の任意の改善 E-1（開いている最中の `atc.executablePath` の変更が失われる）、E-2（状態ディレクトリの上位のジャンクション）、E-3（`Receiver.start()` の途中の失敗で窓が受け付けなくなる） | WF で実装（仕様 18.5） |
 | `adapter::select` で GDB を選ぶこと、`REMOVES_AFTER_RESTART` | WF の後、利用者の判断 |
+
+### DBG1-WF の総合検証と申し送り（2026-12-15。F-3・F-4 への対応は 2026-12-16）
+
+検証の記録は [DBG1_WF_WINDOWS_RESULTS.md](DBG1_WF_WINDOWS_RESULTS.md)、実装の記録は [DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) 18 章です。前回の CI の失敗（`gdb_launch.py` の CR LF の取り出し）を直し、`tools/debugger-check` を Windows に対応させ、実際の VS Code・拡張機能・`atc.exe`・GDB で 2・4・5 章の経路を確かめました。見つかった F-1（フックの `go` の読み取りの共有違反）・F-2（行末の `\r` の表示）と、R-2（GDB の同一性）・E-1〜E-3 を実装しました。2026-12-16 に、Restart の F-3（所有者が、予告から 2 s たっても終わらないアダプタのプログラムだけを終わらせる）と F-4（拡張機能が、重なった Restart の `disconnect` を Restart として伝える）に対応しました（記録の 6.5、仕様 18.8・18.9）。`adapter::select` は Windows で GDB をまだ選ばず（検証は `select` だけを変えた検証用ビルド）、`REMOVES_AFTER_RESTART = false` のままです。DBG1 の完了はまだ記録しません。
+
+| 事項 | 段階 |
+| --- | --- |
+| macOS 実機の回帰（WE・WF の共通の変更、`vscode.py`・`check.py` の変更）、macOS と Windows の CI | 次 |
+| 独立レビュー | Windows 側は 2026-12-16 の R1 で、製品の必須の修正なしに承認（[記録](DBG1_WF_WINDOWS_REVIEW_R1.md)。任意の改善 O-1〜O-3）。macOS 実機の回帰の結果は、その後に確かめる |
+| `adapter::select` で GDB を選ぶこと | 上の 2 つの後、利用者の判断 |
+| F-3・F-4 の後に残る VS Code の制限（Restart を続けて押すと VS Code 自身がデバッグセッションを終える。まったく答えない GDB の Restart の後にツールバーが残る（ウィンドウの再読み込みで戻る）。どちらも安全側） | 有効化の前に、制限として受け入れるかを決める（記録の 6.5・10 章） |
+| `REMOVES_AFTER_RESTART` と C-8、GDB 18.1・GCC 16.2、MSYS2 の更新、管理者としての実行、`subst` | 別に承認を得る |
+| GDB の Step Into が libstdc++ に入る（`skip` で避けられる見込み） | 使い勝手の改善の候補 |
 
 ### 将来のアーキテクチャ改善の方針（2026-12-13、WC-3B-2 の指示による）
 

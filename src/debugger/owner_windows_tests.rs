@@ -545,6 +545,7 @@ fn what_was_found_out_about_a_program_belongs_to_its_record_alone() {
         output: Output::Unknown,
         replacement: Replacement::NotBegun,
         program: None,
+        dismissed: None,
     };
     let launched = |nonce: &Nonce, process| Launched {
         nonce: nonce.clone(),
@@ -1431,6 +1432,7 @@ impl host::Adapter for StandIn {
                 (NONCE.into(), granted.nonce.as_str().into()),
             ],
             held: Vec::new(),
+            kept_until_created: Vec::new(),
         })
     }
 }

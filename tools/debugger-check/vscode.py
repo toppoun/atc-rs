@@ -5,30 +5,83 @@ Usage: python3 -B tools/debugger-check/vscode.py [--atc PATH] [--code PATH] [--i
 Every check starts its own VS Code with a new profile, extension directory, and state
 directories, and ends it again. The user's VS Code, settings, and extensions are not used.
 `--images` keeps pictures of that window.
+
+macOS and Windows have their own checks (`CHECKS`, `WINDOWS_CHECKS`). On Windows the run first
+joins a job of its own that ends everything it started when it ends (`winproc.py`).
 """
 import argparse
+import contextlib
 import glob
 import json
 import os
+import re
 import shutil
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import traceback
 
-from common import EXTENSION, HERE, REPOSITORY, CheckError, Place, expect, marker, until
+from common import EXTENSION, HERE, REPOSITORY, WINDOWS, CheckError, Place, expect, marker, until
 
-CODE = "/Applications/Visual Studio Code.app/Contents/MacOS/Code"
-DEBUGGING = "lldb-dap$|debugserver|program/main|atc debugger"
+if WINDOWS:
+    import winproc
+
+if WINDOWS:
+    CODE = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Microsoft VS Code", "Code.exe")
+    DEBUGGING = r'gdb\.exe|program\\main\.exe|atc\.exe"?\s+debugger'
+else:
+    CODE = "/Applications/Visual Studio Code.app/Contents/MacOS/Code"
+    DEBUGGING = "lldb-dap$|debugserver|program/main|atc debugger"
 CHECKS = {}
+WINDOWS_CHECKS = {}
 LEAVE_A_ZOMBIE = []
+# Measurements and observations of the run, written with `--report`.
+REPORT = {}
 
 
 def check(function):
     CHECKS[function.__name__] = function
     return function
+
+
+def windows_check(function):
+    WINDOWS_CHECKS[function.__name__] = function
+    return function
+
+
+def vsix(directory, destination):
+    """Packs the extension in `directory` as a VSIX that VS Code installs like any other."""
+    import zipfile
+    with open(os.path.join(directory, "package.json"), encoding="utf-8") as file:
+        manifest = json.load(file)
+    identity = '<Identity Language="en-US" Id="%s" Version="%s" Publisher="%s"/>' % (
+        manifest["name"], manifest["version"], manifest["publisher"])
+    with zipfile.ZipFile(destination, "w") as archive:
+        archive.writestr("[Content_Types].xml", '<?xml version="1.0" encoding="utf-8"?><Types xmlns='
+                         '"http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension=".json" '
+                         'ContentType="application/json"/><Default Extension=".js" ContentType="application/javascript"/>'
+                         '<Default Extension=".md" ContentType="text/markdown"/><Default Extension=".vsixmanifest" '
+                         'ContentType="text/xml"/></Types>')
+        archive.writestr("extension.vsixmanifest", '<?xml version="1.0" encoding="utf-8"?><PackageManifest Version="2.0.0" '
+                         'xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011"><Metadata>%s<DisplayName>%s'
+                         '</DisplayName><Description>%s</Description><Properties><Property Id="Microsoft.VisualStudio.Code.'
+                         'Engine" Value="%s"/></Properties></Metadata><Installation><InstallationTarget Id="Microsoft.'
+                         'VisualStudio.Code"/></Installation><Dependencies/><Assets><Asset Type="Microsoft.VisualStudio.'
+                         'Code.Manifest" Path="extension/package.json" Addressable="true"/></Assets></PackageManifest>'
+                         % (identity, manifest["displayName"], manifest["description"], manifest["engines"]["vscode"]))
+        for root, folders, files in os.walk(directory):
+            folders[:] = [name for name in folders if name not in ("test", "test-support", "node_modules")]
+            for name in files:
+                path = os.path.join(root, name)
+                archive.write(path, "extension/" + os.path.relpath(path, directory).replace(os.sep, "/"))
+
+
+def same_file(left, right):
+    return os.path.normcase(os.path.normpath(left)) == os.path.normcase(os.path.normpath(right))
 
 
 def leaves_a_zombie(function):
@@ -40,13 +93,17 @@ def leaves_a_zombie(function):
 class Editor:
     """One isolated VS Code window that shows `folder`."""
 
-    def __init__(self, place, options, folder=None, atc=None, **environment):
+    def __init__(self, place, options, folder=None, atc=None, registered=True, installed=False, **environment):
         self.place = place
         self.folder = folder or place.workspace
         self.images = options.images
-        base = os.path.join(place.root, "e")  # The path of a socket in "u" has a length limit.
+        # The path of a socket in "u" has a length limit. Each window of a place has its own.
+        base = os.path.join(place.root, "e") if not os.path.exists(os.path.join(place.root, "e")) else \
+            tempfile.mkdtemp(prefix="e", dir=place.root)
         self.steps = os.path.join(base, "steps")
         os.makedirs(self.steps)
+        editors = os.path.join(place.state, "editors")
+        before = set(os.listdir(editors)) if os.path.isdir(editors) else set()
         place.write(os.path.join(base, "u", "User", "settings.json"), json.dumps({
             "atc.executablePath": atc or place.atc, "telemetry.telemetryLevel": "off", "update.mode": "none",
             "extensions.autoCheckUpdates": False, "extensions.ignoreRecommendations": True,
@@ -55,30 +112,62 @@ class Editor:
         with socket.socket() as free:
             free.bind(("127.0.0.1", 0))
             self.port = free.getsockname()[1]
+        profile = ["--user-data-dir", os.path.join(base, "u"), "--extensions-dir", os.path.join(base, "extensions")]
+        extensions = ["--extensionDevelopmentPath", EXTENSION, "--extensionDevelopmentPath", os.path.join(HERE, "driver")]
+        if installed:
+            # Installed in the profile of this window, as a user has them, rather than in development.
+            extensions = []
+            cli = glob.glob(os.path.join(os.path.dirname(options.code), "*", "resources", "app", "out", "cli.js"))
+            for name, directory in (("atc", EXTENSION), ("driver", os.path.join(HERE, "driver"))):
+                package = os.path.join(base, name + ".vsix")
+                vsix(directory, package)
+                result = subprocess.run([options.code, *cli[:1], *profile, "--install-extension", package],
+                                        env=place.environment(ELECTRON_RUN_AS_NODE="1"), capture_output=True, text=True,
+                                        timeout=120)
+                expect(result.returncode == 0, "the extension was not installed", result.stdout, result.stderr)
         with open(os.path.join(base, "log"), "wb") as log:
             self.process = subprocess.Popen(
-                [options.code, "--user-data-dir", os.path.join(base, "u"),
-                 "--extensions-dir", os.path.join(base, "extensions"), "--extensionDevelopmentPath", EXTENSION,
-                 "--extensionDevelopmentPath", os.path.join(HERE, "driver"), "--new-window", "--skip-welcome",
+                [options.code, *profile, *extensions, "--new-window", "--skip-welcome",
                  "--skip-release-notes", "--remote-debugging-port=%d" % self.port, self.folder],
                 env=place.environment(ATC_CHECK_DRIVER=self.steps, **environment), stdout=log, stderr=subprocess.STDOUT)
         place.watcher.add(self.process.pid)
         place.closers.append(self.quit)
         self.next = 0
+        self.lock = threading.Lock()
         self.step("ping", limit=90)
-        editors = os.path.join(place.state, "editors")
-        self.registration = os.path.join(editors, until("the registration", lambda: os.listdir(editors))[0])
+        self.registration = None
+        if registered:
+            self.registration = os.path.join(editors, until(
+                "the registration", lambda: os.path.isdir(editors) and sorted(set(os.listdir(editors)) - before))[0])
+
+    def registered(self):
+        with open(self.registration, encoding="utf-8") as file:
+            return json.load(file)
 
     def step(self, name, /, limit=30, **details):
-        self.next += 1
-        path = os.path.join(self.steps, "%d.json" % self.next)
+        with self.lock:
+            self.next += 1
+            path = os.path.join(self.steps, "%d.json" % self.next)
+            return self._step(path, name, limit, details)
+
+    def _step(self, path, name, limit, details):
         with open(path + ".tmp", "w", encoding="utf-8") as file:
             json.dump({"step": name, **details}, file)
         os.rename(path + ".tmp", path)
         answer = path.replace(".json", ".answer.json")
         until("the editor to do %r" % name, lambda: os.path.exists(answer), limit)
-        with open(answer, encoding="utf-8") as file:
-            value = json.load(file)
+        # A file that was just renamed into place can be refused for a moment on Windows (seen once
+        # in DBG1-WF, as another program looked at it): read it again, briefly.
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                with open(answer, encoding="utf-8") as file:
+                    value = json.load(file)
+                break
+            except PermissionError:
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.05)
         expect("error" not in value, "the editor failed", name, value)
         return value["value"]
 
@@ -104,8 +193,12 @@ class Editor:
         return self.look("[...document.querySelectorAll(%s)].map((row) => row.textContent.trim())" % json.dumps(selector))
 
     def quit(self):
-        if self.process.poll() is None:
+        if self.process.poll() is None and WINDOWS:
+            with contextlib.suppress(CheckError):
+                self.step("command", name="workbench.action.quit", limit=10)
+        elif self.process.poll() is None:
             self.process.send_signal(signal.SIGTERM)
+        if self.process.poll() is None:
             try:
                 self.process.wait(15)
             except subprocess.TimeoutExpired:
@@ -113,17 +206,18 @@ class Editor:
                 self.process.wait(5)
 
 
-def debugging(place, options, problem="A", name="loop", folder=None, **start):
+def debugging(place, options, problem="A", name="loop", folder=None, editor=None, **start):
     """A window whose first run is stopped at the breakpoint `name`."""
-    editor = Editor(place, options, folder)
+    editor = editor or Editor(place, options, folder)
     real = os.path.join(place.contest, problem + ".cpp")
     shown = real if folder is None else os.path.join(folder, "abc001", problem + ".cpp")
     line = marker(real, name)
+    stops = editor.stop_count()
     editor.step("breakpoint", file=shown, line=line)
     cli = place.start(problem, **start)
-    editor.wait_stop(1)
+    editor.wait_stop(stops + 1)
     state = editor.step("state")
-    expect((state["file"], state["line"]) == (shown, line), "the window shows another position", state)
+    expect(same_file(state["file"], shown) and state["line"] == line, "the window shows another position", state)
     return editor, cli
 
 
@@ -354,30 +448,876 @@ def refusals_reach_the_terminal(place, options):
     place.expect_nothing_left(pattern=DEBUGGING)
 
 
+# ---------------------------------------------------------------- Windows (GDB)
+#
+# The same window, extension, atc, adapter host, and GDB as a user has them, with the Windows
+# ends of DBG1_WINDOWS_SPEC.md 2, 4, and 5. Until atc chooses GDB for everyone, these need an atc
+# built to choose it (DBG1_WINDOWS_SPEC.md 18).
+
+# cmd.exe starts a program with two spaces after its name.
+HOST = r'atc\.exe"?\s+debugger adapter-host'
+OWNER = r'atc\.exe"?\s+debugger start'
+
+
+def note(name, value):
+    """Keeps an observation for `--report`."""
+    REPORT.setdefault(name, []).append(value)
+
+
+def dap(editor, command, body):
+    """A request of the window's active debug session to its adapter, as the debug views make them."""
+    return editor.step("request", command=command, body=body)
+
+
+def frame_of(editor):
+    thread = editor.step("state")["stops"][-1]
+    return dap(editor, "stackTrace", {"threadId": thread, "startFrame": 0, "levels": 1})["stackFrames"][0]
+
+
+def children(editor, variable):
+    answer = dap(editor, "variables", {"variablesReference": variable["variablesReference"]})
+    return {child["name"]: child for child in answer["variables"]}
+
+
+def locals_of(editor):
+    scopes = dap(editor, "scopes", {"frameId": frame_of(editor)["id"]})["scopes"]
+    return children(editor, scopes[0])
+
+
+def values_of(editor, variable):
+    return [child["value"] for child in children(editor, variable).values()]
+
+
+def session_directory(place):
+    sessions = until("one session", lambda: place.sessions() if len(place.sessions()) == 1 else None)
+    return os.path.join(place.state, "sessions", sessions[0])
+
+
+def restarts_in(log):
+    """For each Restart in a log of the driver: when VS Code asked, when the old adapter's host
+    ended, when VS Code ended that debug session, and when it started the next adapter."""
+    found, pending = [], None
+    for entry in log:
+        kind = entry["kind"]
+        if kind == "request" and entry.get("command") in ("terminate", "disconnect") and entry.get("restart") is True:
+            pending = pending or {"asked": entry["at"]}
+        elif pending and kind in ("exit", "terminated", "error"):
+            pending.setdefault(kind, entry["at"])
+            if kind == "error":
+                pending.setdefault("message", entry.get("message"))
+        elif pending and kind == "willStart":
+            pending["next"] = entry["at"]
+            found.append(pending)
+            pending = None
+    return found
+
+
+def expect_restart_order(log):
+    restarts = restarts_in(log)
+    for restart in restarts:
+        expect("exit" in restart and restart["exit"] <= restart["next"], "the next adapter started first", restart)
+    note("restart order", [{name: at - restart["asked"] if isinstance(at, int) else at for name, at in restart.items()}
+                           for restart in restarts])
+    return restarts
+
+
+def busy(count):
+    """Keeps `count` processors busy until the processes are ended (they are in the job of the run).
+    The interpreter itself, not the launcher of a virtual environment, which would leave it running."""
+    python = getattr(sys, "_base_executable", None) or sys.executable
+    return [subprocess.Popen([python, "-c", "while True: pass"]) for _ in range(count)]
+
+
+def finished(place, editor, cli, code=0, limit=60):
+    """atc ended with `code`, reclaimed everything, and the window left the session."""
+    expect(cli.finish(limit) == code, "exit code", code, cli.stderr())
+    expect("every process of the session has ended" in cli.stderr(), "not reclaimed", cli.stderr())
+    ended(place, editor)
+
+
+def in_terminal(place, editor, problem, sample=1):
+    """Runs `atc debugger start` in the integrated terminal of the window, with its output in files."""
+    out, err = (os.path.join(place.root, "terminal-%d.%s" % (editor.next, name)) for name in ("out", "err"))
+    script = os.path.join(place.root, "start-%d.cmd" % editor.next)
+    place.write(script, '@"%s" debugger start %s --sample %d > "%s" 2> "%s"\r\n' % (place.atc, problem, sample, out, err))
+    shell = os.path.join(os.environ["SystemRoot"], "System32", "cmd.exe")
+    return editor.step("terminal", shellPath=shell, shellArgs=["/d", "/c", script], cwd=place.contest), out, err
+
+
+def text_of(path):
+    with contextlib.suppress(OSError), open(path, encoding="utf-8", errors="replace") as file:
+        return file.read()
+    return None
+
+
+def kinds(log):
+    return [(entry["kind"], entry.get("command") or entry.get("event"), entry.get("code")) for entry in log]
+
+
+@windows_check
+def gdb_debug_in_the_window(place, options):
+    """Breakpoints set before the start and changed while stopped, the current line, steps, local
+    variables with STL containers, the sample, both outputs, the exit code, and nothing left."""
+    editor, cli = debugging(place, options)
+    source = os.path.join(place.contest, "A.cpp")
+    log = editor.step("log")
+    note("setBreakpoints before configurationDone", {
+        "order": [(entry["kind"], entry.get("command")) for entry in log
+                  if entry.get("command") in ("setBreakpoints", "configurationDone", "launch")],
+        "answers": [entry["body"] for entry in log if entry["kind"] == "response" and entry["command"] == "setBreakpoints"],
+        "changes": [entry["body"] for entry in log if entry["kind"] == "event" and entry["event"] == "breakpoint"]})
+    cli.wait_for("[1:out] A.cpp n=3")
+    cli.wait_for("[1:err] start")
+    frame = frame_of(editor)
+    expect(same_file(frame["source"]["path"], source), "the frame names another source", frame)
+    values = locals_of(editor)
+    expect(values["n"]["value"] == "3", "n", values["n"])
+    expect(values_of(editor, values["a"]) == ["10", "20", "30"], "vector", values_of(editor, values["a"]))
+    rows = children(editor, values["dp"])
+    expect(len(rows) == 4 and all(len(children(editor, row)) == 3 for row in rows.values()), "nested vector", rows)
+    # GDB's adapter shows a map as its keys and values in turn.
+    expect(values_of(editor, values["count"]) == ['"one"', "1", '"two"', "2"], "map", values_of(editor, values["count"]))
+    expect(values_of(editor, values["seen"]) == ["5", "7"], "set", values_of(editor, values["seen"]))
+    note("variables", {name: values[name]["value"] for name in ("n", "a", "dp", "count", "seen")})
+    editor.step("command", name="workbench.view.debug")
+    time.sleep(1)
+    # The launch hook's own breakpoint at `main` is not shown (DBG1_WINDOWS_SPEC.md 5.1).
+    marks = editor.rows(".debug-breakpoints .monaco-list-row")
+    note("rows of the breakpoints view", marks)
+    # The rest are the exception filters that GDB's adapter offers.
+    lines = [row for row in marks if ".cpp" in row]
+    expect(len(lines) == 1 and lines[0].startswith("A.cpp") and lines[0].endswith(str(marker(source, "loop"))),
+           "breakpoints", marks)
+    # Make room, open the local variables, and expand two containers from below.
+    variable = ".debug-variables .monaco-list-row"
+    editor.look(clicks=[(".pane-header", name) for name in ("Breakpoints", "Call Stack", "Watch")])
+    if not any(row.startswith("n") for row in editor.rows(variable)):
+        editor.look(clicks=[(variable, "Locals")])
+    editor.look(image="gdb-stopped.png", clicks=[(variable, "seen"), (variable, "count"), (variable, "a")])
+    shown = editor.rows(variable)
+    note("rows of the variables view", shown)
+    expect(any(row.startswith("n") and row.endswith("3") for row in shown), "the window shows no n", shown)
+    expect(editor.look("document.querySelectorAll('.debug-top-stack-frame-line').length") > 0, "no current line")
+    # GDB steps into the functions of libstdc++ too (`a[i]` comes before `add`): out of them again.
+    entered = []
+    for _ in range(4):
+        count = editor.stop_count()
+        editor.press("stepInto")
+        editor.wait_stop(count + 1)
+        state = editor.step("state")
+        if same_file(state["file"], source):
+            break
+        entered.append(os.path.basename(state["file"]))
+        count = editor.stop_count()
+        editor.press("stepOut")
+        editor.wait_stop(count + 1)
+    note("Step Into entered first", entered)
+    expect(editor.step("state")["line"] == marker(source, "callee"), "stepInto", editor.step("state"))
+    for command, name in (("stepOut", "loop"), ("stepOver", "after")):
+        count = editor.stop_count()
+        editor.press(command)
+        editor.wait_stop(count + 1)
+        expect(editor.step("state")["line"] == marker(source, name), command, editor.step("state"))
+    expect(locals_of(editor)["sum"]["value"] == "10", "a value after the steps")
+    # The breakpoint in the loop goes and one at the end comes, while the program is stopped.
+    editor.step("clear")
+    editor.step("breakpoint", file=source, line=marker(source, "end"))
+    count = editor.stop_count()
+    editor.press("continue")
+    editor.wait_stop(count + 1)
+    expect(editor.step("state")["line"] == marker(source, "end"), "the changed breakpoints", editor.step("state"))
+    expect(locals_of(editor)["sum"]["value"] == "60", "sum at the end")
+    expect(editor.step("state")["terminals"] == 0, "a terminal was opened")
+    editor.step("clear")
+    editor.press("continue")
+    finished(place, editor, cli)
+    expect(cli.stdout() == "[1:out] A.cpp n=3\n[1:out] sum=60 extra=3\n", "stdout", cli.stdout())
+    expect("[1:err] start\n" in cli.stderr() and "[1:err] done\n" in cli.stderr(), "stderr", cli.stderr())
+    expect("run 1 exited with code 0" in cli.stderr(), "exit code", cli.stderr())
+    expect(not os.path.exists(os.path.join(place.workspace, ".vscode")), "files were left in the workspace")
+    expect(editor.look("document.querySelectorAll('.notification-toast').length") == 0, "a notification is shown")
+
+
+@windows_check
+def gdb_samples_exit_codes_and_crashes(place, options):
+    """Sample 2 with a nonzero exit code, abort(), and a write through a null pointer, one after
+    another in the same window."""
+    editor = Editor(place, options)
+    cli = place.start("A", sample=2)
+    finished(place, editor, cli)
+    expect(cli.stdout() == "[1:out] A.cpp n=2\n[1:out] sum=3 extra=0\n", "sample 2", cli.stdout())
+    expect("run 1 exited with code 1" in cli.stderr(), "exit code 1", cli.stderr())
+    # abort(): the window stops at the signal, and the program ends with 0xC0000409 afterwards.
+    count = editor.stop_count()
+    cli = place.start("D", sample=1)
+    editor.wait_stop(count + 1)
+    stops = [entry["body"] for entry in editor.step("log") if entry.get("event") == "stopped"]
+    editor.press("continue")
+    finished(place, editor, cli)
+    expect(re.search(r"run 1 exited with code (-1073740791|3221226505)", cli.stderr()), "abort", cli.stderr())
+    note("abort", {"stopped": stops, "stderr": cli.stderr()})
+    # A write through a null pointer stops again after Continue; Stop ends it, with no exit code.
+    count = editor.stop_count()
+    cli = place.start("D", sample=2)
+    editor.wait_stop(count + 1)
+    editor.press("continue")
+    editor.wait_stop(count + 2)
+    stops = [entry["body"] for entry in editor.step("log") if entry.get("event") == "stopped"]
+    editor.press("stop")
+    finished(place, editor, cli)
+    expect("ended in the editor" in cli.stderr() and "exited with code" not in cli.stderr(), "null", cli.stderr())
+    note("access violation", {"stopped": stops, "stderr": cli.stderr()})
+
+
+@windows_check
+def gdb_restart_in_the_window(place, options):
+    """Restart while stopped and while running, twice each: the same input and program, the
+    outputs apart, and the old adapter's host ends before VS Code starts the next one."""
+    editor, cli = debugging(place, options)
+    source = os.path.join(place.contest, "A.cpp")
+    program = os.path.join(session_directory(place), "program", "main.exe")
+
+    def identity():
+        status = os.stat(program)
+        return status.st_ino, status.st_mtime_ns, status.st_size
+
+    first = identity()
+    # The sample on disk does not matter any more: the session has its own input.
+    place.write(os.path.join(place.contest, "tests", "A", "sample-1.in"), "1\n99\n")
+    editor.step("log")
+    for run in (2, 3):
+        count = editor.stop_count()
+        editor.press("stepOver")
+        editor.wait_stop(count + 1)
+        editor.press("restart")
+        editor.wait_stop(count + 2)
+        cli.wait_for("[%d:out] A.cpp n=3" % run)
+        expect(editor.step("state")["line"] == marker(source, "loop"), "not a new run", editor.step("state"))
+        expect(locals_of(editor)["n"]["value"] == "3", "another input")
+    expect(identity() == first, "the program was built again")
+    expect_restart_order(editor.step("log"))
+    editor.step("clear")
+    editor.press("continue")
+    finished(place, editor, cli)
+    lines = cli.stdout().splitlines()
+    expect(lines == ["[1:out] A.cpp n=3", "[2:out] A.cpp n=3", "[3:out] A.cpp n=3", "[3:out] sum=60 extra=3"], "runs", lines)
+    expect("run 3 exited with code 0" in cli.stderr() and "run 1 exited" not in cli.stderr()
+           and "run 2 exited" not in cli.stderr(), "exit codes of restarted runs", cli.stderr())
+    # While the program writes without an end.
+    cli = place.start("C")
+    until("output of run 1", lambda: len(cli.out) > 100000)
+    for run in (2, 3):
+        pressed = time.monotonic()
+        editor.press("restart")
+        cli.wait_for("[%d:out] " % run)
+        note("restart while running", {"run": run, "to its output (ms)": round((cli.when("[%d:out] " % run) - pressed) * 1000)})
+    editor.press("stop")
+    finished(place, editor, cli)
+    out = cli.stdout()
+    expect("[1:out]" not in out[out.index("[2:out]"):] and "[2:out]" not in out[out.index("[3:out]"):],
+           "output of an old run after a new one")
+    expect_restart_order(editor.step("log"))
+
+
+@windows_check
+def gdb_restart_pressed_again_and_again(place, options):
+    """Restart pressed two and three times in a row, while the program is stopped and while it runs.
+    VS Code overlaps the Restarts: the second one closes the adapter that the first one started,
+    which atc takes as part of the Restart (F-4 of DBG1-WF), and the next run starts. VS Code itself
+    may end the debug session a moment later, when the first Restart fails (DBG1_WF_WINDOWS_RESULTS.md
+    6.4): that is an end in the editor, never a failure, and nothing is left."""
+    source = os.path.join(place.contest, "A.cpp")
+    editor = None
+    for running in (False, True):
+        for presses in (2, 3):
+            if running:
+                editor.step("clear")
+                cli = place.start("C")
+                until("output", lambda: len(cli.out) > 100000)
+            else:
+                editor, cli = debugging(place, options, editor=editor)
+            before = len(re.findall(r"run \d+ started", cli.stderr()))
+            editor.step("log")
+            pressed = time.monotonic()
+            for _ in range(presses):
+                editor.press("restart")
+            until("a new run", lambda: len(re.findall(r"run \d+ started", cli.stderr())) > before
+                  or cli.process.poll() is not None, 60)
+            time.sleep(4)
+            went_on = cli.process.poll() is None
+            if went_on:
+                editor.step("clear")
+                editor.press("stop" if running else "continue")
+            code = cli.finish(60)
+            expect("every process of the session has ended" in cli.stderr(), "not reclaimed", cli.stderr())
+            # VS Code ends the session itself when its first Restart fails: in the editor once a run
+            # is going, else before a program ran. Never a crash, a lost host, or an unknown end.
+            reason = cli.stderr().splitlines()[-2]
+            expect((code, reason) in ((0, "atc: the debug session ended in the editor"),
+                                      (1, "atc: the program could not be started: the debug session ended before "
+                                          "the program ran")), "reason", code, cli.stderr())
+            ended(place, editor)
+            log = editor.step("log")
+            note("Restart pressed again and again", {
+                "while": "running" if running else "stopped", "presses": presses,
+                "runs": re.findall(r"run (\d+) started", cli.stderr()), "went on for 4 s": went_on,
+                "ended by VS Code after (s)": None if went_on else round(time.monotonic() - pressed, 1),
+                "code": code, "reason": reason, "editor": kinds(log)})
+
+
+@windows_check
+def gdb_restart_without_an_answer(place, options):
+    """GDB does not answer at all (its threads are suspended) when Restart is pressed: atc ends the
+    session within its limit as a failure, and everything is reclaimed. Whether the window gets out
+    of the session is recorded: VS Code waits for the answer of the Restart without an end."""
+    editor, cli = debugging(place, options, "B", "spawned")
+    editor.step("log")
+    expect(winproc.suspend(place.watcher.key(r"gdb\.exe")), "GDB could not be suspended")
+    pressed = time.monotonic()
+    editor.press("restart")
+    expect(cli.finish(60) == 1, "atc did not fail", cli.stderr())
+    expect("every process of the session has ended" in cli.stderr(), "not reclaimed", cli.stderr())
+    seconds = round(time.monotonic() - pressed, 1)
+    left = None
+    with contextlib.suppress(CheckError):
+        until("the debug session to end in the window", lambda: editor.step("state")["session"] is None, 30)
+        left = round(time.monotonic() - pressed, 1)
+    note("Restart without an answer", {"atc ended after (s)": seconds, "the window left the session after (s)": left,
+                                       "stderr": cli.stderr(), "editor": kinds(editor.step("log"))})
+    expect("the restart of the program was not confirmed" in cli.stderr(), "reason", cli.stderr())
+    # VS Code keeps a debug session whose Restart got no answer (a limitation of VS Code, recorded).
+    place.expect_nothing_left(pattern=DEBUGGING)
+
+
+@windows_check
+def gdb_stop_in_the_gap_of_a_restart(place, options):
+    """Stop in VS Code, and atc's interrupt, after VS Code ended the old adapter of a Restart and
+    before it starts the next one."""
+    editor, cli = debugging(place, options)
+    count = editor.stop_count()
+    editor.step("gap", action="stop")
+    editor.press("restart")
+    until("a new run or the end", lambda: editor.stop_count() > count or cli.process.poll() is not None, 30, 0.1)
+    went_on = cli.process.poll() is None
+    if went_on:
+        editor.press("stop")
+    finished(place, editor, cli)
+    note("Stop in the gap of a Restart", {"the next run started": went_on, "stderr": cli.stderr(),
+                                          "editor": kinds(editor.step("log"))})
+    # atc's interrupt in the gap
+    editor, cli = debugging(place, options, editor=editor)
+    gap = os.path.join(editor.steps, "gap")
+    editor.step("gap", action="mark")
+    editor.press("restart")
+    until("the gap", lambda: os.path.exists(gap), 30, 0.005)
+    cli.signal()
+    finished(place, editor, cli)
+    os.unlink(gap)
+    expect("[2:out]" not in cli.stdout(), "a run started after atc ended the session", cli.stdout())
+    note("interrupt in the gap of a Restart", {"stderr": cli.stderr(), "editor": kinds(editor.step("log"))})
+
+
+@windows_check
+def gdb_stop_interrupt_and_the_programs_children(place, options):
+    """Stop in the window and Ctrl+Break in atc, each with a child and a grandchild of the program,
+    a parent that ends before its children, and a child that asks to leave the job."""
+    programs = r"program\\main\.exe"
+    editor, cli = debugging(place, options, "B", "spawned")
+    until("three programs", lambda: len(place.watcher.alive(programs)) == 3)
+    editor.press("stop")
+    finished(place, editor, cli)
+    expect("ended in the editor" in cli.stderr(), "reason", cli.stderr())
+    editor, cli = debugging(place, options, "B", "spawned", editor=editor)
+    until("three programs", lambda: len(place.watcher.alive(programs)) == 3)
+    cli.signal()
+    finished(place, editor, cli)
+    expect("without the editor" not in cli.stderr(), "the extension did not stop it", cli.stderr())
+    editor.step("clear")
+    cli = place.start("B", sample=3)  # The parent ends, its children stay until the job ends.
+    finished(place, editor, cli)
+    expect("run 1 exited with code 0" in cli.stderr(), "exit", cli.stderr())
+    cli = place.start("B", sample=2)  # The child asks to leave the job.
+    cli.wait_for("[1:err] the job refused to let it leave")
+    until("three programs", lambda: len(place.watcher.alive(programs)) == 3)
+    cli.signal()
+    finished(place, editor, cli)
+
+
+@windows_check
+def gdb_stop_without_an_answer(place, options):
+    """GDB does not answer (all its threads are suspended) when Stop is pressed: atc ends it without
+    the editor, and the window gets out of the session."""
+    editor, cli = debugging(place, options, "B", "spawned")
+    editor.step("log")
+    expect(winproc.suspend(place.watcher.key(r"gdb\.exe")), "GDB could not be suspended")
+    pressed = time.monotonic()
+    editor.press("stop")
+    finished(place, editor, cli)
+    note("Stop without an answer", {"seconds": round(time.monotonic() - pressed, 1), "stderr": cli.stderr(),
+                                    "editor": kinds(editor.step("log"))})
+
+
+@windows_check
+def gdb_ends_that_nobody_asked_for(place, options):
+    """GDB crashes and the adapter host is killed: failures, never a Stop, and nothing is left,
+    although VS Code still sends `disconnect` afterwards."""
+    editor, cli = debugging(place, options, "B", "spawned")
+    editor.step("log")
+    winproc.terminate(place.watcher.key(r"gdb\.exe"), 0xC0000005)
+    finished(place, editor, cli, code=1)
+    expect("the debug adapter failed: it ended unexpectedly (exit code -1073741819)" in cli.stderr(), "crash", cli.stderr())
+    expect("ended in the editor" not in cli.stderr(), "a crash taken for a Stop", cli.stderr())
+    note("GDB crashed", {"stderr": cli.stderr(), "editor": kinds(editor.step("log"))})
+    editor, cli = debugging(place, options, "B", "spawned", editor=editor)
+    editor.step("log")
+    winproc.terminate(place.watcher.key(HOST))
+    finished(place, editor, cli, code=1)
+    expect("the debug adapter host disappeared" in cli.stderr(), "host", cli.stderr())
+    note("host killed", {"stderr": cli.stderr(), "editor": kinds(editor.step("log"))})
+
+
+@windows_check
+def gdb_the_owner_is_killed(place, options):
+    """atc itself is killed: its host ends GDB and the program, the window gets out of the session,
+    and the next atc removes the files."""
+    editor, cli = debugging(place, options, "B", "spawned")
+    old = place.sessions()
+    cli.process.kill()
+    cli.finish()
+    until("the debug session to end in the window", lambda: editor.step("state")["session"] is None, 20)
+    place.expect_nothing_left(files=False, pattern=DEBUGGING)
+    note("owner killed", {"sessions left": place.sessions()})
+    editor.step("clear")
+    editor, cli = debugging(place, options, editor=editor)
+    expect(not set(old) & set(place.sessions()), "the next atc did not remove the old session", place.sessions())
+    editor.step("clear")
+    editor.press("continue")
+    finished(place, editor, cli)
+
+
+@windows_check
+def gdb_the_owner_and_the_host_are_killed_together(place, options):
+    """atc and its adapter host are killed at once. Nothing may run afterwards. A later atc decides
+    about the files from what is left, and may find the end unconfirmed."""
+    editor, cli = debugging(place, options, "B", "spawned")
+    owner, host = place.watcher.key(OWNER), place.watcher.key(HOST)
+    winproc.terminate(owner)
+    winproc.terminate(host)
+    cli.finish()
+    until("the debug session to end in the window", lambda: editor.step("state")["session"] is None, 20)
+    place.expect_nothing_left(files=False, pattern=DEBUGGING)
+    old = place.sessions()
+    editor.step("clear")
+    count = editor.stop_count()
+    source = os.path.join(place.contest, "A.cpp")
+    editor.step("breakpoint", file=source, line=marker(source, "loop"))
+    cli = place.start()
+    until("the next session to stop or end", lambda: editor.stop_count() > count or cli.process.poll() is not None, 60, 0.1)
+    if cli.process.poll() is None:
+        editor.step("clear")
+        editor.press("continue")
+        cli.finish()
+    note("owner and host killed", {"sessions before": old, "next atc": cli.stderr(), "sessions after": place.sessions()})
+
+
+@windows_check
+def gdb_the_extension_host_is_killed(place, options):
+    """The extension host of an ordinary window (the extension is installed, not in development)
+    ends abnormally while a program is stopped. VS Code starts it again, and the window takes the
+    next session."""
+    editor, cli = debugging(place, options, "B", "spawned", editor=Editor(place, options, installed=True))
+    first = editor.registered()["pid"]
+    key = (first, winproc.start_of(first))
+    expect(key in place.watcher.seen, "the extension host is not of this run", key)
+    winproc.terminate(key)
+    expect(cli.finish() == 0, "atc reported a failure", cli.stderr())
+    expect("the editor was closed while the program was debugged" in cli.stderr(), "reason", cli.stderr())
+    expect("every process of the session has ended" in cli.stderr(), "not reclaimed", cli.stderr())
+    place.expect_nothing_left(pattern=DEBUGGING)
+    editors = os.path.join(place.state, "editors")
+    again = until("the extension host to register again",
+                  lambda: [name for name in os.listdir(editors) if not name.startswith("%d-" % first)], 90)
+    editor.registration = os.path.join(editors, again[0])
+    editor.step("ping", limit=60)
+    editor.step("clear")
+    editor, cli = debugging(place, options, editor=editor)
+    editor.step("clear")
+    editor.press("continue")
+    finished(place, editor, cli)
+    note("extension host killed", {"first": first, "again": editor.registered()["pid"]})
+
+
+@windows_check
+def gdb_vscode_is_killed(place, options):
+    editor, cli = debugging(place, options, "B", "spawned")
+    editor.process.kill()
+    expect(cli.finish() == 0, "atc reported a failure", cli.stderr())
+    expect("the editor was closed while the program was debugged" in cli.stderr(), "reason", cli.stderr())
+    expect("every process of the session has ended" in cli.stderr(), "not reclaimed", cli.stderr())
+    place.expect_nothing_left(pattern=DEBUGGING)
+
+
+@windows_check
+def gdb_the_window_is_closed(place, options):
+    editor, cli = debugging(place, options, "B", "spawned")
+    editor.step("command", name="workbench.action.closeWindow")
+    expect(cli.finish() == 0, "atc reported a failure", cli.stderr())
+    expect("every process of the session has ended" in cli.stderr(), "not reclaimed", cli.stderr())
+    place.expect_nothing_left(pattern=DEBUGGING)
+    note("window closed", cli.stderr())
+
+
+@windows_check
+def gdb_the_terminal_of_atc_is_closed(place, options):
+    """atc runs in the integrated terminal of the window, and the terminal is closed while the
+    program is stopped: atc ends the session without the editor before Windows ends it."""
+    editor = Editor(place, options)
+    source = os.path.join(place.contest, "B.cpp")
+    editor.step("breakpoint", file=source, line=marker(source, "spawned"))
+    index, out, err = in_terminal(place, editor, "B")
+    editor.wait_stop(1)
+    owner = place.watcher.key(OWNER)
+    closed = time.monotonic()
+    editor.step("closeTerminal", index=index)
+    until("atc to end", lambda: owner not in place.watcher.alive(), 20)
+    gone = time.monotonic() - closed
+    until("the debug session to end in the window", lambda: editor.step("state")["session"] is None, 20)
+    place.expect_nothing_left(files=False, pattern=DEBUGGING)
+    note("terminal closed", {"atc ended after (s)": round(gone, 2), "stderr": text_of(err), "sessions": place.sessions()})
+    editor.step("clear")
+    editor, cli = debugging(place, options, editor=editor)
+    editor.step("clear")
+    editor.press("continue")
+    finished(place, editor, cli)
+
+
+@windows_check
+def gdb_the_window_with_atc_in_its_terminal_is_closed(place, options):
+    """The window that runs atc in its terminal is closed: atc and the adapter host go at about the
+    same time. Nothing may run afterwards, and a later atc decides about the files."""
+    editor = Editor(place, options)
+    source = os.path.join(place.contest, "B.cpp")
+    editor.step("breakpoint", file=source, line=marker(source, "spawned"))
+    _, out, err = in_terminal(place, editor, "B")
+    editor.wait_stop(1)
+    editor.step("command", name="workbench.action.closeWindow")
+    editor.process.wait(30)
+    place.expect_nothing_left(files=False, pattern=DEBUGGING)
+    old = place.sessions()
+    later = Editor(place, options)
+    source = os.path.join(place.contest, "A.cpp")
+    later.step("breakpoint", file=source, line=marker(source, "loop"))
+    cli = place.start()
+    until("the next session to stop or end", lambda: later.stop_count() > 0 or cli.process.poll() is not None, 60, 0.1)
+    if cli.process.poll() is None:
+        later.step("clear")
+        later.press("continue")
+        cli.finish()
+    note("window with atc in its terminal closed",
+         {"stderr in the terminal": text_of(err), "sessions": old, "next atc": cli.stderr(), "after": place.sessions()})
+
+
+@windows_check
+def gdb_refusals_reach_the_terminal(place, options):
+    """An atc that VS Code cannot find, unsaved changes, and a configuration that atc did not ask for."""
+    editor = Editor(place, options, atc=os.path.join(place.root, "missing", "atc.exe"), registered=False)
+    # atc looks for the extension in the default profile, which is not this window's: a home of its
+    # own has it there, as for a user who installed it.
+    home = os.path.join(place.root, "home")
+    os.makedirs(os.path.join(home, ".vscode", "extensions", "toppoun.atc-debugger-0.0.2"))
+    cli = place.start(USERPROFILE=home)
+    expect(cli.finish() == 1 and "atc.executablePath" in cli.stderr(), "missing atc", cli.stderr())
+    shown = until("the warning of the window", lambda: [text for text in editor.look(
+        "[...document.querySelectorAll('.notification-list-item')].map((item) => item.textContent)")
+        if "atc.executablePath" in text], 15, 0.5)
+    note("missing atc", {"atc": cli.stderr(), "window": shown})
+    editor.quit()
+    editor = Editor(place, options)
+    editor.step("open", file=os.path.join(place.contest, "A.cpp"))
+    editor.step("edit", text="// changed\n")
+    cli = place.start()
+    expect(cli.finish() == 1 and "A.cpp has unsaved changes" in cli.stderr(), "unsaved changes", cli.stderr())
+    editor.step("command", name="workbench.action.files.revert")
+    program = os.path.join(os.environ["SystemRoot"], "System32", "whoami.exe")
+    expect(not editor.step("start", configuration={"type": "atc", "request": "launch", "name": "x", "program": program}),
+           "a configuration that atc did not request was started")
+    place.expect_nothing_left(pattern=DEBUGGING)
+
+
+@windows_check
+def gdb_a_folder_opened_through_a_junction(place, options):
+    """GDB has no source map, so a window that shows the contest through a junction refuses it."""
+    import _winapi
+    link = os.path.join(place.root, "link")
+    _winapi.CreateJunction(place.workspace, link)
+    Editor(place, options, folder=link)
+    cli = place.start()
+    expect(cli.finish() == 1 and "itself in VS Code" in cli.stderr()
+           and place.contest.lower() in cli.stderr().lower(), "junction", cli.stderr())
+    place.expect_nothing_left(pattern=DEBUGGING)
+    note("junction", cli.stderr())
+
+
+@windows_check
+def gdb_only_a_window_that_shows_the_contest_takes_it(place, options):
+    """A window of another folder never takes the session; of two that show it, one does."""
+    other = os.path.join(place.root, "other")
+    os.makedirs(other)
+    unrelated = Editor(place, options, folder=other)
+    started = time.monotonic()
+    cli = place.start()
+    expect(cli.finish() == 1, "a window of another folder took it", cli.stderr())
+    note("no window shows the contest", {"seconds": round(time.monotonic() - started, 1), "stderr": cli.stderr()})
+    outer, inner = Editor(place, options), Editor(place, options, folder=place.contest)
+    source = os.path.join(place.contest, "A.cpp")
+    for editor in (unrelated, outer, inner):
+        editor.step("breakpoint", file=source, line=marker(source, "loop"))
+    cli = place.start()
+    until("a window to stop", lambda: outer.stop_count() + inner.stop_count() > 0, 60, 0.1)
+    with open(os.path.join(session_directory(place), "claim.json"), encoding="utf-8") as file:
+        claimed = json.load(file)["instance"]
+    taking = [editor for editor in (unrelated, outer, inner) if editor.registered()["instance"] == claimed]
+    expect(len(taking) == 1 and taking[0] is not unrelated, "who took it", claimed)
+    others = [editor for editor in (unrelated, outer, inner) if editor is not taking[0]]
+    expect(all(editor.step("state")["session"] is None for editor in others), "another window has a session")
+    note("two windows show the contest", "the outer window" if taking[0] is outer else "the inner window")
+    taking[0].step("clear")
+    taking[0].press("continue")
+    finished(place, taking[0], cli)
+
+
+@windows_check
+def gdb_a_source_that_is_saved_before_the_window_answers(place, options):
+    editor = Editor(place, options)
+    pid = editor.registered()["pid"]
+    host = (pid, winproc.start_of(pid))
+    winproc.suspend(host)
+    try:
+        cli = place.start()
+        cli.wait_for("waiting for VS Code")
+        source = os.path.join(place.contest, "A.cpp")
+        with open(source, encoding="utf-8") as file:
+            text = file.read()
+        place.write(source, "// saved later\n" + text)
+    finally:
+        winproc.resume(host)
+    expect_failure(place, cli, "A.cpp was changed after it was built")
+
+
+@windows_check
+def gdb_an_output_that_another_process_opened_first(place, options):
+    """Another process connects to the output of the program before GDB does: the program is kept
+    from `main`, and everything is reclaimed."""
+    Editor(place, options)
+    cli = place.start()
+    requests = os.path.join(place.state, "requests")
+    session = until("the request", lambda: [name[:-5] for name in os.listdir(requests)
+                                             if name.endswith(".json") and name[0] != "."])[0]
+    pipe = r"\\.\pipe\atc-debugger-%s-out" % session
+
+    def take():
+        with contextlib.suppress(OSError):
+            return os.open(pipe, os.O_WRONLY | os.O_BINARY)
+        return None
+
+    held = until("the pipe", take, 60, 0.001)
+    try:
+        expect_failure(place, cli, "could not be connected")
+    finally:
+        os.close(held)
+    note("output opened first", cli.stderr())
+
+
+@windows_check
+def gdb_handles_of_the_host(place, options):
+    """N-5: the standard handles that VS Code gives the adapter host, as a stand-in for atc that runs
+    the real one records them (`sources/stdio_probe.cpp`), what the host and GDB have later, and how
+    the end of a Stop reaches them."""
+    probe = os.path.join(place.root, "stdio_probe.exe")
+    subprocess.run(["g++", "-O1", "-municode", "-static", "-o", probe, os.path.join(HERE, "sources", "stdio_probe.cpp")],
+                   check=True, timeout=120)
+    log = os.path.join(place.root, "probe.log")
+    editor = Editor(place, options, atc=probe, ATC_WF_PROBE_ATC=place.atc, ATC_WF_PROBE_LOG=log)
+    editor, cli = debugging(place, options, editor=editor)
+    given = [json.loads(line) for line in (text_of(log) or "").splitlines()]
+    expect(len(given) == 1, "what VS Code gave the host was not recorded", given)
+    # After the start, the host has handed its streams to GDB, and GDB's adapter keeps the protocol
+    # on handles of its own.
+    handles = {"given by VS Code": given[0], "host later": winproc.standard_handles(place.watcher.key(HOST)),
+               "gdb later": winproc.standard_handles(place.watcher.key(r"gdb\.exe"))}
+    editor.step("log")
+    editor.step("clear")
+    editor.press("stop")
+    finished(place, editor, cli)
+    log = editor.step("log")
+    first = log[0]["at"] if log else 0
+    note("N-5", {**handles, "Stop": [(entry["at"] - first, *kind, entry.get("message")) for entry, kind in zip(log, kinds(log))]})
+    expect(not given[0].get("stdin=stdout"), "VS Code gave the host one handle for input and output", given[0])
+
+
+@windows_check
+def gdb_measure_ends_and_restarts(place, options):
+    """S-8 with VS Code: how often and how fast the end of a session is proved, normally, with
+    children, for a Stop while running, and for Restarts while running, one after another and two at
+    once, without and with every processor busy. A scenario that fails is recorded with what atc
+    said, and the next one goes on; the check fails at the end if any did."""
+    trace = options.report + ".trace.log" if options.report else os.path.join(place.root, "trace.log")
+    # GDB's own DAP log, with a build that has it (README.md).
+    editor = Editor(place, options, **({"ATC_WF_DAPLOG": options.daplog} if options.daplog else {}))
+    results, failures = [], []
+
+    def measure(condition, cli, since):
+        code = cli.finish(120)
+        done = cli.when("every process of the session has ended") or cli.when("could not confirm")
+        results.append({"condition": condition, "code": code,
+                        "reclaimed": "every process of the session has ended" in cli.stderr(),
+                        "unconfirmed": "could not confirm" in cli.stderr(),
+                        "ms": round((done - since) * 1000) if done and since else None})
+        ended(place, editor)
+
+    def start(clis, *arguments, **keywords):
+        clis.append(place.start(*arguments, ATC_WF_TRACE=trace, **keywords))
+        return clis[-1]
+
+    def normal(clis, suffix):
+        cli = start(clis, "A")
+        cli.wait_for("exited with code", 60)
+        measure("normal" + suffix, cli, cli.when("exited with code"))
+
+    def children_(clis, suffix):
+        cli = start(clis, "B", sample=3)
+        cli.wait_for("exited with code", 60)
+        measure("children" + suffix, cli, cli.when("exited with code"))
+
+    def stop_while_running(clis, suffix):
+        cli = start(clis, "C")
+        until("output", lambda: len(cli.out) > 100000)
+        pressed = time.monotonic()
+        editor.press("stop")
+        measure("Stop while running" + suffix, cli, pressed)
+
+    def restarts(clis, suffix, problem="C", condition="Restart while running"):
+        cli = start(clis, problem)
+        if problem == "C":
+            until("output", lambda: len(cli.out) > 100000)
+        else:
+            cli.wait_for("[1:out] ")
+        editor.step("log")
+        for run in (2, 3):
+            pressed, wall = time.monotonic(), time.time()
+            editor.press("restart")
+            cli.wait_for("run %d started" % run, 60)
+            results.append({"condition": condition + suffix, "run": run, "pressed": round(wall * 1000),
+                            "ms": round((cli.when("run %d started" % run) - pressed) * 1000)})
+        # Two Restarts at once: the second comes before the run of the first is permitted.
+        editor.press("restart")
+        editor.press("restart")
+        until("a run after both", lambda: re.search(r"run [45] started", cli.stderr()) or cli.process.poll() is not None, 60)
+        time.sleep(1)
+        pressed = time.monotonic()
+        editor.press("stop")
+        measure("Stop after Restarts" + suffix, cli, pressed)
+        note("restart order", restarts_in(editor.step("log")))
+
+    def restarts_quiet(clis, suffix):
+        """The same with a program that runs without output (`sources/spin.cpp`)."""
+        restarts(clis, suffix, "E", "Restart of a quiet program")
+
+    loads = {"both": (False, True), "on": (True,), "off": (False,)}[options.load]
+    for load in loads:
+        workers = busy(os.cpu_count() or 4) if load else []
+        suffix = " under load" if load else ""
+        try:
+            for _ in range(options.rounds):
+                for scenario in (normal, children_, stop_while_running, restarts, restarts_quiet):
+                    if options.scenarios and scenario.__name__.rstrip("_") not in options.scenarios.split(","):
+                        continue
+                    clis, began, log = [], time.time(), []
+                    try:
+                        scenario(clis, suffix)
+                    except CheckError as error:
+                        cli = clis[-1] if clis else None
+                        if cli and cli.process.poll() is None:
+                            cli.signal()
+                        with contextlib.suppress(CheckError):
+                            cli and cli.finish(60)
+                        with contextlib.suppress(CheckError):
+                            log = editor.step("log")
+                        failures.append({"scenario": scenario.__name__ + suffix, "began": round(began * 1000),
+                                         "error": str(error)[:1500], "stderr": cli.stderr() if cli else None,
+                                         "editor": [(entry["at"], *kind, entry.get("restart"), entry.get("message"))
+                                                    for entry, kind in zip(log, kinds(log))
+                                                    if kind[1] not in ("output", "thread", "module", "breakpoint")]})
+                        # VS Code keeps a debug session whose Restart got no answer: Stop ends it.
+                        with contextlib.suppress(CheckError):
+                            if editor.step("state")["session"] is not None:
+                                editor.press("stop")
+                            ended(place, editor)
+        finally:
+            for worker in workers:
+                worker.kill()
+    lines = (text_of(trace) or "").splitlines()
+    settled = [line for line in lines if " settled " in line]
+    finishes = [line for line in lines if " finish adapter=" in line]
+    note("S-8", {
+        "results": results,
+        "failures": failures,
+        "reclaimed": sum(1 for result in results if result.get("reclaimed")),
+        "unconfirmed": sum(1 for result in results if result.get("unconfirmed")),
+        "owner proofs": sum(1 for line in finishes if "job=proved" in line),
+        "adapters at the end": len(finishes),
+        "host records reclaimed": sum(1 for line in finishes if "host_result=reclaimed=true" in line),
+        "host records missing": sum(1 for line in finishes if "host_result=none" in line),
+        "replacements": len(settled),
+        "replacements refused": sum(1 for line in settled if "Never" in line),
+        "left of the 5 s at the replacement (ms)": sorted(int(line.rsplit("left_ms=", 1)[1]) for line in settled),
+        "Q-2": [line for line in lines if " q2 " in line],
+    })
+    expect(not failures and all(result.get("reclaimed") for result in results if "code" in result),
+           "a scenario failed or an end was not proved", failures)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--atc", default=os.path.join(REPOSITORY, "target", "debug", "atc"))
+    parser.add_argument("--atc", default=os.path.join(REPOSITORY, "target", "debug", "atc.exe" if WINDOWS else "atc"))
     parser.add_argument("--code", default=CODE)
     parser.add_argument("--images")
     parser.add_argument("--all", action="store_true", help="also run the checks that each leave a zombie until macOS restarts")
+    parser.add_argument("--rounds", type=int, default=3, help="rounds of each condition that is measured")
+    parser.add_argument("--load", choices=("both", "on", "off"), default="both",
+                        help="measure without and with every processor busy, or only one of them")
+    parser.add_argument("--daplog", help="a directory for GDB's DAP log, with a build that writes it")
+    parser.add_argument("--scenarios", help="measure only these, separated by commas: normal, children, "
+                        "stop_while_running, restarts, restarts_quiet")
+    parser.add_argument("--report", help="a file for the measurements and observations, as JSON")
     parser.add_argument("names", nargs="*", metavar="NAME")
     options = parser.parse_args()
+    if WINDOWS:
+        # Before anything is started, so that nothing of the run can be outside of the job.
+        winproc.join_job()
+    checks = WINDOWS_CHECKS if WINDOWS else CHECKS
     failures = []
-    names = options.names or [name for name in CHECKS if options.all or name not in LEAVE_A_ZOMBIE]
+    names = options.names or [name for name in checks if options.all or name not in LEAVE_A_ZOMBIE]
     for name in names:
         place = Place(options.atc)
         started = time.monotonic()
         try:
-            CHECKS[name](place, options)
+            checks[name](place, options)
             result = "ok"
-        except (CheckError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        except (CheckError, OSError, ValueError, KeyError, IndexError, TypeError, AttributeError,
+                StopIteration, subprocess.SubprocessError) as error:
             failures.append(name)
             result = "FAILED: " + "".join(traceback.format_exception(error, limit=-4))
         finally:
             place.close()
+            if os.path.exists(place.root):
+                result += " (files were left in %s)" % place.root
         print("%-45s %5.1fs  %s" % (name, time.monotonic() - started, result), flush=True)
+        if options.report:
+            with open(options.report, "w", encoding="utf-8") as file:
+                json.dump(REPORT, file, indent=1, ensure_ascii=False)
     print("%d of %d checks passed" % (len(names) - len(failures), len(names)))
-    skipped = [] if options.names else [name for name in CHECKS if name not in names]
+    skipped = [] if options.names else [name for name in checks if name not in names]
     if skipped:
         print("not run (use --all): " + ", ".join(skipped))
     return 1 if failures else 0

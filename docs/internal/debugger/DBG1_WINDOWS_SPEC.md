@@ -1,6 +1,6 @@
 # DBG1-W: Windows のインタラクティブデバッガの実装契約
 
-開発者向け。DBG1-WA（2026-12-12、基準は `feat/interactive-debugger` の `0accad9`）で、既存の PoC と現在の GDB・VS Code を使って測った結果と、それに基づく実装前の契約です。WA の時点では製品コードを変えていません。共通部分は DBG1-WB で実装し、独立レビュー R1・R2 の指摘と、R2 の後の確認で見つかった要求の番号の不整合に対応しました（14 章、[DBG1_WB_REVIEW_R1.md](DBG1_WB_REVIEW_R1.md)、[DBG1_WB_REVIEW_R2.md](DBG1_WB_REVIEW_R2.md)）。macOS 実機の回帰検証と両 OS の CI も成功しました（[DBG1_WB_MACOS_RESULTS.md](DBG1_WB_MACOS_RESULTS.md)）。**WB は 2026-12-13 に正式に完了しました。** WC は WC-1〜WC-4 の 4 段階に分け、WC-1（アクセス制御・保存先・ロック・プロセスの同定）を同日に実装しました（15 章）。独立レビュー R1 の必須の指摘に対応済みです（[DBG1_WC1_REVIEW_R1.md](DBG1_WC1_REVIEW_R1.md)）。WC-2（Job Object・プロセスの作成・名前付きパイプ）も同日に実装しました（15.8、実測は [DBG1_WC2_MEASUREMENTS.md](DBG1_WC2_MEASUREMENTS.md)）。独立レビュー R1 の必須の指摘 M-1 に対応し、限定の再レビュー R2 で確認されました（[DBG1_WC2_REVIEW_R1.md](DBG1_WC2_REVIEW_R1.md)、[DBG1_WC2_REVIEW_R2.md](DBG1_WC2_REVIEW_R2.md)）。所有者を読めない一員の見落としは `Job::end` では解決しておらず、WC-3・WC-4 の必須の対応（15.6 の R2-1）として持ち越しました。WC-3 は設計（WC-3A。[DBG1_WC3_DESIGN.md](DBG1_WC3_DESIGN.md)、2026-12-13 に追加条件付きで承認）と実装（WC-3B-1〜3）に分け、WC-3B-1（権限の構成・台帳・回収の証明）を実装し、独立レビュー R1 で承認されました（15.9、[DBG1_WC3B1_REVIEW_R1.md](DBG1_WC3B1_REVIEW_R1.md)）。WC-3B-2（Windows のホスト）を実装し、独立レビュー R1 で承認されました（15.10、[DBG1_WC3B2_REVIEW_R1.md](DBG1_WC3B2_REVIEW_R1.md)）。WC-3B-3（回収の判定・終わり方の判定・削除・パイプの期限付きの終了）を 2026-12-14 に実装し、独立レビュー R1 で承認されました（15.11、[DBG1_WC3B3_REVIEW_R1.md](DBG1_WC3B3_REVIEW_R1.md)）。これで WC-3 は完了しました。2.5・3.2〜3.4・6.4 は、承認された設計（[DBG1_WC3_DESIGN.md](DBG1_WC3_DESIGN.md) の 0.1・6・7・9・10 章）に合わせて改めました。WC-4（所有者の統合）を 2026-12-14 に実装し、独立レビュー R1 で、製品の必須の修正なしに承認されました（15.12、[DBG1_WC4_REVIEW_R1.md](DBG1_WC4_REVIEW_R1.md)）。これで WC は完了しました。DBG1-WD（GDB・起動フック・デバッグ用ビルド・ツール用のパス）を 2026-12-14 に実装し、実際の GDB と製品の `atc.exe` で確かめました（16 章）。2026-12-15 の独立レビュー R1 で、製品の必須の修正なしに承認されました（16.15、[DBG1_WD_REVIEW_R1.md](DBG1_WD_REVIEW_R1.md)）。これで WD は完了しました。DBG1-WE（VS Code 拡張機能の Windows 対応、Q-3・L-2、WD レビューの R-1・R-3〜R-5）を 2026-12-15 に実装し（17 章）、同日の独立レビュー R1 で、製品の必須の修正なしに承認されました（17.16、[DBG1_WE_REVIEW_R1.md](DBG1_WE_REVIEW_R1.md)）。これで WE は完了しました。一般の利用者は Windows でまだデバッグを開始できません（`adapter::select` は GDB を選ばない。総合検証は WF）。macOS の現行の動作は [DBG1_SPEC.md](DBG1_SPEC.md) が正本です。
+開発者向け。DBG1-WA（2026-12-12、基準は `feat/interactive-debugger` の `0accad9`）で、既存の PoC と現在の GDB・VS Code を使って測った結果と、それに基づく実装前の契約です。WA の時点では製品コードを変えていません。共通部分は DBG1-WB で実装し、独立レビュー R1・R2 の指摘と、R2 の後の確認で見つかった要求の番号の不整合に対応しました（14 章、[DBG1_WB_REVIEW_R1.md](DBG1_WB_REVIEW_R1.md)、[DBG1_WB_REVIEW_R2.md](DBG1_WB_REVIEW_R2.md)）。macOS 実機の回帰検証と両 OS の CI も成功しました（[DBG1_WB_MACOS_RESULTS.md](DBG1_WB_MACOS_RESULTS.md)）。**WB は 2026-12-13 に正式に完了しました。** WC は WC-1〜WC-4 の 4 段階に分け、WC-1（アクセス制御・保存先・ロック・プロセスの同定）を同日に実装しました（15 章）。独立レビュー R1 の必須の指摘に対応済みです（[DBG1_WC1_REVIEW_R1.md](DBG1_WC1_REVIEW_R1.md)）。WC-2（Job Object・プロセスの作成・名前付きパイプ）も同日に実装しました（15.8、実測は [DBG1_WC2_MEASUREMENTS.md](DBG1_WC2_MEASUREMENTS.md)）。独立レビュー R1 の必須の指摘 M-1 に対応し、限定の再レビュー R2 で確認されました（[DBG1_WC2_REVIEW_R1.md](DBG1_WC2_REVIEW_R1.md)、[DBG1_WC2_REVIEW_R2.md](DBG1_WC2_REVIEW_R2.md)）。所有者を読めない一員の見落としは `Job::end` では解決しておらず、WC-3・WC-4 の必須の対応（15.6 の R2-1）として持ち越しました。WC-3 は設計（WC-3A。[DBG1_WC3_DESIGN.md](DBG1_WC3_DESIGN.md)、2026-12-13 に追加条件付きで承認）と実装（WC-3B-1〜3）に分け、WC-3B-1（権限の構成・台帳・回収の証明）を実装し、独立レビュー R1 で承認されました（15.9、[DBG1_WC3B1_REVIEW_R1.md](DBG1_WC3B1_REVIEW_R1.md)）。WC-3B-2（Windows のホスト）を実装し、独立レビュー R1 で承認されました（15.10、[DBG1_WC3B2_REVIEW_R1.md](DBG1_WC3B2_REVIEW_R1.md)）。WC-3B-3（回収の判定・終わり方の判定・削除・パイプの期限付きの終了）を 2026-12-14 に実装し、独立レビュー R1 で承認されました（15.11、[DBG1_WC3B3_REVIEW_R1.md](DBG1_WC3B3_REVIEW_R1.md)）。これで WC-3 は完了しました。2.5・3.2〜3.4・6.4 は、承認された設計（[DBG1_WC3_DESIGN.md](DBG1_WC3_DESIGN.md) の 0.1・6・7・9・10 章）に合わせて改めました。WC-4（所有者の統合）を 2026-12-14 に実装し、独立レビュー R1 で、製品の必須の修正なしに承認されました（15.12、[DBG1_WC4_REVIEW_R1.md](DBG1_WC4_REVIEW_R1.md)）。これで WC は完了しました。DBG1-WD（GDB・起動フック・デバッグ用ビルド・ツール用のパス）を 2026-12-14 に実装し、実際の GDB と製品の `atc.exe` で確かめました（16 章）。2026-12-15 の独立レビュー R1 で、製品の必須の修正なしに承認されました（16.15、[DBG1_WD_REVIEW_R1.md](DBG1_WD_REVIEW_R1.md)）。これで WD は完了しました。DBG1-WE（VS Code 拡張機能の Windows 対応、Q-3・L-2、WD レビューの R-1・R-3〜R-5）を 2026-12-15 に実装し（17 章）、同日の独立レビュー R1 で、製品の必須の修正なしに承認されました（17.16、[DBG1_WE_REVIEW_R1.md](DBG1_WE_REVIEW_R1.md)）。これで WE は完了しました。DBG1-WF（実際の VS Code での総合検証）を同日に行い、見つかった問題（F-1・F-2）と R-2・E-1〜E-3 を実装し、Restart の安全側の失敗（F-3・F-4）を記録しました。2026-12-16 の続きで、F-3（所有者の復旧）と F-4（拡張機能の通知）に対応しました（18 章、[DBG1_WF_WINDOWS_RESULTS.md](DBG1_WF_WINDOWS_RESULTS.md)）。WF の Windows 側は、同日の独立レビュー R1 で製品の必須の修正なしに承認されました（18.10、[DBG1_WF_WINDOWS_REVIEW_R1.md](DBG1_WF_WINDOWS_REVIEW_R1.md)）。macOS 実機の回帰は後続です。一般の利用者は Windows でまだデバッグを開始できません（`adapter::select` は GDB を選ばない）。macOS の現行の動作は [DBG1_SPEC.md](DBG1_SPEC.md) が正本です。
 
 表記: **[実測]** は今回この環境で測った結果、**[W2]**・**[W3]** は以前の調査の結果、**[コード]** は現行コード・GDB・VS Code の読解、**[推定]** は未確認の推論、**[契約]** は DBG1-WB 以降で守る決定、**[提案]** は実装時に変えてよい手段です。再現手順は [poc/README.md](poc/README.md) の「DBG1-WA」にあります。
 
@@ -97,7 +97,7 @@ atc が先に決めた終了の理由、世代の起動の失敗、Restart が�
 - 2 の分類は、終了の原因を証明しない（どのプロセスもどの値でも終われる）。Stop が作らない値を予告で隠さないための区別にすぎない。予告のある `Exited 1` は、GDB 自身の終了でも Stop に見える（残る曖昧さ）。
 - 終わり方と、プロセスが残っていないこと（3 章）は別に決める。`judge_end` は回収の結果を見ない。
 - 拡張機能は、`onError`・`onExit` の後に来た `terminate`・`disconnect` を `disconnecting` として送らない。これがないと、ホストの異常終了と GDB の異常終了が Stop に見える。**WE がこれを実装するまで、Windows のデバッガを公開しない。** WE で実装した（17.7。`restartRequested` も送らない）。
-- 所有者は、ロックが放されたことに気づいた**後で**通知を読み直してから判定します。拡張機能は、要求をアダプタへ渡す前に通知を書くので、原因は結果より先にあります。
+- 所有者は、ロックが放されたことに気づいた**後で**通知を読み直してから判定します。拡張機能は、要求をアダプタへ渡す前に通知を書くので、原因は結果より先にあります。例外は 4.5 の F-4 の保留です。保留した `disconnect` はアダプタへ先に渡り、その通知（Stop か Restart）はアダプタの終わりの後に書かれることがあります。所有者がそれより先に終わりを判定すれば、予告のない終わり（この表の 5〜7）になり、Stop にも Restart にもなりません（安全側。[DBG1_WF_WINDOWS_REVIEW_R1.md](DBG1_WF_WINDOWS_REVIEW_R1.md) 4.2）。
 - 5 のために、所有者は受付の時点で `editors/<instance>.json` の `pid` のプロセスを開き（`EditorProcess::hold`）、ハンドルを持ち続けます。番号は使い回されるので、後から開きません。保持できなかった・分からない（`EditorState::Unknown`）場合は 5 を適用しません。所有者からの使用は WC-4 です。
 
 ### 2.6 終了コードの表示 [契約]
@@ -303,6 +303,7 @@ a の要求を受け付けるかどうかは、[DBG1_SPEC.md](DBG1_SPEC.md) 4.1 
 - Restart 中の `onDidTerminateDebugSession` では、`ended` を送らず、登録も消さない。
 - 登録を消すのは、Restart 中でない終了、次のアダプタが 20 s 以内に始まらないとき、セッションのディレクトリが消えたとき。
 - `stop.json` がある、またはディレクトリがなければ、`createDebugAdapterDescriptor` は例外にする。隙間の Stop は VS Code に無視されるため（4.1）。所有者も終了処理中の世代の要求を拒否する。
+- （WF の F-4 で追加。18.9）Restart で始まったアダプタ（Restart でアダプタを作り直す種類。GDB）に、`terminate` も `terminated` イベントもないまま、`restart` のない `disconnect` が最初に来たら、`disconnecting` をすぐには送らず、最大 1 s 保留する。重なった Restart で、VS Code が 1 つ目の Restart の始めたアダプタをこの形で閉じるため。その間に同じデバッグセッションの次のアダプタが求められ（`createDebugAdapterDescriptor`）、atc が終了を求めていなければ、保留した `disconnect` はそのアダプタの Restart（`restartRequested`）として送る。次のアダプタが来ずにそのアダプタが終わった（`onExit`・`onError`）、デバッグセッションの終わりが報告された、1 s が過ぎた、atc が終了を求めていた場合は、`disconnecting`（Stop）として送る。利用者の Stop と atc からの中断は `terminate` から始まるので、この保留に入らない。次のアダプタが来たことだけでは何も許可されない（所有者は従来どおり、予告・番号・nonce・古い Job の回収の証明・期限を確かめる）。所有者・`session.rs` は変えていない。保留した通知は、要求がアダプタへ渡った後に書かれる（2.5 の「通知は要求より先」の例外。先に終わりが判定されれば予告のない終わりになり、安全側。WF のレビュー R1 で確認）
 
 ## 5. 入出力の接続と main 先頭での確認
 
@@ -563,7 +564,7 @@ Windows 用には WC で次を加えます。最後の 2 件は WC-1 で加え�
 | **DBG1-WC** Windows の資源 | 1. `access`・保存先　2. `lock`・`process`　3. `job` と確認の手順　4. `pipe`　5. `host`（偽のアダプタで）　6. `reclaim` と 3.4 の判定　7. `owner.rs` を Windows で有効にする | 6.5 のテストと、`owner_tests.rs` の契約が Windows で通る。所有者・ホスト・両方の強制終了の各点で、残るプロセスが 0。GDB・VS Code は使わない |
 | **DBG1-WD** GDB | 1. GDB の発見と確認　2. ツール用のパスと拒否　3. デバッグ用ビルド　4. フック（設置の失敗を含む）　5. DAP の代役を通した起動・Restart・終了 | 2 章と 5 章の表が、製品のバイナリで再現する。非 ASCII・UNC・長いパスは、何も作らずに拒否する。フックを壊すとプログラムが動かない。**2026-12-14 に実装し、実機で確認（16 章。UNC は単体テストだけ）。2026-12-15 に独立レビュー R1 で承認され、完了** |
 | **DBG1-WE** 拡張機能 | 1. 8.1 の変更　2. テストの移植と追加　3. CI に Node.js のテストを追加（両 OS） | 両 OS で全件成功（飛ばしたものがない）。今の製品の問題を戻すと失敗する。**2026-12-15 に実装（17 章。Windows で全件成功、macOS は CI）。同日に独立レビュー R1 で承認され、完了** |
-| **DBG1-WF** 通しの検証 | 1. `tools/debugger-check` の Windows 対応　2. 実 VS Code で 2・4・5 章の全経路　3. 下の未確認事項　4. macOS の実機の回帰　5. 独立レビュー　6. `DBG1_SPEC.md`・`INVARIANTS.md`・`ARCHITECTURE.md` への統合 | [ロードマップ](DEVELOPMENT_ROADMAP.md) の DBG1-W の完了条件。残るプロセス・ファイルが 0。レビューの承認 |
+| **DBG1-WF** 通しの検証 | 1. `tools/debugger-check` の Windows 対応　2. 実 VS Code で 2・4・5 章の全経路　3. 下の未確認事項　4. macOS の実機の回帰　5. 独立レビュー　6. `DBG1_SPEC.md`・`INVARIANTS.md`・`ARCHITECTURE.md` への統合 | [ロードマップ](DEVELOPMENT_ROADMAP.md) の DBG1-W の完了条件。残るプロセス・ファイルが 0。レビューの承認。**2026-12-15 に 1・2・3（承認の要らないもの）と 6 の一部を行った（18 章）。5 のうち Windows 側は 2026-12-16 の独立レビュー R1 で承認（18.10）。4 は後続** |
 
 WB は macOS の実機で確かめられない環境（Windows）で書くことになります。危険を減らすため、WB には Windows 固有の処理を入れず、純粋な関数と順番の変更だけにします。
 
@@ -580,8 +581,8 @@ WB は macOS の実機で確かめられない環境（Windows）で書くこと
 未確認（NOT RUN）:
 
 - **GDB 18.1・GCC 16.2.0 の実機動作。** MSYS2 を今から導入する利用者にはこの版が入る。確かめるには `mingw-w64-ucrt-x86_64-gdb` 18.1-4 と `gcc` 16.2.0-7、その依存を、既存の MSYS2 とは別のディレクトリに展開する必要がある。目的は、文字列の `args`、5 章のフック、2 章の終了コードの再確認。導入は別に承認を得る。
-- VS Code の統合ターミナルで `atc` を動かし、そのウィンドウを閉じた場合。所有者とホストがほぼ同時に消える代表的な例で、3.4 の判定が働く見込み [推定]。
-- 通常の VS Code（拡張機能開発用でないウィンドウ）での、Extension Host の異常終了と自動再起動。
+- （WF で確認。18.6）VS Code の統合ターミナルで `atc` を動かし、そのウィンドウを閉じた場合。VS Code が先にデバッグセッションを終えるので、同時の消失にはならず完全回収になった。統合ターミナルだけを閉じた場合も、atc が自分で終えて完全回収。
+- （WF で確認。18.6）通常の VS Code（拡張機能開発用でないウィンドウ）での、Extension Host の異常終了と自動再起動。
 - 起動の識別子（`BootId`）の、休止状態からの復帰での変わり方。再起動・高速スタートアップ・スリープでの変わり方は、WC-1 でイベントログから確かめた（15.4）。
 - 管理者として動かした `atc` と通常の VS Code、その逆、別のログオンセッションの組み合わせ。Job・パイプを開けず、起動の失敗になる見込み [推定]。開けた場合も、atc より高い権限の一員は終了の確認で見落とし得る（3.2）。
 - 負荷の高い状態での、`taskkill` とホストの記録の競合の頻度。
@@ -597,7 +598,8 @@ WB は macOS の実機で確かめられない環境（Windows）で書くこと
 - 利用者が Debug Console から GDB の `kill` などを実行した場合は、終了コード 0 の正常終了に見える。
 - Windows で日本語などを含む Contest のパス・ユーザー名、UNC、ジャンクション経由で開いたウィンドウは使えない。
 - `%LOCALAPPDATA%` が違う環境どうしでは、同時に 1 セッションの制限が及ばない（macOS の `XDG_STATE_HOME` と同じ）。
-- 標準入力と標準出力に同じ同期のハンドル（双方向のパイプ）を渡すエディタでは、GDB が DAP に答えない（16.10。セッションは安全に終わる）。VS Code は別々のパイプを渡す。
+- 標準入力と標準出力に同じ同期のハンドル（双方向のパイプ）を渡すエディタでは、GDB が DAP に答えない（16.10。セッションは安全に終わる）。VS Code は別々のパイプを渡す（WF で実測。18.6）。
+- GDB の Step Into は libstdc++ の関数にも入る（lldb-dap と違う。18.6）。
 
 ## 14. DBG1-WB の実装状況
 
@@ -1123,7 +1125,7 @@ Windows のホスト（`platform/windows/host.rs`）を実装しました。実�
 | --- | --- |
 | 発見 | 設定の `runner.cpp_compiler` を `PATH` の規則で探し（名前にディレクトリがあればそのまま、拡張子がなければ `.exe` も）、同じディレクトリの `gdb.exe`、なければ `PATH` の最初の `gdb.exe`。見つかったパスは正規化してツール用のパスにする。使えない（非 ASCII など）なら拒否。コンパイラの隣でなければ、プログラムが GDB のディレクトリの C++ ランタイムで動くことを警告する |
 | 版と機能 | 版番号だけでは安全性を決めない。`gdb.dap` がない・14 未満は「デバッグアダプタがない」として拒否。`gdb.Inferior.arguments`・`gdb.events.new_thread` がなければ拒否。Python がなければ拒否。すべてあって 17.2 でなければ、「atc が必要とするものはあり、毎回の確認もするが、停止・値の表示・終了コードの動作は確かめていない」と警告して使う。libstdc++ のプリンタが登録されていなければ警告 |
-| 記録 | 所有者は確かめた GDB を `gdb.json`（`GdbRecord`）としてセッションに公開し、要求より前に置く。ホストはこれだけを使う（要求は実行ファイルを名指ししない）。ホストは、名前が `gdb.exe`、通常のファイル（リパースポイントでない）、ツール用のパスが記録と同じことを確かめてから起動する |
+| 記録 | 所有者は確かめた GDB を `gdb.json`（`GdbRecord`）としてセッションに公開し、要求より前に置く。ホストはこれだけを使う（要求は実行ファイルを名指ししない）。ホストは、名前が `gdb.exe`、通常のファイル（リパースポイントでない）、ツール用のパスが記録と同じことを確かめてから起動する。WF で、確かめたファイルの同一性も記録し、ホストが照合して違えば起動しないようにした（R-2。18.4） |
 | 起動 | `gdb -nh -q -x <セッション>\adapters\<a>.hook.py -i=dap`。cwd は GDB の `bin`（セッションの外）。`PATH` の先頭に GDB の `bin`。要求のアダプタが `gdb` でなければ起動しない |
 | フックの包み | `-x` のファイルは、フックの本体を 16 進の文字列として持ち、`compile`・`exec` して、何であれ例外なら `os._exit(9)` する数行だけ。本体が古い Python で構文として読めない場合も、GDB は先へ進まずに終わる。ホストはフックのファイルを読み取り共有だけで開いたまま GDB の終わりまで持つので、GDB が読む前に変えられない |
 | 終了コード | GDB の終了コードは 2.1 のとおり。`lost_its_program` は常に偽 |
@@ -1516,7 +1518,7 @@ macOS の動作は、次の共通の変更を除いて変えていません [コ
 - macOS でのテストの実行（Node.js と Rust）と macOS 実機の回帰。CI は次の push の後で、待っていない。
 - `subst` のドライブは、利用者の環境を変えるので作っていない。拒否の規則（別のドライブの形）は単体テストで確かめた。
 - R-5 で GDB が終わったときにデバッグ対象が終わることは、Job のない実機のテストでの観測で、保証にしていない。
-- 拡張機能の `onError` が正常な動作の途中で来る場合（未観測）は、その後の Stop も予告にならず、終わり方は失敗の側に判定される（安全側）。
+- 拡張機能の `onError` が正常な動作の途中で来る場合（WE の時点で未観測）は、その後の Stop も予告にならず、終わり方は失敗の側に判定される（安全側）。WF で、VS Code は正常な Stop と Restart でも `onError`（`read error`）を報告すると分かったが、どれも `terminate`・`disconnect` の要求の後で、予告はそれより前に送られる（18.6）。
 - 管理者としての実行、OS の再起動・休止状態、実際の統合ターミナルを閉じる操作、負荷の下の Restart は行っていない（WF）。
 - `%TEMP%` に `atc-extension-*` が 133 個残っている。作成日はすべて 2026-12-12（WA の時点の、失敗していた拡張機能のテストの残り）で、消していない。今回は、変異テストで期限により Job ごと終わらせた回の一時ディレクトリ 4 個（テストの後始末の前に終わったもの）が残ったので消した。通常の実行は何も残さない。
 
@@ -1545,3 +1547,139 @@ macOS の動作は、次の共通の変更を除いて変えていません [コ
 | WC-2 のテストの修正 | 妥当。親のハンドルを持つ間は番号が使い直されないので、生成時刻による除外は正確。追加の修正は不要 |
 | 検証 | Node.js 44 件、関係する単体テスト、結合テスト、実機の `gdb_` テスト、全体のテスト（単体テストは成功 2783、失敗 0）、fmt・check・clippy、macOS 向けの check・clippy、`git diff --check` が成功。macOS でのテストの実行と実際の VS Code での全経路は NOT RUN（CI と WF） |
 | 任意の改善 | E-1（開いている最中の `atc.executablePath` の変更が失われる）、E-2（状態ディレクトリの上位のジャンクションを検出しない）、E-3（`Receiver.start()` の途中の失敗で窓が受け付けなくなる）。E-4（17.8 の説明の精度）は文書を訂正した。WF への申し送りはレビューの 11 章 |
+
+## 18. DBG1-WF の実装状況（2026-12-15。F-3・F-4 への対応は 2026-12-16）
+
+基準は `8859776`（origin と一致、作業ツリーは変更なしで開始）。この章は実装担当の記録で、検証の詳細は [DBG1_WF_WINDOWS_RESULTS.md](DBG1_WF_WINDOWS_RESULTS.md) にあります。実際の VS Code 1.150.0、拡張機能、`atc.exe`、GDB 17.2、GCC 16.1 をつないで、2・4・5 章の経路を確かめました。**一般の利用者は今までどおり Windows でデバッグを開始できません**: `adapter::select` は GDB を選ばず、`REMOVES_AFTER_RESTART = false` のままです。実際の VS Code での確認には、`select` だけを変えた検証用ビルド（18.2）を、リポジトリの外の写しで作って使いました。macOS 実機の回帰と最終の独立レビューは後続の作業です。`runner.rs`・TUI・共通の基盤への整理、GDB・GCC・MSYS2 の更新、管理者としての実行、OS の再起動・休止状態、commit・push はしていません。
+
+### 18.1 開始時の確認と前回の CI の失敗
+
+| 項目 | 結果 |
+| --- | --- |
+| HEAD・origin | どちらも `88597768786ae3ba9f49dfe6b38bfefa76692d71`。作業ツリーは変更なし |
+| CI（[49481056102](https://github.com/toppoun/atc-rs/actions/runs/49481056102)） | メタデータと macOS は成功。Windows は Node.js の 44 件が成功し、Rust の `debugger::adapter::gdb::tests::gdb_ends_after_the_hook_unless_the_hook_marked_its_installation` だけが失敗（`gdb.rs:609`、`BODY.contains("\nMARK = …\n")`） |
+
+原因 [実測]: GitHub の Windows の runner の Git は `core.autocrlf=true` で、`gdb_launch.py` を CR LF で取り出します。`include_str!` で埋め込んだ本体（`BODY`）の行が `\r\n` で終わるので、LF で照合するテストが失敗しました。この PC の作業ツリーは、ファイルを作った時点の LF のままだったので再現しませんでした。`git -c core.autocrlf=true archive 8859776` で取り出すと CR LF（486 行すべて）になり、照合の文字列を含まないことを確かめました。
+
+修正: `.gitattributes` で `src/debugger/adapter/gdb_launch.py` を `text eol=lf` に固定しました（どの取り出しでも、atc が埋め込むフックは同じバイトになる。修正後に同じ方法で取り出すと LF）。テストは期待値を弱めず、最初に `BODY` が CR を含まないことを、原因の分かる文言（`.gitattributes` を見よ）で確かめるようにしました。CR LF のファイルで新しい文言で失敗し、LF で成功することを確かめました。GDB の Python は CR LF の本体も実行できる（`compile` は改行の形によらない）ので、リリースの動作の問題ではありません。
+
+### 18.2 検証用ビルド
+
+実際の VS Code で開始するには `select` が GDB を選ぶ必要があります。製品に恒久的な迂回の設定は加えず、リポジトリの外（作業用のディレクトリ）に、作業ツリーの写しを作り、次の 2 点だけを変えて、別の target ディレクトリでビルドしました。最終的な作業ツリーとの差分はこれだけです（`diff -r --strip-trailing-cr` で確認）。
+
+| 変更 | 目的 |
+| --- | --- |
+| `adapter::select` に `Language::Cpp if cfg!(windows) => Ok(AdapterKind::Gdb)` の 1 行 | Windows で GDB を選ぶ |
+| `owner_windows.rs` に、`ATC_WF_TRACE` があるときだけファイルに 1 行ずつ書く記録（世代の交代の期限の残り・Q-2 の条件・終了時の Job の証明とホストの `result`） | 18.6 の測定 |
+
+### 18.3 実際の VS Code で見つかった問題と修正
+
+| 番号 | 問題 | 修正 [契約] |
+| --- | --- | --- |
+| F-1 | **フックが `go` を読めずにプログラムを止めることがあった**（`the program could not be checked: [Errno 13] Permission denied: …\gen\<n>.go.json`。実行中の Restart と、負荷のない最初の世代で観測）。所有者は `go` を一時名から no-clobber の移動（`MoveFileExW`）で公開する。移動は削除の権利つきで開いたハンドルで名前を変えるので、名前が付いてからそのハンドルが閉じるまでの間、削除の共有を指定しない Python の `open`（C の実行時ライブラリの `_wopen`）は共有違反で失敗する。そのエラーは errno 13 だけで、`winerror` を持たない。フックはこれを失敗として扱っていた。安全側（`main` の前で止めて回収）だが、通常の操作で起きる失敗 | フックの `read` は、`CreateFileW` で読み取り・書き込み・削除をすべて共有して開き（atc の Rust の読み取りと同じ）、`msvcrt.open_osfhandle` で以前と同じ `fstat` の確認（通常のファイル、64 KiB 以下）をする。ないもの（2・3）と、残った共有違反（32。ほかのプログラムが共有せずに開いている）は「まだ読めない」とし、`go` の期限（10 s）まで読み直す。ほかのエラーは今までどおり失敗。期限・nonce・所有者のロックの確認は変えない。最初の修正（`winerror` が 32 なら読み直す）は、`open` の例外に `winerror` がないので効かず、負荷のない測定でまた起きて分かった。実機の回帰テスト `gdb_the_hook_reads_the_answer_while_its_move_still_holds_it`（移動の後も削除の権利つきのハンドルを開いたまま、フックが答えを読んでプログラムが最後まで動く。以前の `open` に戻すと失敗することを確かめた） |
+| F-2 | **Windows のプログラムの出力のすべての行末に `\r` が表示された**（`[1:out] A.cpp n=3\r`）。C++ の実行時ライブラリは標準出力に CR LF で書き、atc は制御文字をエスケープしていた | 表示（`commands/debugger.rs` の `Console`）は LF と CR LF を行の終わりとする。読み取りの区切りが CR と LF の間に来ても同じになるよう、行末の CR は次のバイトまで待つ。待っているバイト（文字の途中・行末の CR）は、その世代の終わり、セッションの終わり、別の世代の出力が来たときに、その世代の行として表示する（以前は文字の途中のバイトが次の世代の最初の行に混ざり得た）。ほかの位置の CR は今までどおり `\r` と表示する。macOS も同じ（共通のコード）。単体テスト `a_line_may_end_with_cr_lf_and_what_a_run_left_stays_with_it` |
+| F-3 | **動いているプログラムの Restart で、GDB が VS Code の `terminate`（`restart: true`）に答えないことがある** [実測]。atc の Restart の期限（20 s）が先に切れて `the restart of the program was not confirmed` になり、セッションは完全回収で終わる。応答は、atc がセッションを終えて Job を終わらせた後に来た（プログラムは GDB の kill で終わっていなかった）。出力を書き続けるプログラムでも、出力のないプログラムでも起き、負荷がないときは動いているプログラムの約 66 回の Restart のうち 2 回、全プロセッサに負荷をかけた状態では約 10 セッションのうち 4 回。止まっているプログラムの Restart（約 10 回）と Stop（約 40 回）では観測しなかった。その後の VS Code には、終わらないデバッグセッションが残る（Stop で消える） | 原因は、VS Code が開始の直後に送る `threads` を GDB がプログラムの `run` の後に回すこと（18.8）。**所有者が、予告から 2 s たっても終わらないアダプタのプログラムだけを終わらせる**（WF の続き、2026-12-16。18.8） |
+| F-4 | **Restart を 2 回続けて押すと、セッションが失敗で終わる**（`the program could not be started: the debug session ended before the program ran`。負荷がなくても、出力のあるプログラムで 10 回中 10 回、出力のないプログラムで 10 回中 7 回）。VS Code の記録では、1 回目の Restart が次のアダプタを始めた約 55 ms 後に、2 回目の Restart が、そのアダプタに `restart` のない `disconnect` を送って閉じ、さらに次のアダプタを始める（VS Code の `restartSession` の 300 ms の待ちが 2 つ並ぶ）。拡張機能はその `disconnect` を契約どおり Stop と伝え、atc はプログラムが動く前に終わったアダプタとしてセッションを終える。完全回収 | **拡張機能が、Restart で始まった GDB のアダプタへの、`terminate` の前の `restart` のない `disconnect` を最大 1 s 保留し、次のアダプタが求められれば Restart として伝える**（4.5 に追加。WF の続き、2026-12-16。18.9）。その後に VS Code 自身がデバッグセッションを終えることは残る |
+
+### 18.4 R-2: GDB の同一性 [契約]
+
+方式は「記録と照合して拒否」です（WD レビュー R1 の R-2）。毎回の機能の確認のやり直しは、Restart のたびに GDB の起動（約 1 s）が増え、5 s の世代の交代の期限を圧迫するので採りませんでした。照合だけで警告なしの使用を防げます。
+
+| 事項 | 契約 |
+| --- | --- |
+| 記録 | `gdb.json` に、確かめた `gdb.exe` の `FileStamp`（ボリュームのシリアル番号、ファイル番号、大きさ、最終更新時刻。`GetFileInformationByHandle`）を加える |
+| 確認の間 | 所有者は、機能の確認の前に `gdb.exe` を読み取り共有だけで開き（リパースポイントをたどらない、通常のファイルだけ）、そのハンドルで記録の値を読み、確認が終わるまで開いておく。確認したファイルと記録したファイルは同じ |
+| ホスト | 起動の前に、記録のパスの `gdb.exe` を同じく読み取り共有だけで開き、記録の値と比べる。違えば起動しない（`the debug adapter cannot be found: GDB was replaced or changed after the debug session checked it (an update of MSYS2?); start a new debug session`）。Restart の次のアダプタも同じ |
+| 開いておく範囲 | ホストは、比べたハンドルをプロセスを作るまで（`Suspended::create` の後まで）開いておき、その後すぐに放す（`Program.kept_until_created`）。プロセスの実行イメージは作成の時点で固定されるので、比べたファイルが起動される。GDB の動作中に MSYS2 がファイルを置き換えることは妨げない（次の起動で拒否される） |
+| 保証しない範囲 | 依存する DLL（`libpython` など）と GDB の Python のファイル（`share/gdb/python`）、`etc/gdbinit` は比べない。**ツールチェーン全体の同一性は保証しない**。フックの設置の確認と機能の要件（なければ 9 で終わる）は毎回働く |
+
+単体テスト `a_gdb_that_changed_after_the_check_is_not_started`（置き換え・同じ内容と時刻の別のファイル・書き込みで拒否、開いている間は置き換え・削除・書き込みができず読み取りはできる）。
+
+### 18.5 E-1〜E-3 [契約]
+
+| 番号 | 修正 |
+| --- | --- |
+| E-1 | `activate` は、状態ディレクトリを開き終えた後で、使った `atc.executablePath` と今の設定が違い、まだ受け付けていなければ、新しい設定でもう一度開く（開いている間の変更は進行中の処理にまとめられ、以前は失われた） |
+| E-2 | `adoptState` は、atc が返した場所の `realpathSync.native` が、その場所と同じ（Windows では大文字小文字を除く）ことを確かめる。上位がジャンクションに置き換えられていれば、開く時点で拒否する。atc の `check` による最終的な拒否は変えない。開いた後の置き換えは、従来どおり atc が拒否する |
+| E-3 | `Receiver.start` は、作った部分（登録の監視・各種の登録・ファイルの監視・タイマー）をできた順に `disposables` に入れる。途中で失敗したら、その受け手を `dispose` して（登録のファイルも消える）捨て、atc 以外の理由の失敗は 2 s から倍にしながら最大 60 s の間隔で開き直す。atc を使えない場合（見つからない・版が違う・拒否）は、以前どおり設定の変更を待つ |
+
+Node.js のテスト 2 件を加え、E-2 を既存のテストに加えました（46 件）。修正を 1 つずつ外した写しで、それぞれ加えたテストが失敗することを確かめました。
+
+### 18.6 実際の VS Code での結果
+
+詳細と数値は [DBG1_WF_WINDOWS_RESULTS.md](DBG1_WF_WINDOWS_RESULTS.md) です。2.2・2.4・4.1・5.2 の表は実際の VS Code でも成り立ちました。次の点を加えます [実測]。
+
+- `setBreakpoints` は `configurationDone` の前に `verified: false`（`pending`）で返り、プログラムが読み込まれた後の `breakpoint` イベント（`changed`）で確認済みになる。VS Code はそのまま扱い、停止・表示・変更に支障はない。フックの内部のブレークポイント（id `-1`）の `breakpoint` イベントも届くが、VS Code の一覧には出ない。
+- VS Code は、正常な Stop と Restart でも、`terminate`・`disconnect` の要求の**後**に `onError`（`Error: read error`。GDB が出力を閉じたときの読み取りの失敗）を報告する。予告（`disconnecting`・`restartRequested`）はそれより前に送られるので、終わり方の判定は変わらない（17.14 の「未観測」は観測された。安全側の判定のまま）。
+- Restart では、古いアダプタのホストの終わり（`onExit`、要求から約 40 ms）の後に、VS Code が次のアダプタを始める（約 300 ms）。
+- VS Code はホストに、標準入力・標準出力・標準エラーとして、それぞれ別の名前付きパイプ（libuv の `\uv\…`）のクライアント側の同期のハンドルを渡す。N-5 の「同じハンドル」にはならない。
+- 統合ターミナルを閉じると、atc は約 1 s でエディタを待たずにセッションを終え、完全回収で終わる（`CLOSE_LIMIT` の 4 s 以内）。atc を動かしている統合ターミナルのあるウィンドウを閉じると、VS Code がデバッグセッションを先に終えるので、完全回収になった。
+- 所有者とホストを同時に強制終了すると、プロセスは残らないが、次の atc は回収未確認として新しいセッションを拒否する（3.4 の契約どおり。`REMOVES_AFTER_RESTART = false` なので、OS の再起動の後も atc は消さない）。
+
+### 18.7 WF の後に残る事項
+
+| 事項 | 時期 |
+| --- | --- |
+| macOS 実機の回帰（WE の共通の変更と、WF の F-2・E-1〜E-3）、macOS の CI | 後続 |
+| 最終の独立レビュー | Windows 側は 2026-12-16 の R1 で承認（18.10）。macOS 実機の回帰の結果は、その後に確かめる |
+| `adapter::select` で GDB を選ぶこと | 利用者の判断（上の 2 つの後） |
+| `REMOVES_AFTER_RESTART`（C-8 の実測。OS の再起動・休止状態は別に承認） | 別途 |
+| GDB 18.1・GCC 16.2（導入は別に承認） | 別途 |
+| 所有者とホストの同時消失の後は、利用者が OS を再起動してファイルを消すまで新しいセッションを始められない（C-8 が済むまで） | C-8 と一緒に |
+| F-3: GDB が、動いていないのに答えない場合（全スレッドが止まったなど）の Restart の後、VS Code にデバッグのツールバーが残る（Stop でも消えない。atc は 20 s で終えて完全回収。ウィンドウの再読み込みで消え、通常の操作に戻る。18.8・18.10） | VS Code の制限として受け入れるかを、公開の前に決める |
+| F-4: Restart を続けて押すと、次の世代は始まるが、VS Code 自身がデバッグセッションを終える（18.9） | VS Code の制限として受け入れるかを、公開の前に決める |
+| GDB の Step Into が libstdc++ の関数に入る | 使い勝手の改善の候補（GDB の `skip`） |
+
+### 18.8 F-3: 動いているプログラムの Restart・Stop に GDB が答えない [実測・契約]
+
+WF の続き（2026-12-16）で、原因を調べて対応しました。
+
+**原因** [実測。下の 1 点は推定]: GDB 17.2 の DAP は、`launch` の `run` を GDB のメインスレッドに投げて待たずに `launch` に答えます。`run` は、プログラムが止まるか終わるまで戻りません（ほかの要求は、その間 `run` の中で入れ子に処理される）。VS Code は `configurationDone` の直後に必ず `threads` を送ります。この `threads` が、`run` と一緒にメインスレッドに渡されると [推定: GDB の `run_on_main_thread` は、投げられた処理をまとめて取り出して順に実行する]、`run` が戻るまで実行されず、`threads` の答えを待つ DAP のスレッドも止まります。その後の要求（Stop・Restart の `terminate` を含む）は、プログラムが止まるか終わるまで答えられません。止まっているプログラムでは `run` がすぐ戻るので起きません。
+
+| 確かめたこと | 結果 |
+| --- | --- |
+| atc なしの GDB 17.2 の DAP（同じ GDB と MSYS2、`spin`: 出力のない無限ループ） | `threads` なしで `terminate` は 40 回すべて約 1 ms で答えた。`configurationDone` の直後に `threads` を送ると、20 回中 2 回、15 s 答えなかった |
+| `kill` の動き | 動いているプログラムへの GDB の `kill` は、`TerminateProcess` の後の `ContinueDebugEvent` が error 87 で失敗して途中で終わり、プログラムの終わりは通常のイベントとして報告される（GDB の DAP のログで 30 回すべて）。F-3 の原因ではない |
+| 以前の実測との一致 | F-3 のどの記録でも、`terminate` への答えと GDB の `process` イベントが、atc がセッションを終えて（VS Code がホストのプロセスツリーを終わらせて）プログラムが終わった直後にまとめて届いた。負荷で頻度が上がり、GDB の DAP のログを有効にすると起きなくなった（時間が変わるため） |
+| atc の経路での再現（実機テスト `gdb_a_terminate_soon_after_the_run_started_is_answered`。VS Code と同じく `configurationDone` の直後に `threads` を送り、`go` の 0〜140 ms 後に `terminate`。全プロセッサに負荷） | 対応の前（所有者の呼び出しを作業ツリーで一時的に外した。戻したことはハッシュで確認）: 20 回中 8 回、10 s 答えなかった。対応の後: 20 回すべて答えた（そのうち 7 回は、所有者がプログラムを終わらせた約 2.1 s 後）。負荷なしでは 20 回すべてすぐに答えた |
+| 実際の VS Code での対応の後（18.2 の検証用ビルド、S-8 の測定。出力のあるプログラムとないプログラムの実行中の Restart） | 負荷なし: 16 セッションの 48 回の Restart のうち 1 回、負荷あり: 10 セッションの 30 回のうち 2 回で、GDB は `terminate` に 2.1〜2.2 s で答えた（測定のプログラムは自分では終わらないので、所有者が終わらせた後）。どれも Restart として続き、`the restart of the program was not confirmed` は 0 回、すべて完全回収。対応の前（18.3 の F-3）は、負荷なしで約 66 回の Restart のうち 2 回、負荷ありで約 10 セッションのうち 4 回が、この表示で失敗していた |
+
+**対応** [契約]: GDB・VS Code は変えず、所有者に小さな復旧を加えました（`owner_windows.rs` の `end_programs_left_running`、`job.rs` の `Job::end_member`）。
+
+- 所有者は、エディタが Stop・Restart で終わらせると予告したアダプタ（`Session::is_dismissed`）を、予告を知った時刻とともに覚えます。2 s（`DISMISSED_PROGRAM_LIMIT`）たってもそのアダプタのホストがロックを持っていれば、その世代のプログラムを 1 回だけ終わらせます。
+- 終わらせるのは、フックが `launched` に記録し、所有者が Job の一員と確かめたプロセス（Q-1 の `check_program` が成功したもの）だけです。開く時点で番号と生成時刻が記録と同じで、Job の一員であることをもう一度確かめます（`Job::end_member`。終了コード 1）。GDB・ホスト・プログラムが作ったほかのプロセスには触れません。単体テスト `only_the_recorded_member_is_ended`（生成時刻の違うもの・ほかの Job の一員は終わらせず、記録のものだけが終わり、ほかの一員は動き続ける）。
+- プログラムが終わると `run` が戻り、GDB は止まっていた `threads` と `terminate` に答え、VS Code は Stop・Restart を続けます。
+- 回収の証明（台帳）、世代の交代の期限（5 s）、Restart の期限（20 s）、`disconnect` の期限（10 s）、終わり方の判定は変えていません。プログラムの終わりも GDB の終わりも、回収の証明にしません。macOS は変えていません（Windows の所有者だけ）。
+- `pause` を先に送る方式は採りませんでした。拡張機能は VS Code が送る要求を止めたり前に別の要求を挟んだりできず、`threads` が止まった後は `pause` も同じく答えられないためです。
+
+**GDB が完全に答えない場合**（全スレッドを止めた GDB での確認）: Stop は、従来どおり `disconnect` の期限（10 s）で atc がエディタを待たずに終え、ウィンドウもセッションを終えます。Restart は、atc が Restart の期限（20 s）で `the restart of the program was not confirmed` として終え、完全回収になりますが、VS Code は答えのない `terminate` を待ち続け、デバッグのツールバーが残ります（Stop ボタンでも `stopDebugging` でも消えない）。VS Code の `restartSession` が、要求が取り消されずにアダプタが終わった場合を扱わないためで、拡張機能の API では片付けられません。GDB が完全に固まる場合に限られ、F-3 の対応で GDB は答えるようになりました。atc が終えた後にウィンドウを再読み込み（Reload Window）すると、ツールバーは消え、拡張機能が登録し直し、同じウィンドウで通常のセッション・Restart・Stop ができます（WF のレビュー R1 で確認。VS Code 1.151.0）。
+
+### 18.9 F-4: Restart の連続操作 [実測・契約]
+
+**原因** [実測・コード]: VS Code 1.150.0 の `restartSession` は、Restart ごとに `terminate`（`restart: true`）の後 300 ms 待って `launchOrAttachToSession` し、その中の `initialize` が今のアダプタを `shutdown`（`restart` のない `disconnect`）で閉じてから次のアダプタを作ります。Restart を続けて押すと、2 つ目の流れが、1 つ目の流れが作ったばかりのアダプタを閉じます。拡張機能はその `disconnect` を契約どおり Stop と伝え、atc は「プログラムが動く前に終わった」としてセッションを終えていました。
+
+**対応** [契約。4.5 に追加]: 拡張機能は、Restart で始まったアダプタ（`adapters.js` の `replacedByRestart`。GDB だけ）に、`terminate` も `terminated` イベントもないまま `restart` のない `disconnect` が最初に来たら、最大 1 s 保留し、同じデバッグセッションの次のアダプタが求められれば Restart（`restartRequested`）、そうでなければ Stop（`disconnecting`）として送ります（`receiver.js` の `hold`・`explain`）。
+
+- 禁止事項との関係: すべての `disconnect` を Restart にはしない（Restart で始まったアダプタへの、`terminate` の前の最初の `disconnect` だけ。最初の世代のアダプタ、プログラムが終わった後、`terminate` の後は従来どおりすぐ Stop）。次のアダプタが来たことだけでは何も許可しない（所有者は従来どおり、予告・番号の順番・nonce・古い Job の回収の証明・期限を確かめてから次の世代を許可する）。明示的な Stop と atc からの中断は無視しない（利用者の Stop は `terminate` から始まり保留に入らない。atc が終了を求めていれば、保留した `disconnect` は Stop として送り、次のアダプタは起動しない）。期限は延ばさない（保留は最大 1 s）。区別できない場合（次のアダプタが来ない、アダプタが先に終わる）は Stop（安全側）。
+- 通知の契約: 4.5 に追記しました。通知の種類（`restartRequested`・`disconnecting`）と書式は変えず、送る時期と、どちらを送るかの判断だけが変わります。**共通の `Session`（`session.rs`）と所有者は変えていません。**所有者から見ると、ふつうの Restart の予告です。
+- macOS: lldb-dap は `replacedByRestart` でないので保留しません（`WithinAdapter` の動作は変わらない）。拡張機能のテストで、`isReplacedByRestart("lldb-dap")` が偽であることを確かめています。
+
+**残ること** [実測・コード]: VS Code の `restartSession` は重なりを想定していません。1 つ目の Restart の流れは、閉じられたアダプタで失敗し、その後始末（`DebugSession.initialize` の `catch` の `shutdown`）で、今のアダプタ（2 つ目の流れのもの）も閉じ、デバッグセッションを終えます（`onWillStopSession` の後の `restart` のない `disconnect`）。失敗の形は 2 つ観測しました。(a) 閉じられたアダプタへの `initialize` が取り消される（約 2.5 s 後）。(b) GDB が `disconnect` より先に `initialize` に答えていると、VS Code はそのアダプタに `launch` を送って直ちに失敗する（次のアダプタの `launch` より前）。どちらも拡張機能の API では止められません。atc は、そのときの世代のプログラムが動いていれば `the debug session ended in the editor`（終了コード 0）、まだなら `the program could not be started: the debug session ended before the program ran`（終了コード 1）と表示し、どちらも完全回収です。
+
+| 測定（18.2 の検証用ビルド） | 重なった `disconnect` を Restart として扱い、次のアダプタを許可した | 次の世代のプログラムが動いた | VS Code がセッションを終えた |
+| --- | --- | --- | --- |
+| 実機の確認 `gdb_restart_pressed_again_and_again`（止まっている・動いているプログラムで、2 回・3 回続けて押す） | 所有者の記録を取らない確認のため不明 | 4 回中 3 回（3 回押しの 1 回は動く前） | 4 回中 4 回（記録の 4.9〜5.6 s は確認の 4 s の待ちを含む。実際は押してから約 1.6 s 以内。[WF のレビュー R1](DBG1_WF_WINDOWS_REVIEW_R1.md) 7.2） |
+| S-8 の測定（動いているプログラムで 2 回続けて押し、次の世代の開始の 1 s 後に Stop）。負荷なし | 16 回中 16 回 | 16 回中 8 回 | Stop より前に 16 回中 8 回（時刻から (b) の形と推定） |
+| 同、負荷あり | 10 回中 10 回 | 10 回中 10 回 | Stop より前には 0 回 |
+
+対応の前（18.3 の F-4）は、負荷なしの 2 回押しで、出力のあるプログラムの 10 回中 10 回、出力のないプログラムの 10 回中 7 回、atc が拡張機能の Stop の通知でセッションを直ちに終えていました。拡張機能のテストで、保留を外した写し（従来の実装）では重なりのテストと Stop のテストが失敗し、atc の終了の要求を無視した写しでは Stop のテストが失敗することを確かめました。**Restart を続けて押した後にデバッグを続けることは、VS Code の制限のためにできません**。安全性の契約（回収の証明、次の世代の前の古い世代の証明、異常な終わりを Stop にしない）は、どの場合も守られました。
+
+### 18.10 独立レビュー R1（2026-12-16）
+
+WF の Windows 側（CI の改行の修正、F-1〜F-4、R-2、E-1〜E-3、`tools/debugger-check`、実機テストの修正）を独立レビューし、**製品の必須の修正なしに承認**しました（[DBG1_WF_WINDOWS_REVIEW_R1.md](DBG1_WF_WINDOWS_REVIEW_R1.md)）。
+
+- F-3: 原因の実測と GDB 17.2 の DAP の Python の読解は妥当。復旧は、予告のあるアダプタの、確かめた記録のプログラムだけを、番号・生成時刻・Job の一員を確かめたハンドルで 1 回だけ終わらせ、期限・回収の証明・終わり方の判定を変えない。
+- F-4: 保留の条件と判定は契約どおり。保留した通知は「通知は要求より先」（2.5）の例外で、先に終わりが判定された場合は予告のない終わりになり、安全側（2.5・4.5 に追記）。
+- 実際の VS Code（1.151.0。レビューの途中で利用者の VS Code が更新された）で、代表の 6 件（Restart、連続の Restart、Restart の隙間の Stop と中断、答えない GDB の Restart と Stop、GDB とホストの異常終了）がすべて成功。完全に固まった GDB の Restart の後に残るツールバーは、ウィンドウの再読み込みで消え、同じウィンドウで通常のセッション・Restart・Stop ができた。連続の Restart の「VS Code が終えるまで 4.9〜5.6 s」は確認の 4 s の待ちを含む値だった（18.9 の表を訂正）。
+- 任意の改善: O-1（F-3 の所有者の側の条件の決定的なテスト）、O-2（`Receiver.dispose` で保留のタイマーを消す）、O-3（`winproc.open_exact` は Job が分からないとき何もしない）。
+- 公開の条件は変えていない（`adapter::select` は GDB を選ばず、`REMOVES_AFTER_RESTART = false`）。次は macOS 実機の回帰。

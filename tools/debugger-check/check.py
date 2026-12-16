@@ -7,7 +7,6 @@ Each check gets a new Contest and new state directories, has a time limit on eve
 fails if a process or a session file is left.
 """
 import argparse
-import fcntl
 import json
 import os
 import shutil
@@ -17,6 +16,11 @@ import subprocess
 import sys
 import time
 import traceback
+
+try:
+    import fcntl
+except ImportError:  # Windows, where these checks do not run (README.md).
+    fcntl = None
 
 from common import (REPOSITORY, CheckError, Place, Window, expect, marker, publish, register, until)
 

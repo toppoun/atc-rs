@@ -9,6 +9,13 @@ const vscode = require("vscode");
 
 const directory = process.env.ATC_CHECK_DRIVER;
 const stops = [];
+// What VS Code did with debug adapters and sessions, in order, for the checks to read (`log`).
+const events = [];
+const terminals = [];
+
+function note(kind, details) {
+  events.push({ at: Date.now(), kind, ...details });
+}
 
 const steps = {
   ping: () => vscode.version,
@@ -23,9 +30,29 @@ const steps = {
     vscode.debug.addBreakpoints([new vscode.SourceBreakpoint(location)]);
   },
   clear: () => vscode.debug.removeBreakpoints(vscode.debug.breakpoints),
+  // Acts in the gap of the next Restart, once VS Code has ended the debug session of the old
+  // adapter and before it starts the next one: Stop, or a file for the check to act on.
+  gap: ({ action }) => {
+    const listener = vscode.debug.onDidTerminateDebugSession((session) => {
+      listener.dispose();
+      note("gap", { id: session.id, action });
+      if (action === "stop") void vscode.debug.stopDebugging(session);
+      else fs.writeFileSync(path.join(directory, "gap"), "");
+    });
+  },
   command: ({ name }) => void vscode.commands.executeCommand(name),
   start: ({ configuration }) => vscode.debug.startDebugging(undefined, configuration),
+  stopAll: () => vscode.debug.stopDebugging(),
   request: ({ command, body }) => vscode.debug.activeDebugSession.customRequest(command, body),
+  log: () => events.splice(0),
+  pid: () => process.pid,
+  // A terminal of the window that runs a program, as a user's command in the integrated terminal.
+  terminal: ({ shellPath, shellArgs, cwd }) => {
+    terminals.push(vscode.window.createTerminal({ name: "atc check", shellPath, shellArgs, cwd }));
+    return terminals.length - 1;
+  },
+  closeTerminal: ({ index }) => terminals[index].dispose(),
+  terminalPid: ({ index }) => terminals[index].processId,
   state: () => ({
     stops,
     session: vscode.debug.activeDebugSession?.type ?? null,
@@ -39,14 +66,36 @@ function activate(context) {
   if (!directory) return;
   context.subscriptions.push(
     vscode.debug.registerDebugAdapterTrackerFactory("*", {
-      createDebugAdapterTracker: () => ({
-        onDidSendMessage: (message) => {
-          if (message.type === "event" && message.event === "stopped") stops.push(message.body.threadId);
-        },
-      }),
+      createDebugAdapterTracker: (session) => {
+        const id = session.id;
+        note("tracker", { id });
+        return {
+          onWillStartSession: () => note("willStart", { id }),
+          onWillReceiveMessage: (message) => {
+            if (message.type === "request") {
+              note("request", { id, command: message.command, restart: message.arguments?.restart, seq: message.seq });
+            }
+          },
+          onDidSendMessage: (message) => {
+            if (message.type === "event" && message.event === "stopped") stops.push(message.body.threadId);
+            if (message.type === "event" && message.event !== "output") {
+              note("event", { id, event: message.event, body: message.body });
+            } else if (message.type === "response" && ["setBreakpoints", "terminate", "disconnect"].includes(message.command)) {
+              note("response", { id, command: message.command, success: message.success, body: message.body });
+            }
+          },
+          onWillStopSession: () => note("willStop", { id }),
+          onError: (error) => note("error", { id, message: String(error) }),
+          onExit: (code, signal) => note("exit", { id, code, signal }),
+        };
+      },
     }),
+    vscode.debug.onDidStartDebugSession((session) => note("started", { id: session.id })),
+    vscode.debug.onDidTerminateDebugSession((session) => note("terminated", { id: session.id })),
   );
+  // An extension host that VS Code started again carries on after the steps that were answered.
   let next = 1;
+  while (fs.existsSync(path.join(directory, `${next}.answer.json`))) next += 1;
   let busy = false;
   const timer = setInterval(async () => {
     const file = path.join(directory, `${next}.json`);

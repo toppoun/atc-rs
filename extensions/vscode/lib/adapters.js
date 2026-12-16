@@ -49,6 +49,9 @@ function systemDirectory(environment = process.env) {
  * @property {(place: Place) => object} configuration What VS Code sends with `launch`.
  * @property {(place: Place) => string} hostDirectory Where `atc debugger adapter-host` runs.
  * @property {(place: Place) => string | undefined} [problem] Why this window cannot run the session.
+ * @property {boolean} [replacedByRestart] A Restart ends the adapter and starts another one
+ *   (`Restarts::NewAdapter` in `src/debugger/adapter.rs`), rather than the adapter restarting the
+ *   program itself.
  */
 
 /** @type {Record<string, Adapter>} */
@@ -75,6 +78,7 @@ const ADAPTERS = {
       args: `< "${path.win32.join(sessionDirectory, "input")}" > ${pipe(session, "out")} 2> ${pipe(session, "err")}`,
     }),
     hostDirectory: () => systemDirectory(),
+    replacedByRestart: true,
     problem: ({ contestDirectory, shownDirectory }) =>
       // Letter case does not make another path on Windows.
       path.win32.relative(shownDirectory, contestDirectory) === ""
@@ -88,6 +92,11 @@ const ADAPTERS = {
 /** @param {string} adapter */
 function isKnown(adapter) {
   return Object.hasOwn(ADAPTERS, adapter);
+}
+
+/** Whether a Restart replaces the adapter (`replacedByRestart`). @param {string} adapter */
+function isReplacedByRestart(adapter) {
+  return ADAPTERS[adapter]?.replacedByRestart === true;
 }
 
 /**
@@ -124,4 +133,4 @@ function hostDirectory(adapter, place) {
   return ADAPTERS[adapter].hostDirectory(place);
 }
 
-module.exports = { configuration, hostDirectory, isKnown, pipe, problemOf, systemDirectory };
+module.exports = { configuration, hostDirectory, isKnown, isReplacedByRestart, pipe, problemOf, systemDirectory };

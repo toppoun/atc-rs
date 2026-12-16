@@ -171,7 +171,10 @@ fn follow(session: &SessionHandle, console: &mut Console<impl Write, impl Write>
             }
             Some(Event::Stopping) => console.message("ending the debug session"),
             Some(Event::Forcing) => console.message("ending the debugger without the editor"),
-            Some(Event::Completed(completion)) => return completion,
+            Some(Event::Completed(completion)) => {
+                shown.finish(console);
+                return completion;
+            }
         }
     }
 }
@@ -273,11 +276,19 @@ impl Shown {
         }
     }
 
+    /// Shows what the run being followed left unfinished: nothing of it follows any more.
+    fn finish(&mut self, console: &mut Console<impl Write, impl Write>) {
+        if let Some((generation, ..)) = self.current {
+            console.flush(generation);
+        }
+    }
+
     fn close(
         &mut self,
         generation: ExecutionGeneration,
         console: &mut Console<impl Write, impl Write>,
     ) {
+        console.flush(generation);
         let Some((_, _, dropped)) = self.current.take_if(|current| current.0 == generation) else {
             return;
         };
@@ -302,8 +313,9 @@ struct Console<O, E> {
     stderr: E,
     /// The stream whose last line has no line end yet.
     open: Option<(ExecutionGeneration, Stream)>,
-    /// The start of a character whose other bytes have not arrived, for each stream.
-    partial: [Vec<u8>; 2],
+    /// What waits for the next bytes of a run, for each stream: the start of a character whose
+    /// other bytes have not arrived, or a CR that may start the CR LF that ends a line on Windows.
+    partial: [Option<(ExecutionGeneration, Vec<u8>)>; 2],
 }
 
 impl<O: Write, E: Write> Console<O, E> {
@@ -342,16 +354,46 @@ impl<O: Write, E: Write> Console<O, E> {
         let _ = self.stderr.write_all(lines.as_bytes());
     }
 
-    /// Shows output of one stream. Lines start with the run and the stream they came from.
+    /// Shows output of one stream. Lines start with the run and the stream they came from. A line
+    /// may end with LF or with CR LF.
     fn output(&mut self, generation: ExecutionGeneration, stream: Stream, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
-        let partial = &mut self.partial[stream as usize];
-        partial.extend_from_slice(bytes);
-        let complete = partial.len() - incomplete_suffix(partial);
-        let bytes = partial.drain(..complete).collect::<Vec<_>>();
-        let text = String::from_utf8_lossy(&bytes);
+        let mut pending = match self.partial[stream as usize].take() {
+            Some((held, pending)) if held == generation => pending,
+            // What a run left never continues in another one.
+            Some((held, pending)) => {
+                self.show(held, stream, &pending);
+                Vec::new()
+            }
+            None => Vec::new(),
+        };
+        pending.extend_from_slice(bytes);
+        let mut complete = pending.len() - incomplete_suffix(&pending);
+        if pending[..complete].ends_with(b"\r") {
+            complete -= 1;
+        }
+        let rest = pending.split_off(complete);
+        if !rest.is_empty() {
+            self.partial[stream as usize] = Some((generation, rest));
+        }
+        self.show(generation, stream, &pending);
+    }
+
+    /// Shows what `generation` left unfinished, once nothing of it follows.
+    fn flush(&mut self, generation: ExecutionGeneration) {
+        for stream in STREAMS {
+            if let Some((held, pending)) =
+                self.partial[stream as usize].take_if(|(held, _)| *held == generation)
+            {
+                self.show(held, stream, &pending);
+            }
+        }
+    }
+
+    fn show(&mut self, generation: ExecutionGeneration, stream: Stream, bytes: &[u8]) {
+        let text = String::from_utf8_lossy(bytes);
         if text.is_empty() {
             return;
         }
@@ -367,7 +409,9 @@ impl<O: Write, E: Write> Console<O, E> {
             if self.open.is_none() {
                 shown.push_str(&label);
             }
-            let content = line.strip_suffix('\n');
+            let content = line
+                .strip_suffix('\n')
+                .map(|content| content.strip_suffix('\r').unwrap_or(content));
             escape(content.unwrap_or(line), &mut shown);
             self.open = match content {
                 Some(_) => {
@@ -657,6 +701,28 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
         assert_eq!(interrupts::count(), 2);
         assert!(interrupts::CLOSE_LIMIT < Duration::from_secs(5));
+    }
+
+    /// Programs on Windows end their lines with CR LF. That is a line end, also when the CR and
+    /// the LF come in different reads; any other CR is shown, and what a run left unfinished is
+    /// shown with that run, never at the start of the next one.
+    #[test]
+    fn a_line_may_end_with_cr_lf_and_what_a_run_left_stays_with_it() {
+        let text = shown(|console| {
+            console.output(RUN, Stream::Stdout, b"a\r\nb\r");
+            console.output(RUN, Stream::Stdout, b"\nc\rd\r");
+            console.output(RUN, Stream::Stderr, b"e\r\n");
+            console.output(RUN, Stream::Stdout, b"\r\n");
+            console.output(RUN, Stream::Stdout, b"f\r");
+            console.output(ExecutionGeneration(2), Stream::Stdout, b"g\r\n");
+            console.output(ExecutionGeneration(2), Stream::Stdout, b"h\xe3\x81");
+            console.flush(ExecutionGeneration(2));
+        });
+        assert_eq!(
+            text,
+            "[1:out] a\n[1:out] b\n[1:out] c\\rd\n[1:err] e\n[1:out] \\r\n[1:out] f\\r\n\
+             [2:out] g\n[2:out] h\u{fffd}"
+        );
     }
 
     #[test]

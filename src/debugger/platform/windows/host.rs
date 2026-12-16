@@ -109,6 +109,10 @@ pub(in crate::debugger) struct Program {
     /// Files that the host keeps open, and so unchanged, until the program has ended: the launch
     /// hook of GDB. The program does not inherit them.
     pub(in crate::debugger) held: Vec<File>,
+    /// Files that the host keeps open only until the process of the program was made: GDB itself,
+    /// which was compared with what the owner checked. Its image does not change after that, and an
+    /// update may replace the file while it runs.
+    pub(in crate::debugger) kept_until_created: Vec<File>,
 }
 
 impl fmt::Debug for Program {
@@ -126,6 +130,7 @@ impl fmt::Debug for Program {
                     .collect::<Vec<_>>(),
             )
             .field("held", &self.held.len())
+            .field("kept_until_created", &self.kept_until_created.len())
             .finish()
     }
 }
@@ -726,7 +731,7 @@ impl Run<'_> {
     /// Whatever it started is in the job when this returns, and the job is not ended yet.
     fn run_adapter(&self, granted: &Granted<'_>, tally: &mut Tally) -> (AdapterEnd, u8) {
         let not_started = |message: String| (AdapterEnd::NotStarted { message }, 1);
-        let program = match self.adapter.program(granted) {
+        let mut program = match self.adapter.program(granted) {
             Ok(program) => program,
             Err(error) => {
                 return not_started(format!("the debug adapter cannot be found: {error}"));
@@ -745,7 +750,9 @@ impl Run<'_> {
             stdout: stdout.as_handle(),
             stderr: stderr.as_handle(),
         };
-        let suspended = match Suspended::create(tally.job(), &launch) {
+        let suspended = Suspended::create(tally.job(), &launch);
+        program.kept_until_created.clear();
+        let suspended = match suspended {
             Ok(suspended) => suspended,
             Err(error) => {
                 return not_started(format!("the debug adapter cannot be started: {error}"));

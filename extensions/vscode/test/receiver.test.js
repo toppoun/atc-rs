@@ -241,6 +241,45 @@ test(
   },
 );
 
+// E-1 of DBG1_WE_REVIEW_R1.md: a change while atc is asked with the setting before is not lost.
+test(
+  "a setting of atc that changes while the window opens the state is used then",
+  { skip: !WINDOWS && "the extension asks atc for the state only on Windows" },
+  async (t) => {
+    const place = setUp(t);
+    const editor = await place.open(undefined, path.join(place.root, "missing.exe"), {
+      meanwhile: (editor) => editor.setExecutable(place.executable),
+    });
+    assert.ok(editor.receiver, place.logged.join("\n"));
+    place.request();
+    await until("the debug session", () => editor.started.length > 0);
+  },
+);
+
+// E-3 of DBG1_WE_REVIEW_R1.md: on Windows, writing the registration can fail for a moment.
+test("a window whose start failed midway leaves nothing of it and tries again", async (t) => {
+  const place = setUp(t);
+  let failures = 1;
+  const editor = await place.open(undefined, undefined, {
+    retryDelay: 100,
+    prepare: (editor) => {
+      const register = editor.vscode.debug.registerDebugConfigurationProvider;
+      editor.vscode.debug.registerDebugConfigurationProvider = (...args) => {
+        if (failures-- > 0) throw new Error("busy for a moment");
+        return register(...args);
+      };
+    },
+  });
+  assert.equal(editor.receiver, undefined);
+  assert.ok(place.logged.some((line) => line.includes("busy for a moment")), place.logged.join("\n"));
+  assert.deepEqual(fs.readdirSync(place.state.editors), [], "the registration of the failed start was left");
+  assert.deepEqual(editor.warnings, []);
+  await until("the next start", () => editor.receiver);
+  assert.deepEqual(fs.readdirSync(place.state.editors), [`${editor.receiver.instance}.json`]);
+  place.request();
+  await until("the debug session", () => editor.started.length > 0);
+});
+
 test("a state directory that atc refuses keeps the window from registering", { skip: !WINDOWS && "atc names it only on Windows" }, async (t) => {
   for (const [answer, expected] of [
     [{ protocol: 2, status: "rejected", message: "it contains characters outside ASCII" }, /outside ASCII/],
@@ -264,6 +303,18 @@ test("a state directory that atc refuses keeps the window from registering", { s
   const editor = await place.open();
   assert.equal(editor.receiver, undefined);
   assert.deepEqual(fs.readdirSync(path.join(elsewhere, "editors")), []);
+  // Nor one with a junction above it (E-2 of DBG1_WE_REVIEW_R1.md); atc would refuse its sessions.
+  const above = setUp(t);
+  const real = path.join(above.root, "real");
+  for (const name of ["editors", "requests", "sessions"]) fs.mkdirSync(path.join(real, "atc", "debugger", name), { recursive: true });
+  const junction = path.join(above.root, "junction");
+  fs.symlinkSync(real, junction, "junction");
+  const named = path.join(junction, "atc", "debugger");
+  fs.writeFileSync(path.join(above.root, "state-answer"), JSON.stringify({ protocol: 2, status: "ready", directory: named }));
+  const refused = await above.open();
+  assert.equal(refused.receiver, undefined);
+  assert.ok(above.logged.some((line) => line.includes("on disk now")), above.logged.join("\n"));
+  assert.deepEqual(fs.readdirSync(path.join(real, "atc", "debugger", "editors")), []);
 });
 
 test("unsaved changes are refused with the reason", async (t) => {
@@ -346,6 +397,104 @@ test("a restart that replaces the adapter keeps the session and tells adapters a
   ]);
   assert.equal(editor.receiver.sessions.size, 0);
   assert.throws(() => editor.factory.createDebugAdapterDescriptor(session), /not started by atc/);
+});
+
+/** A Restart of the first adapter: VS Code ends it and starts adapter 2. */
+async function restarted(place, editor) {
+  const { session, tracker } = await running(place, editor);
+  tracker.onWillReceiveMessage(request("terminate", { restart: true }));
+  tracker.onWillReceiveMessage(request("disconnect", { restart: false, terminateDebuggee: false }));
+  tracker.onExit(0, undefined);
+  editor.terminated(session);
+  editor.factory.createDebugAdapterDescriptor(session);
+  return { session, second: editor.trackers.createDebugAdapterTracker(session) };
+}
+
+const OVERLAPPING = "only an adapter that a Restart replaces (GDB on Windows)";
+
+// F-4 of DBG1-WF, as VS Code 1.150 did it: a second Restart that overlaps the first one closes the
+// adapter that the first one just started with a bare `disconnect`, and starts the next one.
+test("a Restart that overlaps another one is a Restart of the adapter that VS Code closes for it", { skip: ADAPTER !== "gdb" && OVERLAPPING }, async (t) => {
+  const place = setUp(t);
+  const editor = await place.open();
+  const { session, second } = await restarted(place, editor);
+  second.onWillReceiveMessage(request("initialize", {}));
+  second.onWillReceiveMessage(request("disconnect", { restart: false }));
+  const adapter = editor.factory.createDebugAdapterDescriptor(session);
+  assert.deepEqual(adapter.args.slice(-2), ["--start", "3"]);
+  const third = editor.trackers.createDebugAdapterTracker(session);
+  // The closed adapter ends later; that is part of the Restart.
+  second.onExit(1, undefined);
+  third.onWillReceiveMessage(request("terminate", { restart: false }));
+  third.onWillReceiveMessage(request("disconnect", { restart: false }));
+  editor.terminated(session);
+  assert.deepEqual(place.notices(), [
+    { start: 1, event: "restartRequested", restarts: 0 },
+    { start: 2, event: "restartRequested", restarts: 0 },
+    { start: 3, event: "disconnecting" },
+    { start: 3, event: "ended" },
+  ]);
+});
+
+test("a bare disconnect of an adapter that a Restart started is a Stop unless the next adapter comes", { skip: ADAPTER !== "gdb" && OVERLAPPING }, async (t) => {
+  // It ends.
+  let place = setUp(t);
+  let editor = await place.open();
+  let { session, second } = await restarted(place, editor);
+  second.onWillReceiveMessage(request("disconnect", { restart: false }));
+  assert.equal(place.notices().length, 1, "said before it is explained");
+  second.onExit(0, undefined);
+  editor.terminated(session);
+  assert.deepEqual(place.notices().slice(1), [
+    { start: 2, event: "disconnecting" },
+    { start: 2, event: "ended" },
+  ]);
+  // Nothing more happens within the limit.
+  place = setUp(t);
+  editor = await place.open();
+  ({ session, second } = await restarted(place, editor));
+  second.onWillReceiveMessage(request("disconnect", { restart: false }));
+  await until("the Stop", () => place.notices().length === 2);
+  assert.deepEqual(place.notices()[1], { start: 2, event: "disconnecting" });
+  // atc ends the session before the next adapter starts: no Restart, no next adapter.
+  place = setUp(t);
+  editor = await place.open();
+  ({ session, second } = await restarted(place, editor));
+  second.onWillReceiveMessage(request("disconnect", { restart: false }));
+  protocol.publish(path.join(place.directory, "stop.json"), {});
+  assert.throws(() => editor.factory.createDebugAdapterDescriptor(session), /atc ended the debug session/);
+  assert.deepEqual(place.notices().slice(1), [
+    { start: 2, event: "disconnecting" },
+    { start: 3, event: "ended" },
+  ]);
+});
+
+test("only a bare disconnect of an adapter that a Restart started waits to be explained", async (t) => {
+  // The first adapter of the session: a Stop at once.
+  let place = setUp(t);
+  let editor = await place.open();
+  const first = await running(place, editor);
+  first.tracker.onWillReceiveMessage(request("disconnect", { restart: false }));
+  assert.deepEqual(place.notices(), [{ start: 1, event: "disconnecting" }]);
+  if (ADAPTER !== "gdb") return;
+  // After the program ended (`terminated`), or after `terminate`: a Stop at once.
+  for (const before of [
+    (tracker) => tracker.onDidSendMessage({ type: "event", event: "terminated" }),
+    (tracker) => tracker.onWillReceiveMessage(request("terminate", { restart: false })),
+  ]) {
+    place = setUp(t);
+    editor = await place.open();
+    const { second } = await restarted(place, editor);
+    before(second);
+    second.onWillReceiveMessage(request("disconnect", { restart: false }));
+    assert.deepEqual(place.notices().slice(1), [{ start: 2, event: "disconnecting" }]);
+  }
+});
+
+test("only GDB has an adapter that a Restart replaces", () => {
+  assert.equal(adapters.isReplacedByRestart("gdb"), true);
+  assert.equal(adapters.isReplacedByRestart("lldb-dap"), false);
+  assert.equal(adapters.isReplacedByRestart("unknown"), false);
 });
 
 test("a restart whose next adapter does not come ends the session", async (t) => {

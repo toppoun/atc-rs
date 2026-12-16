@@ -454,6 +454,38 @@ fn a_job_is_empty_before_its_processes_have_ended() {
     }
 }
 
+/// The owner ends the program of an adapter that the editor ends but that does not end (F-3 of
+/// DBG1-WF): only the process with that number and start time, and only while it is a member of the
+/// job. The other members go on.
+#[test]
+fn only_the_recorded_member_is_ended() {
+    let _quiet = quiet();
+    let job = new_job();
+    let ended = Member::start(&job, &idle_program());
+    let other = Member::start(&job, &idle_program());
+    let outside = new_job();
+    let stranger = Member::start(&outside, &idle_program());
+
+    // Another start time names another process.
+    let mut wrong = ended.process.id();
+    wrong.start_microseconds = wrong.start_microseconds.wrapping_add(1);
+    assert!(!job.end_member(wrong).unwrap());
+    // A process of another job is not ended through this one.
+    assert!(!job.end_member(stranger.process.id()).unwrap());
+    assert!(!stranger.process.has_ended().unwrap());
+
+    let id = ended.process.id();
+    assert!(job.end_member(id).unwrap());
+    assert!(ended.process.wait(LIMIT).unwrap());
+    assert!(!other.process.has_ended().unwrap());
+    assert!(!stranger.process.has_ended().unwrap());
+    // Once nobody holds it, nothing has that number with that start time any more.
+    drop(ended);
+    assert!(!job.end_member(id).unwrap());
+    job.terminate().unwrap();
+    outside.terminate().unwrap();
+}
+
 #[test]
 fn a_member_that_was_told_to_end_is_not_gone_before_it_has_ended() {
     let _quiet = quiet();

@@ -92,7 +92,8 @@ function openState({ base, components }) {
  * Takes the state directory that atc made and checked on Windows (`atc debugger state`). Node.js
  * can check neither the owner nor the access list of a directory there, and nothing here claims
  * to: that atc did is what makes the directory private. This only refuses a place that is no
- * directory or is a link (Node.js shows a junction as one), and creates nothing.
+ * directory or is a link (Node.js shows a junction as one), also one above it that was put in place
+ * since atc named it (E-2), and creates nothing. atc refuses such a session anyway.
  * @param {string} directory
  * @returns {State}
  */
@@ -104,6 +105,11 @@ function adoptState(directory) {
   };
   if (!path.isAbsolute(directory)) throw new Error(`atc named no absolute directory: ${directory}`);
   directoryOf(directory);
+  // atc names the directory as it is on disk. Letter case does not make another path on Windows.
+  const real = fs.realpathSync.native(directory);
+  if (path.relative(real, directory) !== "") {
+    throw new Error(`the directory that atc named is ${real} on disk now: ${directory}`);
+  }
   return {
     editors: directoryOf(path.join(directory, "editors")),
     requests: directoryOf(path.join(directory, "requests")),

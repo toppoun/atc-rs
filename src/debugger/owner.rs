@@ -124,7 +124,7 @@ fn start_with(
         resolved: &resolved,
         tools: &tools,
         #[cfg(windows)]
-        gdb: &gdb.program,
+        gdb: gdb.record(),
     };
     let launch = prepare_session(
         request,
@@ -168,9 +168,9 @@ struct Checked<'a> {
     kind: adapter::AdapterKind,
     resolved: &'a Resolved,
     tools: &'a ToolPaths,
-    /// The GDB that every host of the session starts, in the form for tools.
+    /// The GDB that every host of the session starts, in the form for tools, and its checked file.
     #[cfg(windows)]
-    gdb: &'a std::path::Path,
+    gdb: adapter::GdbRecord,
 }
 
 /// Builds the program and publishes the request.
@@ -219,12 +219,7 @@ fn prepare_session(
     };
     // Every host of the session starts this GDB, whatever `PATH` the editor gives it.
     #[cfg(windows)]
-    directory.root.publish(
-        adapter::GDB_RECORD,
-        &adapter::GdbRecord {
-            program: checked.gdb.to_path_buf(),
-        },
-    )?;
+    directory.root.publish(adapter::GDB_RECORD, &checked.gdb)?;
     resolved.revalidate()?;
     let editor_request = editor_request(request, tools, kind, session, prepared.source_sha256);
     directory.root.publish(REQUEST, &editor_request)?;
@@ -975,6 +970,8 @@ impl Owner {
         };
         self.collect_settling(inputs);
         self.collect_launch(inputs)?;
+        #[cfg(windows)]
+        self.end_programs_left_running();
         // A host that disappeared takes the program with it. What the editor then says about the
         // program is not how that ended by itself.
         let (lost, finished) = finished
