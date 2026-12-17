@@ -6,7 +6,9 @@
 
 2026-12-17 に、DBG1-W（WA〜WF）の実装・独立レビュー・両 OS の実機検証を終え、Windows の C++ では GDB を選ぶようにしました（[DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) 19 章）。この文書は macOS の正本で、Windows の動作・受け入れた制限・未確認事項は DBG1_WINDOWS_SPEC.md にあります。この変更は同日の最終独立レビュー R1 で承認されました（[DBG1_WINDOWS_ENABLE_REVIEW_R1.md](DBG1_WINDOWS_ENABLE_REVIEW_R1.md)）。その CI の全ジョブの成功を確かめ、**2026-12-17 に DBG1（DBG1-M・DBG1-W）の正式な完了を記録しました**（[DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) 20 章）。
 
-同日、DBG2-1 と DBG2-2（Debugger Service の境界。独立レビュー R1 と限定の再レビュー R2 で承認）をコミットしました。この文書の該当する箇所は、その変更（DBG2-1 の R3-1〜R3-3、DBG2-2 の CLI の表示と Ctrl+C、エディタの Stop の後の `go`）を反映しています（[DBG2_DESIGN.md](DBG2_DESIGN.md) 15〜19 章）。
+同日、DBG2-1 と DBG2-2（Debugger Service の境界。独立レビュー R1 と限定の再レビュー R2 で承認）をコミットしました。この文書の該当する箇所は、その変更（DBG2-1 の R3-1〜R3-3、DBG2-2 の CLI の表示と Ctrl+C、エディタの Stop の後の `go`）を反映しています（[DBG2_DESIGN.md](DBG2_DESIGN.md) 15〜19 章）。`bfc0edc` の CI の全ジョブの成功を確かめ、同日に DBG2 の正式な完了を記録しました（同 20 章）。
+
+**開発方針の変更（2026-12-17）**: 利用者の判断で、インタラクティブデバッガの master への統合と、一般の利用者向けの正式な配布を延期しました。開発は `feat/interactive-debugger` で続け、統合と配布はアーキテクチャの改修の後に改めて判断します（[DBG2_DESIGN.md](DBG2_DESIGN.md) 20.4、[DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md)）。この文書で「DBG3 の正式配布の前」とした検証（R3-1 の実際の認証ダイアログ、実際の VS Code での Stop の直後の `go`）は、書き換えずに残します。延期の後も、DBG3 での個人利用の開始の前の必須事項です（同 20.6）。
 
 ## 0. 参照する方針
 

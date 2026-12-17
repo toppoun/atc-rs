@@ -1,6 +1,6 @@
 # DBG0: MVP の開発ロードマップ（提案）
 
-開発者向け。暫定のロードマップ（DBG0〜DBG6）を、DBG0 の結果に合わせて調整した提案です。2026-12-12 に DBG0-M（macOS 実機）と DBG0-W3（Windows の lldb-dap）の結果を反映しました。DBG0 の主要な技術調査は終了しました。アダプタと進め方の決定事項は「DBG0 の終了と DBG1 以降の決定事項」にあります。それ以外の仕様は確定していません。DBG1-M（macOS の最小縦切り）は、同日に実装とレビューを終えました。DBG1-W は、WA（実装契約）と WB（共通の状態管理。独立レビュー R1・R2 の指摘に対応済み。2026-12-13 に正式に完了。[DBG1_WB_MACOS_RESULTS.md](DBG1_WB_MACOS_RESULTS.md)）まで終えました。WC は 4 段階に分け、WC-1（アクセス制御・保存先・ロック・プロセスの同定）を 2026-12-13 に実装し、独立レビュー R1 の必須の指摘に対応しました（[DBG1_WC1_REVIEW_R1.md](DBG1_WC1_REVIEW_R1.md)）。WC-2（Job Object・プロセスの作成・名前付きパイプ）も同日に実装し、独立レビュー R1 の必須の指摘 M-1 と L-7 に対応しました。限定の再レビュー R2 で確認され、コミットが承認されました（[DBG1_WC2_REVIEW_R1.md](DBG1_WC2_REVIEW_R1.md)、[DBG1_WC2_REVIEW_R2.md](DBG1_WC2_REVIEW_R2.md)、実測は [DBG1_WC2_MEASUREMENTS.md](DBG1_WC2_MEASUREMENTS.md)）。所有者を読めない一員の見落としは解決しておらず、WC-3・WC-4 の必須の対応です。WC-3 は設計（WC-3A。承認済み）と実装（WC-3B-1〜3）に分け、WC-3B-1（権限の構成・台帳・証明）、WC-3B-2（Windows のホスト）、WC-3B-3（回収・終わり方の判定・削除・パイプの期限）はレビューで承認され、WC-3 は完了しました。WC-4（所有者の統合）は 2026-12-14 に実装し、独立レビュー R1 で承認され、WC は完了しました（[DBG1_WC3_DESIGN.md](DBG1_WC3_DESIGN.md) 21 章、[DBG1_WC4_REVIEW_R1.md](DBG1_WC4_REVIEW_R1.md)）。WD（GDB・起動フック・デバッグ用ビルド・ツール用のパス）は同日に実装し、2026-12-15 の独立レビュー R1 で承認され、完了しました（[DBG1_WD_REVIEW_R1.md](DBG1_WD_REVIEW_R1.md)）。WE（VS Code 拡張機能の Windows 対応）は 2026-12-15 に実装し、同日の独立レビュー R1 で承認され、完了しました（[DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) 17 章、[DBG1_WE_REVIEW_R1.md](DBG1_WE_REVIEW_R1.md)）。WF（通しの検証）は、Windows 実機の検証が 2026-12-16 の独立レビュー R1 で承認され（[DBG1_WF_WINDOWS_REVIEW_R1.md](DBG1_WF_WINDOWS_REVIEW_R1.md)）、同日の macOS 実機の最終回帰検証で回帰はなく、2026-12-17 に承認されました（[DBG1_WF_MACOS_RESULTS.md](DBG1_WF_MACOS_RESULTS.md)）。同日、利用者の判断で、開発ブランチの `adapter::select` が Windows の C++ に GDB を選ぶようにしました（下の「DBG1 の Windows の有効化と申し送り」、[DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) 19 章）。この変更は同日の最終独立レビュー R1 で、製品の必須の修正なしに承認され、コミット・push しました（[記録](DBG1_WINDOWS_ENABLE_REVIEW_R1.md)）。その CI の全ジョブが成功し、**2026-12-17 に DBG1 の正式な完了を記録しました**（下の「DBG1 の正式な完了」、[DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) 20 章）。Windows のアダプタは GDB DAP に確定しました（下の「Windows のアダプタの確定」）。DBG2 は同日に設計の基本方針を承認し、DBG2-1（R3-1〜R3-3 と CI の失敗の修正）を実装しました。DBG2-1 は独立レビュー R1 で製品の必須の修正なしに承認され、コミットしました（下の「DBG2-1 の独立レビューと DBG2-2 への申し送り」、[DBG2_1_REVIEW_R1.md](DBG2_1_REVIEW_R1.md)）。続けて DBG2-2（Service の境界と必須事項）を実装しました。同日の独立レビュー R1 で製品の必須の修正が 1 件（K-1: 準備中の 3 回目の Ctrl+C）見つかり、K-1 と任意の改善 J-2 を直しました。同日の限定の再レビュー R2 で新しい必須の修正なしに DBG2-2 全体が承認され、コミットしました（下の「DBG2-2 の実装」、[DBG2_DESIGN.md](DBG2_DESIGN.md) 17〜19 章、[DBG2_2_REVIEW_R1.md](DBG2_2_REVIEW_R1.md)、[DBG2_2_REVIEW_R2.md](DBG2_2_REVIEW_R2.md)）。DBG2-3 以降は予定です。M3〜M6、U1・U2 は保留のままです。
+開発者向け。暫定のロードマップ（DBG0〜DBG6）を、DBG0 の結果に合わせて調整した提案です。2026-12-12 に DBG0-M（macOS 実機）と DBG0-W3（Windows の lldb-dap）の結果を反映しました。DBG0 の主要な技術調査は終了しました。アダプタと進め方の決定事項は「DBG0 の終了と DBG1 以降の決定事項」にあります。それ以外の仕様は確定していません。DBG1-M（macOS の最小縦切り）は、同日に実装とレビューを終えました。DBG1-W は、WA（実装契約）と WB（共通の状態管理。独立レビュー R1・R2 の指摘に対応済み。2026-12-13 に正式に完了。[DBG1_WB_MACOS_RESULTS.md](DBG1_WB_MACOS_RESULTS.md)）まで終えました。WC は 4 段階に分け、WC-1（アクセス制御・保存先・ロック・プロセスの同定）を 2026-12-13 に実装し、独立レビュー R1 の必須の指摘に対応しました（[DBG1_WC1_REVIEW_R1.md](DBG1_WC1_REVIEW_R1.md)）。WC-2（Job Object・プロセスの作成・名前付きパイプ）も同日に実装し、独立レビュー R1 の必須の指摘 M-1 と L-7 に対応しました。限定の再レビュー R2 で確認され、コミットが承認されました（[DBG1_WC2_REVIEW_R1.md](DBG1_WC2_REVIEW_R1.md)、[DBG1_WC2_REVIEW_R2.md](DBG1_WC2_REVIEW_R2.md)、実測は [DBG1_WC2_MEASUREMENTS.md](DBG1_WC2_MEASUREMENTS.md)）。所有者を読めない一員の見落としは解決しておらず、WC-3・WC-4 の必須の対応です。WC-3 は設計（WC-3A。承認済み）と実装（WC-3B-1〜3）に分け、WC-3B-1（権限の構成・台帳・証明）、WC-3B-2（Windows のホスト）、WC-3B-3（回収・終わり方の判定・削除・パイプの期限）はレビューで承認され、WC-3 は完了しました。WC-4（所有者の統合）は 2026-12-14 に実装し、独立レビュー R1 で承認され、WC は完了しました（[DBG1_WC3_DESIGN.md](DBG1_WC3_DESIGN.md) 21 章、[DBG1_WC4_REVIEW_R1.md](DBG1_WC4_REVIEW_R1.md)）。WD（GDB・起動フック・デバッグ用ビルド・ツール用のパス）は同日に実装し、2026-12-15 の独立レビュー R1 で承認され、完了しました（[DBG1_WD_REVIEW_R1.md](DBG1_WD_REVIEW_R1.md)）。WE（VS Code 拡張機能の Windows 対応）は 2026-12-15 に実装し、同日の独立レビュー R1 で承認され、完了しました（[DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) 17 章、[DBG1_WE_REVIEW_R1.md](DBG1_WE_REVIEW_R1.md)）。WF（通しの検証）は、Windows 実機の検証が 2026-12-16 の独立レビュー R1 で承認され（[DBG1_WF_WINDOWS_REVIEW_R1.md](DBG1_WF_WINDOWS_REVIEW_R1.md)）、同日の macOS 実機の最終回帰検証で回帰はなく、2026-12-17 に承認されました（[DBG1_WF_MACOS_RESULTS.md](DBG1_WF_MACOS_RESULTS.md)）。同日、利用者の判断で、開発ブランチの `adapter::select` が Windows の C++ に GDB を選ぶようにしました（下の「DBG1 の Windows の有効化と申し送り」、[DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) 19 章）。この変更は同日の最終独立レビュー R1 で、製品の必須の修正なしに承認され、コミット・push しました（[記録](DBG1_WINDOWS_ENABLE_REVIEW_R1.md)）。その CI の全ジョブが成功し、**2026-12-17 に DBG1 の正式な完了を記録しました**（下の「DBG1 の正式な完了」、[DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) 20 章）。Windows のアダプタは GDB DAP に確定しました（下の「Windows のアダプタの確定」）。DBG2 は同日に設計の基本方針を承認し、DBG2-1（R3-1〜R3-3 と CI の失敗の修正）を実装しました。DBG2-1 は独立レビュー R1 で製品の必須の修正なしに承認され、コミットしました（下の「DBG2-1 の独立レビューと DBG2-2 への申し送り」、[DBG2_1_REVIEW_R1.md](DBG2_1_REVIEW_R1.md)）。続けて DBG2-2（Service の境界と必須事項）を実装しました。同日の独立レビュー R1 で製品の必須の修正が 1 件（K-1: 準備中の 3 回目の Ctrl+C）見つかり、K-1 と任意の改善 J-2 を直しました。同日の限定の再レビュー R2 で新しい必須の修正なしに DBG2-2 全体が承認され、コミットしました（下の「DBG2-2 の実装」、[DBG2_DESIGN.md](DBG2_DESIGN.md) 17〜19 章、[DBG2_2_REVIEW_R1.md](DBG2_2_REVIEW_R1.md)、[DBG2_2_REVIEW_R2.md](DBG2_2_REVIEW_R2.md)）。その CI の全ジョブが成功し、**2026-12-17 に DBG2 の正式な完了を記録しました**（下の「DBG2 の正式な完了」）。同日、利用者の判断で、**master への統合と一般の利用者向けの正式な配布を延期しました**。DBG3〜DBG6 は `feat/interactive-debugger` の中で進めます（下の「今後の開発方針（2026-12-17 の変更）」）。M3〜M6、U1・U2 は保留のままです。
 
 ## 1. フェーズ
 
@@ -13,8 +13,8 @@
 | MVP の仕様・アダプタ選定（提案） | 両 OS のアダプタ、Restart の方式、起動フック・ガードの製品形、ビルドのフラグを決める | 仕様のメモ（OVERVIEW の更新） | 下の「DBG1 で結論を出す課題」のうち、仕様で決める事項が決まっている |
 | DBG1-M（済。実装・レビュー完了） | MVP の最小縦切りの macOS 部分 | 隠しサブコマンドでサンプル 1 件をスナップショットにし、デバッグ用ビルドを作り、開発用の拡張機能から VS Code で開始し、FIFO で出力を受ける。仕様は [DBG1_SPEC.md](DBG1_SPEC.md)、検証は [DBG1_MACOS_RESULTS.md](DBG1_MACOS_RESULTS.md)、レビューは [R1](DBG1_REVIEW_R1.md)・[R2](DBG1_REVIEW_R2.md)・[R3](DBG1_REVIEW_R3.md) | TUI なしで、サンプルの入力・停止・ステップ・出力・終了・回収が一通り動く。R3 の後に完了を承認 |
 | DBG1-W（済。2026-12-17 に DBG1 の完了を記録。WA: 契約と WB: 共通部分は済。WC-1 は実装と R1 の対応が済み。WC-2 は実装と R1 の M-1 の対応が済み、R2 で確認。WC-3A（設計）は追加条件付きで承認。WC-3B-1（権限の構成・台帳・証明）は実装済みで、独立レビュー R1 で承認（[記録](DBG1_WC3B1_REVIEW_R1.md)）。WC-3B-2（ホスト）は実装済みで、独立レビュー R1 で承認（[記録](DBG1_WC3B2_REVIEW_R1.md)）。WC-3B-3（回収・終わり方の判定・削除・パイプの期限）は実装済みで、独立レビュー R1 で承認（[記録](DBG1_WC3B3_REVIEW_R1.md)）。WC-3 は完了。WC-4（所有者の統合）は実装済みで、独立レビュー R1 で承認（[記録](DBG1_WC4_REVIEW_R1.md)）。WC は完了。WD（GDB とビルド）は実装済みで、独立レビュー R1 で承認（[記録](DBG1_WD_REVIEW_R1.md)）。WD は完了。WE（拡張機能）は実装済みで、独立レビュー R1 で承認（[記録](DBG1_WE_REVIEW_R1.md)）。WE は完了。WF は Windows 実機の総合検証と F-1〜F-4 の対応が済み、Windows 側は 2026-12-16 の独立レビュー R1 で承認（[記録](DBG1_WF_WINDOWS_REVIEW_R1.md)）。macOS 実機の最終回帰検証も同日に済み、回帰なし。2026-12-17 に承認（[記録](DBG1_WF_MACOS_RESULTS.md)）。同日に Windows で GDB を選ぶようにした（[仕様](DBG1_WINDOWS_SPEC.md) 19 章。変更していない製品のバイナリでの Windows 実機の確認は NOT RUN で、遅くとも DBG6）。最終独立レビュー R1 で承認（[記録](DBG1_WINDOWS_ENABLE_REVIEW_R1.md)）。`7887cc8` の CI は全ジョブ成功し、2026-12-17 に DBG1 の正式な完了を記録（[仕様](DBG1_WINDOWS_SPEC.md) 20 章）） | 同じ縦切りの Windows 部分。WA（終了・Restart の実測と契約）、WB（共通の状態管理）、WC（Windows の資源管理）、WD（GDB とビルド）、WE（拡張機能）、WF（通しの検証とレビュー）に分ける | 同じ契約を満たす Windows の実装（名前付きパイプ、Job Object、GDB DAP）。契約・順序・各段階の完了条件は [DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md)。申し送りは [DBG1_MACOS_RESULTS.md](DBG1_MACOS_RESULTS.md) 8 章 | Windows で同じ範囲が一通り動く。下の課題 1〜3 の結論が出ている |
-| DBG2（設計は [DBG2_DESIGN.md](DBG2_DESIGN.md)。基本方針は 2026-12-17 に承認。DBG2-1 は同日の独立レビュー R1 で承認され、コミット済み。DBG2-2 は実装済みで、独立レビュー R1 の必須の修正 K-1 を直し、限定の再レビュー R2 で承認され、コミット済み。DBG2-3 は未着手） | UI 非依存の Debugger Service | `debugger` モジュール（Command・Query・Event、状態遷移の純粋関数、準備・起動仕様・出力・回収）と単体テスト | 実際のアダプタなしで状態遷移・失効・回収をテストできる。アダプタありの統合テストは環境依存として分ける |
-| DBG3 | VS Code 連携 | 拡張機能（要求の受付、`startDebugging`、状態の通知、終了依頼）、ファイルプロトコル、配布方法 | 複数ウィンドウ、受け手なし、エディタの終了、Restart の各場合が仕様どおり。**R3-1 の修正と検証が、正式配布の前に終わっている（必須）** |
+| DBG2（済。2026-12-17 に正式な完了を記録。設計は [DBG2_DESIGN.md](DBG2_DESIGN.md)。基本方針は 2026-12-17 に承認。DBG2-1 は同日の独立レビュー R1 で承認され、コミット済み。DBG2-2 は実装済みで、独立レビュー R1 の必須の修正 K-1 を直し、限定の再レビュー R2 で承認され、コミット済み。DBG2-3（記録と完了の処理）は `bfc0edc` の CI の成功を確かめて済み。[DBG2_DESIGN.md](DBG2_DESIGN.md) 20 章） | UI 非依存の Debugger Service | `debugger` モジュール（Command・Query・Event、状態遷移の純粋関数、準備・起動仕様・出力・回収）と単体テスト | 実際のアダプタなしで状態遷移・失効・回収をテストできる。アダプタありの統合テストは環境依存として分ける |
+| DBG3（2026-12-17 に範囲を変更。下の「今後の開発方針」） | VS Code 連携と、利用者自身の Windows・macOS で簡単に導入・更新できる状態 | 拡張機能（要求の受付、`startDebugging`、状態の通知、終了依頼）、ファイルプロトコル、利用者自身の環境への導入・更新の方法（具体的な方法は DBG3 の設計で決める。一般の利用者向けの配布・Marketplace への公開・自動のインストールは延期） | 複数ウィンドウ、受け手なし、エディタの終了、Restart の各場合が仕様どおり。**R3-1 の修正と検証が、正式配布の前に終わっている（必須）**。正式配布の延期の後も、**R3-1 の実際の認証ダイアログでの検証と、実際の VS Code での Stop の直後の `go` の検証が、DBG3 での個人利用の開始の前に終わっている（必須）** |
 | DBG4 | TUI 統合 | Start Debugger の操作、状態と出力の表示、終了操作 | Sample を選んで開始し、デバッグ後に通常の Watch に戻る |
 | DBG5 | User Input・Stress 反例・Watch との共存 | 入力の種類の追加、6 章（[ARCHITECTURE_OPTIONS.md](ARCHITECTURE_OPTIONS.md)）の各ケースの実装とテスト | 保存・削除・Contest 切り替え・Refresh・Home・終了の各ケース |
 | DBG6 | Windows・macOS の総合検証 | 両 OS の検証記録、利用者向け文書、INVARIANTS・ARCHITECTURE の更新 | 両 OS の回帰と手動の画面確認。macOS は、ゾンビを残す 6 件と、Developer mode が無効な実機の確認を含む。Windows は、DBG1 の有効化の後の変更していない製品のバイナリでの実機の確認を含む（それより前に Windows 実機を使えるなら、そのときに済ませる。[DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) 19.5） |
@@ -285,7 +285,41 @@ DBG2-1（R3-1 の案 W、R3-2 の `live/` の記録、R3-3 の回帰テスト、
 | 独立レビュー R1 | 必須の修正 K-1: 準備中は 3 回目以降の Ctrl+C でも、今までどおり準備の取消を待つ（`commands/debugger.rs` の割り込みの監視だけ）。任意の改善 J-1〜J-3 |
 | K-1・J-2 の対応 | 済（[DBG2_DESIGN.md](DBG2_DESIGN.md) 18.1。単体テストと `check.py` の 3 件を加え、旧動作に戻すと失敗することを確かめた）。J-1 は対応しない。J-3 は後続の改善候補 |
 | 限定の再レビュー R2 | K-1・J-2 は適切。新しい必須の修正なし。DBG2-2 全体を承認し、コミット・push した。新しい任意の改善 J-4（公開の後に数が 4 以上に飛ぶ場合の単体テスト）。端末の書き込みが止まって `Published` を受け取れない間は 3 回目ですぐに終わらない制限は受け入れた |
-| DBG2-3（記録と独立レビュー）、DBG3 以降 | 未着手。利用者の指示を待つ |
+| DBG2-3（記録と独立レビュー）、DBG3 以降 | 未着手。利用者の指示を待つ（その後、DBG2-3 は済。下の「DBG2 の正式な完了」） |
+
+### DBG2 の正式な完了（2026-12-17）
+
+DBG2-2 のコミット `bfc0edc` の CI（[Run 50072409729](https://github.com/toppoun/atc-rs/actions/runs/50072409729)）を 1 回だけ確かめました。メタデータ・Windows x86_64・macOS Apple Silicon の全ジョブが成功していました。利用者の指示により、DBG2-1・DBG2-2・DBG2-3 と DBG2 全体の正式な完了を記録しました（[DBG2_DESIGN.md](DBG2_DESIGN.md) 20 章）。製品のコードとテストは変えていません。
+
+| 事項 | 状態 |
+| --- | --- |
+| Windows 向けのコンパイル・clippy・通常のテスト | Windows の CI で成功（DBG2-1・DBG2-2 で「次の CI」としていたもの）。`#[ignore]` の GDB のテストは CI で実行されない |
+| DBG2 の完了条件（実際のアダプタなしで状態遷移・失効・回収をテストでき、アダプタありの確認は環境依存として分かれている） | 満たしている（[DBG2_DESIGN.md](DBG2_DESIGN.md) 20.2） |
+| 任意の改善 | I-4・J-1 は対応しない。J-3・J-4 は後続の改善の候補 |
+| Windows 実機、T3-4、ゾンビを残す 6 件 | NOT RUN のまま |
+
+### 今後の開発方針（2026-12-17 の変更）
+
+利用者の判断で、インタラクティブデバッガの master への統合と、一般の利用者向けの正式な配布を延期しました。理由は、利用者自身が競技プログラミングで使いたい機能を完成させることを今は優先すること、開発者自身によるコードの理解と日常の利用での検証がまだ十分ではないこと、正式な配布の後に問題が起きるリスクを避けたいこと、デバッガを含めた大規模なアーキテクチャの改修を予定していることです（[DBG2_DESIGN.md](DBG2_DESIGN.md) 20.4）。
+
+- master は、現行の安定版として維持する。
+- `feat/interactive-debugger` で機能の開発を続ける。DBG3〜DBG6 も、このブランチの中で進める。
+- 完成の後は、利用者自身が日常的に使い、問題を確かめる。
+- 大規模なアーキテクチャの改修で、コードの理解・責務の分離・Backend と Frontend の分離を進める（下の「将来のアーキテクチャ改善の方針」と同じく、承認された安全性の契約は保つ）。
+- 正式な統合と配布は、アーキテクチャの改修の後に改めて判断する。
+
+**DBG3 の範囲**: VS Code との連携と、利用者自身の Windows・macOS で簡単に導入・更新できる状態にすることを目的にします。一般の利用者向けの配布、Marketplace への公開、自動のインストールなどの正式な配布の対応は延期します。具体的な導入の方法は、DBG3 の設計のときに決めます。
+
+**安全性と検証は緩めない**: 正式な配布の延期は、安全性の契約や検証を緩める理由にしません。次は引き続き必須です。
+
+| 事項 | 期限 |
+| --- | --- |
+| R3-1 の、実際の認証ダイアログでの検証 | DBG3 での個人利用の開始の前（Developer mode の変更は別途承認） |
+| 実際の VS Code での、Stop の直後の `go` の検証 | DBG3 での個人利用の開始の前 |
+| 両 OS での、プロセスの回収とファイルの保護 | 各フェーズ（今までどおり） |
+| DBG6 の総合検証 | DBG6 |
+
+この文書と過去の記録で「DBG3 の正式配布の前」とした R3-1 と Stop の直後の `go` の検証は、文面を書き換えず、「DBG3 での個人利用の開始の前」の必須事項として読みます。Developer mode の変更と OS の再起動には、別に承認が要ります。そのほかの NOT RUN、既知の制限、範囲外の事項（R3-4・O-1〜O-3・O-M1・C-8）も変えません。`REMOVES_AFTER_RESTART = false` も変えません。DBG3 は、利用者の指示があってから始めます。
 
 ### 将来のアーキテクチャ改善の方針（2026-12-13、WC-3B-2 の指示による）
 
@@ -330,7 +364,7 @@ DBG2-1（R3-1 の案 W、R3-2 の `live/` の記録、R3-3 の回帰テスト、
 | macOS の実機結果 | DBG0-M で実施（[MACOS_POC_RESULTS.md](MACOS_POC_RESULTS.md)）。未検証事項は同 16 章 |
 | Windows の lldb-dap | DBG0-W3 で実施（[WINDOWS_LLDB_COMPARISON.md](WINDOWS_LLDB_COMPARISON.md)）。残りは Python を戻した版の確認 |
 | Windows の第一アダプタ | GDB DAP に確定（2026-12-12。LLDB の 1 回だけの確認は済み）。実装契約は [DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) |
-| 拡張機能の配布 | Marketplace の発行者を用意するか、Release に VSIX を添付するか |
+| 拡張機能の配布 | Marketplace の発行者を用意するか、Release に VSIX を添付するか。2026-12-17 の方針変更で、一般の利用者向けの配布は延期した。DBG3 では、利用者自身の環境への導入・更新の方法を設計のときに決める |
 | セッションの寿命 | Contest 切り替え・Refresh・Home・終了での扱い（[ARCHITECTURE_OPTIONS.md](ARCHITECTURE_OPTIONS.md) 6 章） |
 | デバッグ用ビルドのフラグ | `-g -O0`、`-O2` の除去、`-DLOCAL`・`debug.hpp`、静的リンク |
 | 設定項目 | GDB・lldb-dap の場所、出力の上限、エディタの指定。Config・Settings・Doctor・利用者向け文書の変更範囲 |
