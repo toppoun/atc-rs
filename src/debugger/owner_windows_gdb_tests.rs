@@ -2,8 +2,8 @@
 //! atc.exe, GDB with its launch hook, and a C++ program that atc built for debugging. This test plays
 //! the editor (DBG1-WE brings the real one): it claims the session, starts the host, speaks the
 //! debug protocol with it as VS Code does, and writes the notices that the extension writes. The
-//! owner runs in this process from `start_with`, with GDB, which `adapter::select` does not choose
-//! yet; nothing here is a way around that for users.
+//! owner runs in this process from `start_with`, with GDB, which `adapter::select` chooses on
+//! Windows, and with a state directory of the test.
 //!
 //! They need MSYS2's g++ and GDB on `PATH`, and an atc.exe that is newer than every source:
 //!

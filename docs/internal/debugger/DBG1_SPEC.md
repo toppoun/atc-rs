@@ -4,6 +4,8 @@
 
 2026-12-12 の DBG1-WB で、Windows と共通に使う部分を変えました（ファイルの書式の版 2、アダプタの起動の順番 `start`、Restart の 2 つの方式、セッションの作成の順番、終わり方の判定と削除の差し込み口、OS ごとの文言）。下の各章はこの変更を反映しています。macOS の正常な操作で変わったのは、セッションのロックを取る時点（6 章の 3）だけです。**異常な要求に対する動作は変えました**: 現在のアダプタのものではない世代の要求・読めない要求を見つけたら、理由を表示してセッションを失敗として終えます（4.1。以前は拒否・無視して続け、次の Restart で原因の分からない失敗になっていた）。Windows 固有の部分は、アクセス制御・保存先・ロック・プロセスの同定だけを実装しました（DBG1-WC-1）。セッションはまだ開始できません。Windows の契約と、残りの実装の順番は [DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) にあります。
 
+2026-12-17 に、DBG1-W（WA〜WF）の実装・独立レビュー・両 OS の実機検証を終え、Windows の C++ では GDB を選ぶようにしました（[DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) 19 章）。この文書は macOS の正本で、Windows の動作・受け入れた制限・未確認事項は DBG1_WINDOWS_SPEC.md にあります。この変更は同日の最終独立レビュー R1 で承認されました（[DBG1_WINDOWS_ENABLE_REVIEW_R1.md](DBG1_WINDOWS_ENABLE_REVIEW_R1.md)）。DBG1 の正式な完了は、その CI の成功を確かめてから記録します。
+
 ## 0. 参照する方針
 
 設計文書には、Windows だけを前提にした初期の案と、macOS・LLDB の調査後の修正が両方残っています。実装では次の順に優先しました。履歴としての本文は変更していません。
@@ -27,7 +29,7 @@
 
 | 実装する | 実装しない（担当フェーズ） |
 | --- | --- |
-| macOS（Apple 版 lldb-dap）、C++、Sample 1 件 | Windows（DBG1-W）、Python・Rust など（未定） |
+| macOS（Apple 版 lldb-dap）、C++、Sample 1 件 | Windows（DBG1-W。2026-12-17 に GDB で有効化。[DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md)）、Python・Rust など（未定）、その他の OS |
 | 隠しサブコマンド `atc debugger start` | 正式な CLI の仕様、TUI（DBG4） |
 | VS Code の開発用の拡張機能 | 配布・更新・設定 UI（DBG3）、Vim・Neovim |
 | 入力の固定、出力の取得、Restart、終了、強制終了、回収 | User Input・Stress の反例・Watch との連携（DBG5） |
@@ -69,7 +71,7 @@ C++ 以外は実装しませんが、次の 4 つを別々の軸として分け�
 | --- | --- | --- |
 | 言語 | `DebugTarget` の `SourceName` | C++。ほかは `prepare` が拒否 |
 | 準備（ビルドの有無を含む） | `prepare.rs` の言語ごとの分岐。ビルドは `prepare/cpp.rs` だけが知る | デバッグ用バイナリ |
-| アダプタ | `adapter::select(言語)`。OS は選択の条件の 1 つ | `lldb-dap` |
+| アダプタ | `adapter::select(言語)`。OS は選択の条件の 1 つ | macOS は `lldb-dap`、Windows は `gdb`（DBG1-W）。その他の OS は未対応 |
 | エディタ | `editor.rs` と `extensions/vscode/` | VS Code |
 
 - `DebugTarget`・`session.rs`・`output.rs`・`store.rs`・`bridge.rs` には、コンパイラ・バイナリ・LLDB の項目がありません。コンパイルしない言語は、準備でビルドの段階を持たないだけです。
@@ -450,6 +452,8 @@ atc debugger start <PROBLEM> --sample <N> [--source <FILE>] [-c <CONTEST>]
 - Ctrl+C は 1 回目が終了依頼、2 回目が強制終了です。3 回目は回収の確認を待たずに atc を終えます（回収はホストが続けます）。
 
 ## 13. DBG1-W・DBG2 以降
+
+下の表は DBG1-M の時点の見込みです。DBG1-W の部分は WA〜WF で実装し、2026-12-17 に Windows で GDB を選ぶようにしました（[DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) 14〜19 章）。後続への申し送りは同 19.7 と [DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md) にあります。
 
 | 部分 | 見込み |
 | --- | --- |

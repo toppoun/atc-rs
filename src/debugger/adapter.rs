@@ -5,7 +5,6 @@
 //! only passes an [`AdapterKind`] around.
 
 use super::types::DebuggerError;
-use super::wording;
 use crate::language::Language;
 
 #[cfg(windows)]
@@ -17,9 +16,7 @@ mod lldb;
 pub(crate) enum AdapterKind {
     /// Apple's `lldb-dap` from the Command Line Tools or Xcode.
     LldbDap,
-    /// GDB's own debug adapter (DBG1_WINDOWS_SPEC.md 1). Everything that starts and checks it is
-    /// there, and the editor extension supports it (DBG1-WE), but [`select`] does not choose it until
-    /// the checks of DBG1-WF are done; until then only tests start sessions with it.
+    /// GDB's own debug adapter (DBG1_WINDOWS_SPEC.md 1).
     #[cfg(windows)]
     Gdb,
 }
@@ -63,7 +60,12 @@ pub(super) enum Restarts {
 pub(super) fn select(language: Language) -> Result<AdapterKind, DebuggerError> {
     match language {
         Language::Cpp if cfg!(target_os = "macos") => Ok(AdapterKind::LldbDap),
-        Language::Cpp => Err(DebuggerError::Unsupported(wording::UNAVAILABLE.into())),
+        #[cfg(windows)]
+        Language::Cpp => Ok(AdapterKind::Gdb),
+        #[cfg(not(windows))]
+        Language::Cpp => Err(DebuggerError::Unsupported(
+            super::wording::UNAVAILABLE.into(),
+        )),
         Language::Python => Err(DebuggerError::Unsupported(
             "the interactive debugger supports only C++ sources for now".into(),
         )),
@@ -145,10 +147,10 @@ pub(super) use system::{
     check_environment, hook_environment, launch_hook, locate, lost_its_program,
 };
 
-/// Windows has GDB, which [`select`] does not choose yet (see [`AdapterKind::Gdb`]).
+/// Windows has GDB.
 #[cfg(windows)]
 mod system {
-    use super::{AdapterKind, DebuggerError, gdb, wording};
+    use super::{AdapterKind, DebuggerError, gdb};
 
     /// Finds the adapter for programs that `compiler` builds, and checks what it can do, before
     /// anything is made. `is_cancelled` ends the check early.
@@ -159,7 +161,10 @@ mod system {
     ) -> Result<gdb::Gdb, DebuggerError> {
         match kind {
             AdapterKind::Gdb => gdb::check(compiler, is_cancelled),
-            AdapterKind::LldbDap => Err(DebuggerError::Unsupported(wording::UNAVAILABLE.into())),
+            // `select` never chooses it on Windows.
+            AdapterKind::LldbDap => Err(DebuggerError::Unsupported(
+                "the debugger runs GDB on Windows, not lldb-dap".into(),
+            )),
         }
     }
 
@@ -190,20 +195,38 @@ pub(super) use gdb::{
 mod tests {
     use super::*;
 
+    /// C++ has lldb-dap on macOS and GDB on Windows. Python has no adapter anywhere, and other
+    /// systems have none for any language.
     #[test]
     fn the_adapter_depends_on_language_and_system() {
         assert!(matches!(
             select(Language::Python),
-            Err(DebuggerError::Unsupported(message)) if message.contains("C++")
+            Err(DebuggerError::Unsupported(message)) if message.contains("only C++")
         ));
-        if cfg!(target_os = "macos") {
-            assert_eq!(select(Language::Cpp).unwrap(), AdapterKind::LldbDap);
-        } else {
-            assert!(matches!(
-                select(Language::Cpp),
-                Err(DebuggerError::Unsupported(_))
-            ));
+        // The name is what the editor extension maps to a launch configuration.
+        #[cfg(target_os = "macos")]
+        {
+            let kind = select(Language::Cpp).unwrap();
+            assert_eq!(kind, AdapterKind::LldbDap);
+            assert_eq!(
+                (kind.name(), kind.restarts()),
+                ("lldb-dap", Restarts::WithinAdapter)
+            );
         }
+        #[cfg(windows)]
+        {
+            let kind = select(Language::Cpp).unwrap();
+            assert_eq!(kind, AdapterKind::Gdb);
+            assert_eq!(
+                (kind.name(), kind.restarts()),
+                ("gdb", Restarts::NewAdapter)
+            );
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        assert!(matches!(
+            select(Language::Cpp),
+            Err(DebuggerError::Unsupported(message)) if message.contains("macOS and Windows")
+        ));
     }
 
     #[test]

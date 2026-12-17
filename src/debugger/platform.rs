@@ -11,8 +11,7 @@
 //!
 //! macOS and Windows have all of them. Windows has job objects, accounts, and ledgers besides, and
 //! what the owner of a session and a later atc conclude about what is left (`reclaim`). It also
-//! decides who may use the state directory, which Unix does with the mode of each directory. Its
-//! debug adapter comes with DBG1-WD, so no session can be started there yet.
+//! decides who may use the state directory, which Unix does with the mode of each directory.
 //!
 //! **Whose word says that the processes of an adapter are gone differs** (N-1 of
 //! DBG1_WC3B2_REVIEW_R1.md). On macOS, a host that recorded `left.reclaimed` saw everything end

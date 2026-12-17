@@ -79,8 +79,7 @@ pub(crate) fn start(
 }
 
 /// [`start`] with `kind`, whatever `adapter::select` would choose, and the state directory in
-/// `base`. Only `start` and tests use it: on Windows, tests start sessions with GDB here before
-/// `select` chooses it (DBG1-WD).
+/// `base`. Only `start` and tests use it: tests give their own state directory here.
 fn start_with(
     request: &StartRequest,
     kind: adapter::AdapterKind,

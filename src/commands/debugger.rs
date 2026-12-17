@@ -1,8 +1,8 @@
 //! `atc debugger`: a provisional front end of the debugger. It resolves what to debug, shows
 //! what happens, and turns Ctrl+C into requests to end the session.
 //!
-//! On Windows, `adapter-host`, `check`, and `state` work for the editor extension, and `start` is
-//! refused until the checks of DBG1-WF are done; the rest is ready for it.
+//! `adapter-host`, `check`, and `state` work for the editor extension, and `group-guard` for the
+//! launch hook on macOS.
 
 use std::io::{self, Write};
 use std::process::ExitCode;

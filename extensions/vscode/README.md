@@ -3,9 +3,9 @@
 Runs debug sessions that `atc debugger start` requests in VS Code's debug UI. It is only needed for
 the debugger; every other `atc` command works without it. macOS and Windows. Not published.
 
-On Windows, `atc debugger start` still refuses to start a session. The checks with a real VS Code
-were done in DBG1-WF (`docs/internal/debugger/DBG1_WF_WINDOWS_RESULTS.md`); the debugger is enabled
-there only after the macOS regression and a final review. The extension itself already runs there.
+On Windows atc debugs C++ with GDB. The checks with a real VS Code were done in DBG1-WF
+(`docs/internal/debugger/DBG1_WF_WINDOWS_RESULTS.md`), with a build of atc that chose GDB before the
+repository did; the limits that remain are in `docs/internal/debugger/DBG1_WINDOWS_SPEC.md` 19.
 
 To use it from a copy of this repository, open the Workspace or the Contest directory with the
 extension loaded, set breakpoints, and start a session from a terminal:

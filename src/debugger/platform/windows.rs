@@ -1,7 +1,7 @@
 //! Windows: access lists, `LockFileEx`, process handles, job objects, and named pipes; the accounts
 //! that processes run with, the ledgers that prove that every process of a job has ended, the
 //! adapter host, and what the owner and a later atc conclude about what is left of a session
-//! (`reclaim`). The debug adapter is still missing, so no session can be started yet.
+//! (`reclaim`). The debug adapter, GDB, is in `adapter`.
 
 pub(in crate::debugger) mod access;
 pub(in crate::debugger) mod account;

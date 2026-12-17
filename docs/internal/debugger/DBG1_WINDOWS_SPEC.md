@@ -1,6 +1,6 @@
 # DBG1-W: Windows のインタラクティブデバッガの実装契約
 
-開発者向け。DBG1-WA（2026-12-12、基準は `feat/interactive-debugger` の `0accad9`）で、既存の PoC と現在の GDB・VS Code を使って測った結果と、それに基づく実装前の契約です。WA の時点では製品コードを変えていません。共通部分は DBG1-WB で実装し、独立レビュー R1・R2 の指摘と、R2 の後の確認で見つかった要求の番号の不整合に対応しました（14 章、[DBG1_WB_REVIEW_R1.md](DBG1_WB_REVIEW_R1.md)、[DBG1_WB_REVIEW_R2.md](DBG1_WB_REVIEW_R2.md)）。macOS 実機の回帰検証と両 OS の CI も成功しました（[DBG1_WB_MACOS_RESULTS.md](DBG1_WB_MACOS_RESULTS.md)）。**WB は 2026-12-13 に正式に完了しました。** WC は WC-1〜WC-4 の 4 段階に分け、WC-1（アクセス制御・保存先・ロック・プロセスの同定）を同日に実装しました（15 章）。独立レビュー R1 の必須の指摘に対応済みです（[DBG1_WC1_REVIEW_R1.md](DBG1_WC1_REVIEW_R1.md)）。WC-2（Job Object・プロセスの作成・名前付きパイプ）も同日に実装しました（15.8、実測は [DBG1_WC2_MEASUREMENTS.md](DBG1_WC2_MEASUREMENTS.md)）。独立レビュー R1 の必須の指摘 M-1 に対応し、限定の再レビュー R2 で確認されました（[DBG1_WC2_REVIEW_R1.md](DBG1_WC2_REVIEW_R1.md)、[DBG1_WC2_REVIEW_R2.md](DBG1_WC2_REVIEW_R2.md)）。所有者を読めない一員の見落としは `Job::end` では解決しておらず、WC-3・WC-4 の必須の対応（15.6 の R2-1）として持ち越しました。WC-3 は設計（WC-3A。[DBG1_WC3_DESIGN.md](DBG1_WC3_DESIGN.md)、2026-12-13 に追加条件付きで承認）と実装（WC-3B-1〜3）に分け、WC-3B-1（権限の構成・台帳・回収の証明）を実装し、独立レビュー R1 で承認されました（15.9、[DBG1_WC3B1_REVIEW_R1.md](DBG1_WC3B1_REVIEW_R1.md)）。WC-3B-2（Windows のホスト）を実装し、独立レビュー R1 で承認されました（15.10、[DBG1_WC3B2_REVIEW_R1.md](DBG1_WC3B2_REVIEW_R1.md)）。WC-3B-3（回収の判定・終わり方の判定・削除・パイプの期限付きの終了）を 2026-12-14 に実装し、独立レビュー R1 で承認されました（15.11、[DBG1_WC3B3_REVIEW_R1.md](DBG1_WC3B3_REVIEW_R1.md)）。これで WC-3 は完了しました。2.5・3.2〜3.4・6.4 は、承認された設計（[DBG1_WC3_DESIGN.md](DBG1_WC3_DESIGN.md) の 0.1・6・7・9・10 章）に合わせて改めました。WC-4（所有者の統合）を 2026-12-14 に実装し、独立レビュー R1 で、製品の必須の修正なしに承認されました（15.12、[DBG1_WC4_REVIEW_R1.md](DBG1_WC4_REVIEW_R1.md)）。これで WC は完了しました。DBG1-WD（GDB・起動フック・デバッグ用ビルド・ツール用のパス）を 2026-12-14 に実装し、実際の GDB と製品の `atc.exe` で確かめました（16 章）。2026-12-15 の独立レビュー R1 で、製品の必須の修正なしに承認されました（16.15、[DBG1_WD_REVIEW_R1.md](DBG1_WD_REVIEW_R1.md)）。これで WD は完了しました。DBG1-WE（VS Code 拡張機能の Windows 対応、Q-3・L-2、WD レビューの R-1・R-3〜R-5）を 2026-12-15 に実装し（17 章）、同日の独立レビュー R1 で、製品の必須の修正なしに承認されました（17.16、[DBG1_WE_REVIEW_R1.md](DBG1_WE_REVIEW_R1.md)）。これで WE は完了しました。DBG1-WF（実際の VS Code での総合検証）を同日に行い、見つかった問題（F-1・F-2）と R-2・E-1〜E-3 を実装し、Restart の安全側の失敗（F-3・F-4）を記録しました。2026-12-16 の続きで、F-3（所有者の復旧）と F-4（拡張機能の通知）に対応しました（18 章、[DBG1_WF_WINDOWS_RESULTS.md](DBG1_WF_WINDOWS_RESULTS.md)）。WF の Windows 側は、同日の独立レビュー R1 で製品の必須の修正なしに承認されました（18.10、[DBG1_WF_WINDOWS_REVIEW_R1.md](DBG1_WF_WINDOWS_REVIEW_R1.md)）。同日に macOS 実機の最終回帰検証を行い、回帰はありませんでした。2026-12-17 に利用者が承認しました（18.11、[DBG1_WF_MACOS_RESULTS.md](DBG1_WF_MACOS_RESULTS.md)）。残るのは Windows の有効化に向けた最終判断だけです。DBG1 の正式な完了はまだ記録していません。一般の利用者は Windows でまだデバッグを開始できません（`adapter::select` は GDB を選ばない）。macOS の現行の動作は [DBG1_SPEC.md](DBG1_SPEC.md) が正本です。
+開発者向け。DBG1-WA（2026-12-12、基準は `feat/interactive-debugger` の `0accad9`）で、既存の PoC と現在の GDB・VS Code を使って測った結果と、それに基づく実装前の契約です。WA の時点では製品コードを変えていません。共通部分は DBG1-WB で実装し、独立レビュー R1・R2 の指摘と、R2 の後の確認で見つかった要求の番号の不整合に対応しました（14 章、[DBG1_WB_REVIEW_R1.md](DBG1_WB_REVIEW_R1.md)、[DBG1_WB_REVIEW_R2.md](DBG1_WB_REVIEW_R2.md)）。macOS 実機の回帰検証と両 OS の CI も成功しました（[DBG1_WB_MACOS_RESULTS.md](DBG1_WB_MACOS_RESULTS.md)）。**WB は 2026-12-13 に正式に完了しました。** WC は WC-1〜WC-4 の 4 段階に分け、WC-1（アクセス制御・保存先・ロック・プロセスの同定）を同日に実装しました（15 章）。独立レビュー R1 の必須の指摘に対応済みです（[DBG1_WC1_REVIEW_R1.md](DBG1_WC1_REVIEW_R1.md)）。WC-2（Job Object・プロセスの作成・名前付きパイプ）も同日に実装しました（15.8、実測は [DBG1_WC2_MEASUREMENTS.md](DBG1_WC2_MEASUREMENTS.md)）。独立レビュー R1 の必須の指摘 M-1 に対応し、限定の再レビュー R2 で確認されました（[DBG1_WC2_REVIEW_R1.md](DBG1_WC2_REVIEW_R1.md)、[DBG1_WC2_REVIEW_R2.md](DBG1_WC2_REVIEW_R2.md)）。所有者を読めない一員の見落としは `Job::end` では解決しておらず、WC-3・WC-4 の必須の対応（15.6 の R2-1）として持ち越しました。WC-3 は設計（WC-3A。[DBG1_WC3_DESIGN.md](DBG1_WC3_DESIGN.md)、2026-12-13 に追加条件付きで承認）と実装（WC-3B-1〜3）に分け、WC-3B-1（権限の構成・台帳・回収の証明）を実装し、独立レビュー R1 で承認されました（15.9、[DBG1_WC3B1_REVIEW_R1.md](DBG1_WC3B1_REVIEW_R1.md)）。WC-3B-2（Windows のホスト）を実装し、独立レビュー R1 で承認されました（15.10、[DBG1_WC3B2_REVIEW_R1.md](DBG1_WC3B2_REVIEW_R1.md)）。WC-3B-3（回収の判定・終わり方の判定・削除・パイプの期限付きの終了）を 2026-12-14 に実装し、独立レビュー R1 で承認されました（15.11、[DBG1_WC3B3_REVIEW_R1.md](DBG1_WC3B3_REVIEW_R1.md)）。これで WC-3 は完了しました。2.5・3.2〜3.4・6.4 は、承認された設計（[DBG1_WC3_DESIGN.md](DBG1_WC3_DESIGN.md) の 0.1・6・7・9・10 章）に合わせて改めました。WC-4（所有者の統合）を 2026-12-14 に実装し、独立レビュー R1 で、製品の必須の修正なしに承認されました（15.12、[DBG1_WC4_REVIEW_R1.md](DBG1_WC4_REVIEW_R1.md)）。これで WC は完了しました。DBG1-WD（GDB・起動フック・デバッグ用ビルド・ツール用のパス）を 2026-12-14 に実装し、実際の GDB と製品の `atc.exe` で確かめました（16 章）。2026-12-15 の独立レビュー R1 で、製品の必須の修正なしに承認されました（16.15、[DBG1_WD_REVIEW_R1.md](DBG1_WD_REVIEW_R1.md)）。これで WD は完了しました。DBG1-WE（VS Code 拡張機能の Windows 対応、Q-3・L-2、WD レビューの R-1・R-3〜R-5）を 2026-12-15 に実装し（17 章）、同日の独立レビュー R1 で、製品の必須の修正なしに承認されました（17.16、[DBG1_WE_REVIEW_R1.md](DBG1_WE_REVIEW_R1.md)）。これで WE は完了しました。DBG1-WF（実際の VS Code での総合検証）を同日に行い、見つかった問題（F-1・F-2）と R-2・E-1〜E-3 を実装し、Restart の安全側の失敗（F-3・F-4）を記録しました。2026-12-16 の続きで、F-3（所有者の復旧）と F-4（拡張機能の通知）に対応しました（18 章、[DBG1_WF_WINDOWS_RESULTS.md](DBG1_WF_WINDOWS_RESULTS.md)）。WF の Windows 側は、同日の独立レビュー R1 で製品の必須の修正なしに承認されました（18.10、[DBG1_WF_WINDOWS_REVIEW_R1.md](DBG1_WF_WINDOWS_REVIEW_R1.md)）。同日に macOS 実機の最終回帰検証を行い、回帰はありませんでした。2026-12-17 に利用者が承認しました（18.11、[DBG1_WF_MACOS_RESULTS.md](DBG1_WF_MACOS_RESULTS.md)）。同日、利用者の判断で、開発ブランチの `adapter::select` が Windows の C++ に GDB を選ぶようにしました（19 章）。残る VS Code の制限などは既知の制限として受け入れました（19.6）。変更していない製品のバイナリでの Windows 実機の確認は NOT RUN で、次に Windows 実機を使えるとき、遅くとも DBG6 までに行います（19.5）。この変更は同日の最終独立レビュー R1 で、製品の必須の修正なしに承認され、コミット・push しました（19.8、[DBG1_WINDOWS_ENABLE_REVIEW_R1.md](DBG1_WINDOWS_ENABLE_REVIEW_R1.md)）。DBG1 の正式な完了は、その CI の成功を確かめてから記録します。macOS の現行の動作は [DBG1_SPEC.md](DBG1_SPEC.md) が正本です。
 
 表記: **[実測]** は今回この環境で測った結果、**[W2]**・**[W3]** は以前の調査の結果、**[コード]** は現行コード・GDB・VS Code の読解、**[推定]** は未確認の推論、**[契約]** は DBG1-WB 以降で守る決定、**[提案]** は実装時に変えてよい手段です。再現手順は [poc/README.md](poc/README.md) の「DBG1-WA」にあります。
 
@@ -564,7 +564,7 @@ Windows 用には WC で次を加えます。最後の 2 件は WC-1 で加え�
 | **DBG1-WC** Windows の資源 | 1. `access`・保存先　2. `lock`・`process`　3. `job` と確認の手順　4. `pipe`　5. `host`（偽のアダプタで）　6. `reclaim` と 3.4 の判定　7. `owner.rs` を Windows で有効にする | 6.5 のテストと、`owner_tests.rs` の契約が Windows で通る。所有者・ホスト・両方の強制終了の各点で、残るプロセスが 0。GDB・VS Code は使わない |
 | **DBG1-WD** GDB | 1. GDB の発見と確認　2. ツール用のパスと拒否　3. デバッグ用ビルド　4. フック（設置の失敗を含む）　5. DAP の代役を通した起動・Restart・終了 | 2 章と 5 章の表が、製品のバイナリで再現する。非 ASCII・UNC・長いパスは、何も作らずに拒否する。フックを壊すとプログラムが動かない。**2026-12-14 に実装し、実機で確認（16 章。UNC は単体テストだけ）。2026-12-15 に独立レビュー R1 で承認され、完了** |
 | **DBG1-WE** 拡張機能 | 1. 8.1 の変更　2. テストの移植と追加　3. CI に Node.js のテストを追加（両 OS） | 両 OS で全件成功（飛ばしたものがない）。今の製品の問題を戻すと失敗する。**2026-12-15 に実装（17 章。Windows で全件成功、macOS は CI）。同日に独立レビュー R1 で承認され、完了** |
-| **DBG1-WF** 通しの検証 | 1. `tools/debugger-check` の Windows 対応　2. 実 VS Code で 2・4・5 章の全経路　3. 下の未確認事項　4. macOS の実機の回帰　5. 独立レビュー　6. `DBG1_SPEC.md`・`INVARIANTS.md`・`ARCHITECTURE.md` への統合 | [ロードマップ](DEVELOPMENT_ROADMAP.md) の DBG1-W の完了条件。残るプロセス・ファイルが 0。レビューの承認。**2026-12-15 に 1・2・3（承認の要らないもの）と 6 の一部を行った（18 章）。5 のうち Windows 側は 2026-12-16 の独立レビュー R1 で承認（18.10）。4 は同日に macOS 実機で行い、回帰なし。2026-12-17 に承認（18.11）** |
+| **DBG1-WF** 通しの検証 | 1. `tools/debugger-check` の Windows 対応　2. 実 VS Code で 2・4・5 章の全経路　3. 下の未確認事項　4. macOS の実機の回帰　5. 独立レビュー　6. `DBG1_SPEC.md`・`INVARIANTS.md`・`ARCHITECTURE.md` への統合 | [ロードマップ](DEVELOPMENT_ROADMAP.md) の DBG1-W の完了条件。残るプロセス・ファイルが 0。レビューの承認。**2026-12-15 に 1・2・3（承認の要らないもの）と 6 の一部を行った（18 章）。5 のうち Windows 側は 2026-12-16 の独立レビュー R1 で承認（18.10）。4 は同日に macOS 実機で行い、回帰なし。2026-12-17 に承認（18.11）。同日に Windows で GDB を選ぶようにし、6 を行った（19 章）** |
 
 WB は macOS の実機で確かめられない環境（Windows）で書くことになります。危険を減らすため、WB には Windows 固有の処理を入れず、純粋な関数と順番の変更だけにします。
 
@@ -580,6 +580,7 @@ WB は macOS の実機で確かめられない環境（Windows）で書くこと
 
 未確認（NOT RUN）:
 
+- **変更していない製品のバイナリでの Windows 実機の確認。** WF の実機検証は、`select` だけを変えた検証用ビルドで行った（18.2）。有効化（19 章）の後の製品の `atc.exe` では、まだ確かめていない。次に Windows 実機を使えるとき、遅くとも DBG6 までに行う（19.5）。
 - **GDB 18.1・GCC 16.2.0 の実機動作。** MSYS2 を今から導入する利用者にはこの版が入る。確かめるには `mingw-w64-ucrt-x86_64-gdb` 18.1-4 と `gcc` 16.2.0-7、その依存を、既存の MSYS2 とは別のディレクトリに展開する必要がある。目的は、文字列の `args`、5 章のフック、2 章の終了コードの再確認。導入は別に承認を得る。
 - （WF で確認。18.6）VS Code の統合ターミナルで `atc` を動かし、そのウィンドウを閉じた場合。VS Code が先にデバッグセッションを終えるので、同時の消失にはならず完全回収になった。統合ターミナルだけを閉じた場合も、atc が自分で終えて完全回収。
 - （WF で確認。18.6）通常の VS Code（拡張機能開発用でないウィンドウ）での、Extension Host の異常終了と自動再起動。
@@ -600,6 +601,8 @@ WB は macOS の実機で確かめられない環境（Windows）で書くこと
 - `%LOCALAPPDATA%` が違う環境どうしでは、同時に 1 セッションの制限が及ばない（macOS の `XDG_STATE_HOME` と同じ）。
 - 標準入力と標準出力に同じ同期のハンドル（双方向のパイプ）を渡すエディタでは、GDB が DAP に答えない（16.10。セッションは安全に終わる）。VS Code は別々のパイプを渡す（WF で実測。18.6）。
 - GDB の Step Into は libstdc++ の関数にも入る（lldb-dap と違う。18.6）。
+- Restart を続けて押すと、次の世代は始まるが、VS Code 自身がデバッグセッションを終えることがある（18.9）。完全に固まった GDB の Restart の後、VS Code にデバッグのツールバーが残ることがあり、ウィンドウの再読み込みで戻る（18.8）。どちらも atc は完全回収で終わる。有効化の際に既知の制限として受け入れた（19.6）。
+- 所有者とホストが同時に消えた後の回収未確認のセッションは、`REMOVES_AFTER_RESTART = false` なので、OS の再起動の後も atc が消さない。利用者がファイルを消すまで新しいセッションを始められない（C-8 が済むまで。18.6）。
 
 ## 14. DBG1-WB の実装状況
 
@@ -1622,12 +1625,12 @@ Node.js のテスト 2 件を加え、E-2 を既存のテストに加えまし�
 | --- | --- |
 | macOS 実機の回帰（WE の共通の変更と、WF の F-2・E-1〜E-3）、macOS の CI | 実機の回帰は 2026-12-16 に済み、回帰なし。2026-12-17 に承認（18.11）。`4508c57` の CI は全ジョブ成功 |
 | 最終の独立レビュー | Windows 側は 2026-12-16 の R1 で承認（18.10）。macOS 実機の回帰の結果は 18.11 で、2026-12-17 に承認 |
-| `adapter::select` で GDB を選ぶこと | 利用者の判断（上の 2 つの後） |
+| `adapter::select` で GDB を選ぶこと | 利用者の判断（上の 2 つの後）。2026-12-17 に有効にした（19 章） |
 | `REMOVES_AFTER_RESTART`（C-8 の実測。OS の再起動・休止状態は別に承認） | 別途 |
 | GDB 18.1・GCC 16.2（導入は別に承認） | 別途 |
 | 所有者とホストの同時消失の後は、利用者が OS を再起動してファイルを消すまで新しいセッションを始められない（C-8 が済むまで） | C-8 と一緒に |
-| F-3: GDB が、動いていないのに答えない場合（全スレッドが止まったなど）の Restart の後、VS Code にデバッグのツールバーが残る（Stop でも消えない。atc は 20 s で終えて完全回収。ウィンドウの再読み込みで消え、通常の操作に戻る。18.8・18.10） | VS Code の制限として受け入れるかを、公開の前に決める |
-| F-4: Restart を続けて押すと、次の世代は始まるが、VS Code 自身がデバッグセッションを終える（18.9） | VS Code の制限として受け入れるかを、公開の前に決める |
+| F-3: GDB が、動いていないのに答えない場合（全スレッドが止まったなど）の Restart の後、VS Code にデバッグのツールバーが残る（Stop でも消えない。atc は 20 s で終えて完全回収。ウィンドウの再読み込みで消え、通常の操作に戻る。18.8・18.10） | 2026-12-17 に既知の制限として受け入れた（19.6） |
+| F-4: Restart を続けて押すと、次の世代は始まるが、VS Code 自身がデバッグセッションを終える（18.9） | 2026-12-17 に既知の制限として受け入れた（19.6） |
 | GDB の Step Into が libstdc++ の関数に入る | 使い勝手の改善の候補（GDB の `skip`） |
 
 ### 18.8 F-3: 動いているプログラムの Restart・Stop に GDB が答えない [実測・契約]
@@ -1694,3 +1697,132 @@ WF の Windows 側（CI の改行の修正、F-1〜F-4、R-2、E-1〜E-3、`tool
 - 以前からの macOS のテスト固有の競合（`a_program_that_ends_with_its_host_shows_no_exit_code`。[DBG1_WC3B2_REVIEW_R1.md](DBG1_WC3B2_REVIEW_R1.md) 7 章）を、期待値を弱めずに直した（`owner_tests.rs` だけ。`NotFound` は、セッションがもう `sessions/` にないときだけ許す。`39f9daa`）。
 - 公開の条件は変えていない（`adapter::select` は GDB を選ばず、`REMOVES_AFTER_RESTART = false`）。DBG1 の正式な完了は記録していない。
 - 2026-12-17 に利用者が記録とテストの修正を確認し、macOS 実機の回帰検証を承認した（記録の 15 章）。`4508c57` の CI は全ジョブ成功。**残るのは Windows の有効化に向けた最終判断だけ**（`adapter::select` で GDB を選ぶか、上の VS Code の制限を受け入れるか）。
+
+## 19. Windows の有効化（2026-12-17）
+
+基準は `975db0cddf2163853afecfb9252f97ab15ef1c98`（HEAD と origin が一致し、作業ツリーは変更なしで開始）。CI（[run 49953896763](https://github.com/toppoun/atc-rs/actions/runs/49953896763)、`975db0c` の push）は開始時に 1 回だけ確かめ、実行中でした（メタデータの確認のジョブが実行中）。完了は待っていません。
+
+WA〜WF の実装、各段階の独立レビュー、両 OS の実機検証（Windows は [DBG1_WF_WINDOWS_RESULTS.md](DBG1_WF_WINDOWS_RESULTS.md)・[R1](DBG1_WF_WINDOWS_REVIEW_R1.md)、macOS は [DBG1_WF_MACOS_RESULTS.md](DBG1_WF_MACOS_RESULTS.md)）が済んだので、利用者の判断で、開発ブランチの `adapter::select` が Windows の C++ に GDB を選ぶようにしました。作業は macOS の上だけで行いました。確認済みの基盤（所有者・ホスト・GDB・起動フック・拡張機能・回収）、安全性の契約、`REMOVES_AFTER_RESTART = false` は変えていません。新しい機能、任意の改善 O-1〜O-3、共通の基盤への整理、DBG2 には着手していません。commit・push はしていません。
+
+**DBG1 の正式な完了は、この変更の独立確認と CI の成功の後に記録します。** 変更していない製品のバイナリでの Windows 実機の確認は NOT RUN です（19.5）。独立確認は 19.8 で済み、残るのは CI の成功の確認です。
+
+### 19.1 OS と言語ごとのアダプタ [契約]
+
+| OS | C++ | Python |
+| --- | --- | --- |
+| macOS | `lldb-dap`（変更なし） | 拒否（`the interactive debugger supports only C++ sources for now`。変更なし） |
+| Windows | **`gdb`（今回）** | 拒否（同じ文言） |
+| その他の OS | `atc debugger` のサブコマンドをすべて `the interactive debugger is available only on macOS and Windows for now` で拒否（以前は `available only on macOS`。文言だけの変更） | 同左 |
+
+### 19.2 変更したもの
+
+| ファイル | 変更 |
+| --- | --- |
+| `src/debugger/adapter.rs` | `select` に `#[cfg(windows)] Language::Cpp => Ok(AdapterKind::Gdb)` を加え、拒否の腕を `#[cfg(not(windows))]` にした。macOS の腕（`Language::Cpp if cfg!(target_os = "macos")`）と、macOS・その他の OS での拒否の腕は以前と同じ。Windows の `check_environment` の `LldbDap` の腕（`select` が選ばないので到達しない）は、`UNAVAILABLE` の代わりに専用の文言（`the debugger runs GDB on Windows, not lldb-dap`）を返す。「`select` は GDB を選ばない」というコメントを直した。テストを OS・言語ごとにし、選んだアダプタの名前（拡張機能が起動設定に対応させるもの）と `Restarts` も確かめる |
+| `src/debugger/wording.rs` | `UNAVAILABLE` を `macOS and Windows` にし、Windows ではコンパイルしない（Windows では使わない） |
+| `src/debugger.rs`・`src/debugger/owner.rs`・`src/debugger/owner_windows_gdb_tests.rs`・`src/commands/debugger.rs` | Windows では開始できないことを前提にしたコメントだけ |
+| `tests/debugger_cli.rs` | 19.3 |
+| `extensions/vscode/README.md`・`tools/debugger-check/README.md` | Windows では開始できないことを前提にした説明。`vscode.py` は既定でリポジトリの `atc.exe` を使う（`ATC_WF_TRACE`・`ATC_WF_DAPLOG` の記録は WF の検証用ビルドにだけある） |
+
+WF の検証用ビルドの 1 行（18.2 の `Language::Cpp if cfg!(windows) => Ok(AdapterKind::Gdb)`）をそのまま入れなかったのは、`AdapterKind::Gdb` が Windows にしかないので他の OS でコンパイルできず、Windows では後ろの拒否の腕が残るためです。属性で分けた形は、Windows での結果（C++ は GDB、Python は拒否）が検証用ビルドと同じで、後ろの拒否の腕を Windows に残しません（macOS の腕は以前どおり、Windows でも `cfg!` の条件付きでコンパイルされ、選ばれない）。`LldbDap` は以前と同じく Windows でも `select` の中で作られるので、Windows のコンパイラの警告も変わらない見込みです（Windows 向けのクロスチェックは実行できなかった。19.4）。
+
+**公開の経路** [コード]: `atc debugger start` → `commands/debugger.rs` の `start`（Contest・問題・ソースの解決）→ `debugger::start`（`owner::start`）→ `adapter::select` → `start_with`。この経路は WF の検証用ビルドと同じです（検証用ビルドも `start` から入った）。`start_with` を直接呼ぶテストとの違いは、`kind` を `select` が決め、状態ディレクトリを `paths::debugger_state_location` から取ることだけです。その中の順番は変えていません: 対象の解決（`prepare::resolve`）→ ツールが使えないパスの拒否（`prepare::tool_paths`）→ GDB の発見・機能の確認・未検証の版の警告（`adapter::check_environment`、取消つき）→ 通常の権限の構成だけを受け入れる（`supported_account`。S-9）→ 状態ディレクトリ（`Store::open_at`、`check_store_for_tools`）→ エディタの確認 → 以前のセッションの判定（`windows::begin`）→ ビルド・入力と `main.exe` の保持・`gdb.json`（`prepare_session`）→ 所有者のスレッド。
+
+**アダプタの名前と内部コマンド** [コード]: 要求の `adapter` は `AdapterKind::name()` の `gdb` です。拡張機能の `lib/adapters.js` は `gdb` を GDB の起動設定に対応させ（WE）、Windows のホスト（`owner_windows.rs` の `Gdb`）は要求の名前が `gdb` でなければ起動しません。`AdapterKind::from_name` は macOS のホストだけが使い、`lldb-dap` だけを読みます（macOS で `gdb` の要求を拒否する）。`adapter-host`・`check`・`state` は WC-4・WE から Windows で動いており、`group-guard` は Windows では拒否します。`cli.rs` に OS の条件はありません。どれも変更は要りませんでした。
+
+**変えていない契約** [コード。`git diff` で確認]: 次の実装には触れていません。
+
+| 契約 | 実装 |
+| --- | --- |
+| 通常の利用者の権限の構成だけで開始・受付・許可する（S-9） | `owner_windows.rs` の `supported_account`・`check_account` |
+| GDB の機能の確認、17.2 以外の版の警告、記録した GDB の同一性（R-2） | `adapter/gdb.rs` |
+| ASCII だけ・259 文字以内などのパスの制約 | `prepare::tool_paths`、`platform/windows/tool_path.rs`、`check_store_for_tools` |
+| 入力と `main.exe` の保持 | `owner_windows.rs` の `HeldFiles` |
+| 起動フックと `go` の確認 | `adapter/gdb_launch.py`、所有者の `go` |
+| Job・台帳・証明による回収 | `platform/windows/job.rs`・`ledger.rs`・`reclaim.rs`、`owner_windows.rs` |
+| Stop・Restart の期限（`disconnect` 10 s、Restart 20 s、世代の交代 5 s、予告の後の 2 s） | `session.rs` の `Limits`、`reclaim.rs` の `REPLACEMENT_LIMIT`、`owner_windows.rs` の `DISMISSED_PROGRAM_LIMIT` |
+| `REMOVES_AFTER_RESTART = false` | `platform/windows/reclaim.rs` |
+
+### 19.3 テスト
+
+| テスト | 内容 | 実行する OS |
+| --- | --- | --- |
+| `adapter.rs` の `the_adapter_depends_on_language_and_system` | C++ は macOS で `lldb-dap`（`WithinAdapter`）、Windows で `gdb`（`NewAdapter`）、その他の OS で拒否。Python はどこでも拒否 | すべて（各 OS の分岐だけが動く） |
+| `debugger_cli.rs` の `a_contest_that_gdb_cannot_use_is_refused_before_anything_is_created`（新規） | 実際の `atc` の `debugger start` で、Contest のパスに ASCII 以外の文字があると、理由（`the debugger cannot use the contest directory`・`characters outside ASCII`）と案内を出して終了コード 1 で拒否し、状態ディレクトリ・セッション・`A.exe` を作らない。拒否は GDB の確認より前なので、GDB は要らない | Windows（CI） |
+| `debugger_cli.rs` の `wrong_targets_are_refused_before_anything_is_created` | 以前の macOS のテストを Windows でも動かす。存在しない問題・Sample・ソース、Python、Contest の外の名前を、何も作らずに拒否する（Windows では GDB を選んだ後の `start_with` の中の拒否を含む） | macOS・Windows |
+| `debugger_cli.rs` の `other_systems_say_that_there_is_no_debugger_and_create_nothing` | 以前は macOS 以外（Windows を含む）、今は macOS・Windows 以外だけ。文言を `available only on macOS and Windows` にした | その他の OS（CI にはない） |
+
+`owner_windows_gdb_tests.rs` の `a_contest_that_the_tools_cannot_use_is_refused_before_anything_is_made`（`start_with` での非 ASCII・長いパスの拒否。GDB は要らず、CI で動く）は以前のままです。実際の GDB・VS Code が要るテスト（`gdb_` で始まる無視されたテスト、`tools/debugger-check`）は、CI では動かない区別のままです。
+
+### 19.4 macOS での検証
+
+macOS 実機（Darwin 25.6.0、rustc 1.97.1）で実行しました。関連するテストの一時ディレクトリは、以前と同じ短いもの（`/private/tmp/claude-501/s/t.XXXX`）です。
+
+| 対象 | 結果 |
+| --- | --- |
+| `cargo fmt --all -- --check` | 成功 |
+| `cargo check --locked --all-features` | 成功。警告は以前からの `settings_store.rs:223` だけ |
+| `cargo clippy --locked --all-targets --all-features` | 成功。警告 13 件は以前と同じファイル（`watch_tui.rs`・`stress.rs`・`commands/stress.rs`・`tui/view.rs`・`workspace.rs`・`settings_store.rs`）だけで、デバッガのファイルにはない |
+| `cargo test --locked --all-features --bin atc debugger` | 成功 183、失敗 0（`adapter`・`wording`・`commands::debugger`・`owner_tests.rs` などデバッガのすべての単体テスト） |
+| `cargo test --locked --all-features --test debugger_cli` | 成功 5、失敗 0（移した `wrong_targets_are_refused_before_anything_is_created` を含む） |
+| `cargo test --locked --all-features --no-fail-fast`（全体。参考に 3 回） | 1 回目: `doctor::probe` の 8 件が失敗、ほかは成功。2 回目（単体テストだけ）: 成功 2628、失敗 0、無視 18。3 回目: 成功 2718、失敗 1（`owner_tests.rs` の `a_forced_end_does_not_wait_for_the_editor`。所有者の最初のイベントを 20 s 待って時間切れ）、無視 18。どちらも今回変えていないファイルのテストで、macOS で動くコードは今回変わっていない。失敗したテストは単独で再実行すると成功した（`doctor::probe` の 15 件、`a_forced_end_does_not_wait_for_the_editor` は 20 回中 20 回、デバッガの単体テスト 183 件は 3 回とも）。全体の並列実行の負荷（load average 約 9）の下の不安定な失敗とみているが、原因は調べていない（19.7） |
+| Windows 向けのクロスチェック（`--target x86_64-pc-windows-msvc`） | **NOT RUN**。この Mac には `aarch64-apple-darwin` のターゲットしか入っておらず、指示どおり無断でツール（ターゲット・リンカ）を入れていない。Windows でのコンパイル・`clippy`・新しいテストは、GitHub Actions の Windows のジョブで確かめる |
+| `git diff --check` | 成功 |
+
+過去の全体テスト・実機テスト（`check.py`・`vscode.py`）・大規模な測定は、指示どおり繰り返していません。
+
+### 19.5 検証用ビルドとの差分と、Windows 実機の確認の延期
+
+WF の実際の VS Code・GDB での総合検証（20 件の総合検証、F-3・F-4 の後の測定、R1 の代表の 6 件）は、18.2 の検証用ビルドで行いました。その写しと今回の製品のコードの差は次のとおりです。
+
+| 事項 | WF の検証用ビルド | 今回 |
+| --- | --- | --- |
+| 基準 | WF の作業ツリーの写し（WF の変更は `4508c57` でコミットされた） | `975db0c`。`4508c57` からの製品のコードの変更は `owner_tests.rs`（macOS でだけコンパイルするテスト。`39f9daa`）だけで、Windows の製品のコードは同じ |
+| `select` | `Language::Cpp if cfg!(windows) => Ok(AdapterKind::Gdb)` の 1 行を追加（後ろの拒否の腕は Windows では到達しない） | `#[cfg(windows)]` の腕と `#[cfg(not(windows))]` の拒否の腕。Windows での結果は同じ |
+| 記録 | `ATC_WF_TRACE`（所有者の記録）、`ATC_WF_DAPLOG`（GDB の DAP のログ） | なし（製品にはもともとない） |
+| その他 | — | Windows では表示されない文言（`UNAVAILABLE`）、到達しない腕の文言、コメント、テスト、文書 |
+
+**変更していない製品のバイナリでの Windows 実機の確認は NOT RUN です。** 既存の実機検証（検証用ビルド）とは別の未確認事項として扱います。次に Windows 実機を使えるとき、遅くとも DBG6 までに、次を行います。
+
+- この変更を含む製品の `atc.exe`（CI のビルドか `cargo build --locked`）で、`tools/debugger-check/vscode.py` の Windows のチェック（少なくとも `gdb_debug_in_the_window` と、Restart・Stop の代表）を実行する。
+- 同じ `atc.exe` で、非 ASCII の Contest の拒否と、何も作らないこと（`debugger_cli.rs` のテストと同じ）を実際の端末で確かめる。
+- 実際の GDB の `gdb_` テスト（`owner_windows_gdb_tests.rs`）を再実行する。
+
+### 19.6 受け入れた制限
+
+利用者の判断で、次を既知の制限として受け入れました。今回、これらへの追加の開発はしていません。
+
+| 制限 | 内容 |
+| --- | --- |
+| Restart の連続操作（F-4 の残り） | Restart を続けて押すと、次の世代は始まるが、その後に VS Code 自身がデバッグセッションを終えることがある。atc は完全回収で終わる（18.9） |
+| 完全に固まった GDB の Restart（F-3 の残り） | VS Code にデバッグのツールバーが残ることがある。atc は 20 s で終えて完全回収。ウィンドウの再読み込み（Reload Window）で消え、同じウィンドウで通常の操作に戻ることを実機で確かめた（18.8・18.10） |
+| Step Into | libstdc++ の関数にも入る（18.6） |
+| GDB 18.1・GCC 16.2 | 未検証（13 章）。17.2 以外の版は警告付きで使い、フックの確認は毎回働く |
+| パス | Windows では、ASCII 以外の文字を含む Contest のパス・ユーザー名（保存先）、259 文字を超えるパス、UNC、ジャンクション経由で Contest を開いたウィンドウは使えない（13 章、16.5、17.5）。Contest とソースは状態ディレクトリに触れる前に、保存先はセッションを作る前に拒否する |
+
+`REMOVES_AFTER_RESTART` は `false` のままです。所有者とホストが同時に消えた後の回収未確認のセッションは、OS の再起動の後も atc が自動で消さず、解除の手段も加えていません（C-8 の実測と別の承認が要る）。
+
+### 19.7 後続への申し送り
+
+| 事項 | 時期 |
+| --- | --- |
+| DBG1 の正式な完了の記録 | この変更の独立確認（19.8 で済み）と CI の成功の後 |
+| 変更していない製品のバイナリでの Windows 実機の確認（19.5） | 次に Windows 実機を使えるとき。遅くとも DBG6 |
+| WF のレビュー R1 の任意の改善 O-1〜O-3（Windows 実機が要る） | 後続の保守（DBG2 以降） |
+| O-M1（世代の出力が単独の CR で終わるときの表示） | DBG2 以降の表示の改善の候補 |
+| R3-1（必須。DBG3 の正式配布の前）、R3-2・R3-3（DBG2）、R3-4（デバッガと独立） | [ロードマップ](DEVELOPMENT_ROADMAP.md) の「DBG1-M の完了と持ち越し」のまま |
+| C-8（再起動・休止状態）と `REMOVES_AFTER_RESTART`、GDB 18.1・GCC 16.2、MSYS2 の更新、管理者としての実行、`subst` | 別に承認を得る |
+| macOS のゾンビを残す 6 件、Developer mode が無効な実機の確認、両 OS の総合検証 | DBG6 |
+| GDB の Step Into（`skip`）、非 ASCII のユーザー名（12 章） | 使い勝手の改善の候補、DBG3 |
+| macOS の全体テストで 1 回だけ時間切れになった `a_forced_end_does_not_wait_for_the_editor`（19.4。単独では再現しない。原因は未調査） | 扱いは利用者の判断（再現すれば DBG2 以降で調べる候補） |
+
+### 19.8 最終独立レビュー R1
+
+2026-12-17 に、この変更の独立レビュー（DBG1 の最後の実装レビュー）を行い、**製品の必須の修正なしに承認**されました（[DBG1_WINDOWS_ENABLE_REVIEW_R1.md](DBG1_WINDOWS_ENABLE_REVIEW_R1.md)）。
+
+- OS・言語ごとの分岐、`cfg` の構成、公開の経路、アダプタの名前・内部コマンド・拡張機能・ホストの対応は、19.1・19.2 のとおり。Windows でだけコンパイルされる部分はコードの読解で確かめた（Windows 向けのコンパイルは NOT RUN）。
+- 安全性の契約と `REMOVES_AFTER_RESTART = false` は変わっていない。テストの期待値は弱めておらず、Windows の CI のテストは GDB・VS Code の実機環境に依存しない。
+- Windows では開始できないことを前提にしたコメントが `src/debugger/platform.rs` と `src/debugger/platform/windows.rs` に残っていたので、レビューで直した（コメントだけ）。
+- macOS での `fmt`・`check`・`clippy`・デバッガの単体テスト（183 件）・`debugger_cli`（5 件）・`git diff --check` は成功。`doctor::probe` と `a_forced_end_does_not_wait_for_the_editor` の不安定な失敗は、今回変わったコードを通らない。原因は確定しておらず、解決済みとはしない。
+
+レビューの後、利用者の承認のとおりコミット・push しました。CI の完了は待っていません。**Windows の有効化はレビュー済みで、CI の確認待ちです。** DBG1 の正式な完了は、このコミットの CI の成功を確かめてから記録します。

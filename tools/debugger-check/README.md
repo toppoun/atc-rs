@@ -25,14 +25,18 @@ Bash, whose `PATH` gives programs another C++ runtime. Only `vscode.py` runs on 
 tests `gdb_*` in `src/debugger/owner_windows_gdb_tests.rs` play the editor there instead of
 `check.py`.
 
-atc does not choose GDB for everyone yet (`adapter::select`), so these checks need an atc that was
-built to choose it, apart from the repository: a copy of the sources with that one change, built
-into its own target directory (DBG1_WINDOWS_SPEC.md 18). `ATC_WF_TRACE`, which `--report` reads
-for the measurements, exists only in such a build.
+atc chooses GDB on Windows (`adapter::select`), so `vscode.py` uses the `atc.exe` of the repository
+(`target\debug\atc.exe`, or `--atc`). The checks of DBG1-WF were run before that, with a copy of
+the sources that differed only in choosing GDB and in two records for the measurements
+(DBG1_WINDOWS_SPEC.md 18.2). A run with the atc of the repository on Windows is still to be done
+(DBG1_WINDOWS_SPEC.md 19). `ATC_WF_TRACE`, which `--report` reads for the proofs and the
+replacements of `gdb_measure_ends_and_restarts`, exists only in such a copy: with the atc of the
+repository those counts stay empty, and the check still requires that every end was proved.
 
 ```powershell
-python -B tools\debugger-check\vscode.py --atc <that atc.exe> --report <file.json> --images <directory>
-python -B tools\debugger-check\vscode.py --atc <that atc.exe> --rounds 5 gdb_measure_ends_and_restarts
+cargo build --locked
+python -B tools\debugger-check\vscode.py --report <file.json> --images <directory>
+python -B tools\debugger-check\vscode.py --rounds 5 gdb_measure_ends_and_restarts
 ```
 
 `--report` writes what the checks observed (the order of VS Code's messages, the standard handles of

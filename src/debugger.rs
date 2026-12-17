@@ -25,8 +25,7 @@ mod store;
 mod types;
 mod wording;
 
-// On Windows the owner runs, but no session can be started yet: `adapter::select` refuses every
-// language there until the checks of DBG1-WF are done.
+// Other systems have no debugger: `atc debugger` says so (`UNAVAILABLE`).
 #[cfg(any(target_os = "macos", windows))]
 mod owner;
 

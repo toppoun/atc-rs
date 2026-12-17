@@ -4,7 +4,9 @@
 use std::path::Path;
 
 /// Shown where there is no debugger yet.
-pub(crate) const UNAVAILABLE: &str = "the interactive debugger is available only on macOS for now";
+#[cfg(not(windows))]
+pub(crate) const UNAVAILABLE: &str =
+    "the interactive debugger is available only on macOS and Windows for now";
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct System {

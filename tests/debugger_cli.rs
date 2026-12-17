@@ -57,13 +57,66 @@ impl Fixture {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 #[test]
 fn other_systems_say_that_there_is_no_debugger_and_create_nothing() {
     let fixture = Fixture::new();
     let error = fixture.failure(&["start", "A", "--sample", "1"]);
-    assert!(error.contains("available only on macOS"), "{error}");
+    assert!(
+        error.contains("available only on macOS and Windows"),
+        "{error}"
+    );
     assert!(!fixture.temp.path().join("state").exists());
+}
+
+/// macOS and Windows check the target the same way, before anything is created.
+#[cfg(any(target_os = "macos", windows))]
+#[test]
+fn wrong_targets_are_refused_before_anything_is_created() {
+    let fixture = Fixture::new();
+    for (arguments, expected) in [
+        (&["start", "Z", "--sample", "1"][..], "problem not found"),
+        (
+            &["start", "A", "--sample", "2"],
+            "has no sample 2 (samples: 1 to 1)",
+        ),
+        (
+            &["start", "A", "--sample", "1", "--source", "A.2.cpp"],
+            "source file not found",
+        ),
+        (
+            &["start", "A", "--sample", "1", "--source", "A.py"],
+            "only C++",
+        ),
+        (
+            &["start", "A", "--sample", "1", "--source", "../abc123/A.cpp"],
+            "not the file name of a source",
+        ),
+    ] {
+        let error = fixture.failure(arguments);
+        assert!(error.contains(expected), "{arguments:?}: {error}");
+    }
+    assert!(!fixture.temp.path().join("state").exists());
+}
+
+/// Windows debugs C++ with GDB, which cannot use the path of this contest (outside ASCII). The
+/// start is refused with the reason and what to do before the state directory, a session, or a
+/// program exists (DBG1_WINDOWS_SPEC.md 7.1, 7.2). No GDB is needed for this.
+#[cfg(windows)]
+#[test]
+fn a_contest_that_gdb_cannot_use_is_refused_before_anything_is_created() {
+    let fixture = Fixture::new();
+    let error = fixture.failure(&["start", "A", "--sample", "1"]);
+    for part in [
+        "the debugger cannot use the contest directory",
+        "characters outside ASCII",
+        "Every other atc command works where it is",
+    ] {
+        assert!(error.contains(part), "{error}");
+    }
+    assert!(!error.contains(r"\\?\"), "{error}");
+    assert!(!fixture.temp.path().join("state").exists());
+    assert!(!fixture.contest.join("A.exe").exists());
 }
 
 /// The extension on Windows takes the state directory from atc, which makes and checks it as every
@@ -124,34 +177,6 @@ fn the_state_directory_is_made_checked_and_reported_for_the_extension() {
 #[cfg(target_os = "macos")]
 mod macos {
     use super::*;
-
-    #[test]
-    fn wrong_targets_are_refused_before_anything_is_created() {
-        let fixture = Fixture::new();
-        for (arguments, expected) in [
-            (&["start", "Z", "--sample", "1"][..], "problem not found"),
-            (
-                &["start", "A", "--sample", "2"],
-                "has no sample 2 (samples: 1 to 1)",
-            ),
-            (
-                &["start", "A", "--sample", "1", "--source", "A.2.cpp"],
-                "source file not found",
-            ),
-            (
-                &["start", "A", "--sample", "1", "--source", "A.py"],
-                "only C++",
-            ),
-            (
-                &["start", "A", "--sample", "1", "--source", "../abc123/A.cpp"],
-                "not the file name of a source",
-            ),
-        ] {
-            let error = fixture.failure(arguments);
-            assert!(error.contains(expected), "{arguments:?}: {error}");
-        }
-        assert!(!fixture.temp.path().join("state").exists());
-    }
 
     /// The developer tools are only looked for when a session is started, and their absence
     /// is told apart from a missing extension.
