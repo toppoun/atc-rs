@@ -119,6 +119,36 @@ impl Fixture {
             .unwrap();
     }
 
+    /// A notice about the first adapter that may come after the end of the session: when the end
+    /// of a host ended it, the owner can have removed its files before the editor writes. Returns
+    /// whether the notice was written. It may fail only because the session was removed.
+    fn late_notice(&mut self, event: EditorEvent) -> bool {
+        self.notices += 1;
+        let notice = EditorNotice {
+            start: EditorStart(1),
+            event,
+        };
+        match self
+            .files
+            .status
+            .publish(&format!("{}.json", self.notices), &notice)
+        {
+            Ok(()) => true,
+            // A session leaves `sessions/` in one step before anything of it is erased.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                assert!(
+                    !store(&self.base)
+                        .sessions
+                        .contains(self.id.as_str())
+                        .unwrap(),
+                    "a notice could not be written, but the session is still there: {error}"
+                );
+                false
+            }
+            Err(error) => panic!("a notice could not be written: {error}"),
+        }
+    }
+
     fn host(&self, number: u32) -> Host {
         let host = self.unseen_host(number);
         self.register(&host);
@@ -1100,9 +1130,11 @@ fn a_host_that_disappears_is_checked_against_its_records() {
     fixture.assert_everything_is_removed();
 }
 
-/// The program ends because its host did, and the editor reports that as an exit code.
+/// The program ends because its host did, and the editor reports that as an exit code. The
+/// editor can learn of that end only after the owner has ended the session and removed it.
 #[test]
 fn a_program_that_ends_with_its_host_shows_no_exit_code() {
+    let mut exit_codes_written = 0;
     for _ in 0..10 {
         let mut fixture = Fixture::new(limits());
         fixture.claim();
@@ -1112,11 +1144,11 @@ fn a_program_that_ends_with_its_host_shows_no_exit_code() {
         files.publish(&numbered(1, "process"), &adapter).unwrap();
         let _streams = fixture.run(&host, 1, GONE);
         drop(host);
-        fixture.notice(EditorEvent::Exited {
+        exit_codes_written += u32::from(fixture.late_notice(EditorEvent::Exited {
             restarts: 0,
             exit_code: 9,
-        });
-        fixture.notice(EditorEvent::Disconnecting);
+        }));
+        fixture.late_notice(EditorEvent::Disconnecting);
         let completion = until("the end", || {
             match fixture.handle.next_event(Duration::from_millis(10)) {
                 Some(Event::Completed(completion)) => Some(completion),
@@ -1126,7 +1158,10 @@ fn a_program_that_ends_with_its_host_shows_no_exit_code() {
         });
         assert_eq!(completion.reason, EndReason::HostLost);
         assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+        fixture.assert_everything_is_removed();
     }
+    // The case of DBG1_REVIEW_R2.md 2.2 needs an exit code that comes with the end of the host.
+    assert!(exit_codes_written > 0, "no exit code reached the session");
 }
 
 /// A session without an owner. Returns its ID and its open directory.
