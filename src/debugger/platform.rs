@@ -69,7 +69,7 @@ pub(super) use macos::{
     guard, host, host_proved_end, judge_end,
     lock::{FileLock, is_locked},
     process::{boot_session, process_number_in_use},
-    reclaim::wait_until_gone,
+    reclaim::{launch_left, wait_until_gone},
 };
 
 #[cfg(all(test, target_os = "macos"))]

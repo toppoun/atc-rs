@@ -821,6 +821,102 @@ def a_forced_end_at_every_step_of_a_launch(place):
         expect_reclaimed(place, cli)
 
 
+def slowed_creation(place, seconds):
+    """The launch hook takes `seconds` to create the program, as LLDB does while macOS asks for a
+    password. Returns once the creation has begun."""
+    cli, window = before_the_launch(place)
+    reached = os.path.join(place.root, "creating")
+    hook = os.path.join(window.directory, "adapters", "1.hook.py")
+    line = "                create(lldb, debugger, grant)\n"
+    with open(hook, encoding="utf-8") as file:
+        text = file.read()
+    expect(text.count(line) == 1, "the hook has changed", line)
+    indent = line[:len(line) - len(line.lstrip())]
+    os.unlink(hook)
+    place.write(hook, text.replace(line, "%sopen(%r, 'w').close(); time.sleep(%d)\n%s" % (indent, reached, seconds, line)))
+    window.send("launch", window.configuration())
+    until("the creation", lambda: os.path.exists(reached))
+    return cli, window
+
+
+def like_vs_code(window):
+    """VS Code gives up on an adapter that does not answer `disconnect` after about 2 seconds and
+    sends it SIGTERM (DBG1_MACOS_RESULTS.md chapters 4 and 8)."""
+    time.sleep(2)
+    window.adapter.send_signal(signal.SIGTERM)
+
+
+def expect_a_new_session(place):
+    """The next start is not refused."""
+    cli = place.start()
+    Window(place, cli)
+    cli.signal()
+    cli.finish()
+    place.expect_nothing_left()
+
+
+def expect_refused_until_a_restart(place):
+    cli = place.start()
+    expect(cli.finish() == 1 and "not confirmed to have ended" in cli.stderr(), "message", cli.stderr())
+
+
+@check
+def an_end_during_a_slow_creation_waits_for_it(place):
+    """R3-1: the program is created 8 seconds after Ctrl+C, later than the 3 seconds the host waited
+    before, but within the time for the launch. The host waits for it, it never runs, and nothing
+    is left."""
+    cli, window = slowed_creation(place, 8)
+    started = time.monotonic()
+    cli.signal()
+    like_vs_code(window)
+    expect(cli.finish(40) == 0, "exit code", cli.stderr())
+    expect(time.monotonic() - started > 7, "it did not wait for the creation")
+    expect("ended from atc" in cli.stderr(), "reason", cli.stderr())
+    expect("started (process" not in cli.stderr() and "[1:out]" not in cli.stdout(), "the program ran", cli.stdout())
+    expect_reclaimed(place, cli)
+    expect_a_new_session(place)
+
+
+@check
+def the_editor_ends_the_adapter_during_a_slow_creation(place):
+    """R3-1: VS Code's Stop alone, while the program is created. The program never runs."""
+    cli, window = slowed_creation(place, 8)
+    window.disconnect()
+    like_vs_code(window)
+    cli.finish(40)
+    expect("started (process" not in cli.stderr() and "[1:out]" not in cli.stdout(), "the program ran", cli.stdout())
+    expect_reclaimed(place, cli)
+    expect_a_new_session(place)
+
+
+@check
+def a_creation_that_does_not_end_in_time_stays_unconfirmed(place):
+    """R3-1: the creation outlasts the time for the launch (60 seconds from atc's answer). Nothing
+    shows then that no program runs."""
+    cli, window = slowed_creation(place, 120)
+    cli.signal()
+    like_vs_code(window)
+    expect(cli.finish(90) == 1, "exit code", cli.stderr())
+    expect("not confirmed to have ended" in cli.stderr() or "while it was starting the program" in cli.stderr(),
+           "result", cli.stderr())
+    place.expect_nothing_left(files=False)
+    expect_refused_until_a_restart(place)
+
+
+@check
+def an_adapter_that_disappears_during_a_slow_creation(place):
+    """R3-1: lldb-dap is killed while the host waits for the creation. That is not waited for."""
+    cli, window = slowed_creation(place, 60)
+    cli.signal()
+    like_vs_code(window)
+    time.sleep(2)
+    os.kill(place.watcher.pid("lldb-dap$"), signal.SIGKILL)
+    expect(cli.finish(40) == 1, "exit code", cli.stderr())
+    expect("while it was starting the program" in cli.stderr(), "result", cli.stderr())
+    place.expect_nothing_left(files=False)
+    expect_refused_until_a_restart(place)
+
+
 @check
 def a_busy_state_directory(place):
     """Another process holds the lock of the state directory. Ctrl+C works meanwhile."""

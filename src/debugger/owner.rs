@@ -911,6 +911,10 @@ struct Owner {
     /// The records in `gen/` that tell which programs were started: those that this owner
     /// acted on.
     launches: Vec<String>,
+    /// How long the session gives a launch (`Limits::launch`). A host whose program is still
+    /// being created waits for it as long, and so does the owner for that host.
+    #[cfg(target_os = "macos")]
+    launch_limit: Duration,
 }
 
 struct KnownAdapter {
@@ -945,6 +949,8 @@ impl Owner {
         #[cfg(windows)]
         let windows = windows::State::new(&directory)?;
         let _ = event_tx.send(Event::Published);
+        #[cfg(target_os = "macos")]
+        let launch_limit = limits.launch;
         let owner = Self {
             store,
             state: Session::new(id.clone(), limits, launch.restarts(), Instant::now()),
@@ -965,6 +971,8 @@ impl Owner {
             adapters: Vec::new(),
             requests: Requests::default(),
             launches: Vec::new(),
+            #[cfg(target_os = "macos")]
+            launch_limit,
         };
         let thread = std::thread::Builder::new()
             .name("debugger-session".into())
@@ -1419,12 +1427,30 @@ impl Owner {
         Ok(())
     }
 
+    /// How long the hosts may still take to finish. A host whose program is still being created
+    /// waits for the launch hook until the time for the launch is over, and then needs as long as
+    /// for any end (R3-1 of DBG1_REVIEW_R3.md). Without such a program, [`LATE_HOST_LIMIT`].
+    #[cfg(target_os = "macos")]
+    fn late_host_limit(&self) -> Duration {
+        let launch = self
+            .adapters
+            .iter()
+            .map(|adapter| platform::launch_left(&self.directory, adapter.id, self.launch_limit))
+            .max()
+            .unwrap_or_default();
+        if launch.is_zero() {
+            LATE_HOST_LIMIT
+        } else {
+            LATE_HOST_LIMIT.max(launch.saturating_add(platform::host::AFTER_LAUNCH))
+        }
+    }
+
     #[cfg(target_os = "macos")]
     fn finish(mut self, reason: EndReason) {
         // The session already asked for both; a host must never find a live owner here.
         self.sinks = None;
         self.locks.owner = None;
-        let standing = standing(&self.directory, LATE_HOST_LIMIT, RECHECK_LIMIT);
+        let standing = standing(&self.directory, self.late_host_limit(), RECHECK_LIMIT);
         // Looked at last: what is still there now was there before.
         let lost = self
             .check_records()

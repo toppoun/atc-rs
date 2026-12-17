@@ -44,6 +44,7 @@ MAX_FILE_BYTES = 64 * 1024
 SHARED = sys.modules.setdefault("atc_debugger_shared", types.ModuleType("atc_debugger_shared"))
 if not hasattr(SHARED, "creating"):
     SHARED.creating = threading.Lock()  # Held from the creation of a program to its record.
+    SHARED.ending = False  # The host asked to end. A program created after that never runs.
 
 
 class LaunchError(Exception):
@@ -210,6 +211,7 @@ def end_with_host(debugger):
 
     def wait():
         os.read(descriptor, 1)  # Nothing is ever written.
+        SHARED.ending = True
         while True:  # A start that is under way must not slip through.
             with SHARED.creating:
                 process = debugger.GetSelectedTarget().GetProcess()
@@ -258,6 +260,9 @@ def start(lldb, debugger, session):
                 pid = process.GetProcessID() if process.IsValid() else 0
             identity = process_identity(pid)
             session.publish("launched", process=identity)
+            # The host may have waited for this creation to end the program (R3-1).
+            if SHARED.ending:
+                raise LaunchError("the debug adapter is ending")
         start_guard(session, identity)
         go = session.answer("go", GO_SECONDS)
         if not go["proceed"]:

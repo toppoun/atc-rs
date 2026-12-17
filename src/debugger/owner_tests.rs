@@ -838,6 +838,69 @@ fn a_forced_end_does_not_wait_for_the_editor() {
     assert_eq!(fixture.completion().reason, EndReason::Requested);
 }
 
+/// A host whose program is still being created when the session ends waits for the launch hook
+/// until the time for the launch is over (R3-1 of DBG1_REVIEW_R3.md). The owner waits for that
+/// host as long, so that a host that confirms the end late still counts.
+#[test]
+fn the_owner_waits_for_a_host_whose_program_is_still_created() {
+    let fixture = Fixture::new(Limits {
+        launch: Duration::from_secs(3),
+        report: Duration::from_millis(100),
+        ..limits()
+    });
+    fixture.claim();
+    let host = fixture.host(1);
+    let nonce = fixture.request(&host, 1);
+    let ready = fixture.read::<Ready>(1, "ready");
+    assert_eq!(ready.nonce, nonce);
+    let started = Instant::now();
+    fixture.handle.end_handle().force();
+    // Longer than the owner waits for a host otherwise (`LATE_HOST_LIMIT`).
+    std::thread::sleep(Duration::from_secs(6));
+    assert!(
+        !fixture
+            .handle
+            .events
+            .try_iter()
+            .any(|event| matches!(event, Event::Completed(_))),
+        "the owner did not wait"
+    );
+    // The program was created and ended, and the host confirmed it.
+    fixture.fail(1, nonce, "the debug adapter is ending");
+    fixture.report(host, nothing());
+    assert_eq!(
+        fixture.completion(),
+        Completion {
+            reason: EndReason::Requested,
+            reclaim: Reclaim::Reclaimed
+        }
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+    fixture.assert_everything_is_removed();
+}
+
+/// Without a program that is being created, the owner waits for a host as long as before.
+#[test]
+fn the_owner_waits_as_before_for_a_host_without_a_launch() {
+    let fixture = Fixture::new(Limits {
+        report: Duration::from_millis(100),
+        ..limits()
+    });
+    fixture.claim();
+    let host = fixture.host(1);
+    let _streams = fixture.run(&host, 1, GONE);
+    let started = Instant::now();
+    fixture.handle.end_handle().force();
+    let completion = fixture.completion();
+    let waited = started.elapsed();
+    assert!(waited < Duration::from_secs(8), "{waited:?}");
+    let Reclaim::Unconfirmed { detail, .. } = completion.reclaim else {
+        panic!("the host never reported: {completion:?}");
+    };
+    assert!(detail.contains("host has not finished"), "{detail}");
+    drop(host);
+}
+
 /// The editor disconnected, but its adapter stays, so atc gives the owner lock up. That is all
 /// that the host can tell about the end.
 #[test]

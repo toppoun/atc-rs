@@ -150,6 +150,12 @@ impl PrivateDir {
             })
     }
 
+    /// When `name` was last written, looked at without following a link.
+    #[cfg(target_os = "macos")]
+    pub(super) fn modified(&self, name: &str) -> io::Result<std::time::SystemTime> {
+        Ok(self.dir.symlink_metadata(name)?.modified()?.into_std())
+    }
+
     /// Removes a file. A missing file is not an error.
     pub(super) fn remove_file(&self, name: &str) -> io::Result<()> {
         match self.dir.remove_file(name) {

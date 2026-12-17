@@ -7,7 +7,7 @@
 //! taken for one of the others.
 
 use std::io;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use super::process::{self, Found};
 use crate::debugger::bridge::{
@@ -273,6 +273,40 @@ fn inspect_number(pid: i32, remaining: &mut Remaining) {
     }
 }
 
+/// How much is left of the time that the owner gives the launch of these generations: `limit`
+/// from when it wrote its answer (`Limits::launch`), so an end does not start that time anew
+/// (R3-1 of DBG1_REVIEW_R3.md). Nothing when the time of an answer cannot be read or lies
+/// ahead. A clock that was set back after an answer can lengthen what is left, but never beyond
+/// `limit` from now; the host and the owner each ask only once.
+pub(super) fn launch_time_left(
+    directory: &SessionDir,
+    generations: &[u32],
+    limit: Duration,
+) -> Duration {
+    let now = SystemTime::now();
+    generations
+        .iter()
+        .filter_map(|&number| {
+            let answered = directory
+                .generations
+                .modified(&bridge::numbered(number, "ready"))
+                .ok()?;
+            Some(limit.saturating_sub(now.duration_since(answered).ok()?))
+        })
+        .max()
+        .unwrap_or(Duration::ZERO)
+}
+
+/// The same for the generations of `adapter` that are still being launched. Nothing when none is.
+pub(in crate::debugger) fn launch_left(
+    directory: &SessionDir,
+    adapter: AdapterInstanceId,
+    limit: Duration,
+) -> Duration {
+    let in_flight = remaining(directory, adapter, false, &[]).in_flight;
+    launch_time_left(directory, &in_flight, limit)
+}
+
 /// Looks until nothing runs any more, or until `limit`. What has ended gets a moment to leave
 /// the process table. `act` is called while something is left, with the time since the start.
 pub(super) fn wait(
@@ -458,6 +492,64 @@ mod tests {
         // Another adapter's generations are not looked at.
         fixture.request(5, launch());
         assert!(remaining(&fixture.directory, AdapterInstanceId(2), false, &[]).is_gone());
+    }
+
+    /// Sets when the answer to `number` was written.
+    fn answered(fixture: &Fixture, number: u32, at: SystemTime) {
+        let path = fixture
+            .directory
+            .generations
+            .file(&bridge::numbered(number, "ready"));
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    }
+
+    /// The time for a launch counts from the owner's answer, and nothing lengthens it.
+    #[test]
+    fn the_time_for_a_launch_counts_from_the_answer() {
+        const LIMIT: Duration = Duration::from_secs(60);
+        let fixture = Fixture::new();
+        let left = |generations: &[u32]| launch_time_left(&fixture.directory, generations, LIMIT);
+        assert_eq!(left(&[1]), Duration::ZERO, "no answer");
+        fixture.request(1, launch());
+        assert!(left(&[1]) > LIMIT - Duration::from_secs(5));
+        answered(&fixture, 1, SystemTime::now() - Duration::from_secs(50));
+        let rest = left(&[1]);
+        assert!(
+            rest <= Duration::from_secs(10) && rest > Duration::from_secs(5),
+            "{rest:?}"
+        );
+        answered(&fixture, 1, SystemTime::now() - Duration::from_secs(61));
+        assert_eq!(left(&[1]), Duration::ZERO, "over");
+        // A clock that was set back does not start the time anew.
+        answered(&fixture, 1, SystemTime::now() + Duration::from_secs(3600));
+        assert_eq!(left(&[1]), Duration::ZERO, "ahead");
+        // The latest of several.
+        fixture.request(2, launch());
+        answered(&fixture, 2, SystemTime::now() - Duration::from_secs(30));
+        let rest = left(&[1, 2]);
+        assert!(
+            rest <= Duration::from_secs(30) && rest > Duration::from_secs(25),
+            "{rest:?}"
+        );
+        // Only generations that are being launched count.
+        let about = |found: Duration| rest.abs_diff(found) < Duration::from_secs(1);
+        assert!(about(launch_left(&fixture.directory, ADAPTER, LIMIT)));
+        let nonce = fixture.request(3, launch());
+        fixture.put(
+            3,
+            "launched",
+            &Launched {
+                nonce,
+                process: GONE,
+            },
+        );
+        assert_eq!(left(&[]), Duration::ZERO);
+        assert!(about(launch_left(&fixture.directory, ADAPTER, LIMIT)));
     }
 
     #[test]

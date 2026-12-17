@@ -22,11 +22,13 @@ use crate::debugger::bridge::{
     ProcessId, Request, StopCause,
 };
 use crate::debugger::prepare;
+use crate::debugger::session::Limits;
 use crate::debugger::store::{SessionDir, Store};
 use crate::debugger::types::{AdapterInstanceId, EditorInstanceId, EditorStart, Nonce, SessionId};
 
-/// How long the launch hook may take to finish a launch that is already under way. Ending
-/// the adapter in that moment could leave a program that nobody recorded.
+/// How long the launch hook may take at least to finish a launch that is already under way.
+/// Ending the adapter in that moment could leave a program that nobody recorded. It gets the
+/// rest of the time that the owner gave the launch, if that is longer (R3-1 of DBG1_REVIEW_R3.md).
 const LAUNCH_GRACE: Duration = Duration::from_secs(3);
 
 /// How long the launch hook may take to end a program through the debugger. A debug server
@@ -44,6 +46,14 @@ const CONFIRM_LIMIT: Duration = Duration::from_secs(10);
 
 /// How long an editor that closed its end of the protocol streams may take to disappear.
 const EDITOR_GRACE: Duration = Duration::from_millis(500);
+
+/// How long a host needs at most from the end of the time for a launch until it has recorded its
+/// result: the program and the adapter end, and everything is confirmed to be gone. The owner
+/// waits as long for a host whose program was still being created (R3-1 of DBG1_REVIEW_R3.md).
+pub(in crate::debugger) const AFTER_LAUNCH: Duration = PROGRAM_GRACE
+    .saturating_add(ADAPTER_GRACE)
+    .saturating_add(CONFIRM_LIMIT)
+    .saturating_add(Duration::from_secs(1));
 
 /// Why the adapter is no longer needed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,6 +204,7 @@ fn supervise(
             child.id() as libc::pid_t,
             end,
             &mut seen,
+            Limits::default().launch,
         );
     }
     end_group(&child);
@@ -294,16 +305,20 @@ struct Seen {
 }
 
 /// Asks the launch hook to end the program and gives the adapter a moment to finish by
-/// itself.
+/// itself. A program that is still being created gets the rest of `launch_limit`, the time
+/// that the owner gives a launch: the hook ends it once it exists.
 fn wind_down(
     directory: &SessionDir,
     adapter: AdapterInstanceId,
     pid: libc::pid_t,
     end: OwnedFd,
     seen: &mut Seen,
+    launch_limit: Duration,
 ) {
     drop(end);
     let started = Instant::now();
+    let mut launch_until = None;
+    let mut programs_since = None;
     let mut ended = None;
     loop {
         match process::identify(pid) {
@@ -323,9 +338,16 @@ fn wind_down(
         }
         let remaining = reclaim::remaining(directory, adapter, false, &[]);
         let waited = if !remaining.in_flight.is_empty() {
-            started.elapsed() >= LAUNCH_GRACE
+            // Until the hook records what came of the launch, nothing can show that no program
+            // runs. Its time counts from the owner's answer, not from now.
+            let until = *launch_until.get_or_insert_with(|| {
+                let left = reclaim::launch_time_left(directory, &remaining.in_flight, launch_limit);
+                (started + LAUNCH_GRACE).max(Instant::now() + left)
+            });
+            Instant::now() >= until
         } else if !remaining.programs.is_empty() {
-            started.elapsed() >= PROGRAM_GRACE
+            // From when the program is known, also after a long launch.
+            programs_since.get_or_insert_with(Instant::now).elapsed() >= PROGRAM_GRACE
         } else {
             ended.get_or_insert_with(Instant::now).elapsed() >= ADAPTER_GRACE
         };
@@ -372,4 +394,198 @@ fn detach_standard_streams() -> io::Result<()> {
         check(unsafe { libc::dup2(null.as_raw_fd(), stream) })?;
     }
     Ok(())
+}
+
+/// The end of a host while its launch hook creates a program (R3-1 of DBG1_REVIEW_R3.md), with
+/// the real records and a process in place of the adapter.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::debugger::bridge::{
+        FileReference, GenerationRequest, Grant, Launched, Ready, ReadyAnswer,
+    };
+    use crate::debugger::types::ExecutionGeneration;
+    use std::time::SystemTime;
+
+    const ADAPTER: AdapterInstanceId = AdapterInstanceId(1);
+
+    struct Fixture {
+        _temp: tempfile::TempDir,
+        session: SessionId,
+        directory: SessionDir,
+        /// Stands in for the adapter.
+        adapter: Child,
+    }
+
+    impl Fixture {
+        /// A host whose first generation was answered, and whose program is being created.
+        fn launching() -> (Self, Nonce) {
+            let temp = tempfile::tempdir().unwrap();
+            let store = Store::open_at(temp.path(), &["atc", "debugger"]).unwrap();
+            let session = SessionId::random().unwrap();
+            let fixture = Self {
+                directory: SessionDir::create(&store.sessions, &session).unwrap(),
+                session,
+                adapter: Command::new("/bin/sleep")
+                    .arg("60")
+                    .process_group(0)
+                    .spawn()
+                    .unwrap(),
+                _temp: temp,
+            };
+            let nonce = fixture.answer(1);
+            (fixture, nonce)
+        }
+
+        fn answer(&self, number: u32) -> Nonce {
+            let nonce = Nonce::random().unwrap();
+            let generation = ExecutionGeneration(number);
+            let file = FileReference {
+                path: "x".into(),
+                device: 0,
+                inode: 0,
+            };
+            let request = GenerationRequest {
+                session: self.session.clone(),
+                adapter: ADAPTER,
+                adapter_nonce: Nonce::random().unwrap(),
+                generation,
+                nonce: nonce.clone(),
+            };
+            let ready = Ready {
+                session: self.session.clone(),
+                adapter: ADAPTER,
+                generation,
+                nonce: nonce.clone(),
+                answer: ReadyAnswer::Launch {
+                    grant: Grant::Files {
+                        stdin: file.clone(),
+                        stdout: file.clone(),
+                        stderr: file,
+                        cwd: "/".into(),
+                    },
+                },
+            };
+            let files = &self.directory.generations;
+            files
+                .publish(&bridge::numbered(number, "request"), &request)
+                .unwrap();
+            files
+                .publish(&bridge::numbered(number, "ready"), &ready)
+                .unwrap();
+            nonce
+        }
+
+        /// The answer was written this long ago.
+        fn answered_before(&self, age: Duration) {
+            let path = self.directory.generations.file("1.ready.json");
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(SystemTime::now() - age)
+                .unwrap();
+        }
+
+        /// Winds the host down as it does after a request to end, and returns how long it took.
+        fn wind_down(&self, launch_limit: Duration) -> Duration {
+            let (_hook_end, end) = pipe().unwrap();
+            let started = Instant::now();
+            let pid = self.adapter.id() as libc::pid_t;
+            wind_down(
+                &self.directory,
+                ADAPTER,
+                pid,
+                end,
+                &mut Seen::default(),
+                launch_limit,
+            );
+            started.elapsed()
+        }
+
+        fn in_flight(&self) -> Vec<u32> {
+            reclaim::remaining(&self.directory, ADAPTER, false, &[]).in_flight
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = self.adapter.kill();
+            let _ = self.adapter.wait();
+        }
+    }
+
+    const SECOND: Duration = Duration::from_secs(1);
+
+    /// The hook records the program later than `LAUNCH_GRACE`, but within the time for the
+    /// launch. The host waits for that, and then gives the program its own grace to end, counted
+    /// from the record.
+    #[test]
+    fn a_launch_under_way_gets_the_rest_of_its_time() {
+        let (fixture, nonce) = Fixture::launching();
+        let took = std::thread::scope(|scope| {
+            let hook = scope.spawn(|| {
+                std::thread::sleep(4 * SECOND);
+                let program = Command::new("/bin/sleep")
+                    .arg("0.6")
+                    .process_group(0)
+                    .spawn()
+                    .unwrap();
+                let process = process::identify(program.id() as i32).unwrap().unwrap();
+                let launched = Launched { nonce, process };
+                fixture
+                    .directory
+                    .generations
+                    .publish("1.launched.json", &launched)
+                    .unwrap();
+                program
+            });
+            let took = fixture.wind_down(30 * SECOND);
+            hook.join().unwrap().wait().unwrap();
+            took
+        });
+        assert!(took >= 4 * SECOND + Duration::from_millis(500), "{took:?}");
+        assert!(took < 8 * SECOND, "{took:?}");
+        assert!(fixture.in_flight().is_empty());
+    }
+
+    /// An end does not start the time for the launch anew: what was left of it is all.
+    #[test]
+    fn a_launch_gets_no_more_than_its_time() {
+        let (fixture, _) = Fixture::launching();
+        fixture.answered_before(58 * SECOND);
+        let took = fixture.wind_down(60 * SECOND);
+        // `LAUNCH_GRACE` at least, as before.
+        assert!(
+            took >= LAUNCH_GRACE && took < LAUNCH_GRACE + 2 * SECOND,
+            "{took:?}"
+        );
+        assert_eq!(fixture.in_flight(), [1], "nothing was recorded");
+
+        let (fixture, _) = Fixture::launching();
+        let limit = LAUNCH_GRACE + 2 * SECOND;
+        let took = fixture.wind_down(limit);
+        assert!(took >= limit - Duration::from_millis(200), "{took:?}");
+        assert!(took < limit + 2 * SECOND, "{took:?}");
+        assert_eq!(fixture.in_flight(), [1]);
+    }
+
+    /// An adapter that disappears in the middle takes the creation with it. Nothing is waited
+    /// for then, and the launch stays unconfirmed.
+    #[test]
+    fn an_adapter_that_ends_during_a_launch_is_not_waited_for() {
+        let (mut fixture, _) = Fixture::launching();
+        let pid = fixture.adapter.id() as libc::pid_t;
+        let took = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(SECOND / 2);
+                // SAFETY: plain system call on a child that was not waited for.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            });
+            fixture.wind_down(30 * SECOND)
+        });
+        assert!(took < 2 * SECOND, "{took:?}");
+        fixture.adapter.wait().unwrap();
+        assert_eq!(fixture.in_flight(), [1]);
+    }
 }
