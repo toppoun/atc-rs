@@ -931,36 +931,15 @@ impl Owner {
 
     /// Reads what the editor, the host, and the hook wrote since the last time.
     fn collect(&mut self, inputs: &mut VecDeque<Input>) -> io::Result<()> {
-        let directory = &self.directory;
-        if !self.claimed {
-            if let Some(claim) = directory.root.read::<Claim>(CLAIM)?
-                && claim.session == self.id
-            {
-                self.claimed = true;
-                // What ended an adapter is judged with the editor that claimed the session, held
-                // from now on (C-6 of DBG1_WC3_DESIGN.md 20.9).
-                #[cfg(windows)]
-                self.windows
-                    .hold_editor(&self.store, &self.directory, &claim);
-                self.store
-                    .requests
-                    .remove_file(&format!("{}.json", self.id))?;
-                inputs.push_back(Input::Claimed);
-            } else {
-                for name in directory.replies.names()? {
-                    if name.ends_with(".json") && !self.replies_seen.contains(&name) {
-                        if let Ok(Some(reply)) = directory.replies.read::<Reply>(&name) {
-                            inputs.push_back(Input::Refused(reply.message));
-                        }
-                        self.replies_seen.push(name);
-                    }
-                }
-            }
-        }
         // What the editor says is read first and handled after its causes: it reports a
         // failure of the adapter, the hook, or the guard only after that happened.
-        let notices = self.notices.read(directory)?;
+        let notices = self.notices.read(&self.directory)?;
+        let adapters_from = inputs.len();
         let finished = self.collect_adapters(inputs)?;
+        // A host registers only after it read the claim, so the claim is looked for after the
+        // adapters: it is then never missing next to the first of them. The session hears of it
+        // first, because it ignores a claim that comes after an adapter.
+        self.collect_claim(inputs, adapters_from)?;
         // The editor writes a notice before it acts on the adapter, so the reason why an adapter
         // ended can only have been written by now. What came after its end is in there too.
         let late = match finished.is_empty() {
@@ -998,6 +977,39 @@ impl Owner {
             // The adapter is not replaced, so its end is the end of the session: what the
             // editor wrote meanwhile changes nothing, as when it is read after the end.
             Restarts::WithinAdapter => inputs.extend(finished.into_iter().chain(late)),
+        }
+        Ok(())
+    }
+
+    /// Looks for the claim, or else for refusals, until the session is claimed. A claim goes in
+    /// before what was collected from `at` on.
+    fn collect_claim(&mut self, inputs: &mut VecDeque<Input>, at: usize) -> io::Result<()> {
+        if self.claimed {
+            return Ok(());
+        }
+        let directory = &self.directory;
+        if let Some(claim) = directory.root.read::<Claim>(CLAIM)?
+            && claim.session == self.id
+        {
+            self.claimed = true;
+            // What ended an adapter is judged with the editor that claimed the session, held
+            // from now on (C-6 of DBG1_WC3_DESIGN.md 20.9).
+            #[cfg(windows)]
+            self.windows
+                .hold_editor(&self.store, &self.directory, &claim);
+            self.store
+                .requests
+                .remove_file(&format!("{}.json", self.id))?;
+            inputs.insert(at, Input::Claimed);
+        } else {
+            for name in directory.replies.names()? {
+                if name.ends_with(".json") && !self.replies_seen.contains(&name) {
+                    if let Ok(Some(reply)) = directory.replies.read::<Reply>(&name) {
+                        inputs.push_back(Input::Refused(reply.message));
+                    }
+                    self.replies_seen.push(name);
+                }
+            }
         }
         Ok(())
     }
