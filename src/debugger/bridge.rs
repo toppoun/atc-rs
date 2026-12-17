@@ -39,8 +39,13 @@ pub(super) struct SessionRecord {
 impl SessionRecord {
     /// The record of a session. A record of another protocol version is not interpreted.
     pub(super) fn read(root: &PrivateDir) -> Result<Self, String> {
-        let record = root
-            .read::<serde_json::Value>(SESSION)
+        Self::read_from(root, SESSION)
+    }
+
+    /// The same from the file `name` in `directory`.
+    pub(super) fn read_from(directory: &PrivateDir, name: &str) -> Result<Self, String> {
+        let record = directory
+            .read::<serde_json::Value>(name)
             .map_err(|error| error.to_string())?
             .ok_or("it has no record")?;
         if !is_this_protocol(&record) {

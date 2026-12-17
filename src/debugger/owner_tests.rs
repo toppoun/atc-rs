@@ -327,11 +327,35 @@ impl Fixture {
         !is_locked(&self.files.owner_lock()).unwrap()
     }
 
+    fn files_are_locked(&self) -> bool {
+        is_locked(&self.files.root.file(SessionDir::FILES_LOCK)).unwrap()
+    }
+
     fn assert_everything_is_removed(&self) {
         let store = store(&self.base);
         assert!(store.sessions.names().unwrap().is_empty());
         assert!(store.partial.names().unwrap().is_empty());
         assert!(store.requests.names().unwrap().is_empty());
+        assert!(store.live.names().unwrap().is_empty());
+    }
+
+    /// The owner still needs the files: they stay locked, and no sweep removes anything of them
+    /// (R3-3 of DBG1_REVIEW_R3.md). Once the owner lock is free, that lock alone tells others.
+    fn assert_files_are_kept(&self, when: &str) {
+        assert!(self.files_are_locked(), "{when}: files.lock is free");
+        let store = store(&self.base);
+        let expected = match self.owner_lock_is_free() {
+            false => Earlier::Owned,
+            true => Earlier::Working("its atc process has not finished".into()),
+        };
+        assert_eq!(classified(&store, &self.id), expected, "{when}");
+        assert!(sweep(&store).unwrap().obstacle.is_some(), "{when}");
+        assert_eq!(store.sessions.names().unwrap(), [self.id.to_string()]);
+        assert!(
+            self.files.root.contains(SessionDir::INPUT).unwrap(),
+            "{when}"
+        );
+        assert!(self.files.root.contains(SESSION).unwrap(), "{when}");
     }
 }
 
@@ -1078,6 +1102,10 @@ fn files_are_kept_while_a_process_runs_and_removed_once_it_is_gone() {
     };
     assert!(detail.contains(&process.pid.to_string()), "{detail}");
     assert!(directory.join(SESSION).exists());
+    // The owner is done with the files, and its record stays with them.
+    assert!(!fixture.files_are_locked());
+    let record = format!("{}.json", fixture.id);
+    assert!(store(&fixture.base).live.contains(&record).unwrap());
 
     // A sweep does not trust the free locks either, and it ends nothing.
     let store = store(&fixture.base);
@@ -1118,6 +1146,8 @@ fn a_host_that_disappears_is_checked_against_its_records() {
             .any(|event| matches!(event, Event::Completed(_))),
         "the adapter still runs"
     );
+    // The owner has given up its lock, but it still reads what is left.
+    fixture.assert_files_are_kept("while the adapter runs without its host");
     adapter.kill().unwrap();
     adapter.wait().unwrap();
     assert_eq!(
@@ -1128,6 +1158,40 @@ fn a_host_that_disappears_is_checked_against_its_records() {
         }
     );
     fixture.assert_everything_is_removed();
+}
+
+/// The owner holds `files.lock` from the creation of the session until it has removed it,
+/// also after it gave up the owner lock, while its hosts still end (R3-3 of DBG1_REVIEW_R3.md).
+#[test]
+fn the_files_stay_locked_until_the_session_is_removed() {
+    let fixture = Fixture::new(limits());
+    fixture.assert_files_are_kept("before the claim");
+    fixture.claim();
+    let host = fixture.host(1);
+    until("the claim", || {
+        (fixture.event() == Event::Claimed).then_some(())
+    });
+    fixture.assert_files_are_kept("after the claim");
+    let _streams = fixture.run(&host, 1, GONE);
+    let _second = fixture.run(&host, 2, GONE);
+    fixture.assert_files_are_kept("while the second run runs");
+    fixture.handle.end_handle().end();
+    until("the released lock", || {
+        fixture.owner_lock_is_free().then_some(())
+    });
+    fixture.assert_files_are_kept("while the host ends");
+    // The owner has seen everything end and waits for the store lock to remove the session.
+    let store_lock = store(&fixture.base).root.file(Store::LOCK);
+    let held = FileLock::wait(&store_lock, WAIT, &|| false).unwrap();
+    fixture.report(host, nothing());
+    std::thread::sleep(10 * POLL);
+    fixture.assert_files_are_kept("while the owner waits to remove the session");
+    drop(held);
+    assert_eq!(fixture.completion().reclaim, Reclaim::Reclaimed);
+    fixture.assert_everything_is_removed();
+    begin_within(&store(&fixture.base), Duration::ZERO)
+        .0
+        .unwrap();
 }
 
 /// The program ends because its host did, and the editor reports that as an exit code. The
@@ -1572,7 +1636,12 @@ fn a_session_is_refused_while_the_end_of_an_earlier_one_is_not_confirmed() {
         assert!(error.contains("estart macOS"), "{error}");
         (error, notes)
     };
-    let forget = |session: &SessionId| store.sessions.remove_child(session.as_str()).unwrap();
+    // Everything of it, its record too: without the record, the missing directory would stop
+    // new sessions (R3-2).
+    let forget = |session: &SessionId| {
+        store.sessions.remove_child(session.as_str()).unwrap();
+        store.live.remove_file(&format!("{session}.json")).unwrap();
+    };
 
     // Another version of atc made it, whatever its files seem to say. Waiting is in vain. After
     // a restart nothing of it can run, but this version does not recognize it then either.
@@ -1820,6 +1889,117 @@ fn lost_records_never_prove_that_the_processes_ended() {
         let reports = !name.starts_with("adapters/1.lock");
         check(name, &|fixture| remove(fixture, name), reports);
     }
+}
+
+/// A session directory that is removed from outside cannot show any more that its processes
+/// ended. The record of the session in the state directory stops new sessions meanwhile: before
+/// its owner notices, also if the owner is killed and never says what was lost, and until the
+/// system restarts (R3-2 of DBG1_REVIEW_R3.md).
+#[test]
+fn a_session_whose_directory_disappears_stops_new_ones_until_a_restart() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = store(temp.path());
+    let refused = |what: &str| {
+        let (result, notes) = begin_within(&store, Duration::ZERO);
+        let error = result.unwrap_err();
+        assert!(
+            error.contains("not confirmed to have ended"),
+            "{what}: {error}"
+        );
+        assert!(error.contains("disappeared"), "{what}: {error}");
+        assert!(error.contains("estart macOS"), "{what}: {error}");
+        assert!(notes.is_empty(), "{what}: {notes:?}");
+    };
+    // Its owner holds its locks, and a host runs.
+    let (session, files, locks) = create(&store).unwrap();
+    let host = start_adapter(&files);
+    std::fs::remove_dir_all(files.root.path()).unwrap();
+    drop(files);
+    refused("while its owner runs");
+    // The owner and the host are killed: nobody writes `lost.json`.
+    drop(locks);
+    drop(host);
+    refused("without its owner");
+    assert!(store.sessions.names().unwrap().is_empty());
+
+    // After a restart nothing of it can run, and the record goes.
+    let name = format!("{session}.json");
+    let mut record = SessionRecord::read_from(&store.live, &name).unwrap();
+    record.boot = "another boot".into();
+    store.live.remove_file(&name).unwrap();
+    store.live.publish(&name, &record).unwrap();
+    let (result, notes) = begin_within(&store, Duration::ZERO);
+    let (next, ..) = result.unwrap();
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(store.live.names().unwrap(), [format!("{next}.json")]);
+}
+
+/// The record follows the directory: a session with its directory is judged by that alone, and
+/// what is removed takes its record along. A record that cannot be read, or that names another
+/// session, cannot tell when its session was made, so it is kept and its place is shown.
+#[test]
+fn records_of_sessions_are_trusted_only_for_what_they_can_tell() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = store(temp.path());
+    let (over, _) = abandoned(&store);
+    assert!(store.live.contains(&format!("{over}.json")).unwrap());
+    store.live.create_file("not-a-session.json", b"{").unwrap();
+    store.live.create_file(".interrupted.tmp", b"").unwrap();
+    assert_eq!(sweep(&store).unwrap(), Survey::default());
+    assert!(store.sessions.names().unwrap().is_empty());
+    assert_eq!(
+        store.live.names().unwrap(),
+        [".interrupted.tmp", "not-a-session.json"]
+    );
+
+    // A link is not followed, whatever it names.
+    let linked = format!("{}.json", SessionId::random().unwrap());
+    std::os::unix::fs::symlink(store.sessions.path(), store.live.file(&linked)).unwrap();
+    let reason = sweep(&store).unwrap().obstacle.unwrap().reason;
+    assert!(
+        reason.contains("remove them yourself") && reason.contains(&linked),
+        "{reason}"
+    );
+    store.live.remove_file(&linked).unwrap();
+
+    let other = SessionId::random().unwrap();
+    let foreign = serde_json::to_vec(&session_record(&other).unwrap()).unwrap();
+    let newer = format!(
+        r#"{{"protocol":{},"session":"x","boot":"b"}}"#,
+        PROTOCOL + 1
+    );
+    for contents in [b"{".as_slice(), newer.as_bytes(), &foreign] {
+        let session = SessionId::random().unwrap();
+        let name = format!("{session}.json");
+        store.live.create_file(&name, contents).unwrap();
+        let obstacle = sweep(&store).unwrap().obstacle.unwrap();
+        assert!(!obstacle.may_pass);
+        let reason = obstacle.reason;
+        assert!(reason.contains("not confirmed to have ended"), "{reason}");
+        assert!(reason.contains("remove them yourself"), "{reason}");
+        assert!(reason.contains(&name), "{reason}");
+        assert!(store.live.contains(&name).unwrap());
+        store.live.remove_file(&name).unwrap();
+    }
+}
+
+/// Without its record, a session could not be noticed once its directory is gone, so it does
+/// not start, and nothing of it is left.
+#[test]
+fn a_session_whose_record_cannot_be_made_does_not_start() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = store(temp.path());
+    let live = store.live.path().to_path_buf();
+    std::fs::set_permissions(&live, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let (result, _) = begin_within(&store, Duration::ZERO);
+    std::fs::set_permissions(&live, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(result.is_err());
+    assert!(store.sessions.names().unwrap().is_empty());
+    assert!(store.partial.names().unwrap().is_empty());
+    assert!(store.live.names().unwrap().is_empty());
+    begin_within(&store, Duration::ZERO).0.unwrap();
 }
 
 #[test]

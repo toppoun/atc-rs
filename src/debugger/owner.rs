@@ -319,16 +319,21 @@ fn lock_store(store: &Store, is_cancelled: &dyn Fn() -> bool) -> Result<FileLock
 /// Creates the directory of a new session and locks it. The caller holds the store lock.
 /// Nothing incomplete ever has the name of a session, and nothing unlocked has it when the
 /// store lock is released, unless this process is ended in between.
+///
+/// The record in [`Store::live`] follows the directory, so an interruption never leaves a record
+/// without its directory, and it exists before the request that lets anything of the session run.
 #[cfg(target_os = "macos")]
 fn create(store: &Store) -> io::Result<NewSession> {
     let session = SessionId::random()?;
-    let created = session_record(&session)
-        .and_then(|record| store.publish_session(&session, SESSION, &record))
-        .and_then(|()| lock_session(store, &session));
+    let created = session_record(&session).and_then(|record| {
+        store.publish_session(&session, SESSION, &record)?;
+        store.live.publish(&format!("{session}.json"), &record)?;
+        lock_session(store, &session)
+    });
     match created {
         Ok((directory, locks)) => Ok((session, directory, locks)),
         Err(error) => {
-            let _ = store.discard(session.as_str());
+            let _ = discard(store, &session);
             Err(error)
         }
     }
@@ -391,10 +396,16 @@ fn remember_lost_records<R: Serialize>(
     Ok(())
 }
 
-/// The caller holds the store lock.
+/// Removes a session whose processes are known not to run. The caller holds the store lock.
+///
+/// Its record in [`Store::live`] goes first: what an interruption leaves is then a directory,
+/// which the next sweep looks at again, and never a record without its directory, which would
+/// stop new sessions until the system restarts.
 #[cfg(target_os = "macos")]
 fn discard(store: &Store, session: &SessionId) -> io::Result<()> {
-    store.requests.remove_file(&format!("{session}.json"))?;
+    let name = format!("{session}.json");
+    store.requests.remove_file(&name)?;
+    store.live.remove_file(&name)?;
     store.discard(session.as_str())
 }
 
@@ -448,18 +459,7 @@ fn sweep(store: &Store) -> io::Result<Survey> {
                 detail,
                 may_pass,
                 after_restart,
-            } => Obstacle {
-                reason: format!(
-                    "an earlier debug session is not confirmed to have ended, so its program may \
-                     still run: {detail}\n{}",
-                    match after_restart {
-                        AfterRestart::Removed =>
-                            format!("{} They are in {}", SYSTEM.how_to_recover(), path.display()),
-                        AfterRestart::Kept => SYSTEM.how_to_remove(&path),
-                    }
-                ),
-                may_pass,
-            },
+            } => unconfirmed(&detail, may_pass, &after_restart, &path),
             Earlier::Building => {
                 survey.notes.push(format!(
                     "an earlier debug session was kept (its build still runs): {}",
@@ -483,14 +483,10 @@ fn sweep(store: &Store) -> io::Result<Survey> {
                 continue;
             }
         };
-        // Waiting for one of them is in vain if another one will not pass.
-        if survey
-            .obstacle
-            .as_ref()
-            .is_none_or(|known| known.may_pass && !obstacle.may_pass)
-        {
-            survey.obstacle = Some(obstacle);
-        }
+        survey.add(obstacle);
+    }
+    for obstacle in sessions_without_files(store, &boot, &mut survey.notes)? {
+        survey.add(obstacle);
     }
     for name in store.requests.names()? {
         let orphaned = name
@@ -502,6 +498,90 @@ fn sweep(store: &Store) -> io::Result<Survey> {
         }
     }
     Ok(survey)
+}
+
+#[cfg(target_os = "macos")]
+impl Survey {
+    fn add(&mut self, obstacle: Obstacle) {
+        // Waiting for one of them is in vain if another one will not pass.
+        if self
+            .obstacle
+            .as_ref()
+            .is_none_or(|known| known.may_pass && !obstacle.may_pass)
+        {
+            self.obstacle = Some(obstacle);
+        }
+    }
+}
+
+/// A session that is not confirmed to have ended. Its files are in `path`.
+#[cfg(target_os = "macos")]
+fn unconfirmed(
+    detail: &str,
+    may_pass: bool,
+    after_restart: &AfterRestart,
+    path: &std::path::Path,
+) -> Obstacle {
+    Obstacle {
+        reason: format!(
+            "an earlier debug session is not confirmed to have ended, so its program may still \
+             run: {detail}\n{}",
+            match after_restart {
+                AfterRestart::Removed =>
+                    format!("{} They are in {}", SYSTEM.how_to_recover(), path.display()),
+                AfterRestart::Kept => SYSTEM.how_to_remove(path),
+            }
+        ),
+        may_pass,
+    }
+}
+
+/// Sessions of this system whose directory is gone although their record in [`Store::live`] is
+/// still there: something removed it from outside, maybe while its processes ran. Nothing can
+/// show any more that they ended, so they stop new sessions until the system restarts. The
+/// records of earlier systems are removed. The caller holds the store lock.
+#[cfg(target_os = "macos")]
+fn sessions_without_files(
+    store: &Store,
+    boot: &str,
+    notes: &mut Vec<String>,
+) -> io::Result<Vec<Obstacle>> {
+    let mut obstacles = Vec::new();
+    for name in store.live.names()? {
+        let Some(session) = name
+            .strip_suffix(".json")
+            .and_then(|id| id.parse::<SessionId>().ok())
+        else {
+            continue;
+        };
+        // Its directory tells, also once the owner has made it again to say what was lost.
+        if store.sessions.contains(session.as_str())? {
+            continue;
+        }
+        let path = store.live.file(&name);
+        let (detail, after_restart) = match SessionRecord::read_from(&store.live, &name) {
+            Ok(record) if record.session != session => (
+                "its record names another session".to_owned(),
+                AfterRestart::Kept,
+            ),
+            Ok(record) if record.boot != boot => {
+                if let Err(error) = store.live.remove_file(&name) {
+                    notes.push(format!(
+                        "the record of an earlier session is left: {}: {error}",
+                        path.display()
+                    ));
+                }
+                continue;
+            }
+            Ok(_) => (
+                "its files disappeared before it was confirmed to have ended".to_owned(),
+                AfterRestart::Removed,
+            ),
+            Err(detail) => (detail, AfterRestart::Kept),
+        };
+        obstacles.push(unconfirmed(&detail, false, &after_restart, &path));
+    }
+    Ok(obstacles)
 }
 
 /// What an existing session is. Only one that is [`Earlier::Over`] may be removed, and only

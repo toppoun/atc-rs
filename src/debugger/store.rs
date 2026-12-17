@@ -478,6 +478,11 @@ pub(super) struct Store {
     pub(super) partial: PrivateDir,
     /// `<instance>.json`: running editor extensions.
     pub(super) editors: PrivateDir,
+    /// `<session>.json`: the record of every session from before anything of it can run until
+    /// its directory is removed. It outlives a session directory that is removed from outside,
+    /// which then cannot prove any more that the processes ended (R3-2 of DBG1_REVIEW_R3.md).
+    #[cfg(target_os = "macos")]
+    pub(super) live: PrivateDir,
 }
 
 impl Store {
@@ -497,6 +502,8 @@ impl Store {
             sessions: root.ensure_child("sessions")?,
             partial: root.ensure_child("partial")?,
             editors: root.ensure_child("editors")?,
+            #[cfg(target_os = "macos")]
+            live: root.ensure_child("live")?,
             root,
         })
     }

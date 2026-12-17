@@ -267,6 +267,9 @@ class Place:
             partial = os.path.join(self.state, "partial")
             expect(not os.path.isdir(partial) or os.listdir(partial) == [], "a removal was not finished")
             expect(os.listdir(os.path.join(self.state, "requests")) == [], "a request was left")
+            # macOS keeps a record of every session until it is removed (DBG2_DESIGN.md 8.2).
+            live = os.path.join(self.state, "live")
+            expect(not os.path.isdir(live) or os.listdir(live) == [], "a session record was left", live)
 
     def close(self):
         for close in reversed(self.closers):
