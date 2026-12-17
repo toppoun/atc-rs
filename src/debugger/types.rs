@@ -193,8 +193,9 @@ pub(crate) enum Stream {
 /// Why a session ended. Whether its processes are gone is another question: see [`Reclaim`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum EndReason {
-    /// The program ran, and the debug session ended in the editor: the program finished, or
-    /// the user stopped it there.
+    /// The debug session ended in the editor: the program ran and finished, or the user stopped
+    /// it there. That includes a Stop while a run was on its way, before it was allowed to run
+    /// (I-3 of DBG2_1_REVIEW_R1.md); a run that failed before that Stop is a failure.
     Finished,
     /// The program ran until the editor itself ended.
     EditorGone,
@@ -217,6 +218,9 @@ pub(crate) enum EndReason {
     HostLost,
     /// The owner could not continue, with the reason.
     Failed(String),
+    /// The session was not prepared, so its request was never published: nothing of it was
+    /// started. A cancellation is one of these.
+    NotPrepared(DebuggerError),
 }
 
 impl EndReason {
@@ -256,6 +260,7 @@ impl fmt::Display for EndReason {
             }
             Self::HostLost => formatter.write_str("the debug adapter host disappeared"),
             Self::Failed(message) => formatter.write_str(message),
+            Self::NotPrepared(error) => error.fmt(formatter),
         }
     }
 }
@@ -270,6 +275,14 @@ pub(crate) enum Reclaim {
         /// Processes that ended but stay in the process table.
         zombies: usize,
         /// Why the files could not be removed. A later session removes them.
+        files: Option<String>,
+    },
+    /// The session was not prepared, so its request was never published: no editor, adapter,
+    /// or program of it was ever started. Whether the descendants of a cancelled compiler are
+    /// gone is not looked at (R3-4 of DBG1_REVIEW_R3.md).
+    NotStarted {
+        /// Why the files of the session could not be removed. A later session removes them.
+        /// `None` when nothing is left of them.
         files: Option<String>,
     },
     /// Not confirmed: processes may still run. No new session starts until that is settled.
@@ -288,17 +301,38 @@ pub(crate) struct Completion {
     pub(crate) reclaim: Reclaim,
 }
 
-/// What happened in a session. The state of the debugged program itself (running, stopped)
-/// belongs to the adapter and the editor and is not reported here.
+/// What happened in a session, in order. The state of the debugged program itself (running,
+/// stopped) belongs to the adapter and the editor and is not reported here.
+///
+/// The first one is [`Event::Preparing`] with [`PrepareStep::Checking`], and the last one is
+/// [`Event::Completed`], exactly once. The contracts on the order are in DBG2_DESIGN.md 5.5.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Event {
+    /// The session is being prepared. Only before [`Event::Published`].
+    Preparing(PrepareStep),
+    /// A note for the user, such as a warning about the environment or the build. Only before
+    /// [`Event::Published`].
+    Note(String),
     /// The request is waiting for an editor window.
     Published,
     Claimed,
-    /// The program of this generation starts; both output streams are connected.
+    /// The permission to start the program of this generation was published: the debugger
+    /// creates it now. That can take long; macOS may ask for a password meanwhile.
+    Launching {
+        generation: ExecutionGeneration,
+    },
+    /// The program of this generation was allowed to run (the permission `go` was published),
+    /// once both output streams were connected. Not that it runs: it may wait at a breakpoint,
+    /// and the hook may still give up before it reads the permission.
     Started {
         generation: ExecutionGeneration,
         pid: i32,
+    },
+    /// The output of this generation may have changed since the last time it was read. A hint
+    /// only: it says neither how much nor what, and several changes come as one. Read it with
+    /// [`SessionHandle::output`](super::SessionHandle::output) after this arrives.
+    Output {
+        generation: ExecutionGeneration,
     },
     /// This generation's output is complete and later output or notices of it are ignored.
     /// Its processes are confirmed gone only by [`Reclaim`].
@@ -319,11 +353,204 @@ pub(crate) enum Event {
     Stopping,
     /// The adapter is being ended without the editor.
     Forcing,
+    /// The end is decided, for this reason, which [`Event::Completed`] repeats. What is left is
+    /// being looked at now.
+    Reclaiming {
+        reason: EndReason,
+        /// A program of the session was still being created when it ended, so this first waits
+        /// until the debugger is done with that (macOS, R3-1 of DBG1_REVIEW_R3.md): that can take
+        /// much longer than the usual checks. Whether macOS shows a dialog then is not known.
+        awaits_launch: bool,
+    },
     Completed(Completion),
 }
 
+/// What the preparation of a session does now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrepareStep {
+    /// The adapter, the tools, the editor, and the state directory are checked.
+    Checking,
+    /// An earlier session is still being ended, and this one waits for that, but not long.
+    WaitingForEarlier,
+    /// The input is written and the program is built.
+    Building,
+}
+
+/// Where a session is, as its events tell it. Nothing else changes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Phase {
+    Preparing(PrepareStep),
+    /// The request was published, and no editor window took it yet.
+    WaitingForEditor,
+    /// An editor window took the request and starts the debug adapter.
+    StartingDebugger,
+    /// The permission to start this generation was published, and the program is being created.
+    Launching(ExecutionGeneration),
+    /// This generation was allowed to run ([`Event::Started`]). It may be stopped in the debugger.
+    Running(ExecutionGeneration),
+    /// The last run expired, and no next one was permitted yet: a Restart is under way, or the
+    /// session is about to end.
+    BetweenRuns,
+    /// The end was asked for, through the editor, or without it if `forced`.
+    Ending {
+        forced: bool,
+    },
+    /// The end is decided, and what is left is looked at. See [`Event::Reclaiming`].
+    Reclaiming {
+        awaits_launch: bool,
+    },
+    Completed,
+}
+
+/// The last run that was allowed to run, as the events tell it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RunStatus {
+    pub(crate) generation: ExecutionGeneration,
+    pub(crate) pid: i32,
+    /// Its output is complete, and nothing more is told about it ([`Event::Expired`]). Not that
+    /// its processes are gone: only [`Completion::reclaim`] tells that.
+    pub(crate) expired: bool,
+    pub(crate) end: Option<RunEnd>,
+}
+
+/// How a run ended, as the editor reported it. For display only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunEnd {
+    Exited(i64),
+    /// It ended while the session was being ended.
+    Stopped,
+}
+
+/// The state of a session: the fold of the events that were added to its queue, in their order.
+/// Output is not part of it: [`Event::Output`] does not change it, and how much output there is
+/// comes from the output itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SessionSnapshot {
+    /// How many events other than [`Event::Output`] are in this state. The `k`-th such event that
+    /// a front end takes is the one that made it `k`.
+    pub(crate) revision: u64,
+    pub(crate) phase: Phase,
+    /// The last run that was allowed to run.
+    pub(crate) run: Option<RunStatus>,
+    /// Only once the session is over.
+    pub(crate) completion: Option<Completion>,
+}
+
+impl Default for SessionSnapshot {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            phase: Phase::Preparing(PrepareStep::Checking),
+            run: None,
+            completion: None,
+        }
+    }
+}
+
+impl SessionSnapshot {
+    /// Takes `event` in. Nothing here can panic, so a lock around it is never left in between.
+    ///
+    /// Once the end was asked for, the phase never goes back to an earlier one: later events of a
+    /// run still update [`Self::run`].
+    pub(crate) fn apply(&mut self, event: &Event) {
+        if matches!(event, Event::Output { .. }) {
+            return;
+        }
+        self.revision = self.revision.saturating_add(1);
+        let generation = event_generation(event);
+        let run = self
+            .run
+            .as_mut()
+            .filter(|run| Some(run.generation) == generation);
+        let phase = match event {
+            Event::Preparing(step) => Phase::Preparing(*step),
+            Event::Note(_) | Event::Output { .. } => return,
+            Event::Published => Phase::WaitingForEditor,
+            Event::Claimed => Phase::StartingDebugger,
+            Event::Launching { generation } => Phase::Launching(*generation),
+            Event::Started { generation, pid } => {
+                self.run = Some(RunStatus {
+                    generation: *generation,
+                    pid: *pid,
+                    expired: false,
+                    end: None,
+                });
+                Phase::Running(*generation)
+            }
+            Event::Exited { exit_code, .. } => {
+                if let Some(run) = run {
+                    run.end = Some(RunEnd::Exited(*exit_code));
+                }
+                return;
+            }
+            Event::Stopped { .. } => {
+                if let Some(run) = run {
+                    run.end = Some(RunEnd::Stopped);
+                }
+                return;
+            }
+            Event::Expired { generation } => {
+                if let Some(run) = run {
+                    run.expired = true;
+                }
+                match self.phase {
+                    Phase::Launching(current) | Phase::Running(current)
+                        if current == *generation =>
+                    {
+                        Phase::BetweenRuns
+                    }
+                    _ => return,
+                }
+            }
+            Event::Stopping => Phase::Ending { forced: false },
+            Event::Forcing => Phase::Ending { forced: true },
+            Event::Reclaiming { awaits_launch, .. } => Phase::Reclaiming {
+                awaits_launch: *awaits_launch,
+            },
+            Event::Completed(completion) => {
+                self.completion = Some(completion.clone());
+                Phase::Completed
+            }
+        };
+        if phase.stage() >= self.phase.stage() {
+            self.phase = phase;
+        }
+    }
+}
+
+impl Phase {
+    /// How far towards the end: a phase is never followed by one with a lower stage.
+    fn stage(self) -> u8 {
+        match self {
+            Self::Preparing(_)
+            | Self::WaitingForEditor
+            | Self::StartingDebugger
+            | Self::Launching(_)
+            | Self::Running(_)
+            | Self::BetweenRuns => 0,
+            Self::Ending { forced: false } => 1,
+            Self::Ending { forced: true } => 2,
+            Self::Reclaiming { .. } => 3,
+            Self::Completed => 4,
+        }
+    }
+}
+
+/// The generation that an event is about.
+fn event_generation(event: &Event) -> Option<ExecutionGeneration> {
+    match event {
+        Event::Launching { generation }
+        | Event::Started { generation, .. }
+        | Event::Output { generation }
+        | Event::Expired { generation }
+        | Event::Exited { generation, .. }
+        | Event::Stopped { generation } => Some(*generation),
+        _ => None,
+    }
+}
+
 /// Why a debug session could not be prepared. Nothing was started.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DebuggerError {
     /// The platform or the language has no debugger support.
     Unsupported(String),
@@ -341,7 +568,12 @@ pub(crate) enum DebuggerError {
         output: String,
     },
     Cancelled,
-    Io(io::Error),
+    /// A file or directory could not be used. Only what tells the error is kept, so that the
+    /// error can be compared and passed on in an event.
+    Io {
+        kind: io::ErrorKind,
+        message: String,
+    },
 }
 
 impl fmt::Display for DebuggerError {
@@ -359,26 +591,22 @@ impl fmt::Display for DebuggerError {
                 write!(formatter, "{message}\n{}", output.trim_end())
             }
             Self::Cancelled => formatter.write_str("cancelled before the debugger started"),
-            Self::Io(error) => write!(formatter, "filesystem operation failed: {error}"),
+            Self::Io { message, .. } => write!(formatter, "filesystem operation failed: {message}"),
         }
     }
 }
 
-impl std::error::Error for DebuggerError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io(error) => Some(error),
-            _ => None,
-        }
-    }
-}
+impl std::error::Error for DebuggerError {}
 
 impl From<io::Error> for DebuggerError {
     fn from(error: io::Error) -> Self {
         if crate::attempt::io_error_is_clean_cancellation(&error) {
             Self::Cancelled
         } else {
-            Self::Io(error)
+            Self::Io {
+                kind: error.kind(),
+                message: error.to_string(),
+            }
         }
     }
 }
@@ -403,6 +631,192 @@ mod tests {
             assert!(invalid.parse::<Token>().is_err(), "{invalid:?}");
             assert!(serde_json::from_value::<Token>(invalid.into()).is_err());
         }
+    }
+
+    fn folded(events: &[Event]) -> SessionSnapshot {
+        let mut snapshot = SessionSnapshot::default();
+        events.iter().for_each(|event| snapshot.apply(event));
+        snapshot
+    }
+
+    const ONE: ExecutionGeneration = ExecutionGeneration(1);
+    const TWO: ExecutionGeneration = ExecutionGeneration(2);
+
+    fn completion() -> Completion {
+        Completion {
+            reason: EndReason::Finished,
+            reclaim: Reclaim::Reclaimed,
+        }
+    }
+
+    /// Every row of DBG2_DESIGN.md 5.6, in the order of a session with a Restart.
+    #[test]
+    fn the_state_follows_each_event() {
+        let started = |generation, pid| Event::Started { generation, pid };
+        let steps = [
+            (
+                Event::Preparing(PrepareStep::Checking),
+                Phase::Preparing(PrepareStep::Checking),
+            ),
+            (
+                Event::Note("warning".into()),
+                Phase::Preparing(PrepareStep::Checking),
+            ),
+            (
+                Event::Preparing(PrepareStep::WaitingForEarlier),
+                Phase::Preparing(PrepareStep::WaitingForEarlier),
+            ),
+            (
+                Event::Preparing(PrepareStep::Building),
+                Phase::Preparing(PrepareStep::Building),
+            ),
+            (Event::Published, Phase::WaitingForEditor),
+            (Event::Claimed, Phase::StartingDebugger),
+            (Event::Launching { generation: ONE }, Phase::Launching(ONE)),
+            (started(ONE, 7), Phase::Running(ONE)),
+            (Event::Output { generation: ONE }, Phase::Running(ONE)),
+            (Event::Expired { generation: ONE }, Phase::BetweenRuns),
+            (Event::Launching { generation: TWO }, Phase::Launching(TWO)),
+            (started(TWO, 8), Phase::Running(TWO)),
+            (
+                Event::Exited {
+                    generation: TWO,
+                    exit_code: 3,
+                },
+                Phase::Running(TWO),
+            ),
+            (Event::Stopping, Phase::Ending { forced: false }),
+            (Event::Forcing, Phase::Ending { forced: true }),
+            (
+                Event::Expired { generation: TWO },
+                Phase::Ending { forced: true },
+            ),
+            (
+                Event::Reclaiming {
+                    reason: EndReason::Finished,
+                    awaits_launch: true,
+                },
+                Phase::Reclaiming {
+                    awaits_launch: true,
+                },
+            ),
+            (Event::Completed(completion()), Phase::Completed),
+        ];
+        let mut snapshot = SessionSnapshot::default();
+        let mut revision = 0;
+        for (event, phase) in steps {
+            snapshot.apply(&event);
+            revision += u64::from(!matches!(event, Event::Output { .. }));
+            assert_eq!(
+                (snapshot.phase, snapshot.revision),
+                (phase, revision),
+                "{event:?}"
+            );
+        }
+        assert_eq!(
+            snapshot.run,
+            Some(RunStatus {
+                generation: TWO,
+                pid: 8,
+                expired: true,
+                end: Some(RunEnd::Exited(3)),
+            })
+        );
+        assert_eq!(snapshot.completion, Some(completion()));
+    }
+
+    /// What is decided to end never goes back, but the run still takes what is said about it.
+    #[test]
+    fn an_end_never_goes_back_to_an_earlier_phase() {
+        let running = [
+            Event::Published,
+            Event::Claimed,
+            Event::Launching { generation: ONE },
+            Event::Started {
+                generation: ONE,
+                pid: 7,
+            },
+        ];
+        let later = [
+            Event::Launching { generation: TWO },
+            Event::Started {
+                generation: TWO,
+                pid: 8,
+            },
+            Event::Expired { generation: TWO },
+            Event::Published,
+            Event::Preparing(PrepareStep::Building),
+        ];
+        let ends = [
+            (vec![Event::Stopping], Phase::Ending { forced: false }),
+            (
+                vec![Event::Stopping, Event::Forcing],
+                Phase::Ending { forced: true },
+            ),
+            (
+                vec![Event::Reclaiming {
+                    reason: EndReason::Requested,
+                    awaits_launch: false,
+                }],
+                Phase::Reclaiming {
+                    awaits_launch: false,
+                },
+            ),
+            (vec![Event::Completed(completion())], Phase::Completed),
+        ];
+        for (end, phase) in ends {
+            let mut snapshot = folded(&running);
+            end.iter().for_each(|event| snapshot.apply(event));
+            for event in &later {
+                snapshot.apply(event);
+                assert_eq!(snapshot.phase, phase, "{event:?} after {end:?}");
+            }
+            // Less of an end, too.
+            for event in [Event::Stopping, Event::Forcing] {
+                let before = snapshot.phase;
+                snapshot.apply(&event);
+                assert!(
+                    snapshot.phase.stage() >= before.stage(),
+                    "{event:?} after {end:?}"
+                );
+            }
+            assert_eq!(
+                snapshot.run.unwrap().generation,
+                TWO,
+                "the run is still told"
+            );
+        }
+        // The end of a run that is not the last one that started changes nothing.
+        let mut snapshot = folded(&running);
+        snapshot.apply(&Event::Stopped { generation: TWO });
+        snapshot.apply(&Event::Expired { generation: TWO });
+        assert_eq!(snapshot.phase, Phase::Running(ONE));
+        assert_eq!(snapshot.run.unwrap().end, None);
+        assert!(!snapshot.run.unwrap().expired);
+        // A run that never started: its expiry ends its launch.
+        let mut snapshot = folded(&running[..3]);
+        snapshot.apply(&Event::Expired { generation: ONE });
+        assert_eq!((snapshot.phase, snapshot.run), (Phase::BetweenRuns, None));
+    }
+
+    #[test]
+    fn errors_keep_what_they_say_and_compare() {
+        let error = DebuggerError::from(io::Error::new(io::ErrorKind::NotFound, "gone"));
+        assert_eq!(
+            error,
+            DebuggerError::Io {
+                kind: io::ErrorKind::NotFound,
+                message: "gone".into()
+            }
+        );
+        assert_eq!(error.to_string(), "filesystem operation failed: gone");
+        let reason = EndReason::NotPrepared(error.clone());
+        assert!(reason.is_failure());
+        assert_eq!(reason.to_string(), error.to_string());
+        assert_eq!(
+            EndReason::NotPrepared(DebuggerError::Cancelled).to_string(),
+            "cancelled before the debugger started"
+        );
     }
 
     #[test]

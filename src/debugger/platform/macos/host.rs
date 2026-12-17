@@ -29,7 +29,7 @@ use crate::debugger::types::{AdapterInstanceId, EditorInstanceId, EditorStart, N
 /// How long the launch hook may take at least to finish a launch that is already under way.
 /// Ending the adapter in that moment could leave a program that nobody recorded. It gets the
 /// rest of the time that the owner gave the launch, if that is longer (R3-1 of DBG1_REVIEW_R3.md).
-const LAUNCH_GRACE: Duration = Duration::from_secs(3);
+pub(in crate::debugger) const LAUNCH_GRACE: Duration = Duration::from_secs(3);
 
 /// How long the launch hook may take to end a program through the debugger. A debug server
 /// that is killed instead leaves the program it traces as a zombie.

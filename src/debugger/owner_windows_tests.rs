@@ -320,9 +320,12 @@ impl Fixture {
         program
     }
 
+    /// The next event other than [`Event::Output`], which says only that output may have come.
     fn event(&self) -> Event {
         until("an event", || {
-            self.handle.next_event(Duration::from_millis(10))
+            self.handle
+                .next_event(Duration::from_millis(10))
+                .filter(|event| !matches!(event, Event::Output { .. }))
         })
     }
 
@@ -589,6 +592,10 @@ fn what_was_found_out_about_a_program_belongs_to_its_record_alone() {
 fn a_session_runs_and_is_removed_once_its_job_is_proved_to_be_empty() {
     let _quiet = quiet();
     let mut fixture = Fixture::new(limits());
+    assert_eq!(
+        fixture.event(),
+        Event::Preparing(crate::debugger::types::PrepareStep::Checking)
+    );
     assert_eq!(fixture.event(), Event::Published);
     fixture.claim();
     assert_eq!(fixture.event(), Event::Claimed);
@@ -596,6 +603,7 @@ fn a_session_runs_and_is_removed_once_its_job_is_proved_to_be_empty() {
     let mut host = fixture.host(1);
     let mut program = fixture.run(&mut host, 1);
     let first = ExecutionGeneration::FIRST;
+    assert_eq!(fixture.event(), Event::Launching { generation: first });
     assert_eq!(
         fixture.event(),
         Event::Started {

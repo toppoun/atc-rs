@@ -9,8 +9,9 @@
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::io;
-use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -24,7 +25,7 @@ use super::bridge::{
     AdapterStarted, Failed, FileReference, Grant, GuardRecord, Launched, Left, SessionRecord,
     Unguarded,
 };
-use super::output::{OutputChunk, Outputs};
+use super::output::{OutputChunk, Outputs, Progress};
 use super::platform::{self, EndEvidence, FileLock, is_locked};
 #[cfg(target_os = "macos")]
 use super::platform::{Sinks, guard, host};
@@ -36,7 +37,8 @@ use super::session::{Action, Input, Limits, Session};
 use super::store::{PrivateDir, SessionDir, Store};
 use super::types::{
     AdapterInstanceId, Completion, DebuggerError, EditorInstanceId, EditorStart, EndReason, Event,
-    ExecutionGeneration, Nonce, Reclaim, RequestNumber, SessionId, StartRequest, Stream,
+    ExecutionGeneration, Nonce, PrepareStep, Reclaim, RequestNumber, SessionId, SessionSnapshot,
+    StartRequest, Stream,
 };
 #[cfg(target_os = "macos")]
 use super::wording::SYSTEM;
@@ -64,60 +66,150 @@ const EARLIER_LIMIT: Duration = Duration::from_secs(10);
 
 const EARLIER_POLL: Duration = Duration::from_millis(100);
 
-/// Prepares a session, publishes its request, and starts its owner.
+/// Notes for the user that are a step of their own ([`PrepareStep::WaitingForEarlier`]).
+const WAITING_FOR_EARLIER: &str = "waiting for an earlier debug session to end";
+
+/// Starts a session: a thread of its own prepares it, publishes its request, and then owns it
+/// until it is over. Returns at once, without waiting for any of that; what happens comes as
+/// events, and a failure of the preparation as [`EndReason::NotPrepared`].
 ///
-/// Blocks while the program is built. `notify` receives notes for the user. Nothing is
-/// left behind when this fails.
-pub(crate) fn start(
-    request: &StartRequest,
-    is_cancelled: &dyn Fn() -> bool,
-    notify: &mut dyn FnMut(&str),
-) -> Result<SessionHandle, DebuggerError> {
-    let kind = adapter::select(request.target.source.language())?;
-    let (base, components) = crate::paths::debugger_state_location().map_err(io::Error::other)?;
-    start_with(request, kind, &base, components, is_cancelled, notify)
+/// `wake` is called from yet another thread whenever events were added, never while anything
+/// of the session is locked, and never twice at once. It may block or panic without holding up
+/// the session (DBG2_DESIGN.md 5.7). Fails only when a thread cannot be started.
+pub(crate) fn start(request: StartRequest, wake: Option<Wake>) -> io::Result<SessionHandle> {
+    spawn(request, wake, Limits::default(), |request, preparation| {
+        let kind =
+            adapter::select(request.target.source.language()).map_err(Unprepared::nothing)?;
+        let (base, components) = crate::paths::debugger_state_location()
+            .map_err(|error| Unprepared::nothing(io::Error::other(error).into()))?;
+        prepare_at(request, kind, &base, components, preparation)
+    })
 }
 
 /// [`start`] with `kind`, whatever `adapter::select` would choose, and the state directory in
-/// `base`. Only `start` and tests use it: tests give their own state directory here.
+/// `base`. Only tests use it.
+#[cfg(test)]
 fn start_with(
+    request: StartRequest,
+    kind: adapter::AdapterKind,
+    base: std::path::PathBuf,
+    components: &'static [&'static str],
+    wake: Option<Wake>,
+) -> io::Result<SessionHandle> {
+    spawn(
+        request,
+        wake,
+        Limits::default(),
+        move |request, preparation| prepare_at(request, kind, &base, components, preparation),
+    )
+}
+
+/// Called after events were added. See [`start`].
+pub(crate) type Wake = Box<dyn FnMut() + Send>;
+
+/// What a session is owned with once its request is published.
+struct Prepared {
+    store: Store,
+    id: SessionId,
+    directory: SessionDir,
+    locks: Locks,
+    launch: Launch,
+    /// The jobs, the ledger, and the permissions of a session on Windows. Made before the request
+    /// is published, because nothing may fail without an owner after that.
+    #[cfg(windows)]
+    windows: windows::State,
+}
+
+/// A session whose request was not published, and what is left of it.
+struct Unprepared {
+    error: DebuggerError,
+    reclaim: Reclaim,
+}
+
+impl Unprepared {
+    /// Before the session was made.
+    fn nothing(error: DebuggerError) -> Self {
+        Self {
+            error,
+            reclaim: Reclaim::NotStarted { files: None },
+        }
+    }
+}
+
+/// What the preparation tells, and whether it is to stop.
+struct Preparation<'a> {
+    cancelled: &'a AtomicBool,
+    events: &'a Publisher,
+}
+
+impl Preparation<'_> {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    fn step(&self, step: PrepareStep) {
+        self.events.send(Event::Preparing(step));
+    }
+
+    fn note(&self, note: &str) {
+        if note == WAITING_FOR_EARLIER {
+            self.step(PrepareStep::WaitingForEarlier);
+        } else {
+            self.events.send(Event::Note(note.to_owned()));
+        }
+    }
+}
+
+/// Checks what the session needs, makes it in the state directory in `base`, builds the program,
+/// and publishes the request. When this fails, nothing was published, and what was made of the
+/// session is removed again.
+fn prepare_at(
     request: &StartRequest,
     kind: adapter::AdapterKind,
     base: &std::path::Path,
     components: &'static [&'static str],
-    is_cancelled: &dyn Fn() -> bool,
-    notify: &mut dyn FnMut(&str),
-) -> Result<SessionHandle, DebuggerError> {
-    let resolved = prepare::resolve(request)?;
+    preparation: &Preparation<'_>,
+) -> Result<Prepared, Unprepared> {
+    let is_cancelled = || preparation.is_cancelled();
+    let mut notify = |note: &str| preparation.note(note);
+    let resolved = prepare::resolve(request).map_err(Unprepared::nothing)?;
     // Paths that the tools cannot use are refused before anything is made (DBG1_WINDOWS_SPEC.md 7).
-    let tools = prepare::tool_paths(&resolved)?;
+    let tools = prepare::tool_paths(&resolved).map_err(Unprepared::nothing)?;
     #[cfg(target_os = "macos")]
-    for warning in adapter::check_environment(kind)? {
+    for warning in adapter::check_environment(kind).map_err(Unprepared::nothing)? {
         notify(&warning);
     }
     #[cfg(windows)]
-    let gdb = adapter::check_environment(kind, &request.runner.cpp_compiler, is_cancelled)?;
+    let gdb = adapter::check_environment(kind, &request.runner.cpp_compiler, &is_cancelled)
+        .map_err(Unprepared::nothing)?;
     #[cfg(windows)]
     gdb.warnings.iter().for_each(|warning| notify(warning));
     // Before anything is made: a configuration that is not supported is never let in (S-9).
     #[cfg(windows)]
-    let account = windows::supported_account()?;
-    let store = Store::open_at(base, components)?;
+    let account = windows::supported_account().map_err(Unprepared::nothing)?;
+    let store =
+        Store::open_at(base, components).map_err(|error| Unprepared::nothing(error.into()))?;
     #[cfg(windows)]
-    windows::check_store_for_tools(&store)?;
+    windows::check_store_for_tools(&store).map_err(Unprepared::nothing)?;
     editor::check(
         &store.editors,
         &tools.contest_directory,
         platform::process_number_in_use,
         editor::is_installed,
     )
-    .map_err(DebuggerError::Editor)?;
+    .map_err(|error| Unprepared::nothing(DebuggerError::Editor(error)))?;
 
     #[cfg(target_os = "macos")]
-    let (session, directory, locks) = begin(&store, EARLIER_LIMIT, is_cancelled, notify)?;
+    let begun = begin(&store, EARLIER_LIMIT, &is_cancelled, &mut notify);
     #[cfg(windows)]
-    let (session, directory, locks) =
-        windows::begin(&store, &account, EARLIER_LIMIT, is_cancelled, notify)?;
+    let begun = windows::begin(&store, &account, EARLIER_LIMIT, &is_cancelled, &mut notify);
+    let (session, directory, locks) = begun.map_err(Unprepared::nothing)?;
+    preparation.step(PrepareStep::Building);
+    #[cfg(windows)]
+    let windows = match windows::State::new(&directory) {
+        Ok(state) => state,
+        Err(error) => return Err(unpublished(error.into(), &store, directory, locks)),
+    };
     let checked = Checked {
         kind,
         resolved: &resolved,
@@ -131,34 +223,64 @@ fn start_with(
         &store,
         &session,
         &directory,
-        is_cancelled,
-        notify,
+        &is_cancelled,
+        &mut notify,
     );
     match launch {
-        Ok(launch) => Ok(Owner::spawn(
+        Ok(launch) => Ok(Prepared {
             store,
-            session,
+            id: session,
             directory,
             locks,
             launch,
-            Limits::default(),
-        )?),
-        Err(error) => {
-            #[cfg(target_os = "macos")]
-            let removed = {
-                drop(directory);
-                remove_session(&store, &session, locks)
-            };
-            // Nothing was permitted, so the record says that nothing was started.
             #[cfg(windows)]
-            let removed = windows::remove_unused(&store, directory, locks);
-            if let Err(error) = removed {
-                notify(&format!(
-                    "the files of the session could not be removed: {error}"
-                ));
-            }
-            Err(error)
+            windows,
+        }),
+        Err(error) => {
+            #[cfg(windows)]
+            drop(windows);
+            #[cfg(target_os = "macos")]
+            return Err(unpublished(error, &store, &session, directory, locks));
+            #[cfg(windows)]
+            return Err(unpublished(error, &store, directory, locks));
         }
+    }
+}
+
+/// Removes a session whose request was not published, so that none of it was started.
+#[cfg(target_os = "macos")]
+fn unpublished(
+    error: DebuggerError,
+    store: &Store,
+    session: &SessionId,
+    directory: SessionDir,
+    locks: Locks,
+) -> Unprepared {
+    drop(directory);
+    let removed = remove_session(store, session, locks);
+    Unprepared {
+        error,
+        reclaim: Reclaim::NotStarted {
+            files: removed.err().map(|error| error.to_string()),
+        },
+    }
+}
+
+/// Removes a session whose request was not published, so that nothing was permitted in it: the
+/// record says that nothing was started.
+#[cfg(windows)]
+fn unpublished(
+    error: DebuggerError,
+    store: &Store,
+    directory: SessionDir,
+    locks: Locks,
+) -> Unprepared {
+    let removed = windows::remove_unused(store, directory, locks);
+    Unprepared {
+        error,
+        reclaim: Reclaim::NotStarted {
+            files: removed.err().map(|error| error.to_string()),
+        },
     }
 }
 
@@ -300,7 +422,7 @@ fn begin(
             return Err(DebuggerError::Busy(obstacle.reason));
         }
         if !std::mem::replace(&mut told, true) {
-            notify("waiting for an earlier debug session to end");
+            notify(WAITING_FOR_EARLIER);
         }
         std::thread::sleep(EARLIER_POLL);
     }
@@ -815,50 +937,68 @@ enum Command {
     End { force: bool },
 }
 
-/// A running session. Dropping it ends the session and waits until that is done.
+/// A session from its start to its end. Dropping it forces the end and waits until that is done,
+/// which can take long while something of the session runs: a front end keeps it until
+/// [`Event::Completed`], or drops it elsewhere than on a thread that must not wait.
 pub(crate) struct SessionHandle {
-    commands: Sender<Command>,
-    events: Receiver<Event>,
+    // The CLI follows the events; the TUI asks for these (DBG4).
+    #[cfg_attr(not(test), allow(dead_code))]
+    request: StartRequest,
+    end: EndHandle,
+    shared: Arc<Shared>,
     outputs: Arc<Outputs>,
     thread: Option<JoinHandle<()>>,
 }
 
-/// Ends a session from another thread.
+/// Ends a session from another thread. While the session is prepared, both ways cancel it.
+/// It never reaches another session.
 #[derive(Clone)]
-pub(crate) struct EndHandle(Sender<Command>);
+pub(crate) struct EndHandle {
+    commands: Sender<Command>,
+    /// Looked at by the preparation. What comes after the last look is a command for the owner,
+    /// so that neither side of the publication of the request misses it.
+    cancelled: Arc<AtomicBool>,
+}
 
 impl EndHandle {
     /// Asks the editor to end the debug session; it is ended without the editor when that
     /// takes too long.
     pub(crate) fn end(&self) {
-        let _ = self.0.send(Command::End { force: false });
+        self.cancelled.store(true, Ordering::SeqCst);
+        let _ = self.commands.send(Command::End { force: false });
     }
 
     /// Ends the adapter and the program now, without the editor.
     pub(crate) fn force(&self) {
-        let _ = self.0.send(Command::End { force: true });
+        self.cancelled.store(true, Ordering::SeqCst);
+        let _ = self.commands.send(Command::End { force: true });
     }
 }
 
 impl SessionHandle {
     pub(crate) fn end_handle(&self) -> EndHandle {
-        EndHandle(self.commands.clone())
+        self.end.clone()
     }
 
-    /// The next event, or `None` after `timeout`. [`Event::Completed`] is the last one.
+    /// What this session debugs. It never changes.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn request(&self) -> &StartRequest {
+        &self.request
+    }
+
+    /// The state of the session. It includes every event that [`Self::next_event`] has returned,
+    /// and maybe some that it has not returned yet.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn snapshot(&self) -> SessionSnapshot {
+        self.notice_an_unexpected_end();
+        self.shared.lock().snapshot.clone()
+    }
+
+    /// The next event, or `None` after `timeout`. [`Event::Completed`] is the last one, exactly
+    /// once.
     pub(crate) fn next_event(&self, timeout: Duration) -> Option<Event> {
-        match self.events.recv_timeout(timeout) {
-            Ok(event) => Some(event),
-            Err(RecvTimeoutError::Timeout) => None,
-            // The owner always completes; this covers a panic in it.
-            Err(RecvTimeoutError::Disconnected) => Some(Event::Completed(Completion {
-                reason: EndReason::Failed("the debug session stopped unexpectedly".into()),
-                reclaim: Reclaim::Unconfirmed {
-                    directory: None,
-                    detail: "the owner of the session ended without a result".into(),
-                },
-            })),
-        }
+        self.notice_an_unexpected_end();
+        self.shared.take(timeout)
     }
 
     /// A copy of at most `max` retained bytes from `offset`. `None` when the output of this
@@ -877,15 +1017,218 @@ impl SessionHandle {
                 .read_from(offset, max),
         )
     }
+
+    /// The session thread completes even when it panics. Should it have ended without that, the
+    /// session is completed here.
+    fn notice_an_unexpected_end(&self) {
+        if self.thread.as_ref().is_some_and(JoinHandle::is_finished) {
+            self.shared.abandon();
+        }
+    }
 }
 
 impl Drop for SessionHandle {
     fn drop(&mut self) {
-        let _ = self.commands.send(Command::End { force: true });
+        self.end.force();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
     }
+}
+
+/// What a session and its handle share: the state and the events that were not taken yet. They
+/// change together under one lock, in the order of the events, and nothing waits under it.
+#[derive(Default)]
+struct Shared {
+    state: Mutex<Published>,
+    added: Condvar,
+}
+
+#[derive(Default)]
+struct Published {
+    snapshot: SessionSnapshot,
+    events: VecDeque<Event>,
+    /// The generations of the [`Event::Output`]s in `events`: at most one of each.
+    output: Vec<ExecutionGeneration>,
+    /// [`Event::Completed`] was added. Nothing follows it.
+    completed: bool,
+}
+
+impl Shared {
+    /// The lock is never held while something can panic, but a panic elsewhere must not hide the
+    /// end of a session either.
+    fn lock(&self) -> MutexGuard<'_, Published> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Adds `event` to the state and to the queue. Returns whether it was added: an
+    /// [`Event::Output`] that is in the queue already says all that this one would, and nothing
+    /// follows [`Event::Completed`].
+    fn add(&self, event: Event) -> bool {
+        let mut published = self.lock();
+        if published.completed {
+            return false;
+        }
+        match &event {
+            Event::Output { generation } if published.output.contains(generation) => {
+                return false;
+            }
+            Event::Output { generation } => published.output.push(*generation),
+            Event::Completed(_) => published.completed = true,
+            _ => {}
+        }
+        published.snapshot.apply(&event);
+        published.events.push_back(event);
+        drop(published);
+        self.added.notify_all();
+        true
+    }
+
+    fn take(&self, timeout: Duration) -> Option<Event> {
+        let deadline = Instant::now().checked_add(timeout);
+        let mut published = self.lock();
+        loop {
+            if let Some(event) = published.events.pop_front() {
+                if let Event::Output { generation } = &event {
+                    published.output.retain(|pending| pending != generation);
+                }
+                return Some(event);
+            }
+            let left = match deadline {
+                Some(deadline) => deadline.saturating_duration_since(Instant::now()),
+                None => Duration::MAX,
+            };
+            if left.is_zero() {
+                return None;
+            }
+            published = self
+                .added
+                .wait_timeout(published, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    /// Completes a session whose thread ended without doing so: it panicked. Whether its processes
+    /// are gone is not known, and its files stay for the next sweep. Returns whether this
+    /// completed it.
+    fn abandon(&self) -> bool {
+        self.add(Event::Completed(Completion {
+            reason: EndReason::Failed("the debug session stopped unexpectedly".into()),
+            reclaim: Reclaim::Unconfirmed {
+                directory: None,
+                detail: "the owner of the session ended without a result".into(),
+            },
+        }))
+    }
+}
+
+/// How the session thread adds events: it never waits for the front end.
+#[derive(Clone)]
+struct Publisher {
+    shared: Arc<Shared>,
+    /// Holds at most one wake-up: one that is not taken yet stands for all after it. Closed when
+    /// the session thread ends, which ends the thread that calls `wake`.
+    wake: Option<SyncSender<()>>,
+}
+
+impl Publisher {
+    fn send(&self, event: Event) {
+        if self.shared.add(event)
+            && let Some(wake) = &self.wake
+        {
+            // Full: a wake-up is pending already. Disconnected: `wake` panicked.
+            let _ = wake.try_send(());
+        }
+    }
+}
+
+/// Completes the session if its thread ends without that, also by a panic: this is dropped last.
+struct Departure(Publisher);
+
+impl Drop for Departure {
+    fn drop(&mut self) {
+        if self.0.shared.abandon()
+            && let Some(wake) = &self.0.wake
+        {
+            let _ = wake.try_send(());
+        }
+    }
+}
+
+/// Starts the thread that calls `wake` for the session, once for every wake-up that it takes.
+/// The session thread is never held up by it: a `wake` that blocks keeps only this thread, which
+/// nothing waits for; one that panics is not called again.
+fn waker(mut wake: Wake) -> io::Result<SyncSender<()>> {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("debugger-wake".into())
+        .spawn(move || {
+            while receiver.recv().is_ok() {
+                let woken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut wake));
+                if woken.is_err() {
+                    return;
+                }
+            }
+        })?;
+    Ok(sender)
+}
+
+/// Starts the thread of a session, which runs `prepare` and then owns the session that it made.
+/// The entry that tests use to give their own preparation.
+fn spawn(
+    request: StartRequest,
+    wake: Option<Wake>,
+    limits: Limits,
+    prepare: impl FnOnce(&StartRequest, &Preparation<'_>) -> Result<Prepared, Unprepared>
+    + Send
+    + 'static,
+) -> io::Result<SessionHandle> {
+    let (commands, received) = mpsc::channel();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let shared = Arc::new(Shared::default());
+    let outputs = Arc::new(Outputs::default());
+    let publisher = Publisher {
+        shared: Arc::clone(&shared),
+        wake: wake.map(waker).transpose()?,
+    };
+    let thread = {
+        let request = request.clone();
+        let cancelled = Arc::clone(&cancelled);
+        let outputs = Arc::clone(&outputs);
+        std::thread::Builder::new()
+            .name("debugger-session".into())
+            .spawn(move || {
+                let _departure = Departure(publisher.clone());
+                publisher.send(Event::Preparing(PrepareStep::Checking));
+                let preparation = Preparation {
+                    cancelled: &cancelled,
+                    events: &publisher,
+                };
+                match prepare(&request, &preparation) {
+                    Ok(prepared) => {
+                        publisher.send(Event::Published);
+                        Owner::new(prepared, publisher, received, outputs, limits).run();
+                    }
+                    Err(Unprepared { error, reclaim }) => {
+                        publisher.send(Event::Completed(Completion {
+                            reason: EndReason::NotPrepared(error),
+                            reclaim,
+                        }));
+                    }
+                }
+            })?
+    };
+    Ok(SessionHandle {
+        request,
+        end: EndHandle {
+            commands,
+            cancelled,
+        },
+        shared,
+        outputs,
+        thread: Some(thread),
+    })
 }
 
 struct Owner {
@@ -896,8 +1239,14 @@ struct Owner {
     launch: Launch,
     state: Session,
     commands: Receiver<Command>,
-    events: Sender<Event>,
+    events: Publisher,
     outputs: Arc<Outputs>,
+    /// The run whose output the front end is told about, and how far its streams were when it
+    /// was told last ([`Event::Output`]). From its start until it expires.
+    watched: Option<(ExecutionGeneration, [Progress; 2])>,
+    /// A run whose permission could not be published. Nothing is told about it after it was
+    /// prepared: it never started, whatever the session thinks (DBG2_DESIGN.md 5.7, 8).
+    unpermitted: Option<ExecutionGeneration>,
     #[cfg(target_os = "macos")]
     sinks: Option<(ExecutionGeneration, Sinks)>,
     /// The jobs, the ledger, and the permissions of a session on Windows.
@@ -935,32 +1284,35 @@ struct Finished {
 }
 
 impl Owner {
-    fn spawn(
-        store: Store,
-        id: SessionId,
-        directory: SessionDir,
-        locks: Locks,
-        launch: Launch,
+    /// The owner of a session whose request was just published.
+    fn new(
+        prepared: Prepared,
+        events: Publisher,
+        commands: Receiver<Command>,
+        outputs: Arc<Outputs>,
         limits: Limits,
-    ) -> io::Result<SessionHandle> {
-        let (command_tx, command_rx) = mpsc::channel();
-        let (event_tx, event_rx) = mpsc::channel();
-        let outputs = Arc::new(Outputs::default());
-        #[cfg(windows)]
-        let windows = windows::State::new(&directory)?;
-        let _ = event_tx.send(Event::Published);
-        #[cfg(target_os = "macos")]
-        let launch_limit = limits.launch;
-        let owner = Self {
+    ) -> Self {
+        let Prepared {
+            store,
+            id,
+            directory,
+            locks,
+            launch,
+            #[cfg(windows)]
+            windows,
+        } = prepared;
+        Self {
             store,
             state: Session::new(id.clone(), limits, launch.restarts(), Instant::now()),
             id,
             directory,
             locks,
             launch,
-            commands: command_rx,
-            events: event_tx,
-            outputs: Arc::clone(&outputs),
+            commands,
+            events,
+            outputs,
+            watched: None,
+            unpermitted: None,
             #[cfg(target_os = "macos")]
             sinks: None,
             #[cfg(windows)]
@@ -972,38 +1324,41 @@ impl Owner {
             requests: Requests::default(),
             launches: Vec::new(),
             #[cfg(target_os = "macos")]
-            launch_limit,
+            launch_limit: limits.launch,
+        }
+    }
+
+    /// Starts the owner of a session that the caller made and published, as if it had been
+    /// prepared: tests leave the build out.
+    #[cfg(test)]
+    fn spawn(
+        store: Store,
+        id: SessionId,
+        directory: SessionDir,
+        locks: Locks,
+        launch: Launch,
+        limits: Limits,
+    ) -> io::Result<SessionHandle> {
+        #[cfg(windows)]
+        let windows = windows::State::new(&directory)?;
+        let prepared = Prepared {
+            store,
+            id,
+            directory,
+            locks,
+            launch,
+            #[cfg(windows)]
+            windows,
         };
-        let thread = std::thread::Builder::new()
-            .name("debugger-session".into())
-            .spawn(move || owner.run())?;
-        Ok(SessionHandle {
-            commands: command_tx,
-            events: event_rx,
-            outputs,
-            thread: Some(thread),
+        spawn(tests_support::request(), None, limits, move |_, _| {
+            Ok(prepared)
         })
     }
 
     fn run(mut self) {
         loop {
-            let mut inputs = VecDeque::new();
-            while let Ok(Command::End { force }) = self.commands.try_recv() {
-                inputs.push_back(Input::End { force });
-            }
-            if let Err(error) = self.collect(&mut inputs) {
-                inputs.push_back(requests::files_unusable(&error));
-            }
-            inputs.push_back(Input::Tick);
-            while let Some(input) = inputs.pop_front() {
-                for action in self.state.handle(input, Instant::now()) {
-                    if let Action::Finish(reason) = action {
-                        return self.finish(reason);
-                    }
-                    if let Err(failed) = self.perform(action) {
-                        inputs.push_front(failed);
-                    }
-                }
+            if let Some(reason) = self.look() {
+                return self.finish(reason);
             }
             // A command ends the pause early.
             if let Ok(Command::End { force }) = self.commands.recv_timeout(POLL) {
@@ -1017,23 +1372,54 @@ impl Owner {
         }
     }
 
+    /// Looks once at what happened and carries out what the session decides. Returns why the
+    /// session ended, once it has: nothing is carried out after that.
+    fn look(&mut self) -> Option<EndReason> {
+        let mut inputs = VecDeque::new();
+        while let Ok(Command::End { force }) = self.commands.try_recv() {
+            inputs.push_back(Input::End { force });
+        }
+        if let Err(error) = self.collect(&mut inputs) {
+            inputs.push_back(requests::files_unusable(&error));
+        }
+        inputs.push_back(Input::Tick);
+        while let Some(input) = inputs.pop_front() {
+            for action in self.state.handle(input, Instant::now()) {
+                if let Action::Finish(reason) = action {
+                    return Some(reason);
+                }
+                if let Err(failed) = self.perform(action) {
+                    inputs.push_front(failed);
+                }
+            }
+        }
+        self.look_at_output();
+        None
+    }
+
     /// Reads what the editor, the host, and the hook wrote since the last time.
     fn collect(&mut self, inputs: &mut VecDeque<Input>) -> io::Result<()> {
         // What the editor says is read first and handled after its causes: it reports a
         // failure of the adapter, the hook, or the guard only after that happened.
         let notices = self.notices.read(&self.directory)?;
-        let adapters_from = inputs.len();
-        let finished = self.collect_adapters(inputs)?;
-        // A host registers only after it read the claim, so the claim is looked for after the
-        // adapters: it is then never missing next to the first of them. The session hears of it
-        // first, because it ignores a claim that comes after an adapter.
-        self.collect_claim(inputs, adapters_from)?;
+        let finished = self.collect_attachment(inputs, &mut || {})?;
         // The editor writes a notice before it acts on the adapter, so the reason why an adapter
         // ended can only have been written by now. What came after its end is in there too.
         let late = match finished.is_empty() {
             true => Vec::new(),
             false => self.notices.read(&self.directory)?,
         };
+        // A Stop is known from now on, although its notice is handled after its causes: no
+        // program that the hook reports below gets the permission to run any more.
+        inputs.extend(
+            notices
+                .iter()
+                .chain(&late)
+                .filter(|notice| notice.event == EditorEvent::Disconnecting)
+                .map(|notice| Input::StopNoticed {
+                    start: notice.start,
+                }),
+        );
         self.collect_settling(inputs);
         self.collect_launch(inputs)?;
         #[cfg(windows)]
@@ -1067,6 +1453,23 @@ impl Owner {
             Restarts::WithinAdapter => inputs.extend(finished.into_iter().chain(late)),
         }
         Ok(())
+    }
+
+    /// Reports new and ended adapters, and the claim. `between` comes between the two looks: only
+    /// tests do something there.
+    fn collect_attachment(
+        &mut self,
+        inputs: &mut VecDeque<Input>,
+        between: &mut dyn FnMut(),
+    ) -> io::Result<Vec<Finished>> {
+        let adapters_from = inputs.len();
+        let finished = self.collect_adapters(inputs)?;
+        between();
+        // A host registers only after it read the claim, so the claim is looked for after the
+        // adapters: it is then never missing next to the first of them. The session hears of it
+        // first, because it ignores a claim that comes after an adapter.
+        self.collect_claim(inputs, adapters_from)?;
+        Ok(finished)
     }
 
     /// Looks for the claim, or else for refusals, until the session is claimed. A claim goes in
@@ -1272,22 +1675,26 @@ impl Owner {
         match action {
             Action::Prepare(request) => {
                 let generation = request.generation;
-                if let Err(error) = self.prepare(&request) {
-                    #[cfg(target_os = "macos")]
-                    let message = format!("the output streams could not be prepared: {error}");
-                    #[cfg(windows)]
-                    let message = format!("the run could not be prepared: {error}");
-                    let _ = self.answer(
-                        RequestNumber(generation.0),
-                        &request,
-                        ReadyAnswer::Refused {
-                            message: message.clone(),
-                        },
-                    );
-                    return Err(Input::PreparationFailed {
-                        generation,
-                        message,
-                    });
+                match self.prepare(&request) {
+                    // Only once the permission is published.
+                    Ok(()) => self.notify(Event::Launching { generation }),
+                    Err(error) => {
+                        #[cfg(target_os = "macos")]
+                        let message = format!("the output streams could not be prepared: {error}");
+                        #[cfg(windows)]
+                        let message = format!("the run could not be prepared: {error}");
+                        let _ = self.answer(
+                            RequestNumber(generation.0),
+                            &request,
+                            ReadyAnswer::Refused {
+                                message: message.clone(),
+                            },
+                        );
+                        return Err(Input::PreparationFailed {
+                            generation,
+                            message,
+                        });
+                    }
                 }
             }
             Action::Refuse {
@@ -1316,15 +1723,13 @@ impl Owner {
                     sinks.unlink();
                 }
                 self.remember_launch(generation, &["launched", "guard"]);
-                self.go(generation, nonce, true, String::new())
-                    .map_err(failed)?;
+                self.permit(generation, nonce).map_err(failed)?;
             }
             // The program was found in the job of its adapter instead of a guard.
             #[cfg(windows)]
             Action::Proceed { generation, nonce } => {
                 self.remember_launch(generation, &["launched"]);
-                self.go(generation, nonce, true, String::new())
-                    .map_err(failed)?;
+                self.permit(generation, nonce).map_err(failed)?;
             }
             Action::Deny {
                 generation,
@@ -1343,9 +1748,7 @@ impl Owner {
                     .remove_file(&format!("{}.json", self.id));
             }
             Action::ReleaseOwnership => self.locks.owner = None,
-            Action::Notify(event) => {
-                let _ = self.events.send(event);
-            }
+            Action::Notify(event) => self.notify(event),
             Action::Finish(_) => unreachable!("the caller handles the end"),
         }
         Ok(())
@@ -1394,6 +1797,56 @@ impl Owner {
         )
     }
 
+    /// Lets the program of `generation` run. When that cannot be published, the session goes on
+    /// as if it ran, but ends at once: what it then tells of that run is not passed on, so that
+    /// nothing says it started.
+    fn permit(&mut self, generation: ExecutionGeneration, nonce: Nonce) -> io::Result<()> {
+        let permitted = self.go(generation, nonce, true, String::new());
+        if permitted.is_err() {
+            self.unpermitted = Some(generation);
+        }
+        permitted
+    }
+
+    /// Passes an event of the session on, in its order.
+    fn notify(&mut self, event: Event) {
+        match event {
+            Event::Started { generation, .. }
+            | Event::Exited { generation, .. }
+            | Event::Stopped { generation }
+                if self.unpermitted == Some(generation) => {}
+            Event::Started { generation, .. } => {
+                self.events.send(event);
+                self.watched = Some((generation, Default::default()));
+            }
+            Event::Expired { generation } => {
+                // What its readers took last is told before nothing more comes of it.
+                self.look_at_output();
+                self.watched.take_if(|(watched, _)| *watched == generation);
+                self.events.send(event);
+            }
+            event => self.events.send(event),
+        }
+    }
+
+    /// Tells the front end when the output of the run that it follows has changed. One hint that
+    /// it has not taken yet stands for every change after it, which it reads all at once.
+    fn look_at_output(&mut self) {
+        let Some((generation, seen)) = &mut self.watched else {
+            return;
+        };
+        let Some(output) = self.outputs.get(*generation) else {
+            return;
+        };
+        let now = [Stream::Stdout, Stream::Stderr].map(|stream| output.stream(stream).progress());
+        if now != *seen {
+            *seen = now;
+            self.events.send(Event::Output {
+                generation: *generation,
+            });
+        }
+    }
+
     fn remember_launch(&mut self, generation: ExecutionGeneration, kinds: &[&str]) {
         self.launches.extend(
             kinds
@@ -1427,21 +1880,23 @@ impl Owner {
         Ok(())
     }
 
-    /// How long the hosts may still take to finish. A host whose program is still being created
-    /// waits for the launch hook until the time for the launch is over, and then needs as long as
-    /// for any end (R3-1 of DBG1_REVIEW_R3.md). Without such a program, [`LATE_HOST_LIMIT`].
+    /// How long the hosts may still take to finish, counted once, now, and whether a program is
+    /// still being created. A host whose program is still being created waits for the launch hook
+    /// until the time for the launch is over, but at least `LAUNCH_GRACE`, and then needs as long
+    /// as for any end (R3-1 of DBG1_REVIEW_R3.md, I-1 of DBG2_1_REVIEW_R1.md). Without such a
+    /// program, [`LATE_HOST_LIMIT`].
     #[cfg(target_os = "macos")]
-    fn late_host_limit(&self) -> Duration {
+    fn late_host_limit(&self) -> (Duration, bool) {
         let launch = self
             .adapters
             .iter()
-            .map(|adapter| platform::launch_left(&self.directory, adapter.id, self.launch_limit))
-            .max()
-            .unwrap_or_default();
-        if launch.is_zero() {
-            LATE_HOST_LIMIT
-        } else {
-            LATE_HOST_LIMIT.max(launch.saturating_add(platform::host::AFTER_LAUNCH))
+            .filter_map(|adapter| {
+                platform::launch_left(&self.directory, adapter.id, self.launch_limit)
+            })
+            .max();
+        match launch {
+            None => (LATE_HOST_LIMIT, false),
+            Some(left) => (late_launch_limit(left), true),
         }
     }
 
@@ -1450,7 +1905,12 @@ impl Owner {
         // The session already asked for both; a host must never find a live owner here.
         self.sinks = None;
         self.locks.owner = None;
-        let standing = standing(&self.directory, self.late_host_limit(), RECHECK_LIMIT);
+        let (host_limit, awaits_launch) = self.late_host_limit();
+        self.events.send(Event::Reclaiming {
+            reason: reason.clone(),
+            awaits_launch,
+        });
+        let standing = standing(&self.directory, host_limit, RECHECK_LIMIT);
         // Looked at last: what is still there now was there before.
         let lost = self
             .check_records()
@@ -1496,8 +1956,19 @@ impl Owner {
                 }
             }
         };
-        let _ = events.send(Event::Completed(Completion { reason, reclaim }));
+        events.send(Event::Completed(Completion { reason, reclaim }));
     }
+}
+
+/// How long the owner waits for a host whose program was still being created, with `left` of the
+/// time for the launch: the host waits for the hook as long, but never less than `LAUNCH_GRACE`,
+/// and then for as long as any end takes. The same for the whole wait, never counted again.
+#[cfg(target_os = "macos")]
+fn late_launch_limit(left: Duration) -> Duration {
+    LATE_HOST_LIMIT.max(
+        left.max(platform::host::LAUNCH_GRACE)
+            .saturating_add(platform::host::AFTER_LAUNCH),
+    )
 }
 
 /// Tells an editor extension whether a session can be claimed, and if not, why.
@@ -1617,6 +2088,63 @@ pub(crate) fn group_guard(
             start_microseconds,
         },
     })
+}
+
+/// What the tests of both systems share.
+#[cfg(test)]
+mod tests_support {
+    use std::num::NonZeroUsize;
+    use std::time::{Duration, Instant};
+
+    use super::SessionHandle;
+    use crate::debugger::types::{
+        Completion, DebugTarget, DebuggerError, EndReason, Event, StartRequest,
+    };
+    use crate::model::Problem;
+    use crate::source_name::SourceName;
+
+    /// Waits until the request of `handle` is published, or until it ended without that. Returns
+    /// the notes of the preparation, or why it failed. A build may take long.
+    pub(in crate::debugger) fn published(
+        handle: &SessionHandle,
+    ) -> Result<Vec<String>, DebuggerError> {
+        let deadline = Instant::now() + Duration::from_secs(600);
+        let mut notes = Vec::new();
+        while Instant::now() < deadline {
+            match handle.next_event(Duration::from_millis(100)) {
+                Some(Event::Note(note)) => notes.push(note),
+                Some(Event::Published) => return Ok(notes),
+                Some(Event::Completed(Completion {
+                    reason: EndReason::NotPrepared(error),
+                    ..
+                })) => return Err(error),
+                Some(Event::Completed(completion)) => panic!("not prepared: {completion:?}"),
+                _ => {}
+            }
+        }
+        panic!("the session was neither published nor ended");
+    }
+
+    /// A request that nothing reads: these tests make and publish the session themselves.
+    pub(super) fn request() -> StartRequest {
+        StartRequest {
+            target: DebugTarget {
+                contest_directory: "/contest".into(),
+                contest_id: "abc001".into(),
+                labels: vec!["A".into()],
+                problem: Problem {
+                    index: "A".into(),
+                    title: "A".into(),
+                    task_id: "abc001_a".into(),
+                    url: String::new(),
+                    sample_count: 1,
+                },
+                source: SourceName::fixture(&["A"], "A.cpp"),
+            },
+            sample: NonZeroUsize::MIN,
+            runner: crate::config::RunnerConfig::default(),
+        }
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]

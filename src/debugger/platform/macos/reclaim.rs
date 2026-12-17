@@ -297,14 +297,15 @@ pub(super) fn launch_time_left(
         .unwrap_or(Duration::ZERO)
 }
 
-/// The same for the generations of `adapter` that are still being launched. Nothing when none is.
+/// The same for the generations of `adapter` that are still being launched. `None` when none is,
+/// and nothing when the time is over or cannot be told.
 pub(in crate::debugger) fn launch_left(
     directory: &SessionDir,
     adapter: AdapterInstanceId,
     limit: Duration,
-) -> Duration {
+) -> Option<Duration> {
     let in_flight = remaining(directory, adapter, false, &[]).in_flight;
-    launch_time_left(directory, &in_flight, limit)
+    (!in_flight.is_empty()).then(|| launch_time_left(directory, &in_flight, limit))
 }
 
 /// Looks until nothing runs any more, or until `limit`. What has ended gets a moment to leave
@@ -515,6 +516,7 @@ mod tests {
         let fixture = Fixture::new();
         let left = |generations: &[u32]| launch_time_left(&fixture.directory, generations, LIMIT);
         assert_eq!(left(&[1]), Duration::ZERO, "no answer");
+        assert_eq!(launch_left(&fixture.directory, ADAPTER, LIMIT), None);
         fixture.request(1, launch());
         assert!(left(&[1]) > LIMIT - Duration::from_secs(5));
         answered(&fixture, 1, SystemTime::now() - Duration::from_secs(50));
@@ -525,6 +527,11 @@ mod tests {
         );
         answered(&fixture, 1, SystemTime::now() - Duration::from_secs(61));
         assert_eq!(left(&[1]), Duration::ZERO, "over");
+        // Still being launched, with nothing left of its time (I-1 of DBG2_1_REVIEW_R1.md).
+        assert_eq!(
+            launch_left(&fixture.directory, ADAPTER, LIMIT),
+            Some(Duration::ZERO)
+        );
         // A clock that was set back does not start the time anew.
         answered(&fixture, 1, SystemTime::now() + Duration::from_secs(3600));
         assert_eq!(left(&[1]), Duration::ZERO, "ahead");
@@ -538,7 +545,9 @@ mod tests {
         );
         // Only generations that are being launched count.
         let about = |found: Duration| rest.abs_diff(found) < Duration::from_secs(1);
-        assert!(about(launch_left(&fixture.directory, ADAPTER, LIMIT)));
+        assert!(about(
+            launch_left(&fixture.directory, ADAPTER, LIMIT).unwrap()
+        ));
         let nonce = fixture.request(3, launch());
         fixture.put(
             3,
@@ -549,7 +558,9 @@ mod tests {
             },
         );
         assert_eq!(left(&[]), Duration::ZERO);
-        assert!(about(launch_left(&fixture.directory, ADAPTER, LIMIT)));
+        assert!(about(
+            launch_left(&fixture.directory, ADAPTER, LIMIT).unwrap()
+        ));
     }
 
     #[test]

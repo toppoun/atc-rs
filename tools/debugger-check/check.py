@@ -662,6 +662,99 @@ def a_cancelled_build(place):
     place.expect_nothing_left()
 
 
+def a_build_that_runs_until_it_is_cancelled(place):
+    """Starts a session whose compiler runs until the runner ends it, and then holds the store lock, as
+    another atc may: once atc has cancelled the build, it waits for that lock to remove the session (at
+    most 5 seconds). So atc still prepares the session for as long as the check holds the lock. Returns
+    the command and what lets the lock go."""
+    started = os.path.join(place.root, "started")
+    if os.path.exists(started):
+        os.unlink(started)
+    compiler = os.path.join(place.root, "slow-compiler")
+    place.write(compiler, "#!/bin/sh\necho started > '%s'\nexec /bin/sleep 60\n" % started)
+    os.chmod(compiler, 0o700)
+    place.configure(compiler=compiler)
+    cli = place.start()
+    until("the compiler", lambda: os.path.exists(started))
+    place.watcher.look()
+    lock = open(os.path.join(place.state, "store.lock"), "a")
+    place.closers.append(lock.close)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    return cli, lock.close
+
+
+@check
+def interrupts_while_it_builds_wait_for_the_cancellation(place):
+    """K-1 of DBG2_2_REVIEW_R1.md: while the session is prepared, atc never leaves at once. However many
+    interrupts come, it cancels the build, waits until the session is removed, and fails as a
+    cancellation. Ctrl+C counts one and a request to terminate or a closed terminal two, and signals that
+    differ are never merged, so each of these makes three or more, whatever their order. The last one
+    comes together with the others, or once the build was cancelled and the session is being removed."""
+    register(place)
+    for first, then in (([signal.SIGINT, signal.SIGTERM], []),
+                        ([signal.SIGTERM, signal.SIGINT], []),
+                        ([signal.SIGINT, signal.SIGINT, signal.SIGINT, signal.SIGHUP], []),
+                        ([signal.SIGINT], [signal.SIGTERM])):
+        cli, release = a_build_that_runs_until_it_is_cancelled(place)
+        for number in first:
+            cli.signal(number)
+        until("the build to be cancelled", lambda: not place.watcher.alive("sleep 60"), 10)
+        for number in then:
+            cli.signal(number)
+        time.sleep(1)  # Far longer than atc takes to act on an interrupt.
+        expect(cli.process.poll() is None, "atc left before the session was removed", first, then, cli.stderr())
+        release()
+        expect(cli.finish(15) == 1, "exit code", first, then, cli.stderr())
+        expect("cancelled before the debugger started" in cli.stderr(), "message", cli.stderr())
+        expect("could not be removed" not in cli.stderr(), "the session was not removed", cli.stderr())
+        place.expect_nothing_left()
+
+
+@check
+def a_cancellation_that_cannot_remove_the_session_says_so(place):
+    """K-1: the same when the session cannot be removed in time. atc says so, as before, and fails as a
+    cancellation. Nothing of the session was started, so the next start removes it."""
+    register(place)
+    cli, release = a_build_that_runs_until_it_is_cancelled(place)
+    cli.signal()
+    cli.signal(signal.SIGTERM)
+    expect(cli.finish(15) == 1, "exit code", cli.stderr())
+    for text in ("the files of the session could not be removed", "cancelled before the debugger started"):
+        expect(text in cli.stderr(), "message", text, cli.stderr())
+    release()
+    expect(len(place.sessions()) == 1, "the session", place.sessions())
+    place.expect_nothing_left(files=False)
+    place.configure()
+    cli = place.start()
+    Window(place, cli)
+    cli.signal()
+    cli.finish()
+    place.expect_nothing_left()
+
+
+@check
+def a_third_interrupt_leaves_at_once_once_the_request_is_published(place):
+    """K-1: once the request is published, the third interrupt leaves without waiting for the end, as
+    before DBG2-2. Ctrl+C and a request to terminate make three in either order. As when atc is killed,
+    the host and the guard end everything, and the next start removes the files."""
+    cli, window, source, thread = stopped_at(place)
+    window.obeys_stop = False
+    cli.signal()
+    cli.signal(signal.SIGTERM)
+    started = time.monotonic()
+    expect(cli.finish(10) == 130, "exit code", cli.stderr())
+    expect(time.monotonic() - started < 2, "time", time.monotonic() - started)
+    expect("every process of the session" not in cli.stderr(), "it waited for the end", cli.stderr())
+    place.expect_nothing_left(files=False)
+    old = place.sessions()
+    expect(len(old) == 1, "session files", old)
+    expect(window.check()["status"] == "rejected", "an ended session is offered")
+    cli, window, source, thread = stopped_at(place)
+    expect(old[0] not in place.sessions(), "the old session was not removed")
+    resume(window, source, thread)
+    expect_success(place, cli)
+
+
 @check
 def a_second_session(place):
     cli, window, source, thread = stopped_at(place)
@@ -879,14 +972,45 @@ def an_end_during_a_slow_creation_waits_for_it(place):
 
 @check
 def the_editor_ends_the_adapter_during_a_slow_creation(place):
-    """R3-1: VS Code's Stop alone, while the program is created. The program never runs."""
+    """R3-1: VS Code's Stop alone, while the program is created. The program never runs, and the
+    session ended in the editor: a Stop is no failure to start (I-3 of DBG2_1_REVIEW_R1.md)."""
     cli, window = slowed_creation(place, 8)
     window.disconnect()
     like_vs_code(window)
-    cli.finish(40)
+    expect(cli.finish(40) == 0, "exit code", cli.stderr())
     expect("started (process" not in cli.stderr() and "[1:out]" not in cli.stdout(), "the program ran", cli.stdout())
+    expect("ended in the editor" in cli.stderr() and "could not start" not in cli.stderr(), "reason", cli.stderr())
     expect_reclaimed(place, cli)
     expect_a_new_session(place)
+
+
+@check
+def an_end_before_the_creation_creates_nothing(place):
+    """I-2 of DBG2_1_REVIEW_R1.md: the host asks to end while the hook is about to create the
+    program. The hook does not create it, and says so, so the host does not wait for it."""
+    cli, window = before_the_launch(place)
+    hook = os.path.join(window.directory, "adapters", "1.hook.py")
+    with open(hook, encoding="utf-8") as file:
+        text = file.read()
+    reached = os.path.join(place.root, "checking")
+    created = os.path.join(place.root, "created")
+    before = '        check_file(grant["stdin"], stat.S_ISREG, "the input")\n'
+    creation = "                create(lldb, debugger, grant)\n"
+    expect(text.count(before) == 1 and text.count(creation) == 1, "the hook has changed")
+    text = text.replace(before, "        open(%r, 'w').close(); time.sleep(3)\n%s" % (reached, before))
+    text = text.replace(creation, "                open(%r, 'w').close()\n%s" % (created, creation))
+    os.unlink(hook)
+    place.write(hook, text)
+    window.send("launch", window.configuration())
+    until("the hook", lambda: os.path.exists(reached))
+    started = time.monotonic()
+    cli.signal(signal.SIGTERM)
+    expect(cli.finish(20) == 0, "exit code", cli.stderr())
+    expect(not os.path.exists(created), "the program was created")
+    expect(time.monotonic() - started < 8, "the host waited for the launch")
+    expect("ended from atc" in cli.stderr(), "reason", cli.stderr())
+    expect("[1:out]" not in cli.stdout(), "the program ran", cli.stdout())
+    expect_reclaimed(place, cli)
 
 
 @check

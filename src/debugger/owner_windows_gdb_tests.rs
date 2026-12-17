@@ -16,6 +16,7 @@
 
 use super::*;
 use crate::debugger::bridge::{AdapterProcess, AdapterResult, EditorEvent, EditorNotice, Go, STOP};
+use crate::debugger::owner::tests_support::published;
 use crate::debugger::owner::{SessionHandle, start_with};
 use crate::debugger::platform::pipe_name;
 use crate::debugger::platform::test_support::quiet;
@@ -253,16 +254,9 @@ impl Machine {
     fn start(&self, command: &str) -> Session<'_> {
         self.remove_mark();
         let request = start_request(&self.contest, command);
-        let mut notes = Vec::new();
-        let handle = start_with(
-            &request,
-            AdapterKind::Gdb,
-            &self.base,
-            STATE,
-            &|| false,
-            &mut |note| notes.push(note.to_owned()),
-        )
-        .unwrap_or_else(|error| panic!("the session did not start: {error}"));
+        let handle = start_with(request, AdapterKind::Gdb, self.base.clone(), STATE, None).unwrap();
+        let notes =
+            published(&handle).unwrap_or_else(|error| panic!("the session did not start: {error}"));
         let names = self.store().requests.names().unwrap();
         let id = names
             .iter()
@@ -828,16 +822,15 @@ fn a_contest_that_the_tools_cannot_use_is_refused_before_anything_is_made() {
     ] {
         std::fs::create_dir_all(&directory).unwrap();
         let contest = make_contest(&directory);
-        let error = start_with(
-            &start_request(&contest, "plain"),
+        let handle = start_with(
+            start_request(&contest, "plain"),
             AdapterKind::Gdb,
-            &base,
+            base.clone(),
             STATE,
-            &|| false,
-            &mut |_| {},
+            None,
         )
-        .err()
         .unwrap();
+        let error = published(&handle).unwrap_err();
         let message = error.to_string();
         assert!(
             matches!(error, DebuggerError::Target(_)) && message.contains("contest directory"),
@@ -1451,14 +1444,14 @@ fn owner_helper_with_gdb() {
         return;
     };
     let handle = start_with(
-        &start_request(Path::new(&contest), "plain"),
+        start_request(Path::new(&contest), "plain"),
         AdapterKind::Gdb,
-        Path::new(&base),
+        PathBuf::from(&base),
         STATE,
-        &|| false,
-        &mut |_| {},
+        None,
     )
     .unwrap();
+    published(&handle).unwrap();
     println!("session started");
     let _ = std::io::stdin().read_to_end(&mut Vec::new());
     drop(handle);
@@ -2409,16 +2402,15 @@ fn gdb_a_state_directory_that_the_tools_cannot_use_stops_the_start_before_a_sess
     let machine = Machine::new();
     let base = machine.temp.path().join("状態");
     std::fs::create_dir(&base).unwrap();
-    let error = start_with(
-        &start_request(&machine.contest, "plain"),
+    let handle = start_with(
+        start_request(&machine.contest, "plain"),
         AdapterKind::Gdb,
-        &base,
+        base.clone(),
         STATE,
-        &|| false,
-        &mut |_| {},
+        None,
     )
-    .err()
     .unwrap();
+    let error = published(&handle).unwrap_err();
     assert!(
         matches!(&error, DebuggerError::Unsupported(message) if message.contains("ASCII")),
         "{error:?}"

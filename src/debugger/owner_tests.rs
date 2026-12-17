@@ -2,7 +2,8 @@
 //! FIFOs, but no editor and no debugger.
 
 use super::*;
-use crate::debugger::bridge::{AdapterEnd, ProcessId, Ready, adapter_lock, numbered};
+use crate::debugger::bridge::{AdapterEnd, ProcessId, Ready, StopCause, adapter_lock, numbered};
+use crate::debugger::types::{Phase, RunEnd, RunStatus};
 use serde_json::json;
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
@@ -46,37 +47,14 @@ impl Fixture {
         let base = temp.path().join("state");
         let store = self::store(&base);
         let (id, directory, locks) = create(&store).unwrap();
-        directory
-            .root
-            .create_file(SessionDir::INPUT, b"1 2\n")
-            .unwrap();
-        let contest = temp.path().join("contest");
-        std::fs::create_dir(&contest).unwrap();
-        std::fs::write(contest.join("A.cpp"), "int main() {}\n").unwrap();
-        let request = Request {
-            protocol: PROTOCOL,
-            session: id.clone(),
-            name: "A.cpp".into(),
-            language: "cpp".into(),
-            adapter: "lldb-dap".into(),
-            contest_directory: contest.clone(),
-            source: contest.join("A.cpp"),
-            // Of "int main() {}\n".
-            source_sha256: "bc8bb8e433bf65214540115414c821c904b2a30d60a3ac0424bf9b77a00024b7"
-                .into(),
-        };
-        directory.root.publish(REQUEST, &request).unwrap();
-        store
-            .requests
-            .publish(&format!("{id}.json"), &request)
-            .unwrap();
-        let files = SessionDir::open(&store.sessions, &id).unwrap();
-        let launch = Launch {
-            adapter: adapter::AdapterKind::LldbDap,
+        let launch = publish(
+            &store,
+            &id,
+            &directory,
+            &temp.path().join("contest"),
             restarts,
-            input: reference(&directory.root.file(SessionDir::INPUT)).unwrap(),
-            cwd: "/contest".into(),
-        };
+        );
+        let files = SessionDir::open(&store.sessions, &id).unwrap();
         let handle = Owner::spawn(store, id.clone(), directory, locks, launch, limits).unwrap();
         Self {
             _temp: temp,
@@ -302,9 +280,12 @@ impl Fixture {
         streams
     }
 
+    /// The next event other than [`Event::Output`], which says only that output may have come.
     fn event(&self) -> Event {
         until("an event", || {
-            self.handle.next_event(Duration::from_millis(10))
+            self.handle
+                .next_event(Duration::from_millis(10))
+                .filter(|event| !matches!(event, Event::Output { .. }))
         })
     }
 
@@ -359,6 +340,45 @@ impl Fixture {
     }
 }
 
+/// Writes the input and publishes the request of a session that was made, as the preparation does
+/// after a build. The source is in `contest`.
+fn publish(
+    store: &Store,
+    id: &SessionId,
+    directory: &SessionDir,
+    contest: &Path,
+    restarts: Restarts,
+) -> Launch {
+    directory
+        .root
+        .create_file(SessionDir::INPUT, b"1 2\n")
+        .unwrap();
+    std::fs::create_dir_all(contest).unwrap();
+    std::fs::write(contest.join("A.cpp"), "int main() {}\n").unwrap();
+    let request = Request {
+        protocol: PROTOCOL,
+        session: id.clone(),
+        name: "A.cpp".into(),
+        language: "cpp".into(),
+        adapter: "lldb-dap".into(),
+        contest_directory: contest.to_path_buf(),
+        source: contest.join("A.cpp"),
+        // Of "int main() {}\n".
+        source_sha256: "bc8bb8e433bf65214540115414c821c904b2a30d60a3ac0424bf9b77a00024b7".into(),
+    };
+    directory.root.publish(REQUEST, &request).unwrap();
+    store
+        .requests
+        .publish(&format!("{id}.json"), &request)
+        .unwrap();
+    Launch {
+        adapter: adapter::AdapterKind::LldbDap,
+        restarts,
+        input: reference(&directory.root.file(SessionDir::INPUT)).unwrap(),
+        cwd: "/contest".into(),
+    }
+}
+
 struct Host {
     adapter: AdapterInstanceId,
     nonce: Nonce,
@@ -407,6 +427,7 @@ fn running_program() -> (Child, ProcessId) {
 #[test]
 fn restart_gets_the_same_input_but_new_streams_and_the_session_is_removed_at_the_end() {
     let mut fixture = Fixture::new(limits());
+    assert_eq!(fixture.event(), Event::Preparing(PrepareStep::Checking));
     assert_eq!(fixture.event(), Event::Published);
     fixture.claim();
     assert_eq!(fixture.event(), Event::Claimed);
@@ -415,6 +436,7 @@ fn restart_gets_the_same_input_but_new_streams_and_the_session_is_removed_at_the
 
     let (mut out, mut err) = fixture.run(&host, 1, GONE);
     let first = ExecutionGeneration::FIRST;
+    assert_eq!(fixture.event(), Event::Launching { generation: first });
     assert_eq!(
         fixture.event(),
         Event::Started {
@@ -432,6 +454,8 @@ fn restart_gets_the_same_input_but_new_streams_and_the_session_is_removed_at_the
     let first_input = fixture.read::<Ready>(1, "ready");
     let (mut new_out, _new_err) = fixture.run(&host, 2, GONE);
     assert_eq!(fixture.event(), Event::Expired { generation: first });
+    let second = ExecutionGeneration(2);
+    assert_eq!(fixture.event(), Event::Launching { generation: second });
     // The old program is still writing. Nothing of it reaches the new run.
     let _ = out.write_all(b"late");
     new_out.write_all(b"new out").unwrap();
@@ -459,23 +483,46 @@ fn restart_gets_the_same_input_but_new_streams_and_the_session_is_removed_at_the
         restarts: 1,
         exit_code: 3,
     });
-    assert!(matches!(fixture.event(), Event::Started { .. }));
+    assert!(matches!(fixture.event(), Event::Started { generation, .. } if generation == second));
     assert_eq!(
         fixture.event(),
         Event::Exited {
-            generation: ExecutionGeneration(2),
+            generation: second,
             exit_code: 3
         }
     );
     fixture.notice(EditorEvent::Disconnecting);
     fixture.report(host, nothing());
+    assert_eq!(fixture.event(), Event::Expired { generation: second });
     assert_eq!(
-        fixture.completion(),
-        Completion {
+        fixture.event(),
+        Event::Reclaiming {
             reason: EndReason::Finished,
-            reclaim: Reclaim::Reclaimed
+            awaits_launch: false
         }
     );
+    let completion = Completion {
+        reason: EndReason::Finished,
+        reclaim: Reclaim::Reclaimed,
+    };
+    assert_eq!(fixture.event(), Event::Completed(completion.clone()));
+    // Nothing follows, and the state says the same.
+    assert_eq!(fixture.handle.next_event(10 * POLL), None);
+    let snapshot = fixture.handle.snapshot();
+    assert_eq!(snapshot.phase, Phase::Completed);
+    assert_eq!(snapshot.completion, Some(completion));
+    assert_eq!(
+        snapshot.run,
+        Some(RunStatus {
+            generation: second,
+            pid: GONE.pid,
+            expired: true,
+            end: Some(RunEnd::Exited(3)),
+        })
+    );
+    // Without the hints of output: 2 of preparing and publishing, 1 claim, 3 for each of the two
+    // runs, 1 exit, and 2 at the end.
+    assert_eq!(snapshot.revision, 12);
     fixture.assert_everything_is_removed();
 }
 
@@ -857,12 +904,9 @@ fn the_owner_waits_for_a_host_whose_program_is_still_created() {
     fixture.handle.end_handle().force();
     // Longer than the owner waits for a host otherwise (`LATE_HOST_LIMIT`).
     std::thread::sleep(Duration::from_secs(6));
-    assert!(
-        !fixture
-            .handle
-            .events
-            .try_iter()
-            .any(|event| matches!(event, Event::Completed(_))),
+    assert_eq!(
+        fixture.handle.snapshot().completion,
+        None,
         "the owner did not wait"
     );
     // The program was created and ended, and the host confirmed it.
@@ -1201,12 +1245,9 @@ fn a_host_that_disappears_is_checked_against_its_records() {
     until("the owner to notice", || {
         fixture.owner_lock_is_free().then_some(())
     });
-    assert!(
-        !fixture
-            .handle
-            .events
-            .try_iter()
-            .any(|event| matches!(event, Event::Completed(_))),
+    assert_eq!(
+        fixture.handle.snapshot().completion,
+        None,
         "the adapter still runs"
     );
     // The owner has given up its lock, but it still reads what is left.
@@ -2181,4 +2222,1061 @@ fn dropping_the_handle_ends_the_session() {
     } = fixture;
     drop(handle);
     assert!(store(&base).sessions.names().unwrap().is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------
+// The boundary of DBG2-2: a start that does not wait, the state and the events, and the hints.
+
+/// Every event until the end. On the way, the state is never behind what was taken (Q3), and at
+/// the end it is the fold of every event (Q2), which nothing follows.
+fn follow_to_the_end(handle: &SessionHandle) -> Vec<Event> {
+    let events = the_rest(handle);
+    let mut folded = SessionSnapshot::default();
+    events.iter().for_each(|event| folded.apply(event));
+    assert_eq!(handle.snapshot(), folded);
+    events
+}
+
+/// The events that were not taken yet, until the end. The state is never behind what was taken.
+fn the_rest(handle: &SessionHandle) -> Vec<Event> {
+    let mut events = Vec::new();
+    // A lower bound: what was taken before is not counted.
+    let mut taken = 0;
+    loop {
+        let event = until("an event", || handle.next_event(Duration::from_millis(10)));
+        taken += u64::from(!matches!(event, Event::Output { .. }));
+        let snapshot = handle.snapshot();
+        assert!(snapshot.revision >= taken, "{snapshot:?} after {event:?}");
+        let is_last = matches!(event, Event::Completed(_));
+        events.push(event);
+        if is_last {
+            break;
+        }
+    }
+    assert_eq!(handle.next_event(10 * POLL), None, "after {events:?}");
+    events
+}
+
+fn completed(events: &[Event]) -> &Completion {
+    match events.last() {
+        Some(Event::Completed(completion)) => completion,
+        last => panic!("not completed: {last:?}"),
+    }
+}
+
+fn not_prepared(error: DebuggerError) -> Unprepared {
+    Unprepared::nothing(error)
+}
+
+/// The preparation runs on the session's thread. While it waits for another process that works on
+/// the state directory, `start` has returned long ago, and an end or a drop cancels it.
+#[test]
+fn start_returns_at_once_and_an_end_cancels_the_preparation() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().to_path_buf();
+    let held = FileLock::wait(&store(&base).root.file(Store::LOCK), WAIT, &|| false).unwrap();
+    let waiting = |base: PathBuf| {
+        move |_: &StartRequest, preparation: &Preparation<'_>| {
+            let store = store(&base);
+            let made = begin(
+                &store,
+                EARLIER_LIMIT,
+                &|| preparation.is_cancelled(),
+                &mut |note| preparation.note(note),
+            );
+            drop(made.map_err(not_prepared)?);
+            panic!("the store lock was held");
+        }
+    };
+    for how in ["end", "force", "drop"] {
+        let started = Instant::now();
+        let handle = spawn(
+            tests_support::request(),
+            None,
+            limits(),
+            waiting(base.clone()),
+        )
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        std::thread::sleep(10 * POLL);
+        let snapshot = handle.snapshot();
+        assert_eq!(
+            (snapshot.revision, snapshot.phase),
+            (1, Phase::Preparing(PrepareStep::Checking)),
+            "{how}"
+        );
+        let ended = Instant::now();
+        match how {
+            "end" => handle.end_handle().end(),
+            "force" => handle.end_handle().force(),
+            _ => {
+                drop(handle);
+                assert!(ended.elapsed() < Duration::from_secs(2), "{how}");
+                continue;
+            }
+        }
+        let events = follow_to_the_end(&handle);
+        assert_eq!(
+            events,
+            [
+                Event::Preparing(PrepareStep::Checking),
+                Event::Completed(Completion {
+                    reason: EndReason::NotPrepared(DebuggerError::Cancelled),
+                    reclaim: Reclaim::NotStarted { files: None },
+                }),
+            ],
+            "{how}"
+        );
+        assert!(ended.elapsed() < Duration::from_secs(2), "{how}");
+    }
+    drop(held);
+    let store = store(&base);
+    assert!(store.sessions.names().unwrap().is_empty());
+}
+
+/// An end that comes while the request is published is never lost: before the last look of the
+/// preparation it cancels it, after that look the owner ends the session (DBG2_DESIGN.md 6.3).
+#[test]
+fn an_end_on_either_side_of_the_publication_is_not_lost() {
+    // The preparation waits for the test, but not for ever: should the test fail before it lets the
+    // preparation go on, dropping the handle waits for the preparation (J-2 of DBG2_2_REVIEW_R1.md).
+    let go_on = |at_session: &mpsc::Receiver<()>| {
+        at_session
+            .recv_timeout(WAIT)
+            .expect("the test let the preparation go on")
+    };
+    for before in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("state");
+        let contest = temp.path().join("contest");
+        let (to_test, at_test) = mpsc::channel();
+        let (to_session, at_session) = mpsc::channel::<()>();
+        let preparation_base = base.clone();
+        let handle = spawn(
+            tests_support::request(),
+            None,
+            limits(),
+            move |_, preparation| {
+                let store = store(&preparation_base);
+                let (id, directory, locks) = begin(
+                    &store,
+                    Duration::ZERO,
+                    &|| preparation.is_cancelled(),
+                    &mut |_| {},
+                )
+                .map_err(not_prepared)?;
+                to_test.send(()).unwrap();
+                go_on(&at_session);
+                // The last look, as before the request is published.
+                if preparation.is_cancelled() {
+                    return Err(unpublished(
+                        DebuggerError::Cancelled,
+                        &store,
+                        &id,
+                        directory,
+                        locks,
+                    ));
+                }
+                to_test.send(()).unwrap();
+                go_on(&at_session);
+                let launch = publish(&store, &id, &directory, &contest, Restarts::WithinAdapter);
+                Ok(Prepared {
+                    store,
+                    id,
+                    directory,
+                    locks,
+                    launch,
+                })
+            },
+        )
+        .unwrap();
+        at_test.recv().unwrap();
+        if !before {
+            to_session.send(()).unwrap();
+            at_test.recv().unwrap();
+        }
+        handle.end_handle().end();
+        to_session.send(()).unwrap();
+        let events = follow_to_the_end(&handle);
+        let expected = match before {
+            true => Completion {
+                reason: EndReason::NotPrepared(DebuggerError::Cancelled),
+                reclaim: Reclaim::NotStarted { files: None },
+            },
+            false => Completion {
+                reason: EndReason::Requested,
+                reclaim: Reclaim::Reclaimed,
+            },
+        };
+        assert_eq!(completed(&events), &expected, "{events:?}");
+        assert_eq!(events.contains(&Event::Published), !before, "{events:?}");
+        if !before {
+            assert!(events.contains(&Event::Reclaiming {
+                reason: EndReason::Requested,
+                awaits_launch: false,
+            }));
+        }
+        let store = store(&base);
+        assert!(store.sessions.names().unwrap().is_empty());
+        assert!(store.live.names().unwrap().is_empty());
+        assert!(store.requests.names().unwrap().is_empty());
+    }
+}
+
+/// A preparation that fails after the session was made removes it, and says so only when that
+/// worked: files that could not be removed are named, and a later sweep removes them.
+#[test]
+fn a_failed_preparation_removes_what_it_made_or_says_what_is_left() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().to_path_buf();
+    let build = DebuggerError::Build {
+        message: "the program could not be built".into(),
+        output: "A.cpp:1: error".into(),
+    };
+    for busy in [false, true] {
+        let (to_test, at_test) = mpsc::channel();
+        let (to_session, at_session) = mpsc::channel::<()>();
+        let (preparation_base, error) = (base.clone(), build.clone());
+        let handle = spawn(
+            tests_support::request(),
+            None,
+            limits(),
+            move |_, preparation| {
+                let store = store(&preparation_base);
+                let (id, directory, locks) = begin(
+                    &store,
+                    Duration::ZERO,
+                    &|| preparation.is_cancelled(),
+                    &mut |_| {},
+                )
+                .map_err(not_prepared)?;
+                to_test.send(()).unwrap();
+                at_session.recv().unwrap();
+                Err(unpublished(error, &store, &id, directory, locks))
+            },
+        )
+        .unwrap();
+        at_test.recv().unwrap();
+        // Another process works on the state directory for longer than this one waits.
+        let held = busy.then(|| {
+            FileLock::wait(&store(&base).root.file(Store::LOCK), WAIT, &|| false).unwrap()
+        });
+        to_session.send(()).unwrap();
+        let events = follow_to_the_end(&handle);
+        let completion = completed(&events);
+        assert_eq!(completion.reason, EndReason::NotPrepared(build.clone()));
+        assert!(!events.contains(&Event::Published));
+        let store = store(&base);
+        match &completion.reclaim {
+            Reclaim::NotStarted { files: None } if !busy => {
+                assert!(store.sessions.names().unwrap().is_empty());
+                assert!(store.live.names().unwrap().is_empty());
+            }
+            Reclaim::NotStarted { files: Some(error) } if busy => {
+                assert!(error.contains("busy"), "{error}");
+                let left = store.sessions.names().unwrap();
+                assert_eq!(left.len(), 1);
+                drop(held);
+                // Nothing of it was started, so the next one removes it.
+                let (next, _, _locks) =
+                    begin(&store, Duration::ZERO, &|| false, &mut |_| {}).unwrap();
+                assert_eq!(store.sessions.names().unwrap(), [next.to_string()]);
+                assert_ne!(left[0], next.to_string());
+                let live = store.live.names().unwrap();
+                assert!(
+                    live.iter().all(|name| !name.starts_with(&left[0])),
+                    "{live:?}"
+                );
+            }
+            reclaim => panic!("busy: {busy}: {reclaim:?}"),
+        }
+    }
+}
+
+/// What cannot be resolved is not prepared, through the preparation of `start` itself, and nothing
+/// is made for it.
+#[test]
+fn a_request_that_cannot_be_resolved_is_not_prepared() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("state");
+    let handle = start_with(
+        tests_support::request(),
+        adapter::AdapterKind::LldbDap,
+        base.clone(),
+        &["atc", "debugger"],
+        None,
+    )
+    .unwrap();
+    let events = follow_to_the_end(&handle);
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert!(
+        matches!(
+            completed(&events),
+            Completion {
+                reason: EndReason::NotPrepared(DebuggerError::Target(_) | DebuggerError::Io { .. }),
+                reclaim: Reclaim::NotStarted { files: None },
+            }
+        ),
+        "{events:?}"
+    );
+    assert!(handle.snapshot().completion.unwrap().reason.is_failure());
+    assert!(!base.exists());
+}
+
+/// Starts that run at the same time still make one session: the other one is not prepared.
+#[test]
+fn starts_at_the_same_time_through_the_handle_make_one_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("state");
+    drop(store(&base));
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let handles = (0..2)
+        .map(|number| {
+            let (base, barrier) = (base.clone(), Arc::clone(&barrier));
+            let contest = temp.path().join(format!("contest-{number}"));
+            spawn(
+                tests_support::request(),
+                None,
+                limits(),
+                move |_, preparation| {
+                    let store = store(&base);
+                    barrier.wait();
+                    let (id, directory, locks) = begin(
+                        &store,
+                        Duration::ZERO,
+                        &|| preparation.is_cancelled(),
+                        &mut |_| {},
+                    )
+                    .map_err(not_prepared)?;
+                    let launch =
+                        publish(&store, &id, &directory, &contest, Restarts::WithinAdapter);
+                    Ok(Prepared {
+                        store,
+                        id,
+                        directory,
+                        locks,
+                        launch,
+                    })
+                },
+            )
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let published = until("one to be published", || {
+        handles
+            .iter()
+            .position(|handle| handle.snapshot().phase == Phase::WaitingForEditor)
+    });
+    let other = &handles[1 - published];
+    let error = tests_support::published(other).unwrap_err();
+    assert!(
+        matches!(&error, DebuggerError::Busy(message)
+            if message.contains("another debug session is running")),
+        "{error:?}"
+    );
+    let completion = other.snapshot().completion.unwrap();
+    assert_eq!(completion.reclaim, Reclaim::NotStarted { files: None });
+    assert_eq!(other.next_event(Duration::ZERO), None);
+    let handle = &handles[published];
+    assert_eq!(tests_support::published(handle), Ok(Vec::new()));
+    // What it debugs stays what it was asked for.
+    let request = handle.request();
+    assert_eq!(
+        (request.target.contest_id.as_str(), request.sample),
+        ("abc001", std::num::NonZeroUsize::MIN)
+    );
+    handle.end_handle().end();
+    let events = the_rest(handle);
+    assert_eq!(
+        completed(&events),
+        &Completion {
+            reason: EndReason::Requested,
+            reclaim: Reclaim::Reclaimed
+        }
+    );
+    assert!(store(&base).sessions.names().unwrap().is_empty());
+}
+
+/// The end handle of a session that is over never reaches the next one.
+#[test]
+fn an_old_end_handle_never_reaches_the_next_session() {
+    let first = Fixture::new(limits());
+    let old = first.handle.end_handle();
+    old.end();
+    assert_eq!(first.completion().reason, EndReason::Requested);
+    drop(first);
+    let second = Fixture::new(limits());
+    old.end();
+    old.force();
+    second.claim();
+    assert_eq!(second.event(), Event::Preparing(PrepareStep::Checking));
+    assert_eq!(second.event(), Event::Published);
+    assert_eq!(second.event(), Event::Claimed);
+    std::thread::sleep(10 * POLL);
+    assert_eq!(second.handle.next_event(Duration::ZERO), None);
+    assert_eq!(second.handle.snapshot().phase, Phase::StartingDebugger);
+}
+
+/// Opens both streams of a run as its program would, and records the program.
+fn launch_without_guard(fixture: &Fixture, number: u32, nonce: &Nonce) -> (File, File) {
+    let ready = fixture.read::<Ready>(number, "ready");
+    let ReadyAnswer::Launch {
+        grant: Grant::Files { stdout, stderr, .. },
+    } = ready.answer
+    else {
+        panic!("the generation was refused");
+    };
+    let streams = (writer(&stdout.path), writer(&stderr.path));
+    let launched = Launched {
+        nonce: nonce.clone(),
+        process: GONE,
+    };
+    fixture
+        .files
+        .generations
+        .publish(&numbered(number, "launched"), &launched)
+        .unwrap();
+    streams
+}
+
+/// A permission to run that cannot be published lets nothing start: the run is never said to
+/// have started, and the session ends at once as a failure (DBG2_DESIGN.md 5.7, 8).
+#[test]
+fn a_permission_to_run_that_cannot_be_published_starts_nothing() {
+    let fixture = Fixture::new(limits());
+    fixture.claim();
+    let host = fixture.host(1);
+    let nonce = fixture.request(&host, 1);
+    let _streams = launch_without_guard(&fixture, 1, &nonce);
+    let in_the_way = json!({"nonce": "0".repeat(32), "proceed": false, "message": "in the way"});
+    fixture
+        .files
+        .generations
+        .publish(&numbered(1, "go"), &in_the_way)
+        .unwrap();
+    fixture.guard(1, nonce.clone());
+    until("the end", || {
+        matches!(
+            fixture.handle.snapshot().phase,
+            Phase::Ending { forced: true }
+        )
+        .then_some(())
+    });
+    // The hook gives up without the permission.
+    fixture.fail(1, nonce, "atc did not answer in time");
+    fixture.report(host, nothing());
+    let events = follow_to_the_end(&fixture.handle);
+    let first = ExecutionGeneration::FIRST;
+    assert!(events.contains(&Event::Launching { generation: first }));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::Started { .. } | Event::Output { .. })),
+        "{events:?}"
+    );
+    assert!(
+        matches!(&completed(&events).reason, EndReason::Failed(message)
+            if message.contains("cannot be written")),
+        "{events:?}"
+    );
+    assert_eq!(fixture.handle.snapshot().run, None);
+}
+
+/// A permission to start that cannot be published is no launch: the run never is `Launching`.
+#[test]
+fn a_permission_to_start_that_cannot_be_published_is_no_launch() {
+    let fixture = Fixture::new(limits());
+    fixture.claim();
+    let host = fixture.host(1);
+    fixture
+        .files
+        .generations
+        .publish(&numbered(1, "ready"), &json!({"in": "the way"}))
+        .unwrap();
+    let _nonce = fixture.request(&host, 1);
+    until("the end", || {
+        matches!(
+            fixture.handle.snapshot().phase,
+            Phase::Ending { forced: true }
+        )
+        .then_some(())
+    });
+    fixture.report(host, nothing());
+    let events = follow_to_the_end(&fixture.handle);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::Launching { .. } | Event::Started { .. })),
+        "{events:?}"
+    );
+    assert!(
+        matches!(&completed(&events).reason, EndReason::LaunchFailed(message)
+            if message.contains("could not be prepared")),
+        "{events:?}"
+    );
+}
+
+/// A panic of the session thread completes the session once, as not confirmed, and the state says
+/// the same. A front end that only waits to be woken is woken for that end too.
+#[test]
+fn a_panic_completes_the_session_once() {
+    let shared = Arc::new(std::sync::OnceLock::<Arc<Shared>>::new());
+    let (saw_the_end, woken_at_the_end) = mpsc::channel();
+    let state = Arc::clone(&shared);
+    let (go_on, at_session) = mpsc::channel::<()>();
+    let handle = spawn(
+        tests_support::request(),
+        Some(Box::new(move || {
+            // Not through the handle, which would complete the session itself. Before the test
+            // has set it, the session is not over.
+            if state.get().is_some_and(|shared| shared.lock().completed) {
+                let _ = saw_the_end.send(());
+            }
+        })),
+        limits(),
+        move |_, preparation| {
+            preparation.note("a note");
+            at_session.recv().unwrap();
+            panic!("a bug in the preparation");
+        },
+    )
+    .unwrap();
+    shared.set(Arc::clone(&handle.shared)).ok().unwrap();
+    go_on.send(()).unwrap();
+    woken_at_the_end.recv_timeout(WAIT).unwrap();
+    let events = follow_to_the_end(&handle);
+    assert_eq!(events.len(), 3, "{events:?}");
+    assert_eq!(events[1], Event::Note("a note".into()));
+    let completion = completed(&events);
+    assert!(completion.reason.is_failure());
+    assert!(
+        matches!(
+            &completion.reclaim,
+            Reclaim::Unconfirmed {
+                directory: None,
+                ..
+            }
+        ),
+        "{completion:?}"
+    );
+    // Asking again completes nothing again.
+    assert!(!handle.shared.abandon());
+    assert_eq!(handle.next_event(Duration::ZERO), None);
+}
+
+/// A front end that reads the output only when it is told so has all of it before the run
+/// expires, and never more than one hint of a run waits, however much it writes meanwhile. No
+/// hint of a run comes after it expired.
+#[test]
+fn output_hints_are_merged_and_none_is_missed() {
+    let mut fixture = Fixture::new(limits());
+    fixture.claim();
+    let host = fixture.host(1);
+    let (mut out, _err) = fixture.run(&host, 1, GONE);
+    let first = ExecutionGeneration::FIRST;
+    until("the start", || {
+        matches!(fixture.event(), Event::Started { .. }).then_some(())
+    });
+    let mut written = Vec::new();
+    for line in 0..50 {
+        let text = format!("line {line}\n");
+        out.write_all(text.as_bytes()).unwrap();
+        written.extend_from_slice(text.as_bytes());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    until("the output", || {
+        (fixture.output(1, Stream::Stdout)? == written).then_some(())
+    });
+    std::thread::sleep(10 * POLL);
+    let mut waiting = Vec::new();
+    while let Some(event) = fixture.handle.next_event(Duration::ZERO) {
+        waiting.push(event);
+    }
+    assert_eq!(waiting, [Event::Output { generation: first }]);
+    let mut seen = fixture.output(1, Stream::Stdout).unwrap();
+    // The last bytes come right before the end.
+    out.write_all(b"last").unwrap();
+    written.extend_from_slice(b"last");
+    drop(out);
+    fixture.notice(EditorEvent::Disconnecting);
+    fixture.report(host, nothing());
+    let events = the_rest(&fixture.handle);
+    let expired = events
+        .iter()
+        .position(|event| *event == Event::Expired { generation: first })
+        .unwrap();
+    // What a front end reads when it is told: before the expiry, it has everything.
+    for event in &events[..expired] {
+        if *event == (Event::Output { generation: first }) {
+            seen = fixture.output(1, Stream::Stdout).unwrap();
+        }
+    }
+    assert_eq!(seen, written);
+    assert!(
+        !events[expired..]
+            .iter()
+            .any(|event| matches!(event, Event::Output { .. })),
+        "{events:?}"
+    );
+}
+
+/// A session that is over at once, for the tests of `wake`.
+fn soon_over(wake: Wake) -> SessionHandle {
+    spawn(tests_support::request(), Some(wake), limits(), |_, _| {
+        Err(not_prepared(DebuggerError::Cancelled))
+    })
+    .unwrap()
+}
+
+/// `wake` may ask for the state, may block, and may panic: the session goes on to its end, the
+/// handle is dropped without waiting for `wake`, and the thread that calls it ends once `wake`
+/// returns, or after its panic.
+#[test]
+fn a_wake_that_blocks_or_panics_holds_up_nothing() {
+    // Asks for the state.
+    let shared = Arc::new(std::sync::OnceLock::<Arc<Shared>>::new());
+    let (gone, thread_ended) = mpsc::channel::<()>();
+    let (revisions, seen) = mpsc::channel();
+    let state = Arc::clone(&shared);
+    let handle = soon_over(Box::new(move || {
+        let _gone = &gone;
+        if let Some(shared) = state.get() {
+            let _ = revisions.send(shared.lock().snapshot.revision);
+        }
+    }));
+    shared.set(Arc::clone(&handle.shared)).ok().unwrap();
+    follow_to_the_end(&handle);
+    drop(handle);
+    assert_eq!(
+        thread_ended.recv_timeout(WAIT),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+    let _ = seen.try_iter().count();
+
+    // Blocks until the test lets it go.
+    let (release, released) = mpsc::channel::<()>();
+    let (gone, thread_ended) = mpsc::channel::<()>();
+    let (called, is_called) = mpsc::channel();
+    let handle = soon_over(Box::new(move || {
+        let _gone = &gone;
+        let _ = called.send(());
+        let _ = released.recv();
+    }));
+    is_called.recv_timeout(WAIT).unwrap();
+    follow_to_the_end(&handle);
+    let dropped = Instant::now();
+    drop(handle);
+    assert!(dropped.elapsed() < Duration::from_secs(1));
+    assert_eq!(
+        thread_ended.recv_timeout(10 * POLL),
+        Err(mpsc::RecvTimeoutError::Timeout),
+        "it still waits in `wake`"
+    );
+    drop(release);
+    assert_eq!(
+        thread_ended.recv_timeout(WAIT),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+
+    // Panics, and is not called again.
+    let (gone, thread_ended) = mpsc::channel::<()>();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    let handle = soon_over(Box::new(move || {
+        let _gone = &gone;
+        counted.fetch_add(1, Ordering::SeqCst);
+        panic!("a bug in the front end");
+    }));
+    follow_to_the_end(&handle);
+    assert_eq!(
+        thread_ended.recv_timeout(WAIT),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    drop(handle);
+}
+
+/// The owner of a session on the test's thread, which looks only when the test lets it.
+struct Driven {
+    owner: Owner,
+    shared: Arc<Shared>,
+    files: SessionDir,
+    id: SessionId,
+    _temp: tempfile::TempDir,
+}
+
+impl Driven {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let store = store(&temp.path().join("state"));
+        let (id, directory, locks) = create(&store).unwrap();
+        let contest = temp.path().join("contest");
+        let launch = publish(&store, &id, &directory, &contest, Restarts::WithinAdapter);
+        let files = SessionDir::open(&store.sessions, &id).unwrap();
+        let shared = Arc::new(Shared::default());
+        let events = Publisher {
+            shared: Arc::clone(&shared),
+            wake: None,
+        };
+        let prepared = Prepared {
+            store,
+            id: id.clone(),
+            directory,
+            locks,
+            launch,
+        };
+        let (_, commands) = mpsc::channel();
+        let outputs = Arc::new(Outputs::default());
+        Self {
+            owner: Owner::new(prepared, events, commands, outputs, limits()),
+            shared,
+            files,
+            id,
+            _temp: temp,
+        }
+    }
+
+    fn claim(&self) {
+        claim_in(&self.files, &self.id);
+    }
+
+    fn host(&self) -> Host {
+        register_in(&self.files)
+    }
+
+    fn events(&self) -> Vec<Event> {
+        std::iter::from_fn(|| self.shared.take(Duration::ZERO))
+            .filter(|event| !matches!(event, Event::Output { .. }))
+            .collect()
+    }
+
+    /// Takes the first run of the first adapter until its program is created and its streams are
+    /// connected. It waits for its guard then.
+    fn launch(&mut self) -> (Host, Nonce, (File, File)) {
+        self.claim();
+        let host = self.host();
+        self.look_until("the adapter", |owner, _| !owner.adapters.is_empty());
+        let nonce = Nonce::random().unwrap();
+        let request = GenerationRequest {
+            session: self.id.clone(),
+            adapter: host.adapter,
+            adapter_nonce: host.nonce.clone(),
+            generation: ExecutionGeneration::FIRST,
+            nonce: nonce.clone(),
+        };
+        self.files
+            .generations
+            .publish(&numbered(1, "request"), &request)
+            .unwrap();
+        self.look_until("the answer", |_, files| {
+            files.generations.contains("1.ready.json").unwrap()
+        });
+        let files = &self.files.generations;
+        let ready = files.read::<Ready>("1.ready.json").unwrap().unwrap();
+        let ReadyAnswer::Launch {
+            grant: Grant::Files { stdout, stderr, .. },
+        } = ready.answer
+        else {
+            panic!("refused");
+        };
+        let streams = (writer(&stdout.path), writer(&stderr.path));
+        let launched = Launched {
+            nonce: nonce.clone(),
+            process: GONE,
+        };
+        files.publish("1.launched.json", &launched).unwrap();
+        self.look_until("the program", |owner, _| owner.state.connecting().is_some());
+        self.look_until("its streams", |owner, _| owner.state.connecting().is_none());
+        (host, nonce, streams)
+    }
+
+    fn guard(&self, nonce: &Nonce) {
+        let guard = GuardRecord {
+            nonce: nonce.clone(),
+            debug_server: GONE,
+        };
+        self.files
+            .generations
+            .publish("1.guard.json", &guard)
+            .unwrap();
+    }
+
+    fn notice(&mut self, number: u32, event: EditorEvent) {
+        let notice = EditorNotice {
+            start: EditorStart(1),
+            event,
+        };
+        self.files
+            .status
+            .publish(&format!("{number}.json"), &notice)
+            .unwrap();
+    }
+
+    /// Looks until `done`.
+    fn look_until(&mut self, what: &str, mut done: impl FnMut(&Owner, &SessionDir) -> bool) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            assert_eq!(self.owner.look(), None, "the session ended");
+            if done(&self.owner, &self.files) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// The editor claims the session in `files`.
+fn claim_in(files: &SessionDir, id: &SessionId) {
+    let claim = Claim {
+        session: id.clone(),
+        instance: "window-1".to_owned().try_into().unwrap(),
+    };
+    files.root.publish(CLAIM, &claim).unwrap();
+}
+
+/// A host that registers, as the real one does once it has seen the claim.
+fn register_in(files: &SessionDir) -> Host {
+    let adapter = AdapterInstanceId(1);
+    let host = Host {
+        adapter,
+        nonce: Nonce::random().unwrap(),
+        _lock: FileLock::create(&files.adapters.file(&adapter_lock(adapter))).unwrap(),
+    };
+    let started = AdapterStarted {
+        protocol: PROTOCOL,
+        adapter,
+        nonce: host.nonce.clone(),
+        start: EditorStart(1),
+    };
+    files
+        .adapters
+        .publish(&numbered(1, "started"), &started)
+        .unwrap();
+    host
+}
+
+/// 8.4 of DBG2_DESIGN.md, deterministically: the editor claims and its host registers between the
+/// two looks of one collection. The claim is still found, before the adapter, and is told.
+#[test]
+fn a_claim_that_comes_with_the_host_is_never_lost() {
+    for between in [true, false] {
+        let mut driven = Driven::new();
+        let Driven {
+            owner, files, id, ..
+        } = &mut driven;
+        let mut host = None;
+        if !between {
+            claim_in(files, id);
+            host = Some(register_in(files));
+        }
+        let mut inputs = VecDeque::new();
+        owner
+            .collect_attachment(&mut inputs, &mut || {
+                if between {
+                    claim_in(files, id);
+                    host = Some(register_in(files));
+                }
+            })
+            .unwrap();
+        // The claim goes first, whether the adapter was seen in this look or not.
+        assert_eq!(inputs.front(), Some(&Input::Claimed), "between: {between}");
+        assert_eq!(inputs.len(), if between { 1 } else { 2 }, "{inputs:?}");
+        for input in inputs {
+            for action in owner.state.handle(input, Instant::now()) {
+                owner.perform(action).unwrap();
+            }
+        }
+        driven.look_until("the adapter", |owner, _| !owner.adapters.is_empty());
+        assert_eq!(driven.events(), [Event::Claimed], "between: {between}");
+        drop(host);
+    }
+}
+
+/// The editor's Stop and the last record that the program needs are read in one look: the Stop
+/// is read first, so the program gets no permission, although its notice is handled after the
+/// record (the mandatory item 6 of DBG2_DESIGN.md 5.7).
+#[test]
+fn a_stop_read_with_the_last_record_of_a_launch_lets_nothing_run() {
+    let mut driven = Driven::new();
+    let (_host, nonce, _streams) = driven.launch();
+    // Now the Stop, and the guard, which is all that the program still needs.
+    driven.notice(1, EditorEvent::Disconnecting);
+    driven.guard(&nonce);
+    assert_eq!(driven.owner.look(), None);
+    let go = driven
+        .files
+        .generations
+        .read::<Go>("1.go.json")
+        .unwrap()
+        .unwrap();
+    assert!(!go.proceed && go.nonce == nonce, "{go:?}");
+    assert!(
+        !driven
+            .events()
+            .iter()
+            .any(|event| matches!(event, Event::Started { .. })),
+    );
+}
+
+/// Output that came right before the run expired is told before the expiry, in the same look,
+/// and nothing of the run is told after it (5.7 of DBG2_DESIGN.md).
+#[test]
+fn the_last_output_is_told_before_the_run_expires() {
+    let mut driven = Driven::new();
+    let (host, nonce, (mut out, _err)) = driven.launch();
+    driven.guard(&nonce);
+    let first = ExecutionGeneration::FIRST;
+    driven.look_until("the start", |_, files| {
+        files.generations.contains("1.go.json").unwrap()
+    });
+    let mut events = std::iter::from_fn(|| driven.shared.take(Duration::ZERO)).collect::<Vec<_>>();
+    assert!(
+        events.contains(&Event::Started {
+            generation: first,
+            pid: GONE.pid
+        }),
+        "{events:?}"
+    );
+    // No look of the owner between the last bytes and the Restart, which the request of the next
+    // run confirms: the run before expires when that request is read.
+    out.write_all(b"last").unwrap();
+    let buffer = Arc::clone(
+        driven
+            .owner
+            .outputs
+            .get(first)
+            .unwrap()
+            .stream(Stream::Stdout),
+    );
+    until("the last bytes", || {
+        (buffer.read_from(0, 100).bytes == b"last").then_some(())
+    });
+    driven.notice(1, EditorEvent::RestartRequested { restarts: 1 });
+    let next = GenerationRequest {
+        session: driven.id.clone(),
+        adapter: host.adapter,
+        adapter_nonce: host.nonce.clone(),
+        generation: ExecutionGeneration(2),
+        nonce: Nonce::random().unwrap(),
+    };
+    driven
+        .files
+        .generations
+        .publish(&numbered(2, "request"), &next)
+        .unwrap();
+    assert_eq!(driven.owner.look(), None);
+    events = std::iter::from_fn(|| driven.shared.take(Duration::ZERO)).collect();
+    assert_eq!(
+        events[..2],
+        [
+            Event::Output { generation: first },
+            Event::Expired { generation: first }
+        ],
+        "{events:?}"
+    );
+    // Its streams are closed by now, or the bytes are not read any more.
+    let _ = out.write_all(b" and later");
+    std::thread::sleep(5 * POLL);
+    assert_eq!(driven.owner.look(), None);
+    events = std::iter::from_fn(|| driven.shared.take(Duration::ZERO)).collect();
+    assert!(
+        !events.contains(&Event::Output { generation: first }),
+        "{events:?}"
+    );
+}
+
+/// I-3 of DBG2_1_REVIEW_R1.md: the user stops the session in the editor while the program is
+/// created. It never runs, and the session ends in the editor, not with a failure to start.
+#[test]
+fn a_stop_in_the_editor_while_the_program_is_created_is_no_failure() {
+    let mut fixture = Fixture::new(limits());
+    fixture.claim();
+    let host = fixture.host(1);
+    let nonce = fixture.request(&host, 1);
+    let _ = fixture.read::<Ready>(1, "ready");
+    fixture.notice(EditorEvent::Disconnecting);
+    until("the Stop to be read", || {
+        matches!(fixture.handle.snapshot().phase, Phase::Launching(_)).then_some(())
+    });
+    std::thread::sleep(5 * POLL);
+    // The creation ends after the Stop, and the hook ends the program, as it does once its host
+    // asks it to end.
+    let _streams = launch_without_guard(&fixture, 1, &nonce);
+    let go = fixture.read::<Go>(1, "go");
+    assert!(!go.proceed, "{go:?}");
+    fixture.fail(1, nonce, "the debug adapter is ending");
+    fixture.report_end(
+        host,
+        AdapterEnd::Stopped {
+            cause: StopCause::Asked,
+        },
+        nothing(),
+    );
+    let events = follow_to_the_end(&fixture.handle);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::Started { .. })),
+        "{events:?}"
+    );
+    assert_eq!(
+        completed(&events),
+        &Completion {
+            reason: EndReason::Finished,
+            reclaim: Reclaim::Reclaimed
+        }
+    );
+}
+
+/// I-1 of DBG2_1_REVIEW_R1.md: once the time for a launch is over, the owner still waits for a host
+/// whose program is being created as long as the host can take, not only `LATE_HOST_LIMIT`.
+#[test]
+fn the_owner_waits_for_a_late_launch_as_long_as_its_host() {
+    assert_eq!(
+        late_launch_limit(Duration::ZERO),
+        Duration::from_millis(15_800)
+    );
+    assert_eq!(
+        late_launch_limit(Duration::from_secs(2)),
+        Duration::from_millis(15_800)
+    );
+    assert_eq!(
+        late_launch_limit(Duration::from_secs(50)),
+        Duration::from_millis(62_800)
+    );
+    let fixture = Fixture::new(Limits {
+        launch: Duration::from_secs(1),
+        report: Duration::from_millis(100),
+        ..limits()
+    });
+    fixture.claim();
+    let host = fixture.host(1);
+    let nonce = fixture.request(&host, 1);
+    let _ = fixture.read::<Ready>(1, "ready");
+    // The program is not created in time, so the session ends.
+    until("the end to be decided", || {
+        matches!(fixture.handle.snapshot().phase, Phase::Reclaiming { .. }).then_some(())
+    });
+    assert_eq!(
+        fixture.handle.snapshot().phase,
+        Phase::Reclaiming {
+            awaits_launch: true
+        }
+    );
+    // Longer than `LATE_HOST_LIMIT`.
+    std::thread::sleep(Duration::from_secs(6));
+    assert_eq!(
+        fixture.handle.snapshot().completion,
+        None,
+        "it did not wait"
+    );
+    fixture.fail(1, nonce, "the debug adapter is ending");
+    fixture.report(host, nothing());
+    let completion = fixture.completion();
+    assert!(
+        matches!(&completion.reason, EndReason::LaunchFailed(message) if message.contains("in time")),
+        "{completion:?}"
+    );
+    assert_eq!(completion.reclaim, Reclaim::Reclaimed);
 }

@@ -29,6 +29,15 @@ impl StreamState {
     }
 }
 
+/// How far a stream has come: what changes when output arrives or the stream ends. Telling a
+/// front end that it changed is enough for it to read the stream again.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Progress {
+    retained: usize,
+    dropped: u64,
+    state: Option<StreamState>,
+}
+
 /// A copy of a range of the retained output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OutputChunk {
@@ -86,6 +95,16 @@ impl OutputBuffer {
 
     pub(crate) fn state(&self) -> StreamState {
         self.lock().state
+    }
+
+    /// Without copying anything.
+    pub(crate) fn progress(&self) -> Progress {
+        let inner = self.lock();
+        Progress {
+            retained: inner.bytes.len(),
+            dropped: inner.dropped,
+            state: Some(inner.state),
+        }
     }
 
     /// At most `max` retained bytes from `offset`.
@@ -183,6 +202,27 @@ mod tests {
         assert_eq!(second.bytes, b"efgh");
         assert!(buffer.read_from(second.next, 100).bytes.is_empty());
         assert!(buffer.read_from(1000, 100).bytes.is_empty());
+    }
+
+    #[test]
+    fn progress_changes_with_every_byte_count_and_state() {
+        let buffer = OutputBuffer::new(3);
+        let mut seen = vec![Progress::default(), buffer.progress()];
+        buffer.set_state(StreamState::Connected);
+        seen.push(buffer.progress());
+        buffer.append(b"ab");
+        seen.push(buffer.progress());
+        buffer.append(b"cd");
+        seen.push(buffer.progress());
+        buffer.append(b"e");
+        seen.push(buffer.progress());
+        buffer.set_state(StreamState::Ended);
+        seen.push(buffer.progress());
+        for (index, progress) in seen.iter().enumerate() {
+            assert!(!seen[..index].contains(progress), "{seen:?}");
+        }
+        buffer.append(b"late");
+        assert_eq!(buffer.progress(), *seen.last().unwrap());
     }
 
     #[test]

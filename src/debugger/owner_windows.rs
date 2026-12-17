@@ -43,7 +43,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 use super::{
     EARLIER_POLL, Input, KnownAdapter, LATE_HOST_LIMIT, Locks, NewSession, Obstacle, Owner, POLL,
-    Survey, lock_session, lock_store, remember_lost_records,
+    Survey, WAITING_FOR_EARLIER, lock_session, lock_store, remember_lost_records,
 };
 use crate::debugger::adapter::{self, AdapterKind};
 use crate::debugger::bridge::{
@@ -157,7 +157,7 @@ pub(super) fn begin(
             return Err(DebuggerError::Busy(obstacle.reason));
         }
         if !std::mem::replace(&mut told, true) {
-            notify("waiting for an earlier debug session to end");
+            notify(WAITING_FOR_EARLIER);
         }
         std::thread::sleep(EARLIER_POLL);
     }
@@ -270,7 +270,7 @@ pub(super) fn remove_unused(
     let reclaimed = Reclaimed::new(closed, Vec::new()).map_err(io::Error::other)?;
     let stop = reclaimed.publish(&directory)?;
     remove_owned(store, stop, directory, locks.into_vec(), &|| false)
-        .map_err(|unremoved| DebuggerError::Io(unremoved.into_error()))
+        .map_err(|unremoved| DebuggerError::from(unremoved.into_error()))
 }
 
 fn read_record(directory: &SessionDir) -> io::Result<SessionAccount> {
@@ -888,6 +888,11 @@ impl Owner {
         // The session already asked for this. Hosts start nothing and register nowhere afterwards,
         // and the locks of the adapters are looked at only from here on (N-3).
         self.locks.owner = None;
+        // Nothing waits for a launch here: every job is ended within `END_LIMIT`.
+        self.events.send(Event::Reclaiming {
+            reason: reason.clone(),
+            awaits_launch: false,
+        });
         let closed = self.windows.grants.take().map(Grants::close);
         let deadline = Deadline::after(END_LIMIT);
         let mut unproven = Vec::new();
@@ -983,7 +988,7 @@ impl Owner {
                 },
             },
         };
-        let _ = events.send(Event::Completed(Completion { reason, reclaim }));
+        events.send(Event::Completed(Completion { reason, reclaim }));
     }
 }
 

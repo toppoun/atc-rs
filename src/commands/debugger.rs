@@ -17,8 +17,8 @@ use crate::cli::GroupGuardArgs;
 use crate::cli::{DebuggerCommand, DebuggerStartArgs};
 use crate::config::Config;
 use crate::debugger::{
-    self, Completion, DebugTarget, DebuggerError, EditorStart, Event, ExecutionGeneration, Reclaim,
-    SYSTEM, SessionHandle, StartRequest, Stream,
+    self, Completion, DebugTarget, DebuggerError, EditorStart, EndReason, Event,
+    ExecutionGeneration, PrepareStep, Reclaim, SYSTEM, SessionHandle, StartRequest, Stream,
 };
 use crate::error::AppError;
 use crate::language::Language;
@@ -90,11 +90,16 @@ fn start(args: DebuggerStartArgs) -> Result<ExitCode, AppError> {
     let request = resolve(args)?;
     interrupts::install()?;
     let mut console = Console::new(io::stdout(), io::stderr());
-    let session = debugger::start(&request, &|| interrupts::count() > 0, &mut |note| {
-        console.message(note)
-    })?;
-    let _watch = InterruptWatch::start(&session)?;
-    let completion = follow(&session, &mut console);
+    // Interrupts work from the start: while the session is prepared, they cancel it.
+    let session = debugger::start(request, None)?;
+    let watch = InterruptWatch::start(&session)?;
+    let completion = follow(&session, &mut console, &watch);
+    // A session that was not prepared fails as the command did before it had events.
+    if let EndReason::NotPrepared(error) = completion.reason {
+        report_reclaim(&completion.reclaim, &mut console);
+        interrupts::done();
+        return Err(error.into());
+    }
     let code = report(&completion, &mut console);
     interrupts::done();
     Ok(code)
@@ -141,8 +146,13 @@ fn resolve(args: DebuggerStartArgs) -> Result<StartRequest, AppError> {
     })
 }
 
-/// Shows events and output until the session is over.
-fn follow(session: &SessionHandle, console: &mut Console<impl Write, impl Write>) -> Completion {
+/// Shows events and output until the session is over, and tells `watch` when the request was
+/// published.
+fn follow(
+    session: &SessionHandle,
+    console: &mut Console<impl Write, impl Write>,
+    watch: &InterruptWatch,
+) -> Completion {
     let mut shown = Shown::default();
     loop {
         let event = session.next_event(POLL);
@@ -150,8 +160,17 @@ fn follow(session: &SessionHandle, console: &mut Console<impl Write, impl Write>
         let is_last = matches!(event, Some(Event::Expired { .. } | Event::Completed(_)));
         shown.pump(session, console, is_last);
         match event {
-            None => {}
+            None | Some(Event::Output { .. } | Event::Launching { .. }) => {}
+            Some(Event::Preparing(step)) => match step {
+                PrepareStep::Checking => {}
+                PrepareStep::WaitingForEarlier => {
+                    console.message("waiting for an earlier debug session to end");
+                }
+                PrepareStep::Building => console.message("building the program for debugging"),
+            },
+            Some(Event::Note(note)) => console.message(&note),
             Some(Event::Published) => {
+                watch.published();
                 console.message("waiting for VS Code (Ctrl+C ends the debug session)");
             }
             Some(Event::Claimed) => console.message("VS Code is starting the debugger"),
@@ -171,6 +190,15 @@ fn follow(session: &SessionHandle, console: &mut Console<impl Write, impl Write>
             }
             Some(Event::Stopping) => console.message("ending the debug session"),
             Some(Event::Forcing) => console.message("ending the debugger without the editor"),
+            // The usual checks say nothing. A launch is waited for as long as it may still take.
+            Some(Event::Reclaiming { awaits_launch, .. }) => {
+                if awaits_launch {
+                    console.message(
+                        "the debugger was still starting the program; waiting until it is done \
+                         with that, so that nothing of the program is left running",
+                    );
+                }
+            }
             Some(Event::Completed(completion)) => {
                 shown.finish(console);
                 return completion;
@@ -183,7 +211,25 @@ fn follow(session: &SessionHandle, console: &mut Console<impl Write, impl Write>
 /// command fail.
 fn report(completion: &Completion, console: &mut Console<impl Write, impl Write>) -> ExitCode {
     console.message(&completion.reason.to_string());
-    let reclaimed = match &completion.reclaim {
+    let reclaimed = report_reclaim(&completion.reclaim, console);
+    if reclaimed && !completion.reason.is_failure() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// Shows what is left of a session. Returns whether nothing of it runs.
+fn report_reclaim(reclaim: &Reclaim, console: &mut Console<impl Write, impl Write>) -> bool {
+    match reclaim {
+        Reclaim::NotStarted { files } => {
+            if let Some(error) = files {
+                console.message(&format!(
+                    "the files of the session could not be removed: {error}"
+                ));
+            }
+            true
+        }
         Reclaim::Reclaimed => {
             console.message("every process of the session has ended and its files were removed");
             true
@@ -229,11 +275,6 @@ fn report(completion: &Completion, console: &mut Console<impl Write, impl Write>
             });
             false
         }
-    };
-    if reclaimed && !completion.reason.is_failure() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
     }
 }
 
@@ -560,6 +601,8 @@ mod interrupts {
 /// the thread that writes to it.
 struct InterruptWatch {
     finished: Arc<AtomicBool>,
+    /// The request was published, as far as [`follow`] has seen.
+    published: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -567,30 +610,67 @@ impl InterruptWatch {
     fn start(session: &SessionHandle) -> io::Result<Self> {
         let end = session.end_handle();
         let finished = Arc::new(AtomicBool::new(false));
-        let is_finished = Arc::clone(&finished);
+        let published = Arc::new(AtomicBool::new(false));
+        let (is_finished, is_published) = (Arc::clone(&finished), Arc::clone(&published));
         let thread = std::thread::Builder::new()
             .name("debugger-interrupts".into())
             .spawn(move || {
                 let mut seen = 0;
                 while !is_finished.load(Ordering::SeqCst) {
                     let count = interrupts::count();
-                    if count != seen {
-                        match count {
-                            1 => end.end(),
-                            2 => end.force(),
-                            // The session ends without this process, but nobody waits for it.
-                            _ => std::process::exit(130),
-                        }
-                        seen = count;
+                    match react(&mut seen, count, is_published.load(Ordering::SeqCst)) {
+                        Some(Reaction::End) => end.end(),
+                        Some(Reaction::Force) => end.force(),
+                        // The session ends without this process, but nobody waits for it.
+                        Some(Reaction::Leave) => std::process::exit(130),
+                        None => {}
                     }
                     std::thread::sleep(POLL);
                 }
             })?;
         Ok(Self {
             finished,
+            published,
             thread: Some(thread),
         })
     }
+
+    /// From now on, a third interrupt leaves at once.
+    fn published(&self) {
+        self.published.store(true, Ordering::SeqCst);
+    }
+}
+
+/// What the interrupts that came so far ask for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reaction {
+    /// Ask the editor to end the session.
+    End,
+    /// End it without the editor. While the session is prepared, both cancel it.
+    Force,
+    /// Leave without waiting for the end of the session.
+    Leave,
+}
+
+/// What to do now that `count` interrupts came, `seen` of which were acted on, and whether the
+/// request is known to be published.
+///
+/// The first one ends the session and the second one forces the end. While the session is
+/// prepared, every later one only cancels it as well, and the cancellation is waited for, as when
+/// the preparation ran on the thread that waits: leaving then would skip the cancellation of the
+/// build and the removal of the session (DBG2_2_REVIEW_R1.md K-1). Once the request is published,
+/// the third one leaves at once, also when it came before that was known.
+fn react(seen: &mut u32, count: u32, published: bool) -> Option<Reaction> {
+    if count >= 3 && published {
+        return Some(Reaction::Leave);
+    }
+    if count == std::mem::replace(seen, count) {
+        return None;
+    }
+    Some(match count {
+        1 => Reaction::End,
+        _ => Reaction::Force,
+    })
 }
 
 impl Drop for InterruptWatch {
@@ -683,6 +763,63 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("kept"), "{text}");
+    }
+
+    /// K-1 of DBG2_2_REVIEW_R1.md: while the session is prepared, no number of interrupts leaves
+    /// before the cancellation is done. Once the request is published, the third one leaves, also
+    /// when it came before the publication was seen. Each step is (interrupts so far, published,
+    /// what is done).
+    #[test]
+    fn interrupts_leave_at_once_only_after_the_request_is_published() {
+        use Reaction::{End, Force, Leave};
+        let cases: [&[(u32, bool, Option<Reaction>)]; 6] = [
+            // Ctrl+C again and again while the program is built, then the cancellation ends it.
+            &[
+                (0, false, None),
+                (1, false, Some(End)),
+                (1, false, None),
+                (2, false, Some(Force)),
+                (3, false, Some(Force)),
+                (3, false, None),
+                (6, false, Some(Force)),
+                (6, false, None),
+            ],
+            // A request to terminate counts two, and comes first.
+            &[
+                (2, false, Some(Force)),
+                (3, false, Some(Force)),
+                (5, false, Some(Force)),
+            ],
+            // As before DBG2-2 once the request is published: end, force, leave.
+            &[
+                (0, true, None),
+                (1, true, Some(End)),
+                (1, true, None),
+                (2, true, Some(Force)),
+                (3, true, Some(Leave)),
+            ],
+            // Interrupts that come all at once after the publication leave at once.
+            &[(3, true, Some(Leave))],
+            // Three came around the publication, before it was seen: once it is seen, atc leaves.
+            &[
+                (1, false, Some(End)),
+                (3, false, Some(Force)),
+                (3, false, None),
+                (3, true, Some(Leave)),
+            ],
+            // A closed Windows console counts two at most, so it never leaves at once.
+            &[(2, true, Some(Force)), (2, true, None)],
+        ];
+        for steps in cases {
+            let mut seen = 0;
+            for &(count, published, expected) in steps {
+                assert_eq!(
+                    react(&mut seen, count, published),
+                    expected,
+                    "{count} interrupt(s), published: {published}, in {steps:?}"
+                );
+            }
+        }
     }
 
     /// A closed console ends the session without the editor, never leaves at once, and keeps the

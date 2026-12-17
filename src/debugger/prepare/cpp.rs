@@ -91,9 +91,9 @@ pub(super) fn build(
         &tools.contest_directory,
     )
     .map_err(|error| match DebuggerError::from(error) {
-        DebuggerError::Io(error) => DebuggerError::Build {
+        DebuggerError::Io { message, .. } => DebuggerError::Build {
             message: format!(
-                "the compiler {:?} could not be run: {error}",
+                "the compiler {:?} could not be run: {message}",
                 runner.cpp_compiler
             ),
             output: String::new(),

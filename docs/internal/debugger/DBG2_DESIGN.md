@@ -2,7 +2,7 @@
 
 開発者向け。2026-12-17 に、`feat/interactive-debugger` の `e89fcf4`（DBG1 の正式な完了の記録）を基準に、現在のデバッガの構成を調べ、DBG2（UI 非依存の Debugger Service）の設計と実装計画をまとめたものです。
 
-**状態（2026-12-17）**: Service の基本方針と、既存の実装を再利用する方針は承認されました（判断の結果は 14 章）。R3-1・R3-2 には追加の条件が付き、8 章を改めました。続けて **DBG2-1** を実装しました。R3-2・R3-3・最新の CI の失敗を直し、2 回目の回答（同日）を受けて R3-1 を案 W で直しました（8 章、実装の記録は 15 章）。DBG2-1 は同日の独立レビュー R1 で、製品の必須の修正なしに承認され、コミットしました（16 章、[DBG2_1_REVIEW_R1.md](DBG2_1_REVIEW_R1.md)）。R3-1 は模擬の検証だけで、実際の認証ダイアログでは確かめていません。DBG2-2（Service の境界）は設計だけで、追加の条件と、レビューの後に決まった必須事項を 5.7 に記しました。
+**状態（2026-12-17）**: Service の基本方針と、既存の実装を再利用する方針は承認されました（判断の結果は 14 章）。R3-1・R3-2 には追加の条件が付き、8 章を改めました。続けて **DBG2-1** を実装しました。R3-2・R3-3・最新の CI の失敗を直し、2 回目の回答（同日）を受けて R3-1 を案 W で直しました（8 章、実装の記録は 15 章）。DBG2-1 は同日の独立レビュー R1 で、製品の必須の修正なしに承認され、コミットしました（16 章、[DBG2_1_REVIEW_R1.md](DBG2_1_REVIEW_R1.md)）。R3-1 は模擬の検証だけで、実際の認証ダイアログでは確かめていません。続けて **DBG2-2**（Service の境界と、レビューの後に決まった必須事項）を実装しました（17 章）。5〜7 章は実装に合わせて改めました。DBG2-2 の独立レビュー R1（同日）で、製品の必須の修正が 1 件（K-1: 準備中の 3 回目の Ctrl+C）見つかりました（18 章、[DBG2_2_REVIEW_R1.md](DBG2_2_REVIEW_R1.md)）。K-1 と任意の改善 J-2 を同日に直しました（18.1）。同日の限定の再レビュー R2 で、K-1・J-2 の対応が確かめられ、新しい必須の修正なしに **DBG2-2 全体が承認され、コミットしました**（19 章、[DBG2_2_REVIEW_R2.md](DBG2_2_REVIEW_R2.md)）。DBG2-3 は未着手です。
 
 根拠は次のように区別します。
 
@@ -22,8 +22,9 @@
 - **R3-2（8.2）** は macOS で **直した**。状態ディレクトリの直下の `live/<ID>.json` に、作成から停止を確かめた削除までセッションの存在を記録し、ディレクトリのない記録があれば OS の再起動まで新しいセッションを始めない。所有者の強制終了や `lost.json` の失敗にもよらないので、`active.lock` と早い `lost.json` は不要になった。
 - **R3-3（8.3）** は回帰テストを **加えた**。`files.lock` を早く放す 2 通りの変異で失敗することを確かめた。
 - **最新の CI の失敗（8.4）** は製品の競合だった。受付を読むのがホストの登録より先だったので、間に書かれると `Claimed` が出なかった。読む順番を直した。
-- **実装は 3 段階**（11 章）。DBG2-1（R3-1〜R3-3 と CI の失敗。実装済み、独立レビュー R1 で承認）、DBG2-2（Service の境界）、DBG2-3（文書・検証・独立レビュー）。
-- **判断の結果**は 14 章、**DBG2-1 の実装の記録**は 15 章、**独立レビュー R1 の要約**は 16 章にあります。
+- **実装は 3 段階**（11 章）。DBG2-1（R3-1〜R3-3 と CI の失敗。実装済み、独立レビュー R1 で承認）、DBG2-2（Service の境界。実装済み。独立レビュー R1 の必須の修正 K-1 を直し、限定の再レビュー R2 で承認され、コミットした）、DBG2-3（文書・検証・独立レビュー）。
+- **DBG2-2（17 章）。** `start` は待たずにハンドルを返し、セッションのスレッドが準備から回収までを受け持つ。`snapshot()`・`request()` と 5 種類の Event を加えた。準備の失敗・取消は `Completed(NotPrepared)` に統一した。エディタの Stop を所有者が読んだ後は新しい `go` を出さない（必須事項 6）。I-1〜I-3 も直した。
+- **判断の結果**は 14 章、**DBG2-1 の実装の記録**は 15 章、**独立レビュー R1 の要約**は 16 章、**DBG2-2 の実装の記録**は 17 章、**DBG2-2 の独立レビュー R1 の要約と K-1・J-2 の対応**は 18 章、**DBG2-2 の限定の再レビュー R2 の要約**は 19 章にあります。
 
 ## 1. 現在の実装構成
 
@@ -258,9 +259,9 @@ TUI（DBG4）・CLI・将来の GUI
 
 HTTP サーバー、常駐デーモン、公開 API、トレイトによる差し替え、複数セッションの同時実行、通常実行の `RunScheduler`・`RunResultStore` への統合、DAP の型。
 
-## 5. Command・Query・Event の型の案
+## 5. Command・Query・Event の型
 
-コンパイルしていない案です。名前は実装で調整します。
+DBG2-2 で実装しました。この章は実装に合わせて改めた型と契約です（実装の記録は 17 章）。
 
 ### 5.1 Command
 
@@ -269,9 +270,10 @@ HTTP サーバー、常駐デーモン、公開 API、トレイトによる差�
 /// 失敗するのはスレッドを作れなかったときだけ。
 pub(crate) fn start(request: StartRequest, wake: Option<Wake>) -> io::Result<SessionHandle>;
 
-/// Event を待ち行列に入れるたびに、セッションのスレッドから呼ぶ。待たずにすぐ戻ること。
-/// 中で `snapshot()` を呼んでもよい（Snapshot のロックを放してから呼ぶ）。
-pub(crate) type Wake = Box<dyn Fn() + Send + Sync>;
+/// Event を待ち行列に入れた後に、セッションごとの通知用のスレッドから呼ぶ（5.7 の 1）。
+/// 待っても panic してもセッションは止まらない。合図であって、Event の数ではない。
+/// 中で `snapshot()` を呼んでもよい（共有の状態のロックを放してから呼ぶ）。
+pub(crate) type Wake = Box<dyn FnMut() + Send>;
 
 impl EndHandle {
     /// 準備中なら取消。実行中ならエディタに依頼し、時間内に終わらなければエディタなしで終わらせる。
@@ -283,7 +285,7 @@ impl EndHandle {
 
 - `request` は値で受け取ります（セッションのスレッドが持つ）。`StartRequest` は `Clone` です。
 - `EndHandle` は、取消の旗（`Arc<AtomicBool>`）を立て、コマンドも送ります。準備中は旗が、公開の後はコマンドが効きます。両方に残るので、境目で取りこぼしません。
-- テストの入口は今のままです。`start_with`（アダプタの種類と状態ディレクトリを差し込む。Windows の GDB のテストが使う）と、準備を省いて所有者を直接起動する入口（`owner_tests.rs` の `Owner::spawn`）を残します。準備の失敗・取消の配線を確かめるために、準備の関数を引数で受け取る内部の入口を 1 つ設けます（新しいトレイトは作らない。10.1）。
+- テストの入口は 3 つです（新しいトレイトは作らない。10.1）。`start_with(request, kind, base, components, wake)`（アダプタの種類と状態ディレクトリを差し込む。Windows の GDB のテストが使う。準備の結果は Event で返る）、準備を省いて所有者を直接起動する `Owner::spawn`、準備の関数を引数で受け取る内部の入口 `spawn(request, wake, limits, prepare)`（`start` もこれを使う）。
 
 ### 5.2 Query
 
@@ -319,8 +321,9 @@ pub(crate) enum Phase {
     /// 最後の実行が失効し、次はまだない（Restart の途中か、終わる直前）。
     BetweenRuns,
     Ending { forced: bool },
-    /// 終わりが決まり、残ったものを確かめている。
-    Reclaiming,
+    /// 終わりが決まり、残ったものを確かめている。`awaits_launch` は、起動中の世代があり、
+    /// その記録を起動の期限まで待ち得ること（5.7 の必須事項 7）。
+    Reclaiming { awaits_launch: bool },
     Completed,
 }
 
@@ -368,7 +371,7 @@ pub(crate) enum Event {
     Expired { generation },                       // 既存
     Stopping,                                     // 既存
     Forcing,                                      // 既存
-    Reclaiming(EndReason),                        // 新規
+    Reclaiming { reason: EndReason, awaits_launch: bool }, // 新規
     Completed(Completion),                        // 既存。準備の失敗も表す
 }
 ```
@@ -379,9 +382,9 @@ pub(crate) enum Event {
 | `Note(text)` | 今 `notify` を呼んでいる場所（環境の警告、以前のセッションの掃除、ビルドのメモ） | 利用者へのメモ。準備の後には来ない |
 | `Launching{n}` | 所有者が `Action::Prepare` を実行し、許可を公開した直後 | 実行の許可から開始まで最大 60 s（`Limits::launch`）あり、macOS では認証のダイアログで長引く。R3-1 の終了もこの段階で起きる |
 | `Output{n}` | 所有者のループ（20 ms ごと）。`Started{n}` の後、保持量・破棄数・状態が前回から変わったときだけ。`Expired{n}` の直前にも 1 回確かめる | 取りに行く間隔を UI が決めなくてよい。高頻度にならない |
-| `Reclaiming(reason)` | 所有者のループが `Action::Finish(reason)` を受け取り、`finish` に入る直前 | 終わりの決定から回収の完了まで、ホストが消えた場合などに 10 s 以上かかる。その間を「終了処理中」と表示できる |
+| `Reclaiming{reason, awaits_launch}` | 所有者の `finish` の初め（macOS は所有者のロックを放した後、ホストを待つ前。Windows も所有者のロックを放した後）。`awaits_launch` は、ホストを待つ時間を起動中の世代のために延ばしたとき（`Owner::late_host_limit`）だけ真 | 終わりの決定から回収の完了まで、ホストが消えた場合などに 10 s 以上、起動の途中の終了では最長で約 73 s かかる（8.1 の「期限」）。その間を「終了処理中」と、「起動の処理の終わりを待っている」に分けて表示できる。認証ダイアログが出ているとは断定しない |
 
-`Launching` と `Reclaiming` は所有者が作るので、`session.rs` とその 56 件のテストの `Action` の列は変わりません。
+`Launching` と `Reclaiming` は所有者が作るので、`session.rs` の `Action` の列は変わりません（`session.rs` の変更は 5.7 の必須事項 6 の Stop だけ。17.3）。
 
 ### 5.4 準備の失敗
 
@@ -393,7 +396,8 @@ pub(crate) enum EndReason {
 }
 ```
 
-- 準備の失敗（対象・環境・エディタ・使用中・ビルド・取消・I/O）は、`Completed(Completion { reason: NotPrepared(error), reclaim })` で伝えます。`reclaim` は `Reclaimed` にしません（5.7 の 7）。`Reclaim::NotStarted { files }`（デバッグ対象を起動していない。作りかけのセッションを消せなければその理由。今の「the files of the session could not be removed」のメモの代わり）を加えて、それを使います。
+- 準備の失敗（対象・環境・エディタ・使用中・ビルド・取消・I/O）は、`Completed(Completion { reason: NotPrepared(error), reclaim })` で伝えます。`reclaim` は `Reclaimed` にしません（5.7 の 7）。`Reclaim::NotStarted { files: Option<String> }` を加えて、それを使います。
+- **`NotStarted` の意味**（DBG2-2 で 5.4 と 5.7 の 7 の補足を統一した）: 要求を公開しなかったので、デバッグ対象・アダプタ・ホストが一度も起動していないこと**だけ**を表し、回収できたことは表しません。拡張機能は `requests/` の要求がなければ受け付けず、ホストは受付がなければ起動しません [コード]。`files: None` は、このセッションのディレクトリと `live/` の記録を消せたか、何も作る前に失敗したこと。`files: Some(理由)` は消せなかったことで、消えたとは言いません（CLI は今と同じ「the files of the session could not be removed: …」を表示する）。残ったセッションは所有者のロックが外れ、要求もないので、次の開始の掃除が消します（`a_failed_preparation_removes_what_it_made_or_says_what_is_left`）。コンパイラの子孫が終わったことは保証しません（R3-4）。要求を公開した後の失敗には使わず、所有者の回収の判定にします。公開の境目は、`requests/` への公開（名前を置き換えない 1 回の改名）が成功したかどうかです（17.2）。
 - `Event`・`Completion`・`EndReason` は `PartialEq`・`Eq` を持つので、`DebuggerError` に `Clone`・`PartialEq`・`Eq` を持たせます。妨げは `Io(io::Error)` だけなので、`Io { kind: io::ErrorKind, message: String }` に変えます（`From<io::Error>` と取消の判定はそのまま。`source()` はなくなるが、使っている場所はない [コード]）。別の案は 14 章 D-2。
 - CLI は `NotPrepared(error)` を `AppError::Debugger(error)` に戻すので、表示と終了コードは今と同じです。
 
@@ -404,16 +408,16 @@ pub(crate) enum EndReason {
 | E1 | 最初は `Preparing(Checking)`、最後はちょうど 1 回の `Completed`。その後は何も来ない |
 | E2 | `Preparing` は `Checking` →（`WaitingForEarlier`）→ `Building` の順で各 1 回まで。`Note` と同じく `Published` の後には来ない |
 | E3 | `Published` は準備が成功したときだけ 1 回。`Claimed` はその後に 1 回まで。受付の前に終わったセッションには来ない。来る場合は、どの `Launching` よりも前（`session.rs` は、アダプタの登録の後に届いた受付を受け付けないため。8.4 の修正で、ホストが手順に従う限り、受付は登録より先に届く） |
-| E4 | 世代 n は `Launching{n}` → `Started{n}` → `Output{n}`* →（`Exited{n}` か `Stopped{n}`）→ `Expired{n}` の順。`Launching{n}` は `ready`（実行の許可）の公開の後、`Started{n}` は `go` の公開の後にだけ来る（5.7 の 8）。`Started{n}` が来ないこともある（起動の失敗）。`Exited{n}`・`Stopped{n}` は、`session.rs` が現在の世代を実行中（`Active`）として持つ間だけ来る。`Expired{n}` の後に n の Event は来ない。`Expired{n}` は `Launching{n+1}` より前 |
+| E4 | 世代 n は `Launching{n}` → `Started{n}` → `Output{n}`* →（`Exited{n}` か `Stopped{n}`）→ `Expired{n}` の順。`Launching{n}` は `ready`（実行の許可）の公開の後、`Started{n}` は `go` の公開の後にだけ来る（5.7 の 8）。`Started{n}` が来ないこともある（起動の失敗）。`Exited{n}`・`Stopped{n}` は、`session.rs` が現在の世代を実行中（`Active`）として持つ間だけ来る。`go` の公開に失敗した世代には `Started{n}`・`Exited{n}`・`Stopped{n}` を送らない。`Output{n}` は `Started{n}` の後、`Expired{n}` の前にだけ来る。`Expired{n}` の後に n の Event は来ない。`Expired{n}` は `Launching{n+1}` より前。許可の前に取り下げられた世代（前のアダプタの終わりを待っていた `Held`）には、`Launching{n}` なしに `Expired{n}` が来ることがある |
 | E5 | `Stopping`・`Forcing` は各 1 回まで。`Forcing` の前に必ず `Stopping` がある |
-| E6 | 公開したセッションでは、`Reclaiming(r)` がちょうど 1 回あり、その後は `Completed` だけが来て、`Completed.reason == r`。例外は所有者の panic で、ハンドルが失敗の `Completed` を作る（既存。`Reclaiming` はない） |
+| E6 | 公開したセッションでは、`Reclaiming{reason: r, ..}` がちょうど 1 回あり、その後は `Completed` だけが来て、`Completed.reason == r`。例外はセッションのスレッドの panic で、失敗の `Completed`（回収未確認）を、巻き戻しの中の見張り（`Departure`）か、スレッドの終了を見たハンドルが 1 回だけ作る（`Reclaiming` はない。5.7 の 4） |
 | E7 | 公開しなかったセッションには `Published`・`Reclaiming` は来ず、`Completed(NotPrepared(..))` で終わる |
 
-E3〜E5 は今の `session.rs` の動作で成り立っています [コード: `accept` は新しい世代の `Prepare` の前に `expire` する。`current()` は失効した世代を返さないので、失効の後に `Exited`・`Stopped` は出ない。`force` は `ending` があるときだけ動く]。例外は E4 の「`go` の公開の後」で、今の所有者は `go` の公開に失敗しても `Started` を送るので、DBG2-2 で直します（5.7 の 8）。
+E3〜E5 は `session.rs` の動作で成り立っています [コード: `accept` は新しい世代の `Prepare` の前に `expire` する。`current()` は失効した世代を返さないので、失効の後に `Exited`・`Stopped` は出ない。`force` は `ending` があるときだけ動く]。E4 の「`go` の公開の後」は、DBG2-1 の時点の所有者が `go` の公開に失敗しても `Started` を送っていたので、DBG2-2 で直しました（`Owner::permit`。17.4）。
 
 ### 5.6 畳み込みの規則
 
-`SessionSnapshot::apply(&mut self, &Event)` は I/O のない関数で、`types.rs` に置きます。`revision` はどの Event でも 1 増やします。
+`SessionSnapshot::apply(&mut self, &Event)` は I/O のない関数で、`types.rs` にあります。`revision` は `Output` 以外の Event で 1 増やします（5.7 の 3）。`Output` では何も変えません。
 
 | Event | `phase` | `run` | `completion` |
 | --- | --- | --- | --- |
@@ -423,14 +427,14 @@ E3〜E5 は今の `session.rs` の動作で成り立っています [コード: 
 | `Claimed` | `StartingDebugger` | | |
 | `Launching{n}` | `Launching(n)` | | |
 | `Started{n, pid}` | `Running(n)` | `{n, pid, expired: false, end: None}` | |
-| `Output{n}` | 変えない | | |
+| `Output{n}` | 変えない（`revision` も） | | |
 | `Exited{n, c}`・`Stopped{n}` | 変えない | `run.generation == n` なら `end` | |
 | `Expired{n}` | `Launching(n)`・`Running(n)` なら `BetweenRuns` | `run.generation == n` なら `expired` | |
 | `Stopping`・`Forcing` | `Ending{forced}` | | |
-| `Reclaiming` | `Reclaiming` | | |
+| `Reclaiming{awaits_launch}` | `Reclaiming{awaits_launch}` | | |
 | `Completed(c)` | `Completed` | | `Some(c)` |
 
-`Ending`・`Reclaiming`・`Completed` になった後は、`Launching`・`Started`・`Expired` で `phase` を戻しません（`run` は更新する）。
+終わりの段階は `Ending{forced: false}` < `Ending{forced: true}` < `Reclaiming` < `Completed` の順で、`phase` はこの順に進むだけです（`Phase::stage`）。終わりの段階に入った後は、`Launching`・`Started`・`Expired`・`Published`・`Preparing` で `phase` を戻さず、`Stopping` で `Ending{forced: true}` を `false` に戻すこともしません（`run` は更新する）。
 
 ### 5.7 DBG2-2 の追加条件（2026-12-17 の回答）
 
@@ -440,8 +444,8 @@ E3〜E5 は今の `session.rs` の動作で成り立っています [コード: 
 | --- | --- | --- |
 | 1 | `wake` が待機・panic した場合 | セッションのスレッドは `wake` を直接呼ばない。セッションごとに通知用のスレッドを 1 本置き、セッションのスレッドは容量 1 の通知の口（`sync_channel(1)` の `try_send`）に合図を入れるだけにする。口が埋まっていれば、合図は既に 1 つあるのでまとめる。`wake` が止まっても、セッションのスレッドは `try_send` が失敗するだけで止まらない。`wake` が panic したら、通知用のスレッドが `catch_unwind` で受け止め、以後は呼ばない。Event と Snapshot は今までどおりで、UI は問い合わせで追いつける。`Drop` は通知用のスレッドを `join` しない。`wake` が止まったままでも `Drop` は終わり、通知用のスレッドは口が閉じた後、今の `wake` が戻ったところで終わる |
 | 2 | 出力の通知の統合と待ち行列の上限 | `Output{n}` は、同じ世代の `Output` がまだ受け取られていないときだけ入れる（`next_event` が返したら旗を下ろす）。待ち行列の中の `Output` は世代ごとに 1 つまでで、出力を保持する世代は 2 つ。ほかの Event は、準備で数個、世代ごとに定数個、終了で数個で、世代の数は利用者の Restart の回数に比例するだけ。UI が読まなくても、待ち行列は Restart の回数に比例した大きさにとどまる |
-| 3 | Snapshot の `revision` と配送される Event | `revision` は Snapshot に畳み込んだ Event の数で、`Output` は数えない（状態を変えないため）。畳み込みと待ち行列への追加は、Snapshot のロックの中で同じ順に行う（追加は上限のないチャネルへの送信で、待たない）。k 番目に配送される `Output` 以外の Event と、`revision` を k にした Event は同じ。`Output` をまとめても `revision` とずれない（6.7 の Q2 をこの意味に改める） |
-| 4 | panic・チャネルの切断の場合の `Completed` と Snapshot | セッションのスレッドが panic すると `Completed` は送られない。ハンドルは、待ち行列の切断（`next_event`）か、スレッドの終了（`snapshot` の中で `JoinHandle::is_finished`）を最初に見たとき、失敗の `Completed`（今と同じ。回収未確認）を作って Snapshot に畳み込み、待ち行列の最後として 1 回だけ返す。Snapshot と Event は同じ `Completed` を持つ。Snapshot の `Mutex` が poison されていても中身を使う（畳み込みは途中で止まらないように作る） |
+| 3 | Snapshot の `revision` と配送される Event | `revision` は Snapshot に畳み込んだ Event の数で、`Output` は数えない（状態を変えないため）。畳み込みと待ち行列への追加は、共有の状態（`Shared`）のロックの中で同じ順に行う（追加は同じロックの中の `VecDeque` への追加で、待たない。`next_event` の待ちは `Condvar` で起こす）。k 番目に配送される `Output` 以外の Event と、`revision` を k にした Event は同じ。`Output` をまとめても `revision` とずれない（6.7 の Q2 をこの意味に改める） |
+| 4 | panic・スレッドの消失の場合の `Completed` と Snapshot | セッションのスレッドは最初に見張り（`Departure`）を作る。panic で巻き戻すと、見張りが失敗の `Completed`（「the debug session stopped unexpectedly」、回収未確認）を共有の状態に加え、通知の合図も入れる。ハンドルも、`snapshot`・`next_event` の中でスレッドの終了（`JoinHandle::is_finished`）を見たら同じものを加える。共有の状態は `Completed` の後の追加を捨てるので、どちらが先でも `Completed` は 1 回で、Snapshot と Event は同じ値を持つ。`Mutex` が poison されていても中身を使う（畳み込みは途中で止まらないように作る）。回収を確かめたとは扱わない |
 | 5 | UI スレッドで `SessionHandle` を `Drop` する場合 | 今の `Drop` は強制してから `join` するので、実行中なら数十秒止まり得る（6.4 の上限）。UI は実行中のハンドルを UI スレッドで捨てない。`force()` を呼び、`Completed` まで持つ（DBG4 の規則）。どうしても先に手放すときは、別のスレッドに移して捨てる。`Drop` は変えない（テストとプロセスの終了の前に、セッションのスレッドを残さないため） |
 | 6 | `Running` の意味 | `Running(n)` は「世代 n の実行を許可した（`go` を公開した）」ことで、デバッグ対象が CPU の上で動いていることではない。ブレークポイント・一時停止・入力待ちで止まっていても `Running`。UI は「デバッグ中」のように表示する |
 | 7 | 準備の失敗で、回収できたことを根拠なく保証しない | 準備の失敗では要求を公開していないので、デバッグ対象は一度も起動していない（拡張機能は `requests/` の要求がなければ受け付けず、ホストは受付がなければ起動しない）[コード]。一方、コンパイラの子孫が終わったことは、デバッガの回収では確かめていない（runner の取消。R3-4）。そのため `Reclaimed` を使わず、5.4 の `NotStarted { files }` にする。CLI は今と同じく `AppError` に戻すので、表示は変わらない |
@@ -451,8 +455,8 @@ E3〜E5 は今の `session.rs` の動作で成り立っています [コード: 
 
 - **通知用のスレッドの寿命と回収（1 の補足）**: 通知用のスレッドが持つのは、通知の口の受け取り側と `wake` だけで、ファイル・ロック・プロセスは持たない。セッションのスレッドが終わると送り側が消え、通知用のスレッドは、今の `wake` が戻った後の受け取りで切断を知って終わる。`wake` が戻らなければ、そのスレッドはプロセスの終わりまで残る（`join` しない。残るのはスレッド 1 本と `wake` の中身だけで、セッションの終了・回収・次の開始を妨げない）。`wake` の panic は `catch_unwind` で受け止め、受け取り側を捨てて終わる。以後の `try_send` は切断で失敗し、セッションのスレッドはそれを無視する。`Cargo.toml` は `panic = "abort"` を指定していない [コード]。指定すると `catch_unwind` は効かなくなるので、指定を変えるときはこの規則を見直す。テストは、戻らない `wake` と panic する `wake` で、セッションが `Completed` まで進み、ハンドルの `Drop` が終わることを確かめる。
 - **出力の通知の統合と `revision`（2・3 の補足）**: `Output{n}` は「世代 n の出力が増えたかもしれない」という合図で、件数や内容を表さない。UI は合図を受けたら Snapshot から読み直す。`revision` は `Output` 以外の Event を Snapshot に畳み込んだ数なので、出力だけが増えたときは変わらない。UI が「出力が増えたか」を `revision` で判断してはならない（出力の量は Snapshot の出力の長さで見る）。
-- **panic の `Completed` と Snapshot（4 の補足）**: 失敗の `Completed` は、ハンドルが最初に切断・スレッドの終了を見た 1 か所で作り、Snapshot への畳み込みと待ち行列の末尾への追加を同じロックの中で行う。`next_event` と `snapshot` のどちらが先に見ても、作られるのは 1 回で、両者は同じ値を持つ。回収の結果は回収未確認で、セッションのファイルは消さない（次の開始の掃除が判定する）。
-- **`NotStarted` を使える場合（7 の補足）**: `NotStarted` は、デバッグ対象が一度も起動していないことに加えて、そのセッションが作った資源がない、または安全が確かめられたときだけ使う。具体的には、要求を公開していない（拡張機能もホストも動いていない）ことと、セッションのファイル・記録を消せたことの両方。ファイルを消せなかったときは `files` に残った場所を入れる（消えたとは言わない）。コンパイラの子孫が終わったことは保証しない（R3-4）ので、`NotStarted` は「デバッガの資源が残っていない」ことだけを表す。要求の公開の後の失敗は、ホストが動いた可能性があるので `NotStarted` にせず、今までどおりの回収の判定にする。
+- **panic の `Completed` と Snapshot（4 の補足）**: 失敗の `Completed` は、見張りかハンドルのどちらかが、Snapshot への畳み込みと待ち行列の末尾への追加を同じロックの中で行う。どちらが先でも作られるのは 1 回で、両者は同じ値を持つ。回収の結果は回収未確認で、セッションのファイルは消さない（次の開始の掃除が判定する）。
+- **`NotStarted` を使える場合（7 の補足）**: 5.4 の「`NotStarted` の意味」に統一した。要求を公開していない（拡張機能もホストも動いていない）ときだけ使い、ファイル・記録を消せなかったときは `files` にその理由を入れる（消えたとは言わない）。コンパイラの子孫が終わったことは保証しない（R3-4）。要求の公開の後の失敗は、ホストが動いた可能性があるので `NotStarted` にせず、今までどおりの回収の判定にする。
 - **`go` の公開に失敗したら `Started` を送らない（8 の補足）**: DBG2-2 の修正で確かめること: `Proceed` の公開の失敗の後、同じ世代の `Started` が Event にも Snapshot にも現れないこと。その世代はフックの `go` の待ちが時間切れになり、`failed` で終わること。失敗の入力（今は先頭に戻す）を処理した後のセッションの状態が、`Started` を出さない前提と矛盾しないこと。
 
 #### DBG2-1 の独立レビューの後に決まった必須事項（2026-12-17）
@@ -470,6 +474,8 @@ DBG2-1 の独立レビュー R1（[DBG2_1_REVIEW_R1.md](DBG2_1_REVIEW_R1.md) 9 �
 | 7 | 起動の途中の終了で待ちが長くなるとき、UI がその理由を知れること | 案 W では、atc の終わりが許可から約 73 s まで延び得る（8.1 の「期限」）。認証ダイアログが出ていると断定せず、「起動の処理の終わりと安全な回収を待っている」ことを表示できるようにする |
 | 8 | `Claimed` の競合の決定的な回帰テスト | 既存の所有者の作り方を整理するときに、小規模な追加でできるかを考え直す（8.4）。決定的なテストのためだけに所有者の構築を大きく変えない |
 
+DBG2-2 での対応は 17.1 の表にあります。
+
 
 ## 6. 非同期処理と所有権
 
@@ -479,6 +485,7 @@ DBG2-1 の独立レビュー R1（[DBG2_1_REVIEW_R1.md](DBG2_1_REVIEW_R1.md) 9 �
 | --- | --- | --- |
 | UI（TUI・CLI の表示） | `start`・`end`・`force`・`snapshot`・`output`・`next_event(ZERO)` | なし（`Drop` を除く。6.4） |
 | セッション（`debugger-session`。今の所有者のスレッドを準備にも使う） | 準備（確認・掃除・ビルド）→ `Owner::run` → `finish` | ビルド、store lock（最大 5 s）、以前のセッション（最大 10 s）、回収の確認 |
+| 通知（`debugger-wake`。`wake` を渡したときだけ） | 容量 1 の口から合図を受け、`wake` を呼ぶ（5.7 の 1） | `wake`（`join` しない） |
 | 出力の読み手（ストリームごと） | バッファに写すだけ | パイプの読み取り |
 | CLI の割り込み | Ctrl+C を `EndHandle` に伝える | なし |
 
@@ -518,7 +525,7 @@ DBG2-1 の独立レビュー R1（[DBG2_1_REVIEW_R1.md](DBG2_1_REVIEW_R1.md) 9 �
 
 ### 6.5 イベントの購読
 
-- 今の `mpsc` の待ち行列（上限なし。`Output` をまとめるので、大きさは 5.7 の 2 のとおり）を使い、Event を入れるたびに通知用のスレッドを通して `wake` を呼びます（5.7 の 1）。UI は `wake` で自分の Message を送り（TUI の `Sender<Message>` は待たない）、UI スレッドで `next_event(ZERO)` を空になるまで読み、`snapshot()` を見ます。`RunResultStore` の「通知は合図、状態は問い合わせ」と同じ形です。
+- 共有の状態（`Shared`）の待ち行列（`VecDeque`。上限なし。`Output` をまとめるので、大きさは 5.7 の 2 のとおり）を使い、Event を入れるたびに通知用のスレッドを通して `wake` を呼びます（5.7 の 1）。`next_event(timeout)` は `Condvar` で待ちます。UI は `wake` で自分の Message を送り（TUI の `Sender<Message>` は待たない）、UI スレッドで `next_event(ZERO)` を空になるまで読み、`snapshot()` を見ます。`RunResultStore` の「通知は合図、状態は問い合わせ」と同じ形です。
 - 遅い UI が所有者を止めることはありません。待ち行列に Event がたまるだけで、`Output` は 20 ms に 1 回までです。
 - 受け手は 1 つです。複数の表示が要るときは、UI の接続層が配ります。
 - 別の案は 14 章 D-1。
@@ -526,7 +533,7 @@ DBG2-1 の独立レビュー R1（[DBG2_1_REVIEW_R1.md](DBG2_1_REVIEW_R1.md) 9 �
 ### 6.6 終了時のスレッドと資源の回収
 
 - 出力の読み手は世代の失効で止まります（macOS は `join`、Windows は最大 1 s で切り離し、以後の追記は捨てる）[コード]。
-- セッションのスレッドは `Completed` を送って終わります。`Drop` が `join` します。
+- セッションのスレッドは `Completed` を送って終わります。`Drop` が `join` します。通知用のスレッドは `join` しません。セッションのスレッドが終わると合図の送り側が消え、今の `wake` が戻った後に終わります（戻らない `wake` のスレッドは残る。17.6）。
 - `Outputs` は `SessionHandle` が持つので、`Completed` の後も最後の 2 世代の出力を読めます。ハンドルの `Drop` で解放されます。
 
 ### 6.7 Query と Event の整合性
@@ -541,7 +548,7 @@ DBG2-1 の独立レビュー R1（[DBG2_1_REVIEW_R1.md](DBG2_1_REVIEW_R1.md) 9 �
 
 ### 6.8 ロックの規則
 
-- 新しい共有状態は Snapshot の `Mutex` だけです。持つのは畳み込みと複製の間だけで、I/O・プロセスの待ち・`join`・`wake` の呼び出しをしません。
+- 新しい共有状態は、Snapshot と待ち行列を持つ `Shared` の `Mutex` だけです。持つのは畳み込み・追加・取り出し・複製の間だけで、I/O・プロセスの待ち・`join`・`wake` の呼び出しをしません。取消の旗は `AtomicBool` です。
 - `Outputs`・`OutputBuffer` の規則は今のままです。
 - ファイル・プロセス・パイプの操作は、セッションのスレッドが共有のロックなしで行います（今のまま）。
 
@@ -553,9 +560,10 @@ DBG2-1 の独立レビュー R1（[DBG2_1_REVIEW_R1.md](DBG2_1_REVIEW_R1.md) 9 �
 準備  Preparing(Checking) → [Preparing(WaitingForEarlier)] → Preparing(Building) → WaitingForEditor
 受付  WaitingForEditor → StartingDebugger
 実行  StartingDebugger → Launching(1) → Running(1) → BetweenRuns → Launching(2) → Running(2) → …
-終了  アダプタがある段階 → Ending{forced: false} → Ending{forced: true} → Reclaiming → Completed
-      アダプタがない段階、またはアダプタが自分で終わった → Reclaiming → Completed
-      Preparing(*) → Completed    準備の失敗・取消
+終了  アダプタがある段階 → Ending{forced: false} → Ending{forced: true} → Reclaiming{..} → Completed
+      アダプタがない段階、またはアダプタが自分で終わった → Reclaiming{..} → Completed
+      Preparing(*) → Completed    準備の失敗・取消（NotPrepared）
+      どこからでも → Completed    セッションのスレッドの panic（回収未確認）
 ```
 
 - `Launching(n)` から `Running(n)` を経ずに、`BetweenRuns`（Restart で取り下げられた）や `Ending`（起動の失敗）に進むことがあります。
@@ -575,7 +583,7 @@ DBG2-1 の独立レビュー R1（[DBG2_1_REVIEW_R1.md](DBG2_1_REVIEW_R1.md) 9 �
 | `ending` あり | `Ending{forced}` |
 | `Stage::Finished` | `Reclaiming` → `Completed` |
 
-`session.rs` の判定（どのアダプタ・どの世代が現在のものか、要求の番号、失効）は変えません。
+`session.rs` の判定（どのアダプタ・どの世代が現在のものか、要求の番号、失効）は変えていません。DBG2-2 で変えたのは、正当な Stop を読んだ後の実行の許可と、その後の終わり方だけです（17.3）。
 
 ### 7.3 寿命
 
@@ -612,8 +620,8 @@ DBG2-1 の独立レビュー R1（[DBG2_1_REVIEW_R1.md](DBG2_1_REVIEW_R1.md) 9 �
 1. **ホスト**（[host.rs](../../../src/debugger/platform/macos/host.rs) `wind_down`）: 終了の求めの後、起動中の世代がある間は、`LAUNCH_GRACE`（3 s）と「起動の期限の残り」の長いほうまで、起動フックの記録（`launched` か `failed`）を待つ。待つ間も、lldb-dap・debugserver・起動フックには何もしない（作成を続けられる）。記録が届けば、今までどおりの経路（`PROGRAM_GRACE` でプログラムが LLDB で終わるのを待ち、`ADAPTER_GRACE` の後に lldb-dap のグループを終わらせ、`confirm` で確かめる）に戻る。
 2. **起動の期限の残り**（[reclaim.rs](../../../src/debugger/platform/macos/reclaim.rs) `launch_time_left`）: 所有者の起動の期限（`Limits::launch` の 60 s。要求を読んだ時から数える）を、所有者が答え（`gen/<n>.ready.json`）を書いた時刻から数える。**終了の求めの時点から新しい 60 s を数えない**。答えの時刻が読めない・未来にある（時計が戻された）ときは残りなしとし、`LAUNCH_GRACE` だけ待つ（今までどおり）。
 3. **`PROGRAM_GRACE` の起点**: プログラムが記録された時点から数える。以前は終了の求めの時点から数えていたので、長い起動の後にはプログラムを LLDB で終わらせる猶予が残らず、debugserver を先に終わらせてしまうところだった。プログラムが既に記録されている通常の終了では、起点は今までどおり（終了の求めの時点）。
-4. **所有者**（[owner.rs](../../../src/debugger/owner.rs) `Owner::late_host_limit`）: `finish` でホストを待つ時間は、起動中の世代があるときだけ、`LATE_HOST_LIMIT`（5 s）と「起動の期限の残り ＋ `host::AFTER_LAUNCH`（ホストが期限の後に結果を書くまでの上限。`PROGRAM_GRACE`＋`ADAPTER_GRACE`＋`CONFIRM_LIMIT`＋1 s ＝ 12.8 s）」の長いほう。起動の期限の残りは、ホストと同じ関数で、同じ答えの時刻から数える。起動中の世代がなければ今までどおり 5 s。
-5. **起動フック**（[lldb_launch.py](../../../src/debugger/adapter/lldb_launch.py)）: ホストが終了を求めた（パイプを閉じた）後に作成が終わったプログラムは、記録（`launched`）を公開した直後に、`go` を待たずに LLDB で終わらせ、`failed`（「the debug adapter is ending」）を書く。これまでも、ホストがパイプを閉じた後は、終了用のスレッドが作成の終わりを待って LLDB で終わらせていたが、それがスレッドの順番に頼っていたので、フック自身が先に確かめるようにした。
+4. **所有者**（[owner.rs](../../../src/debugger/owner.rs) `Owner::late_host_limit`）: `finish` でホストを待つ時間は、起動中の世代があるときだけ、`LATE_HOST_LIMIT`（5 s）と「起動の期限の残り ＋ `host::AFTER_LAUNCH`（ホストが期限の後に結果を書くまでの上限。`PROGRAM_GRACE`＋`ADAPTER_GRACE`＋`CONFIRM_LIMIT`＋1 s ＝ 12.8 s）」の長いほう。起動の期限の残りは、ホストと同じ関数で、同じ答えの時刻から数える。起動中の世代がなければ今までどおり 5 s。**DBG2-2 で I-1 を採り、「起動の期限の残りと `LAUNCH_GRACE` の長いほう ＋ 12.8 s」に改めた**（17.5）。
+5. **起動フック**（[lldb_launch.py](../../../src/debugger/adapter/lldb_launch.py)）: ホストが終了を求めた（パイプを閉じた）後に作成が終わったプログラムは、記録（`launched`）を公開した直後に、`go` を待たずに LLDB で終わらせ、`failed`（「the debug adapter is ending」）を書く。これまでも、ホストがパイプを閉じた後は、終了用のスレッドが作成の終わりを待って LLDB で終わらせていたが、それがスレッドの順番に頼っていたので、フック自身が先に確かめるようにした。**DBG2-2 で I-2 を採り、作成の前（作成のロックの中）にも確かめ、終了が求められていれば何も作らずに `failed`（`launched: false`）を書くようにした**（17.5）。
 
 `session.rs`・Windows・拡張機能・ファイルの書式は変えていません。
 
@@ -633,16 +641,16 @@ DBG2-1 の独立レビュー R1（[DBG2_1_REVIEW_R1.md](DBG2_1_REVIEW_R1.md) 9 �
 - ホストと所有者は、同じ答えの時刻から同じ関数で残りを数えるので、所有者は、ホストが待ち得る間と、その後に結果を書くまでの間を待ちます。ホスト・所有者とも残りを 1 回だけ数え、それ以後は延ばしません。
 - 壁時計で数えます。時計を進められると両方とも短くなります（安全側）。答えの時刻が未来にある（答えの前の時刻に戻された）なら残りはなしです。答えの後に時計を戻されると残りは長くなりますが、数えた時点から 60 s を超えません。ホストと所有者が数える間に時計が変わると両者の期限がずれますが、所有者のほうが短ければ下の「ホストの終わりを待ちきれない場合」と同じ回収未確認になるだけで、回収を誤って確かめることはありません。
 - 通常の Stop・Restart・異常終了（起動中の世代がない場合）の待ち時間は変わりません。起動中の世代があっても、期限が既に過ぎていれば `LAUNCH_GRACE` だけで、今までと同じです。
-- **ホストの終わりを待ちきれない場合**: 起動の期限の残りが 3 s 未満なら、ホストは `LAUNCH_GRACE`（3 s）まで記録を待ちますが、所有者の待ちは「残り＋12.8 s」なので、ホストが `confirm` に 10 s 近くかかる最悪の場合には、所有者が最大で「3 s − 残り」だけ先に打ち切ります（期限が過ぎていて残りがない場合の 5 s は案 W の前からのまま）。打ち切りは「its debug adapter host has not finished」の回収未確認で、ディレクトリと記録は残り、次の開始はホストの結果を読んで判定し直します（`a_session_waits_for_an_earlier_one_that_is_being_ended`）。安全側の結果で、回収を誤って確かめる問題ではありません。改善案は独立レビュー R1 の I-1（[DBG2_1_REVIEW_R1.md](DBG2_1_REVIEW_R1.md) 8.2）。
-- 起動中の世代がある終了では、所有者の `finish` の待ちは最長で「答えから 60 s ＋ 12.8 s」（約 73 s）まで延びます。2 回目の Ctrl+C（強制）でも同じです。ホストは通常の終了と強制を区別できない（どちらも所有者のロックの解放か SIGTERM で知る）ためです。これは案 W が加えた上限で、今までの上限（終了の求めから `Limits::stop` 5 s ＋ `Limits::report` 15 s ＋ `LATE_HOST_LIMIT` 5 s）も残ります。atc が終わるのは両者の遅いほうで、起動の期限の終わり近くに終了を求めた場合は後者のほうが遅くなり得ます。ほかに、今までどおり `store.lock` の待ち（最大 5 s）と、結果を書かずに消えたホストの照会（`RECHECK_LIMIT` 10 s）が加わり得ます。3 回目の Ctrl+C で CLI はすぐに終わり、その後もホストは独立して待って結果を記録し、次の開始がそれを読みます。
+- **ホストの終わりを待ちきれない場合**（DBG2-1 の時点。DBG2-2 の I-1 で解消した。17.5）: 起動の期限の残りが 3 s 未満なら、ホストは `LAUNCH_GRACE`（3 s）まで記録を待ちますが、所有者の待ちは「残り＋12.8 s」なので、ホストが `confirm` に 10 s 近くかかる最悪の場合には、所有者が最大で「3 s − 残り」だけ先に打ち切ります（期限が過ぎていて残りがない場合の 5 s は案 W の前からのまま）。打ち切りは「its debug adapter host has not finished」の回収未確認で、ディレクトリと記録は残り、次の開始はホストの結果を読んで判定し直します（`a_session_waits_for_an_earlier_one_that_is_being_ended`）。安全側の結果で、回収を誤って確かめる問題ではありません。改善案は独立レビュー R1 の I-1（[DBG2_1_REVIEW_R1.md](DBG2_1_REVIEW_R1.md) 8.2）。
+- 起動中の世代がある終了では、所有者の `finish` の待ちは最長で「答えから 60 s ＋ 12.8 s」（約 73 s）まで延びます。これは所有者の `finish` の待ちの上限で、atc 全体が終わるまでの時間の保証ではありません。DBG2-2 から、この待ちに入るとき `Reclaiming{awaits_launch: true}` を送り、CLI は「the debugger was still starting the program; waiting until it is done with that, so that nothing of the program is left running」と表示します（認証ダイアログが出ているとは断定しない）。2 回目の Ctrl+C（強制）でも同じです。ホストは通常の終了と強制を区別できない（どちらも所有者のロックの解放か SIGTERM で知る）ためです。これは案 W が加えた上限で、今までの上限（終了の求めから `Limits::stop` 5 s ＋ `Limits::report` 15 s ＋ `LATE_HOST_LIMIT` 5 s）も残ります。atc が終わるのは両者の遅いほうで、起動の期限の終わり近くに終了を求めた場合は後者のほうが遅くなり得ます。ほかに、今までどおり `store.lock` の待ち（最大 5 s）と、結果を書かずに消えたホストの照会（`RECHECK_LIMIT` 10 s）が加わり得ます。3 回目の Ctrl+C で CLI はすぐに終わり、その後もホストは独立して待って結果を記録し、次の開始がそれを読みます。
 
 #### 終了の求めの後にプログラムを動かさない
 
 - 所有者が終了を決めた後（Ctrl+C・Stop・時間切れ・失敗）は、`Session` が新しい世代を拒否し（`verdict`「the debug session is ending」）、作成が終わった世代には `Deny`（`go` で `proceed: false`）を書き、`go` で実行を許すことはない（`proceed` は終了の後に何もしない）[コード: [session.rs](../../../src/debugger/session.rs) `end`・`launched`・`proceed`・`verdict`]。
 - 所有者がまだ終了を決めていない間に、エディタが先にアダプタを終わらせる場合（VS Code の Stop。VS Code は `disconnect` に約 2 s 答えがないとホストに SIGTERM を送る [文書: [DBG1_MACOS_RESULTS.md](DBG1_MACOS_RESULTS.md) 4 章・8 章]）も、ホストはパイプを閉じるので、フックは作成が終わったプログラムを `go` を待たずに終わらせる（上の 5）。
 - 実行を許した（`go` を公開した）後の世代は、起動中ではないので案 W の対象ではありません。今までどおりの終了です。
-- **残る隙間**: エディタの Stop から、VS Code がホストに SIGTERM を送るまで（約 2 s）の間に作成が終わった場合は、ホストはまだパイプを閉じておらず、所有者はエディタの `disconnecting` を終了と扱わない（`Session::disconnected` は切断の期限を設けるだけ）ので、`go` で実行を許し得る [コード]。ただし lldb-dap は `launch` の処理が終わるまで次の要求を処理せず、プログラムは入口で止まっていて、再開は VS Code の `configurationDone` の後なので、先に届いている `disconnect` で再開の前に終わる見込み [推定・未確認]。起動の直後に Stop を押した場合と同じ既存の動作で、案 W は変えていない（独立レビュー R1 で、案 W がこの問題を悪化させていないことを確かめた。[DBG2_1_REVIEW_R1.md](DBG2_1_REVIEW_R1.md) 3.5）。**2026-12-17 の判断で、DBG2-2 の必須事項とした**（5.7 の「DBG2-1 の独立レビューの後に決まった必須事項」の 6。この対応に限り `session.rs` の変更を認める）。DBG3 の正式配布の前に、修正と検証を済ませる。
-- **フックの確認の後の小さな隙間**: フックが記録の直後に `SHARED.ending` を確かめた後、作成のロックを放すまでの間に終了が求められた場合は、フックはガードと `go` に進み、終了用のスレッドがロックの解放を待ってプログラムを終わらせる（案 W の前からの仕組み）。所有者が終了を決めていれば `go` は `proceed: false` なので動かない。所有者がまだ終了を決めていない（エディタがアダプタを終わらせた）ときだけ、`go` と終了用のスレッドの順番に頼るので、上の残る隙間と同じく DBG2-2 の 6 で扱う [コード]。
+- **残る隙間**: エディタの Stop から、VS Code がホストに SIGTERM を送るまで（約 2 s）の間に作成が終わった場合は、ホストはまだパイプを閉じておらず、所有者はエディタの `disconnecting` を終了と扱わない（`Session::disconnected` は切断の期限を設けるだけ）ので、`go` で実行を許し得る [コード]。ただし lldb-dap は `launch` の処理が終わるまで次の要求を処理せず、プログラムは入口で止まっていて、再開は VS Code の `configurationDone` の後なので、先に届いている `disconnect` で再開の前に終わる見込み [推定・未確認]。起動の直後に Stop を押した場合と同じ既存の動作で、案 W は変えていない（独立レビュー R1 で、案 W がこの問題を悪化させていないことを確かめた。[DBG2_1_REVIEW_R1.md](DBG2_1_REVIEW_R1.md) 3.5）。**2026-12-17 の判断で、DBG2-2 の必須事項とした**（5.7 の「DBG2-1 の独立レビューの後に決まった必須事項」の 6。この対応に限り `session.rs` の変更を認める）。**DBG2-2 で直した**（17.3）。所有者は、現在のアダプタの Stop の通知（`disconnecting`）を読んだ時点から、新しい `go` を `proceed: true` で公開しない。通知を読む前に公開した `go` は取り消せない（利用者が Stop を押してから、拡張機能が通知を書き、所有者が読むまでの間。17.3）。実際の VS Code での検証は、DBG3 の正式配布の前に済ませる。
+- **フックの確認の後の小さな隙間**: フックが記録の直後に `SHARED.ending` を確かめた後、作成のロックを放すまでの間に終了が求められた場合は、フックはガードと `go` に進み、終了用のスレッドがロックの解放を待ってプログラムを終わらせる（案 W の前からの仕組み）。所有者が終了を決めていれば `go` は `proceed: false` なので動かない。所有者がまだ終了を決めていない（エディタがアダプタを終わらせた）ときだけ、`go` と終了用のスレッドの順番に頼っていた。DBG2-2 で、所有者が Stop の通知を読んだ後は `go` を `proceed: false` にするので、順番に頼るのは通知を読む前に `go` を公開した場合だけになった [コード]。
 
 #### 解決する条件と残る条件
 
@@ -654,7 +662,7 @@ DBG2-1 の独立レビュー R1（[DBG2_1_REVIEW_R1.md](DBG2_1_REVIEW_R1.md) 9 �
 | 起動の途中で lldb-dap が自分で消えた（異常終了・強制終了） | **残る**。待たずに今の経路（回収未確認）。DBG1 の既存の制限（[DBG1_SPEC.md](DBG1_SPEC.md) 9.3） |
 | ホスト自身が強制終了された（`SIGKILL`） | **残る**。結果がないので回収未確認（既存の制限） |
 | debugserver だけが起動の途中で消えた | 作成が失敗として記録されれば、その記録で確かめる。記録の前に lldb-dap も消えれば回収未確認（既存） |
-| VS Code がアダプタを先に終わらせる（SIGTERM） | ホストは SIGTERM で終了の処理に入り、起動の期限まで待つので、**解決**（作成が期限の中で終われば）。終わり方は「the program could not be started: the debug adapter is ending」（起動の失敗、終了コード 1）で、回収は完全回収 [実測: 模擬]。利用者の Stop が起動の失敗として表示される点は、DBG2-2 の 6 で Stop を区別するときに扱う（独立レビュー R1 の I-3） |
+| VS Code がアダプタを先に終わらせる（SIGTERM） | ホストは SIGTERM で終了の処理に入り、起動の期限まで待つので、**解決**（作成が期限の中で終われば）。回収は完全回収 [実測: 模擬]。DBG2-1 の時点の終わり方は「the program could not be started: the debug adapter is ending」（起動の失敗、終了コード 1）だった。DBG2-2 で、所有者が現在のアダプタの Stop を読んだ後の作成の失敗は Stop の結果として扱い、「the debug session ended in the editor」（終了コード 0）にした（I-3。17.3） |
 | VS Code がホストを `SIGKILL` する | macOS の VS Code は SIGTERM を送ると記録されている [文書]。`SIGKILL` なら上の「ホスト自身が強制終了」 |
 | 時計を戻された | 答えの時刻が未来なら残りなしで、`LAUNCH_GRACE` だけ待つ（回収未確認になり得る。安全側）。答えの後に戻されたなら残りは長くなるが、数えた時点から 60 s を超えない（上の「期限」） |
 | 実際の認証ダイアログ | **未検証**。作成中のプログラムの状態（[未確認]）によらず、W はフックの記録だけを根拠にするので、記録が期限の中で届けば解決する見込み [推定]。DBG3 の正式配布の前に、別途承認を得て確かめる |
@@ -783,7 +791,7 @@ DBG2-1 の独立レビュー R1（[DBG2_1_REVIEW_R1.md](DBG2_1_REVIEW_R1.md) 9 �
 
 ## 9. 変更・追加するファイル
 
-DBG2-1 は実際に変えたファイル（15 章）、DBG2-2 は計画です。
+DBG2-1・DBG2-2 とも実際に変えたファイルです（15・17 章）。
 
 | ファイル | 変更 | 段階 |
 | --- | --- | --- |
@@ -793,15 +801,18 @@ DBG2-1 は実際に変えたファイル（15 章）、DBG2-2 は計画です。
 | `src/debugger/owner_tests.rs` | R3-2・R3-3 のテスト、`assert_everything_is_removed` に記録の確認、既存のテストの後片づけに記録の削除 | DBG2-1（済） |
 | `docs/internal/debugger/DBG1_SPEC.md`、`INVARIANTS.md` 12 章、`DEVELOPMENT_ROADMAP.md`、`docs/internal/README.md` | `live/` の記録、R3-2 の制限の更新、R3-1 の状態 | DBG2-1（済） |
 | `src/debugger/platform/macos/host.rs`・`reclaim.rs`、`owner.rs`、`store.rs`、`adapter/lldb_launch.py` | R3-1 の案 W（8.1） | DBG2-1（済） |
-| `src/debugger/session.rs` | 正当な Stop を認識した後に新しい `go` を公開しない（5.7 の「DBG2-1 の独立レビューの後に決まった必須事項」の 6。`session.rs` の変更はこの対応に限る） | DBG2-2 |
-| `src/debugger/types.rs` | Event の追加、`EndReason::NotPrepared`、`Reclaim::NotStarted`、`DebuggerError` の `Clone`・`Eq`、`SessionSnapshot`・`Phase`・`PrepareStep`・`RunStatus`・`RunEnd` と畳み込み、テスト | DBG2-2 |
-| `src/debugger/owner.rs` | 非ブロッキングの `start`、セッションのスレッドで準備、取消の旗、Snapshot と通知用のスレッド、`Preparing`・`Note`・`Launching`・`Output`・`Reclaiming` の送信、`go` の公開に失敗した世代の `Started` を送らない、`request()`・`snapshot()` | DBG2-2 |
-| `src/debugger/owner_windows.rs` | 準備の Event（Windows の確認の段階） | DBG2-2 |
-| `src/debugger/output.rs` | `Output` の合図用に、保持量・破棄数・状態を安く読む関数 | DBG2-2 |
-| `src/debugger.rs` | 公開する名前の追加 | DBG2-2 |
-| `src/commands/debugger.rs` | 新しい `start`、`Preparing`・`Note` の表示、`NotPrepared` を `AppError` に戻す。**表示と終了コードは今と同じ** | DBG2-2 |
-| `src/debugger/owner_tests.rs`・`owner_windows_tests.rs`・`owner_windows_gdb_tests.rs` | 新しい入口への追従、Event の順序と Query の整合性のテスト | DBG2-2 |
-| `docs/internal/ARCHITECTURE.md`、`INVARIANTS.md` 12 章、`DEVELOPMENT_ROADMAP.md`、`docs/internal/README.md` | Service の境界、Event と Query の契約、DBG2 の記録 | DBG2-3 |
+| `src/debugger/session.rs` | 正当な Stop を認識した後に新しい `go` を公開しない（5.7 の「DBG2-1 の独立レビューの後に決まった必須事項」の 6。`session.rs` の変更はこの対応に限る） | DBG2-2（済） |
+| `src/debugger/types.rs` | Event の追加、`EndReason::NotPrepared`、`Reclaim::NotStarted`、`DebuggerError` の `Clone`・`Eq`、`SessionSnapshot`・`Phase`・`PrepareStep`・`RunStatus`・`RunEnd` と畳み込み、テスト | DBG2-2（済） |
+| `src/debugger/owner.rs` | 非ブロッキングの `start`、セッションのスレッドで準備、取消の旗、Snapshot と通知用のスレッド、`Preparing`・`Note`・`Launching`・`Output`・`Reclaiming` の送信、`go` の公開に失敗した世代の `Started` を送らない、`request()`・`snapshot()` | DBG2-2（済） |
+| `src/debugger/owner_windows.rs` | 準備の Event（Windows の確認の段階）、`Reclaiming` の送信、`windows::State::new` を要求の公開の前に移した（17.2）。**この Mac ではコンパイルしていない** | DBG2-2（済） |
+| `src/debugger/output.rs` | `Output` の合図用に、保持量・破棄数・状態を安く読む関数 | DBG2-2（済） |
+| `src/debugger.rs` | 公開する名前の追加 | DBG2-2（済） |
+| `src/commands/debugger.rs` | 新しい `start`、`Preparing`・`Note` の表示、`NotPrepared` を `AppError` に戻す。**既存の表示と終了コードは今と同じ**。加えた表示は、ビルドの間の「building the program for debugging」と、`Reclaiming{awaits_launch: true}` の説明の 2 つ（17.1） | DBG2-2（済） |
+| `src/debugger/adapter/lldb_launch.py`、`platform/macos/reclaim.rs`・`host.rs` | I-2（作成の前の `SHARED.ending`）、I-1（`launch_left` が起動中の世代の有無を返す。`LAUNCH_GRACE` を所有者から使う） | DBG2-2（済） |
+| `src/debugger/prepare/cpp.rs` | `DebuggerError::Io` の形の変更への追従 | DBG2-2（済） |
+| `tools/debugger-check/check.py` | I-2 の確認（`an_end_before_the_creation_creates_nothing`）、I-3 の確認（`the_editor_ends_the_adapter_during_a_slow_creation` の終わり方） | DBG2-2（済） |
+| `src/debugger/owner_tests.rs`・`owner_windows_tests.rs`・`owner_windows_gdb_tests.rs` | 新しい入口への追従、Event の順序と Query の整合性のテスト | DBG2-2（済） |
+| `docs/internal/ARCHITECTURE.md`、`INVARIANTS.md` 12 章、`DEVELOPMENT_ROADMAP.md`、`docs/internal/README.md` | Service の境界、Event と Query の契約、DBG2 の記録 | DBG2-2 で更新（17.8）。DBG2-3 で見直す |
 
 `session.rs`・`requests.rs`・`prepare.rs`・拡張機能・ファイルの書式の版（`PROTOCOL`）・Windows の所有者は、DBG2-1 で変えていません。利用者向けの文書は、隠しコマンドの表示が変わらないので変えません。
 
@@ -835,7 +846,7 @@ DBG2-1 は実際に変えたファイル（15 章）、DBG2-2 は計画です。
 | OS | 内容 | 状態 |
 | --- | --- | --- |
 | macOS（使える） | 全体の検証コマンド（AGENTS.md） | DBG2-1 で実施（15 章） |
-| macOS | `check.py`・`vscode.py`（実際の lldb-dap・VS Code） | DBG2-1 で実施（15.4。`check.py` の既定の 47 件と `vscode.py` の代表 6 件）。独立レビュー R1 で R3-1 の模擬 4 件と既存の 1 件を再実行（16 章）。DBG2-2 の完了の前に、関係する代表を行う |
+| macOS | `check.py`・`vscode.py`（実際の lldb-dap・VS Code） | DBG2-1 で実施（15.4。`check.py` の既定の 47 件と `vscode.py` の代表 6 件）。独立レビュー R1 で R3-1 の模擬 4 件と既存の 1 件を再実行（16 章）。DBG2-2 で関係する代表を実施（17.7） |
 | macOS | Developer mode が無効な実機での、実際の認証ダイアログの間の終了 | NOT RUN。D-6 のとおり、DBG3 の正式配布の前に、別途承認を得て行う |
 | macOS | ゾンビを残す 6 件 | NOT RUN（DBG6） |
 | Windows | CI の Check・Clippy・Test（`owner_windows_tests.rs` を含む） | CI で実施する |
@@ -854,14 +865,14 @@ R3 の記録は「プログラムの作成が長引く状態を模して」と�
 | 段階 | 内容 | 完了条件 |
 | --- | --- | --- |
 | **DBG2-1: R3-1〜R3-3** | 8 章の修正とテスト、`DBG1_SPEC.md`・INVARIANTS 12 章の更新。**実装済み（R3-1 は案 W、R3-2・R3-3・CI の失敗）。独立レビュー R1 で承認され、コミットした**（15・16 章） | 10.2 のテストが成功し、壊した変更で失敗する（済）。macOS の全体の検証（済）。両 OS の CI（コミットの後。待っていない）。R3-1 の実際の認証ダイアログでの検証は DBG3 の正式配布の前 |
-| **DBG2-2: Service の境界** | 5・6 章（非ブロッキングの `start`、Snapshot、Event の追加、`NotPrepared`、`wake`、CLI の移行）と、5.7 の「DBG2-1 の独立レビューの後に決まった必須事項」（正当な Stop の後に `go` を出さない、起動の途中の終了の待ちの理由を UI が知れる、など） | 10.1 のテストが成功する。CLI の表示と終了コードが変わらない（`check.py`・`vscode.py` の代表）。macOS の全体の検証と両 OS の CI が成功する |
+| **DBG2-2: Service の境界** | 5・6 章（非ブロッキングの `start`、Snapshot、Event の追加、`NotPrepared`、`wake`、CLI の移行）と、5.7 の「DBG2-1 の独立レビューの後に決まった必須事項」（正当な Stop の後に `go` を出さない、起動の途中の終了の待ちの理由を UI が知れる、など）。**実装済み。独立レビュー R1 の必須の修正 K-1 を直し、限定の再レビュー R2 で承認され、コミットした**（17〜19 章。CI は待っていない） | 10.1 のテストが成功する。CLI の表示と終了コードが変わらない（`check.py`・`vscode.py` の代表）。macOS の全体の検証と両 OS の CI が成功する |
 | **DBG2-3: 記録と独立レビュー** | ARCHITECTURE・INVARIANTS・ロードマップの更新、検証の記録、独立レビュー、指摘への対応 | ロードマップの DBG2 の完了条件（実際のアダプタなしで状態遷移・失効・回収をテストでき、アダプタを使う統合テストは環境に依存するものとして分かれている）を満たし、レビューで承認される |
 
 ## 12. DBG3〜DBG6 への申し送り
 
 | フェーズ | 事項 |
 | --- | --- |
-| DBG3 | 受け手のないときにエディタを開く操作（`OpenEditor`）。拡張機能の配布。Snapshot の `Phase` と `Launching` を、拡張機能の表示や待ち時間の説明に使うか。**R3-1 の実際の認証ダイアログでの検証**（D-6。正式配布の前。Developer mode の変更は別途承認を得る。修正は DBG2-1 の案 W。ダイアログに答える・取り消す・期限まで閉じない、の 3 通りを確かめる）。**エディタの Stop の直後の `go` の修正（DBG2-2 の必須事項）の検証**も正式配布の前に済ませる |
+| DBG3 | 受け手のないときにエディタを開く操作（`OpenEditor`）。拡張機能の配布。Snapshot の `Phase` と `Launching` を、拡張機能の表示や待ち時間の説明に使うか。**R3-1 の実際の認証ダイアログでの検証**（D-6。正式配布の前。Developer mode の変更は別途承認を得る。修正は DBG2-1 の案 W。ダイアログに答える・取り消す・期限まで閉じない、の 3 通りを確かめる）。**エディタの Stop の直後の `go` の修正（DBG2-2 の必須事項。DBG2-2 で修正し、テストと模擬で確かめた）の、実際の VS Code での検証**も正式配布の前に済ませる |
 | DBG4 | TUI の `App` がハンドルを持つ。`RunScope`・選択中のソース・Sample の番号を `StartRequest` に変える接続層。`wake` から TUI の Message への変換と、`next_event(ZERO)` の読み出し。出力の表示（`output()` と位置）。TUI の終了・Home・Contest の切り替えでの扱い（`force` と上限付きの待ち。プロセスの終了は安全側）。`Note` と準備の失敗の表示。O-M1（単独の CR の表示）は TUI の表示で扱う |
 | DBG5 | 入力の種類（User Input・Stress の反例）を `StartRequest` と `prepare::resolve` に加える。Watch との共存の通知（ソースの変更・削除、Contest のデータの更新）を Snapshot と Event に加える。保存・削除・Refresh・Home の各ケース |
 | DBG6 | 両 OS の総合検証。macOS のゾンビを残す 6 件と Developer mode が無効な実機（R3-1 の実際のダイアログを含む）。Windows の変更していない製品のバイナリでの実機の確認と、DBG2 の変更の Windows 実機での確認。利用者向けの文書 |
@@ -998,3 +1009,271 @@ CI の失敗の修正には、残すテストを加えていません。決定�
 - **任意の改善**: I-1（残りが 3 s 未満・期限を過ぎた起動中の世代での所有者の待ち）、I-2（起動フックが作成の前にも `SHARED.ending` を確かめる）、I-3（起動中の Stop が起動の失敗として表示される）、I-4（DBG2-1 より前の開発用ビルドとの併用で `live/` の記録が残ること）。
 - **レビューで直したもの**: `reclaim::launch_time_left` のコメント（時計を戻した場合の記述）、この文書の 8.1（期限の起点・時計・約 73 s の構成・フックの確認の後の小さな隙間）・10.3・11・12 章・状態の記述、[DBG1_SPEC.md](DBG1_SPEC.md) の同じ記述。製品の動作とテストは変えていない。
 - **DBG2-2 の必須事項**: 5.7 の「DBG2-1 の独立レビューの後に決まった必須事項」。
+
+## 17. DBG2-2 の実装の記録（2026-12-17）
+
+基準は `f7aff68`（DBG2-1 のコミットの後）。macOS（Darwin 25.6.0、Apple Silicon）だけで作業しました。**未コミット**で、独立レビューを待っています（実装の時点の記録。その後、R1 の K-1 を直し、限定の再レビュー R2 で承認されてコミットした。18・19 章）。CI（Run 50001232999。`f7aff68`）は開始の時点で 1 回だけ見ました。そのときは実行中で、完了は待っていません。
+
+### 17.1 Service の境界と使い方
+
+新しい Service のモジュールやトレイトは作らず、`owner.rs` の `SessionHandle` を境界にしました。
+
+| 種類 | API | 中身 |
+| --- | --- | --- |
+| Command | `debugger::start(request, wake) -> io::Result<SessionHandle>` | スレッドを作って返すだけで、ビルドや I/O を待たない。失敗するのはスレッドを作れないときだけ |
+| Command | `EndHandle::end()`・`force()`（`SessionHandle::end_handle()` で複製し、別のスレッドに渡せる） | 取消の旗を立ててから、コマンドを送る。準備中は取消、公開の後は終了の依頼か強制 |
+| Query | `snapshot()`・`request()`・`output(generation, stream, offset, max)` | 短いロックで複製する。`output` は既存 |
+| Event | `next_event(timeout)`、`wake` | 順序付きの待ち行列。`wake` は問い合わせのきっかけで、件数ではない |
+
+CLI（`commands/debugger.rs`）は次のように使います。
+
+```rust
+let session = debugger::start(request, None)?;   // すぐ戻る
+let watch = InterruptWatch::start(&session)?;             // Ctrl+C を EndHandle に渡す（準備中も効く）
+let completion = follow(&session, &mut console, &watch); // Completed まで Event を表示し、Published で watch に知らせる
+if let EndReason::NotPrepared(error) = completion.reason {
+    report_reclaim(&completion.reclaim, &mut console); // 消せなかったファイルだけを表示する
+    return Err(error.into());                          // 今と同じ表示と終了コード
+}
+```
+
+TUI（DBG4）は、`wake` で自分の Message を送り、UI スレッドで `next_event(Duration::ZERO)` を空になるまで読み、`snapshot()` を見ます。実行中のハンドルを UI スレッドで捨ててはいけません（`Drop` は強制してから `join` するので、待つことがある。5.7 の 5）。
+
+**CLI の表示**: 既存の文と終了コードは変えていません（`check.py`・`vscode.py` の代表で確認。17.7）。ただし、準備中の 3 回目の Ctrl+C の動作が変わっていました（独立レビュー R1 の K-1）。18.1 で直し、準備中は何回目でも取消にとどめて、今までと同じ文と終了コード 1 で終わるようにしました。3 回目ですぐに終わる（終了コード 130）のは、CLI が `Published` を受け取った後だけです。加えた表示は次の 2 つです。
+
+- `Preparing(Building)`: 「building the program for debugging」。ビルドの間に何をしているかを示します。
+- `Reclaiming{awaits_launch: true}`: 「the debugger was still starting the program; waiting until it is done with that, so that nothing of the program is left running」。起動の途中の終了で待ちが長くなり得る理由で、認証ダイアログとは言いません。
+
+次の文は、今までのメモと同じです。`Preparing(WaitingForEarlier)` の「waiting for an earlier debug session to end」、`Note` の文、`NotStarted{files: Some}` の「the files of the session could not be removed: …」。`Preparing(Checking)`・`Launching`・`Output`・`Reclaiming{awaits_launch: false}` では何も表示しません。
+
+**必須事項（5.7）との対応**
+
+| 必須事項 | 対応 | 節 |
+| --- | --- | --- |
+| 1 非ブロッキングの `start` | 済 | 17.2 |
+| 2 Snapshot・Event と `revision` | 済 | 17.6 |
+| 3 `Output` の統合 | 済 | 17.6 |
+| 4 準備中の取消と `Completed` の統一 | 済 | 17.2、5.4 |
+| 5 `go` の公開に失敗した世代の `Started` | 済 | 17.4 |
+| 6 正当な Stop の後の `go` | 済（`session.rs` を変更） | 17.3 |
+| 7 起動の途中の終了の待ちの理由 | 済（`Reclaiming{awaits_launch}`） | 17.1、17.5 |
+| 8 `Claimed` の競合の決定的なテスト | 済（所有者の見回りを 1 回分に切り出し、`collect_attachment` に間に差し込む口を加えただけ） | 17.7 |
+
+### 17.2 非同期処理・所有権・取消
+
+- `start` は `spawn(request, wake, Limits::default(), 準備)` を呼び、スレッド `debugger-session` を作って返します。このスレッドは、最初に見張り（`Departure`）を作り、`Preparing(Checking)` を送って準備（`prepare_at`。DBG2-1 の `start_with` の中身）を行います。成功すれば `Published` を送り、同じスレッドで所有者（`Owner::run`）になります。失敗すれば `Completed(NotPrepared(error), reclaim)` を送って終わります。
+- 準備は `Preparation`（取消の旗と Event の送り口）だけを受け取ります。準備の中で長く待つ場所（GDB の確認、store lock、以前のセッションの終わり、ビルド、公開の直前）は、DBG2-1 と同じく取消の旗を見ます。
+- **公開の境目**: 要求の公開は `prepare_session` の最後の手順で、`requests/` への名前を置き換えない改名（1 回のシステムコール）です。改名が失敗すれば何も公開されていないので、セッションを消して `NotStarted` にします（`unpublished`。macOS は `remove_session`、Windows は `remove_unused`）。改名が成功した後に失敗する手順はありません。
+- **Windows の `windows::State::new`**（記録の読み取り、許可の台帳、Job の監視の開始）: DBG2-1 では、公開の後に所有者を起動するときに行っていました。失敗すると、公開した要求に所有者がいなくなるところでした。DBG2-2 で公開の前に移しました（この Mac ではコンパイルしていない）。
+- **取消の取りこぼし**: `EndHandle` は、旗を立ててからコマンドを送ります。公開の直前の確認より前の取消は、旗で準備を止めます（`NotPrepared(Cancelled)`、`NotStarted`）。その後の取消は、所有者がコマンドとして読み、通常の終了（`Requested`）にします。`an_end_on_either_side_of_the_publication_is_not_lost` が両側を確かめます。
+- **公開の後の失敗**は所有者の回収の判定にし、`NotStarted` にはしません。
+- **古い `EndHandle`**: コマンドの送り先と旗はセッションごとに作るので、終わったセッションのハンドルは次のセッションに届きません（`an_old_end_handle_never_reaches_the_next_session`）。
+- **1 セッションの排他**: 準備の中の `begin`（store lock の下）が、今までどおり排他を決めます。同時の `start` のうち 1 つだけが公開し、ほかは `NotPrepared(Busy)` になります（`starts_at_the_same_time_through_the_handle_make_one_session`）。
+- **ロック**: 共有の状態のロックの中では、畳み込みと待ち行列の操作だけを行います。I/O、プロセスの待ち、`join`、`wake` の呼び出しはしません。
+- **`Drop`**: 今までどおり、`force()` してからセッションのスレッドを `join` します。準備中は取消が効くので、ビルドの取消を待って戻ります。非ブロッキングは保証しません。
+
+### 17.3 正当な Stop の後の `go`（必須事項 6）と I-3
+
+**正当な Stop** は、現在のアダプタ（`Stage::Attached` のアダプタで、`start` が通知の `start` と同じもの）についての、拡張機能の `disconnecting` の通知です。拡張機能が `disconnecting` を書くのは、`restart: true` のない `disconnect`・`terminate` のときです。Restart は `restartRequested` で、`disconnecting` にはなりません。`restart: true` の後と、アダプタの失敗の後に届く要求も Stop として通知しません。Restart で始まった GDB のアダプタへの、Restart の言葉のない最初の `disconnect` は、拡張機能が最大 1 s 保留し（F-4）、Restart か Stop かが分かってから書きます（`receiver.js` の `hold`・`explain`）。この契約は変えていません。
+
+所有者は、Stop を次の **2 段階**で扱います。
+
+1. **読んだ時点（実行の許可を止める）**: 所有者は、1 回の見回りで読んだ通知（遅れて読んだものを含む）の中の `disconnecting` ごとに、`Input::StopNoticed{start}` を `Session` へ渡します。渡すのは、同じ見回りの起動フックの記録（`launched`・`guard`・ストリームの接続）より**前**です（`Owner::collect`）。
+   - `Session::stopped` は、現在のアダプタについての通知なら、一度だけ `is_stopped` を立てます。作成済みで許可を待つ世代（`Created`）には `Deny` を書きます（`go` に `proceed: false`。メッセージは「the debug session is being stopped in the editor」）。前のアダプタの終わりを待つ世代（`Held`）には拒否を書き、どちらにも `is_denied` を付けます。
+   - 以後、`proceed` は何もしません。`launched` の後も拒否し、新しい要求も拒否します（`refuse_stopped`。セッションは終えない）。
+   - ストリームの接続とガードの期限は数えません（`tick`）。終わりは、`disconnect_by` の 10 s で決まります。
+   - これで、同じ見回りの中で通知と最後の記録（ガードなど）を読んだ場合も、`go` を出しません（`a_stop_read_with_the_last_record_of_a_launch_lets_nothing_run`）。
+2. **順番どおりの処理（終わり方を決める）**: 通知そのものは、今までどおり、その原因（起動フックの失敗、アダプタの終わり）の後に処理します。`disconnected` は、実行中でない世代がある間の Stop を `withheld` として覚えます。その後に届いた起動フックの失敗（ホストがパイプを閉じた後の「the debug adapter is ending」など）は、Stop の結果として無視します。アダプタが順当に終われば、`Finished`（「the debug session ended in the editor」、終了コード 0）にします（I-3。`stopped_on_its_way`）。
+
+**区別すること**
+
+| 場合 | 結果 |
+| --- | --- |
+| Stop の前に書かれた起動フックの失敗 | 失敗のまま（`LaunchFailed`）。VS Code は `launch` の応答の後にしか `disconnect` しないので、本物の失敗は通知より先に書かれ、先に処理される |
+| エディタが開始に失敗した（`StartFailed`）、アダプタの異常終了（シグナル、0 以外の終了コード、監視できない）、ホストの消失、所有者のロックの喪失、ガードの消失（`Unguarded`）、プログラムの消失 | 失敗のまま。Stop で隠さない（`a_failure_is_not_taken_for_a_stop`） |
+| 要求が 1 つもないうちの Stop | 失敗のまま。要求の前に失敗したアダプタと区別できない |
+| 実行を許可した（`Active`）後の Stop | 今までどおり（`Stopped` を表示して `Finished`）。許可の後のフックの失敗は失敗のまま（`a_run_that_was_allowed_before_the_stop_stays_allowed`） |
+| Restart（`restartRequested`） | Stop ではない。次の世代を許可する |
+| Restart の直後の Stop（lldb-dap） | 次の世代の要求を拒否し、Restart の待ちを解いて `Finished`（`a_restart_is_no_stop_but_a_stop_after_a_restart_takes_the_next_run`） |
+| 置き換えられたアダプタや、まだ見えないアダプタについての Stop | 現在のアダプタを止めない（`the_stop_of_another_adapter_does_not_stop_the_current_one`） |
+| 前のアダプタの終わりを待つ世代のアダプタの Stop（GDB） | その世代をすぐに拒否し、前のアダプタの終わりが確かめられても何も動かさない（`a_held_run_of_a_stopped_adapter_is_refused_at_once`） |
+| 次のアダプタが見える前の Stop（GDB） | その Stop を次のアダプタのために保ち、要求を拒否して何も動かさない（既存のテストを I-3 の契約に合わせて改めた） |
+
+**保証しないこと**: 利用者が Stop を押した時点と、所有者がそれを認識する時点は違います。間には、拡張機能の保留（上の F-4 の場合だけ。最大 1 s）、通知の書き込み、所有者の見回り（20 ms）があります。その間に公開した `go` は取り消せません。その場合は、今までどおり lldb-dap が `disconnect` でプログラムを終わらせ、ホストとガードが回収します [推定。実際の VS Code での検証は DBG3 の正式配布の前]。
+
+`session.rs` の変更はこの対応だけです。加えたのは Stop の入力、アダプタの `is_stopped`・`withheld`、世代の `is_denied`、`deny`・`stopped`・`refuse_stopped`・`stopped_on_its_way` です。条件を変えたのは `proceed`・`launched`・`withdraw`・`settled`・`verdict`・`outcome`・`tick` です。`end` の拒否は共通の `deny` を使うように整理しました。違いは、Stop で既に拒否した世代に二度書かないことだけです（`go` と拒否の公開は名前を置き換えないので、二度目は失敗になる）。
+
+### 17.4 `ready`・`go` と `Launching`・`Started`
+
+- `Launching{n}` は、`Action::Prepare` が `ready` を公開できた後にだけ送ります。公開できなければ送りません。今までどおり、拒否して終わります（`a_permission_to_start_that_cannot_be_published_is_no_launch`）。
+- `Started{n}` は、`Action::Proceed` が `go` を公開できた後にだけ送ります。`Owner::permit` は公開の失敗を `unpermitted` に覚え、`notify` はその世代の `Started`・`Exited`・`Stopped` を送りません。セッションは失敗の入力で終わりに向かい、その世代はフックの `go` の待ちが時間切れになって、`failed` で終わります。Snapshot に `Running` は現れません（`a_permission_to_run_that_cannot_be_published_starts_nothing`）。`session.rs` の中では、その世代は `Active` のままです。ただしセッションは終わりに入っているので、外に出る Event と矛盾し続けることはありません。
+- `Started{n}` は許可の公開だけを示します。フックが `go` を読み、lldb-dap が続行したことは示しません。
+
+### 17.5 I-1・I-2・I-3（I-4 は対応しない）
+
+- **I-1**: `Owner::late_host_limit` は、起動中の世代があれば、`LATE_HOST_LIMIT.max(残り.max(LAUNCH_GRACE) + AFTER_LAUNCH)` だけホストを待ちます（`late_launch_limit`）。残りが 3 s 未満でも、ホストが `LAUNCH_GRACE` まで待ってから結果を書くまでを待ちます。
+  - 残りは 1 回だけ数え、延ばしません。
+  - 起動中の世代がなければ今までどおり 5 s で、通常の終了は変わりません。
+  - `reclaim::launch_left` は、起動中の世代の有無も返すようにしました（`None` は起動中の世代がないこと）。
+  - テストは `the_owner_waits_for_a_late_launch_as_long_as_its_host` です（期限の 1 s を過ぎた起動中の世代で、5 s を超えて待ち、完全回収になる）。
+- **I-2**: 起動フックは、作成のロックの中で、作成の前にも `SHARED.ending` を確かめます。終了が求められていれば作成せず、`failed`（`launched: false`）を書きます。ホストと所有者は、既存の判定で、これを「何も作られていない」と読みます。作成の後の確認と、終了用のスレッドがロックを待つ仕組みはそのままです。`check.py` に `an_end_before_the_creation_creates_nothing` を加えました。
+- **I-3**: 17.3。`check.py` の `the_editor_ends_the_adapter_during_a_slow_creation` は、終了コード 0 と「ended in the editor」も確かめるようにしました。
+- **I-4**: 対応していません（指示どおり）。
+
+### 17.6 Snapshot・Event・`wake`・出力の契約
+
+- 共有の状態 `Shared { Mutex<Published>, Condvar }` が、Snapshot と待ち行列を持ちます。
+  - `add`: `Completed` の後なら何もしません。`Output{n}` は、同じ世代の受け取られていない `Output` があれば入れません。それ以外は畳み込んで末尾に加え、`Condvar` で知らせます。
+  - `take`: 先頭を取り、`Output{n}` なら旗を下ろします。
+- 所有者は、`Started{n}` の後、見回りの終わりごと（20 ms）と `Expired{n}` の直前に、`OutputBuffer::progress()`（保持量・破棄数・状態）を前回と比べ、変わっていれば `Output{n}` を送ります。`Expired{n}` の後は見ません。UI が読まなくても所有者は待たず、待ち行列の `Output` は世代ごとに 1 つまでです。
+- `wake` は `debugger-wake` スレッドから呼びます。セッションのスレッドは、容量 1 の口に `try_send` するだけです。`wake` の panic は `catch_unwind` で受け止め、そのスレッドは終わります（以後は呼ばない）。
+- **設計上の制限**: 戻らない `wake` は、そのスレッドをプロセスの終わりまで残します（`join` しない）。持つのは `wake` と口だけで、セッションの終了・回収・次の開始は妨げません。テストは、外から放せる `wake` と panic する `wake` で、スレッドが残らないことまで確かめます（`a_wake_that_blocks_or_panics_holds_up_nothing`）。
+- 6.7 の Q1〜Q5 はそのままです。Q2 は 5.7 の 3 のとおり `Output` を数えません。
+
+### 17.7 テストと検証
+
+**加えたテストと改めたテスト**（テストの数: `session.rs` 56 → 63、`owner_tests.rs` 44 → 60、`types.rs` 2 → 5、`output.rs` 3 → 4）
+
+| 場所 | テスト | 確かめること |
+| --- | --- | --- |
+| `types.rs` | `the_state_follows_each_event`、`an_end_never_goes_back_to_an_earlier_phase`、`errors_keep_what_they_say_and_compare` | 5.6 の表、終わりの段階が戻らないこと、`DebuggerError` の比較と表示 |
+| `output.rs` | `progress_changes_with_every_byte_count_and_state` | 合図の比較に使う値 |
+| `session.rs` | `no_program_runs_once_a_stop_is_read_at_whatever_step_it_waits`、`the_notice_of_a_stop_alone_also_denies_the_run`、`a_run_that_was_allowed_before_the_stop_stays_allowed`、`a_restart_is_no_stop_but_a_stop_after_a_restart_takes_the_next_run`、`the_stop_of_another_adapter_does_not_stop_the_current_one`、`a_held_run_of_a_stopped_adapter_is_refused_at_once`、`a_failure_is_not_taken_for_a_stop`。I-3 の契約に合わせて 3 件を改めた（`a_session_whose_program_never_ran_is_a_failure_with_a_reason`、`a_stop_before_the_next_adapter_is_seen_is_kept_for_it`、`a_stop_and_an_exit_before_the_adapter_is_seen_never_show_a_normal_end`） | 17.3 |
+| `owner_tests.rs` | `start_returns_at_once_and_an_end_cancels_the_preparation`（`end`・`force`・`Drop`）、`an_end_on_either_side_of_the_publication_is_not_lost`、`a_failed_preparation_removes_what_it_made_or_says_what_is_left`、`a_request_that_cannot_be_resolved_is_not_prepared`、`starts_at_the_same_time_through_the_handle_make_one_session`、`an_old_end_handle_never_reaches_the_next_session` | 17.2 |
+| 同 | `a_permission_to_start_that_cannot_be_published_is_no_launch`、`a_permission_to_run_that_cannot_be_published_starts_nothing` | 17.4 |
+| 同 | `a_panic_completes_the_session_once`、`output_hints_are_merged_and_none_is_missed`、`the_last_output_is_told_before_the_run_expires`、`a_wake_that_blocks_or_panics_holds_up_nothing` | 17.6。どの Event の後も `snapshot().revision` が受け取った数以上で、`Completed` の後は Event 列の畳み込みと等しく、その後は何も来ないこと（`follow_to_the_end`） |
+| 同 | `a_claim_that_comes_with_the_host_is_never_lost` | 8.4 の競合を決定的に確かめる（受付と登録を、2 つの読み取りの間に書く場合と前に書く場合）。所有者を見回り 1 回ずつ動かせるように `Owner::look` を切り出し、`collect_attachment` に間に差し込む口を加えた。所有者の構築は変えていない |
+| 同 | `a_stop_read_with_the_last_record_of_a_launch_lets_nothing_run`、`a_stop_in_the_editor_while_the_program_is_created_is_no_failure` | 17.3（所有者を通して） |
+| 同 | `the_owner_waits_for_a_late_launch_as_long_as_its_host` | I-1 |
+| 同 | 既存の Restart のテスト | 新しい Event を含む全体の順序と `revision == 12` |
+| `owner_windows_tests.rs`・`owner_windows_gdb_tests.rs` | 新しい入口への追従（`Output` を読み飛ばす、`Preparing`・`Launching` の順序、`published` で公開か準備の失敗を待つ） | **この Mac ではコンパイルしていない** |
+
+**変異テスト**（限定。変えた後に関係するテストを実行し、元に戻した）
+
+| 変異 | 失敗したテスト |
+| --- | --- |
+| 所有者が Stop の通知を先に渡さない | `a_stop_read_with_the_last_record_of_a_launch_lets_nothing_run` |
+| `Session` が `StopNoticed` を無視する | 同上、`no_program_runs_once_a_stop_is_read_at_whatever_step_it_waits`、`a_held_run_of_a_stopped_adapter_is_refused_at_once` |
+| `proceed` が Stop と拒否を見ない | `no_program_runs_once_a_stop_is_read_at_whatever_step_it_waits`、`the_notice_of_a_stop_alone_also_denies_the_run` |
+| I-3 の終わり方を戻す | 4 件（`a_stop_in_the_editor_while_the_program_is_created_is_no_failure` ほか） |
+| `unpermitted` の除外をなくす | `a_permission_to_run_that_cannot_be_published_starts_nothing` |
+| I-1 を戻す | `the_owner_waits_for_a_late_launch_as_long_as_its_host` |
+| 受付を登録より先に読む | `a_claim_that_comes_with_the_host_is_never_lost` |
+| `Output` をまとめない | `output_hints_are_merged_and_none_is_missed` |
+| `Expired` の直前の出力の確認をなくす | `the_last_output_is_told_before_the_run_expires` ほか |
+| 見張り（`Departure`）をなくす | `a_panic_completes_the_session_once`。初めは生き残ったので、ハンドルを通さずに状態を見る `wake` で、終わりの合図が届くことを確かめるように改めた |
+| `end` が取消の旗を立てない | `start_returns_at_once_and_an_end_cancels_the_preparation` |
+| I-2 を戻す（起動フック） | `check.py` の `an_end_before_the_creation_creates_nothing`（「the program was created」） |
+
+**検証（macOS）**: すべて成功しました。
+
+- `cargo fmt --all -- --check`
+- `cargo check --locked --all-features`
+- `cargo clippy --locked --all-targets --all-features`（デバッガに警告なし。ほかの既存の警告は対象外）
+- `cargo test --locked --all-features --no-fail-fast`（本体 2665 件が成功し、18 件は無視。ほかの統合テストもすべて成功）
+- `cargo build --locked --all-features`
+- `node --test`（`extensions/vscode`。44 件が成功し、Windows だけの 6 件は省略）
+- `git diff --check`
+
+デバッガのテストは続けて 6 回実行し、すべて成功しました。
+
+**実機（macOS）**: 次の 32 件がすべて成功しました。
+
+- `check.py` の 24 件: `primary_source`、Restart の 2 件、`interrupt_while_stopped`、`stop_in_the_editor`、`a_second_interrupt_does_not_wait`、`termination_of_atc_by_signal`、`the_adapter_host_is_killed`、`a_session_waits_for_the_end_of_the_one_before`、`compile_errors`、`a_cancelled_build`、`a_second_session`、`reasons_of_the_host_and_the_editor_are_shown`、`an_adapter_that_ends_before_it_starts_anything`、`a_source_that_is_saved_after_the_build`、`a_forced_end_at_every_step_of_a_launch`、R3-1 の模擬 4 件、`an_end_before_the_creation_creates_nothing`、`a_busy_state_directory`、`atc_hangs_while_the_program_starts`、`an_interrupt_during_a_restart`
+- `vscode.py` の 8 件: `debug_in_the_window`、`restart_in_the_window`、`stop_in_the_window`、`interrupt_ends_the_session_in_the_window`、`failures_while_the_window_starts_the_program`、`refusals_reach_the_terminal`、`a_source_that_is_saved_before_the_window_answers`、`an_adapter_that_the_window_cannot_start`
+
+実行の前後で、デバッガに関係するプロセス、ゾンビ、検証用の場所、利用者の状態ディレクトリのセッションと `live/` の記録は、どれも 0 のままでした。ゾンビを残す 6 件は実行していません。
+
+### 17.8 文書
+
+この章のほか、0・5〜12 章を実装に合わせて改めました。次の文書も更新しました。
+
+- [INVARIANTS.md](../INVARIANTS.md) 12 章（Service の境界、Stop の後の実行、保証しない範囲）
+- [ARCHITECTURE.md](../ARCHITECTURE.md)（構成と処理の流れ）
+- [DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md)
+- [内部文書の索引](../README.md)
+
+利用者向けの文書は、隠しコマンドなので変えていません。
+
+### 17.9 NOT RUN と残る問題
+
+| 項目 | 状態 |
+| --- | --- |
+| Windows のコンパイルとテスト（`owner_windows.rs`・`owner_windows_tests.rs`・`owner_windows_gdb_tests.rs`、共通の部分の Windows 向けの構成） | **NOT RUN**。この Mac に Windows のターゲットを入れていない。コードを読んで追従しただけで、次の CI で確かめる |
+| Windows 実機 | NOT RUN |
+| CI | 開始の時点の Run 50001232999（`f7aff68`）を 1 回見ただけで、実行中だった。待っていない。実装の時点では未コミットで、CI はなかった（コミットの後の CI も待っていない。19 章） |
+| ゾンビを残す 6 件、実際の認証ダイアログ、OS の再起動 | NOT RUN（範囲外） |
+| 実際の VS Code での、Stop の直後の `go`（Stop を押してから所有者が認識するまでの間） | 未検証。R3-1 の実際の認証ダイアログでの検証と同じく、DBG3 の正式配布の前に行う |
+| 戻らない `wake` | 通知用のスレッドがプロセスの終わりまで残る（設計上の制限。17.6） |
+| `Drop` | 非ブロッキングではない。TUI は実行中のハンドルを UI スレッドで捨てない（DBG4） |
+| 通知を読む前に公開した `go` | 取り消せない（17.3） |
+| R3-4、O-1〜O-3、O-M1、C-8、Windows の T3-4、I-4 | 範囲外のまま。`REMOVES_AFTER_RESTART = false` も変えていない |
+
+## 18. DBG2-2 の独立レビュー R1（2026-12-17）
+
+記録は [DBG2_2_REVIEW_R1.md](DBG2_2_REVIEW_R1.md) です。macOS 実機だけで行いました。
+
+- **判定**: 製品の必須の修正が 1 件（K-1）。指示に従い、修正・コミット・push はせずに止めた。K-1 以外の範囲（非同期化・所有権・取消、Snapshot・Event・`Output`・`wake`、準備の失敗と回収、`ready`・`go`・`Started`、Stop・Restart・異常終了、I-1〜I-3、`Claimed`）に問題は見つからなかった。
+- **K-1（必須）**: 準備中に割り込みが 3 回になると、CLI が準備の取消を待たずに終了コード 130 で終わる。`f7aff68` は準備を呼び出し側のスレッドで行い、監視を公開の後に作っていたので、準備中は何回でも取消を待ち、「cancelled before the debugger started」と終了コード 1 で終わっていた。実測で、ビルド中に 3 回をまとめて送るとコンパイラが取り消されずに動き続け、セッションのディレクトリが残った（デバッグ対象は動かず、次の開始が既存の契約で消す）。最小の修正案は、`commands/debugger.rs` の `InterruptWatch` が、`follow` が `Published` を受け取るまでは 3 回目以降も取消（`force`）にとどめること。17.1 と [DBG1_SPEC.md](DBG1_SPEC.md) 12 章の Ctrl+C の記述も、修正にあわせて直す。
+- **任意の改善**: J-1（Stop が原因の起動フックの失敗を、Stop の通知と同じ見回りで読むと `LaunchFailed` と表示される。安全側で直さない）、J-2（`an_end_on_either_side_of_the_publication_is_not_lost` が変異で止まり続ける）、J-3（I-1 の所有者を通したテストは `LAUNCH_GRACE` の下限を区別しない）。
+- **検証**: 全体の検証、代表の変異テスト 18 件（17 件を検出。生き残った 1 件が J-3）、`check.py` 12 件・`vscode.py` 3 件、K-1 の実測。Windows のコンパイル・テストは NOT RUN。
+- **レビューで直したもの**: 文書だけ（この章、冒頭の状態、0 章、17.1 の注記、ロードマップ、索引）。製品のコードとテストは変えていない。
+
+### 18.1 K-1・J-2 の対応（2026-12-17）
+
+利用者が K-1 の修正（R1 の修正案）と J-2 の対応を承認しました。J-1 は対応しません。J-3 は後続の改善候補のままです。変えたのは [commands/debugger.rs](../../../src/commands/debugger.rs)（CLI）、[owner_tests.rs](../../../src/debugger/owner_tests.rs)（テスト）、[check.py](../../../tools/debugger-check/check.py) だけです。Service の公開境界とほかの製品コードは変えていません。
+
+**K-1 の修正**
+
+- `InterruptWatch` に「要求を公開した」旗を持たせ、`follow` が `Event::Published` を受け取ったとき（「waiting for VS Code」を表示する前）に立てます。
+- 監視の判断を、I/O のない関数 `react(seen, count, published)` に切り出しました。
+  - 旗が立つまでは、1 回目が `end`、2 回目からは数が変わるたびに `force` です。準備中はどちらも取消で、終わりません。
+  - 旗が立った後は、数が 3 以上ならすぐに `exit(130)` します。旗が立つ前に 3 以上になっていた場合も、旗が立った後の最初の見回り（30 ms ごと）で終わります。
+  - 1 回目・2 回目の動作、数え方（`SIGTERM`・`SIGHUP` は 2）、Windows のコンソールを閉じたとき（数は 2 まで、`done` まで最大 4 s 待つ）は変えていません。
+- 準備中の割り込みは `NotPrepared(Cancelled)` になり、今までどおり「cancelled before the debugger started」と終了コード 1 で終わります。セッションを削除できなければ、今までどおり先に「the files of the session could not be removed: …」を表示します。資源を必ず消せるという保証は加えていません（R3-4 は対応しない）。
+- **DBG2-2 より前との違いで残るもの**: CLI のメインスレッドが端末への書き込みで止まっていて `Published` を受け取れない間は、公開の後でも 3 回目で終わりません（1 回目・2 回目は効き、セッションは終わる）。DBG2-2 より前は監視がメインスレッドに依存しなかったので、この場合も 3 回目で終わりました [コード]。端末が書き込みを止める場合（フロー制御で止めた端末など）に限られます。指示どおり `follow` で旗を立てる方式にしたので、この違いは残します。
+
+**テスト**
+
+- 単体: `commands::debugger` の `interrupts_leave_at_once_only_after_the_request_is_published`。準備中は何回来ても終わらないこと、`SIGTERM` が先の場合、公開の後の 1・2・3 回目、公開の後にまとめて来た 3 回、公開が見える前に 3 回に達した場合（要求の公開と `Published` の受け取りの境目）、Windows のコンソールを確かめます。
+- `check.py`（macOS）に 3 件を加えました。
+  - `interrupts_while_it_builds_wait_for_the_cancellation`: ビルド中の割り込みを 4 通り試します（Ctrl+C と `SIGTERM`、`SIGTERM` と Ctrl+C、Ctrl+C 3 回と `SIGHUP`、Ctrl+C でビルドが取り消された後のセッションの削除中に `SIGTERM`）。種類の違う信号は統合されないので、届く順番によらず 3 以上になります。確認は store lock を持ってセッションの削除を待たせて行い、1 s 後も atc が動いていること、コンパイラが終わったことを見ます。lock を放すと、取消の文と終了コード 1 で終わり、何も残らないことも確かめます。
+  - `a_cancellation_that_cannot_remove_the_session_says_so`: lock を放さない場合です。約 5 s 後に、消せなかったファイルの文・取消の文・終了コード 1 で終わり、次の開始が残りを消します。
+  - `a_third_interrupt_leaves_at_once_once_the_request_is_published`: 公開の後（ブレークポイントで止まっていて、エディタは Stop に従わない）に Ctrl+C と `SIGTERM` を送ります。2 s 未満に終了コード 130 で終わり、ホストとガードがすべてを終わらせ（ゾンビ 0）、次の開始が残ったファイルを消して正常に終わります。
+- 要求の公開と `Published` の受け取りの境目は、外から信号の時刻を合わせられないので、単体テストで確かめました。
+- ビルド中の 1 回目は既存の `a_cancelled_build`、公開の後の 1 回目・2 回目は既存の `interrupt_while_stopped`・`a_second_interrupt_does_not_wait`・`termination_of_atc_by_signal` が確かめます。
+
+**旧動作に戻した確認**: `react` を R1 の時点の動作（3 以上でいつでもすぐに終わる）に戻すと、次の結果になりました。
+
+- 単体テストが失敗した。
+- `check.py` の 2 件が失敗した。`interrupts_while_it_builds_wait_for_the_cancellation` は、コンパイラが取り消されずに時間切れになった。`a_cancellation_that_cannot_remove_the_session_says_so` は終了コード 130 になった。
+- 削除中の 3 回目の場合だけを使い捨てのスクリプトで試し、終了コード 130 で失敗することを確かめた。
+- 公開の後の確認は、動作が変わらないので成功した。
+
+元に戻した後に `shasum` で確かめました。
+
+**J-2**: `an_end_on_either_side_of_the_publication_is_not_lost` の準備のクロージャは、テストの合図を `recv_timeout(WAIT)`（20 s）で待ちます。テストが先に失敗しても、ハンドルの `Drop` の `join` が終わります。通常の動作と、確かめる内容は変わりません。`end` が取消の旗を立てない変異では、止まり続けずに 20 s で失敗しました。
+
+**検証（macOS）**
+
+- `cargo fmt --all -- --check`、`cargo check --locked --all-features`（既存の警告 1 件。変更していないファイル）、`cargo clippy --locked --all-targets --all-features`（変更したファイルに警告なし）、`git diff --check`
+- `commands::debugger` 5 件、`debugger_cli` 5 件、所有者のテスト 60 件
+- `check.py` の追加 3 件と `a_cancelled_build`・`a_second_interrupt_does_not_wait`・`termination_of_atc_by_signal`・`atc_is_killed_while_it_builds`・`interrupt_while_stopped`
+
+全体のテスト、実機の全体、変異テストの全面的な再実行は、指示どおり行っていません。前後で、デバッガに関係するプロセスとゾンビは 0 でした。
+
+**NOT RUN**: Windows のコンパイル・テスト（次の CI。`react` と単体テストは OS に依存しない。Windows の `close` の単体テストは変えていない）、Windows 実機、ゾンビを残す 6 件、Developer mode の変更、OS の再起動。DBG3 の正式配布の前の必須の検証（R3-1 の実際の認証ダイアログ、実際の VS Code での Stop の直後の `go`）は残ります。`REMOVES_AFTER_RESTART = false` は変えていません。
+
+## 19. DBG2-2 の限定の再レビュー R2（2026-12-17）
+
+記録は [DBG2_2_REVIEW_R2.md](DBG2_2_REVIEW_R2.md) です。R1 を担当したエージェントが K-1・J-2 も実装したので、別のエージェントが新しい会話で、コード・テスト・実行の結果から確かめました。範囲は K-1・J-2 とその影響だけで、R1 で確かめた Service・Snapshot・Event・Stop・Restart・回収の処理は再レビューしていません。macOS 実機だけで行いました。
+
+- **判定**: K-1・J-2 は適切に直っている。新しい必須の修正はなく、R1 の判定を引き継いで **DBG2-2 全体を承認した**。利用者の承認に従い、1 つのコミットにして push した。Stop・実行の許可の修正は、`owner.rs` の Service の変更と同じ関数にまたがるので、別のコミットにはしなかった。
+- **K-1**: 準備中（CLI が `Published` を受け取る前）は、何回目の割り込みでも取消にとどめ、ビルドの取消とセッションの削除を待って、今までどおりの文と終了コード 1 で終わる。消せなかったファイルの文も残る。公開の後は、1 回目が `end`、2 回目が `force`、3 回目以降が `exit(130)` で、`f7aff68` と同じ判定と副作用の順番である。公開の前に 3 回に達していた場合も、受け取った後の最初の見回りで終わる。`SIGTERM`・`SIGHUP` の数え方と、Windows のコンソールを閉じたときの扱いは変わっていない。`check.py` の 3 件は、種類の違う信号を組み合わせているので、信号の統合や届く順番に頼らない。コンパイラの取消（atc にしか信号を送らないので、コンパイラが消えるのは runner が取り消したときだけ）と、`store.lock` を持たせた後片付けの待ちを、実際に確かめている。公開の後の即時の終了では、ホストとガードがすべてのプロセスを終わらせ（ゾンビ 0）、次の開始が残りのファイルを消す。
+- **J-2**: 変更は待ちを `recv_timeout(WAIT)` にしただけで、期待値は同じ。`end` が取消の旗を立てない変異では 20.26 s で失敗し、止まり続けない。テストが先に失敗した場合も、`Drop` の `join` が 20 s ほどで終わる。
+- **Service の本体**: R1 の作業場所に残っていた控えと照合し、`owner.rs`・`session.rs`・`types.rs` が R1 の時点から変わっていないことを確かめた。`owner_tests.rs` の違いは J-2 だけ。
+- **新しい任意の改善**: J-4（公開の後に数が 3 を飛ばして 4 以上になる場合の単体テストがない。`count == 3` にする変異が生き残る。コードは正しい）。
+- **受け入れた制限**: 端末への書き込みが止まり、CLI が `Published` を受け取れない間は、公開の後でも 3 回目ですぐには終わらない（18.1）。追加の開発はしない。
+- **検証**: `fmt`・`check`・`clippy`・`git diff --check`、`commands::debugger` 5 件、`debugger_cli` 5 件、J-2 の対象テスト 5 回、`check.py` の K-1 の 3 件（2 回）がすべて成功した。代表の変異 6 件のうち 5 件を検出し、生き残った 1 件が J-4。
+- **NOT RUN**: Windows のコンパイル・テスト（後続の CI）、Windows 実機と T3-4、ゾンビを残す 6 件、全体のテスト。DBG3 の正式配布の前の必須事項（R3-1 の実際の認証ダイアログ、実際の VS Code での Stop の直後の `go`）は残る。Developer mode の変更・OS の再起動・ツールの更新はしていない。`REMOVES_AFTER_RESTART = false` は変えていない。
+- **次の段階**: DBG2-3（記録と独立レビュー）の正式な完了処理、DBG3、merge、リリースには進んでいない。

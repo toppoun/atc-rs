@@ -58,6 +58,9 @@ const KEPT_AHEAD: u32 = MAX_PENDING_STATUS;
 /// Why a run of an adapter that the editor replaces is refused.
 const RESTARTED: &str = "the program is restarted";
 
+/// Why a run of an adapter that the editor stops gets no permission.
+const STOPPED: &str = "the debug session is being stopped in the editor";
+
 /// An adapter that was ended because the session is over.
 const STOPPED_ON_REQUEST: Option<AdapterEnd> = Some(AdapterEnd::Stopped {
     cause: StopCause::Asked,
@@ -123,6 +126,14 @@ pub(super) enum Input {
     /// An editor window that shows the Contest refused.
     Refused(String),
     Notice(EditorNotice),
+    /// The editor tells the adapter that it calls `start` to end, not for a Restart
+    /// ([`EditorEvent::Disconnecting`]). The owner passes this as soon as it has read the notice,
+    /// ahead of what it read with it: from then on, no program of that adapter is allowed to run.
+    /// The notice itself follows in its place, after its causes, and only it decides what the
+    /// end means. A notice about another adapter than the current one changes nothing here.
+    StopNoticed {
+        start: EditorStart,
+    },
     AdapterStarted {
         adapter: AdapterInstanceId,
         nonce: Nonce,
@@ -263,6 +274,15 @@ struct Adapter {
     /// The editor announced that it ends this adapter for a Stop or after the end of the
     /// program. Not that its debug session is over: that comes after the adapter ended.
     is_disconnected: bool,
+    /// The editor told it to end, not for a Restart, as far as the owner has read
+    /// ([`Input::StopNoticed`]), which can be before `is_disconnected`. None of its programs is
+    /// allowed to run from then on, and none of its requests gets a run.
+    is_stopped: bool,
+    /// A run of it was on its way when the editor stopped it, before it was allowed to run, or it
+    /// asked for one afterwards: what comes of that run is the Stop, not a failure to start it.
+    /// Known only once the notice was handled in its place, so that a failure that came before it
+    /// still counts.
+    withheld: bool,
     /// When to end it without the editor, which told it to end. Another adapter has nothing
     /// to do with this deadline.
     disconnect_by: Option<Instant>,
@@ -278,6 +298,9 @@ struct Generation {
     /// Nothing is accepted for it any more. It stays here until the next one is requested: that
     /// a run expired and none followed it tells how the session ended.
     is_expired: bool,
+    /// The hook was told that it does not run: its request was refused, or its program was denied
+    /// the permission. It is never allowed to run after that.
+    is_denied: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -319,6 +342,8 @@ enum Verdict {
     Accept,
     /// It gets none, for this reason.
     Refuse(String),
+    /// It gets none, because the editor stops its adapter. That is no failure of the session.
+    Stopped,
     /// This has to be known first.
     Wait(&'static str),
 }
@@ -508,6 +533,11 @@ impl Session {
                 }
             }
             Input::Notice(notice) => self.notice(notice, now, &mut actions),
+            Input::StopNoticed { start } => {
+                if matches!(&self.stage, Stage::Attached(adapter) if adapter.start == start) {
+                    self.stopped(&mut actions);
+                }
+            }
             Input::AdapterStarted {
                 adapter,
                 nonce,
@@ -521,6 +551,8 @@ impl Session {
                     first: None,
                     is_replaced: false,
                     is_disconnected: false,
+                    is_stopped: false,
+                    withheld: false,
                     disconnect_by: None,
                 };
                 self.adapter_started(adapter, &mut actions);
@@ -570,8 +602,11 @@ impl Session {
             } => {
                 // Also after the program was allowed to run: the hook may have given up before
                 // it saw the permission. What fails because of an announced Restart is no
-                // failure; what failed before it already ended the session.
+                // failure; what failed before it already ended the session. The same holds for a
+                // Stop in the editor before the program was allowed to run (I-3 of
+                // DBG2_1_REVIEW_R1.md).
                 if !self.is_replaced()
+                    && !self.stopped_on_its_way()
                     && let Some(current) = self.current_with(generation, &nonce)
                     && current.failure.is_none()
                 {
@@ -637,10 +672,12 @@ impl Session {
         })
     }
 
-    /// Lets the created program run if nothing is missing any more.
+    /// Lets the created program run if nothing is missing any more, unless it was denied.
     fn proceed(&mut self, actions: &mut Vec<Action>) {
         if self.ending.is_none()
+            && !self.is_stopped()
             && let Some(current) = &mut self.generation
+            && !current.is_denied
             && let GenerationStage::Created {
                 pid,
                 connected: true,
@@ -667,6 +704,66 @@ impl Session {
 
     fn is_replaced(&self) -> bool {
         matches!(&self.stage, Stage::Attached(adapter) if adapter.is_replaced)
+    }
+
+    /// Whether the editor told the current adapter to end, not for a Restart, as far as the owner
+    /// has read: none of its programs may run any more.
+    fn is_stopped(&self) -> bool {
+        matches!(&self.stage, Stage::Attached(adapter) if adapter.is_stopped)
+    }
+
+    /// Whether the editor stopped the current adapter while a run of it was on its way, before it
+    /// was allowed to run, as the notice tells in its place (I-3 of DBG2_1_REVIEW_R1.md).
+    fn stopped_on_its_way(&self) -> bool {
+        let withheld = matches!(&self.stage, Stage::Attached(adapter)
+            if adapter.is_disconnected && adapter.withheld && !adapter.is_replaced);
+        withheld
+            && self
+                .current()
+                .is_none_or(|current| current.stage != GenerationStage::Active)
+    }
+
+    /// The editor tells the current adapter to end, not for a Restart. None of its programs is
+    /// allowed to run from now on: one that waits for the permission is denied, and a request that
+    /// was held for the adapter before it is refused. Whatever was allowed already stays so: a
+    /// permission that was published cannot be taken back. What the end means is not decided here.
+    fn stopped(&mut self, actions: &mut Vec<Action>) {
+        let Stage::Attached(adapter) = &mut self.stage else {
+            return;
+        };
+        if adapter.is_replaced || std::mem::replace(&mut adapter.is_stopped, true) {
+            return;
+        }
+        self.deny(STOPPED, actions);
+    }
+
+    /// Tells the hook of the current generation that it gets no run, unless that was told before
+    /// or it was allowed to run. A program that is still being created is denied once it is.
+    fn deny(&mut self, message: &str, actions: &mut Vec<Action>) {
+        let Some(current) = self
+            .generation
+            .as_mut()
+            .filter(|current| !current.is_expired && !current.is_denied)
+        else {
+            return;
+        };
+        match &current.stage {
+            GenerationStage::Created { .. } => {
+                current.is_denied = true;
+                actions.push(Action::Deny {
+                    generation: current.id,
+                    nonce: current.nonce.clone(),
+                    message: message.into(),
+                });
+            }
+            // Nobody else will answer it.
+            GenerationStage::Held { request, .. } => {
+                let refusal = refuse_held(request, message.into());
+                current.is_denied = true;
+                actions.push(refusal);
+            }
+            GenerationStage::Prepared { .. } | GenerationStage::Active => {}
+        }
     }
 
     /// Whether the editor told the current adapter to end.
@@ -733,7 +830,7 @@ impl Session {
         self.early = later;
         for early in now {
             match early.kind {
-                Dismissal::Stop => self.disconnected(true, early.at),
+                Dismissal::Stop => self.disconnected(true, early.at, actions),
                 Dismissal::Restart => self.restart_announced(early.at, actions),
             }
         }
@@ -772,13 +869,23 @@ impl Session {
 
     /// The editor tells the current adapter to end, or says that its debug session is over, as
     /// of `at`. The deadline is that of the first of these.
-    fn disconnected(&mut self, is_stop: bool, at: Instant) {
+    ///
+    /// A Stop is known here in its place among what was read. A run that is on its way then is
+    /// withheld: whatever comes of it from now on is that Stop.
+    fn disconnected(&mut self, is_stop: bool, at: Instant, actions: &mut Vec<Action>) {
         let disconnect_by = at + self.limits.disconnect;
+        let on_its_way = self
+            .current()
+            .is_some_and(|current| current.stage != GenerationStage::Active);
         if let Stage::Attached(adapter) = &mut self.stage {
             adapter.is_disconnected |= is_stop;
             if !adapter.is_replaced {
                 adapter.disconnect_by.get_or_insert(disconnect_by);
+                adapter.withheld |= is_stop && on_its_way;
             }
+        }
+        if is_stop {
+            self.stopped(actions);
         }
     }
 
@@ -789,7 +896,11 @@ impl Session {
     /// Whether its processes are gone is not settled by this: that is asked before the next run
     /// starts.
     fn withdraw(&mut self, actions: &mut Vec<Action>) {
-        if let Some(current) = self.current() {
+        if let Some(current) = self
+            .generation
+            .as_mut()
+            .filter(|current| !current.is_expired && !current.is_denied)
+        {
             match &current.stage {
                 GenerationStage::Held { request, .. } => {
                     actions.push(refuse_held(request, RESTARTED.into()));
@@ -803,6 +914,7 @@ impl Session {
                 }
                 GenerationStage::Active => {}
             }
+            current.is_denied = current.stage != GenerationStage::Active;
         }
         self.expire(actions);
     }
@@ -826,6 +938,7 @@ impl Session {
                     && self.ending.is_none()
                     && let Some(current) = &mut self.generation
                     && !current.is_expired
+                    && !current.is_denied
                     && let GenerationStage::Held { request, .. } = &current.stage
                 {
                     let request = request.clone();
@@ -925,7 +1038,7 @@ impl Session {
                 // This can follow a Stop, the end of the program, and the failure of the
                 // adapter. What it was is decided when the adapter has ended. For a Restart,
                 // the deadline of the Restart applies.
-                self.disconnected(event == EditorEvent::Disconnecting, now);
+                self.disconnected(event == EditorEvent::Disconnecting, now, actions);
             }
         }
     }
@@ -961,6 +1074,7 @@ impl Session {
         match self.verdict(number, &request) {
             Verdict::Accept => self.accept(request, now, actions),
             Verdict::Refuse(message) => self.refuse(number, Some(request), message, now, actions),
+            Verdict::Stopped => self.refuse_stopped(number, request, actions),
             Verdict::Wait(_) => {
                 let until = now + self.limits.decide;
                 self.undecided = Some(Undecided {
@@ -987,6 +1101,7 @@ impl Session {
         } = undecided;
         let is_late = now >= until;
         let message = match self.verdict(number, &request) {
+            Verdict::Stopped => return self.refuse_stopped(number, request, actions),
             Verdict::Wait(_) if !is_late => {
                 self.undecided = Some(Undecided {
                     number,
@@ -1039,6 +1154,8 @@ impl Session {
                     // The editor already ends it, so its program would not run either. The
                     // deadline of the Restart stays: the next adapter has to come.
                     refuse(RESTARTED)
+                } else if adapter.is_stopped {
+                    Verdict::Stopped
                 } else if is_replaceable && adapter.first.is_some() {
                     refuse("the next run needs another debug adapter")
                 } else {
@@ -1084,6 +1201,7 @@ impl Session {
             stage,
             failure: None,
             is_expired: false,
+            is_denied: false,
         });
     }
 
@@ -1121,6 +1239,27 @@ impl Session {
         }
     }
 
+    /// The current adapter is being stopped, so this request of it gets no run, and no later one
+    /// gets its number. That is no failure: the session ends with the adapter. A Restart of the
+    /// adapter came with this request, so it is not waited for any more.
+    fn refuse_stopped(
+        &mut self,
+        number: RequestNumber,
+        request: GenerationRequest,
+        actions: &mut Vec<Action>,
+    ) {
+        self.decided = number;
+        self.restart_by = None;
+        if let Stage::Attached(adapter) = &mut self.stage {
+            adapter.withheld = true;
+        }
+        actions.push(Action::Refuse {
+            number,
+            request,
+            message: STOPPED.into(),
+        });
+    }
+
     /// The session ends, so the request that still waits gets no run.
     fn refuse_undecided(&mut self, reason: &EndReason, actions: &mut Vec<Action>) {
         if let Some(Undecided {
@@ -1144,7 +1283,11 @@ impl Session {
         now: Instant,
         actions: &mut Vec<Action>,
     ) {
-        let ending = self.ending.is_some();
+        let denial = match (self.ending.is_some(), self.is_stopped()) {
+            (true, _) => Some("the debug session is ending"),
+            (false, true) => Some(STOPPED),
+            (false, false) => None,
+        };
         let Some(current) = self
             .current_with(generation, &nonce)
             .filter(|current| matches!(current.stage, GenerationStage::Prepared { .. }))
@@ -1157,12 +1300,8 @@ impl Session {
             connected: false,
             guarded: false,
         };
-        if ending {
-            actions.push(Action::Deny {
-                generation,
-                nonce,
-                message: "the debug session is ending".into(),
-            });
+        if let Some(message) = denial {
+            self.deny(message, actions);
         }
     }
 
@@ -1240,6 +1379,12 @@ impl Session {
         }
         let runs = generation.is_some_and(|current| current.stage == GenerationStage::Active);
         if !runs {
+            // The user stopped it in the editor while the run was on its way, and nothing failed
+            // before that (I-3 of DBG2_1_REVIEW_R1.md). A Stop before any run was asked for cannot
+            // be told from a debug adapter that failed before it asked, so that stays a failure.
+            if self.stopped_on_its_way() && self.start_failure.is_none() {
+                return EndReason::Finished;
+            }
             // An earlier run was to be followed by one that nobody asked for.
             if generation.is_none() && self.generation.is_some() {
                 return EndReason::RestartNotConfirmed;
@@ -1268,23 +1413,7 @@ impl Session {
         }
         self.restart_by = None;
         actions.push(Action::AskEditorToStop);
-        match self
-            .current()
-            .map(|current| (current.id, &current.nonce, &current.stage))
-        {
-            Some((generation, nonce, GenerationStage::Created { .. })) => {
-                actions.push(Action::Deny {
-                    generation,
-                    nonce: nonce.clone(),
-                    message: reason.to_string(),
-                });
-            }
-            // Nobody else will answer it.
-            Some((_, _, GenerationStage::Held { request, .. })) => {
-                actions.push(refuse_held(request, reason.to_string()));
-            }
-            _ => {}
-        }
+        self.deny(&reason.to_string(), actions);
         self.refuse_undecided(&reason, actions);
         if matches!(self.stage, Stage::Attached(_)) {
             self.ending = Some(Ending {
@@ -1367,6 +1496,10 @@ impl Session {
         }
         if passed(self.restart_by) {
             return self.end(EndReason::RestartNotConfirmed, now, actions);
+        }
+        // Its run gets no permission any more, and the deadline of the disconnection applies.
+        if self.is_stopped() {
+            return;
         }
         let reason = match self.current().map(|current| &current.stage) {
             Some(GenerationStage::Held { until, .. }) if passed(Some(*until)) => {
@@ -2109,22 +2242,51 @@ mod tests {
 
     #[test]
     fn a_session_whose_program_never_ran_is_a_failure_with_a_reason() {
-        // Before the first request, and while the program is prepared or created.
-        for steps in 0..3 {
+        // Before the first request: an adapter that failed before it asked for a run looks the
+        // same.
+        let mut driver = Driver::new();
+        driver.attach();
+        driver.send(notice(EditorEvent::Disconnecting));
+        assert!(matches!(
+            reason(&driver.finish(IN_ORDER)),
+            Some(EndReason::LaunchFailed(message)) if message.contains("before the program ran")
+        ));
+        // While the program is prepared or created, the user stopped it in the editor (I-3 of
+        // DBG2_1_REVIEW_R1.md). What the hook reported before that still is a failure, also when
+        // it was read in the same look as the Stop, which the owner passes on first.
+        for (created, failed_before) in [(false, false), (true, false), (false, true), (true, true)]
+        {
             let mut driver = Driver::new();
             driver.attach();
             let request = driver.request(1);
-            if steps > 0 {
-                driver.send(asks(request.clone()));
-            }
-            if steps > 1 {
+            driver.send(asks(request.clone()));
+            if created {
                 driver.launch(&request);
             }
+            driver.send(Input::StopNoticed { start: START });
+            if failed_before {
+                driver.send(Input::LaunchFailed {
+                    generation: request.generation,
+                    nonce: request.nonce.clone(),
+                    message: "the program could not be loaded".into(),
+                });
+            }
             driver.send(notice(EditorEvent::Disconnecting));
-            assert!(matches!(
+            // What the Stop made of it afterwards is no failure.
+            driver.send(Input::LaunchFailed {
+                generation: request.generation,
+                nonce: request.nonce,
+                message: STOPPED.into(),
+            });
+            let expected = match failed_before {
+                false => EndReason::Finished,
+                true => EndReason::LaunchFailed("the program could not be loaded".into()),
+            };
+            assert_eq!(
                 reason(&driver.finish(IN_ORDER)),
-                Some(EndReason::LaunchFailed(message)) if message.contains("before the program ran")
-            ));
+                Some(&expected),
+                "created: {created}"
+            );
         }
 
         // What the host says wins over what the editor makes of it, in both orders.
@@ -2939,18 +3101,25 @@ mod tests {
             !driver.session.is_dismissed_early(EditorStart(2)),
             "it took effect"
         );
-        let generation = driver.run_after(2, &[1]);
-        // The program was ended for the Stop: its exit code is not its own.
-        assert_eq!(
-            driver.send(exited(2, 0)),
-            [Action::Notify(Event::Stopped { generation })]
-        );
+        // No program of the stopped adapter runs: its request gets none (DBG2-2).
+        let request = driver.request(2);
+        let actions = driver.send(asks(request.clone()));
+        assert!(refuses(&actions, &request), "{actions:?}");
+        assert!(!starts_something(&actions), "{actions:?}");
+        assert!(!starts_something(&driver.settle(1, Settled::Gone)));
+        // No program of it ran, so no exit code is its own.
+        assert!(driver.send(exited(2, 0)).is_empty());
         // The deadline counts from the notice, not from the registration.
         assert!(driver.wait(Duration::from_secs(6)).is_empty());
         assert!(
             driver
                 .wait(Duration::from_secs(1))
                 .contains(&Action::ReleaseOwnership)
+        );
+        // The user stopped it while its run was on its way.
+        assert_eq!(
+            reason(&driver.finish_adapter(2, IN_ORDER)),
+            Some(&EndReason::Finished)
         );
     }
 
@@ -3216,11 +3385,10 @@ mod tests {
         // No program of it can have run yet.
         assert!(driver.send(exited(2, 0)).is_empty());
         driver.next_adapter();
-        let generation = driver.run_after(2, &[1]);
-        assert_eq!(
-            driver.send(exited(2, 0)),
-            [Action::Notify(Event::Stopped { generation })]
-        );
+        // Nor afterwards: it was stopped before it asked for one.
+        let request = driver.request(2);
+        assert!(!starts_something(&driver.send(asks(request))));
+        assert!(driver.send(exited(2, 0)).is_empty());
     }
 
     /// L-1: what the old run still waits for is answered, and its deadlines stop counting. What
@@ -3719,5 +3887,267 @@ mod tests {
             reason(&actions),
             Some(EndReason::AdapterFailed(_))
         ));
+    }
+
+    // From here on: a Stop in the editor, which no program of the stopped adapter outlives
+    // (DBG2-2, DBG2_DESIGN.md 5.7).
+
+    /// Whether `actions` let a program run.
+    fn proceeds(actions: &[Action]) -> bool {
+        actions
+            .iter()
+            .any(|action| matches!(action, Action::Proceed { .. }))
+    }
+
+    fn denies(actions: &[Action], request: &GenerationRequest) -> bool {
+        actions.iter().any(|action| {
+            matches!(action, Action::Deny { generation, nonce, message }
+                if *generation == request.generation && *nonce == request.nonce
+                    && message == STOPPED)
+        })
+    }
+
+    /// The owner read the Stop of the current adapter, and passes it on ahead of the rest.
+    fn stop_read() -> Input {
+        Input::StopNoticed { start: START }
+    }
+
+    #[test]
+    fn no_program_runs_once_a_stop_is_read_at_whatever_step_it_waits() {
+        // The Stop comes while the program is created, while its streams are not connected, and
+        // while it is not guarded. What the owner read with it comes after it.
+        for step in 0..3 {
+            let mut driver = Driver::new();
+            driver.attach();
+            let request = driver.request(1);
+            driver.send(asks(request.clone()));
+            let mut actions = Vec::new();
+            if step > 0 {
+                driver.launch(&request);
+            }
+            if step > 1 {
+                driver.send(Input::StreamsConnected {
+                    generation: request.generation,
+                });
+            }
+            actions.extend(driver.send(stop_read()));
+            if step == 0 {
+                assert!(actions.is_empty(), "nothing to deny yet: {actions:?}");
+                actions.extend(driver.launch(&request));
+            }
+            assert!(denies(&actions, &request), "step {step}: {actions:?}");
+            let mut later = driver.guard(&request);
+            later.extend(driver.send(Input::StreamsConnected {
+                generation: request.generation,
+            }));
+            later.extend(driver.send(notice(EditorEvent::Disconnecting)));
+            assert!(!proceeds(&later), "step {step}: {later:?}");
+            assert!(
+                !later
+                    .iter()
+                    .any(|action| matches!(action, Action::Deny { .. } | Action::Notify(_))),
+                "denied once, and nothing started: {later:?}"
+            );
+            // The hook ended the program it was not allowed to run. The time for the connection
+            // or the guard is no reason to end it as a failure.
+            assert!(driver.fail(&request, STOPPED).is_empty());
+            assert!(driver.wait(Duration::from_secs(9)).is_empty());
+            assert_eq!(
+                reason(&driver.finish(IN_ORDER)),
+                Some(&EndReason::Finished),
+                "step {step}"
+            );
+        }
+    }
+
+    /// The notice itself, without the owner's look ahead, stops the run in the same way.
+    #[test]
+    fn the_notice_of_a_stop_alone_also_denies_the_run() {
+        let mut driver = Driver::new();
+        driver.attach();
+        let request = driver.request(1);
+        driver.send(asks(request.clone()));
+        driver.launch(&request);
+        assert!(denies(
+            &driver.send(notice(EditorEvent::Disconnecting)),
+            &request
+        ));
+        assert!(!proceeds(&driver.guard(&request)));
+        assert!(!proceeds(&driver.send(Input::StreamsConnected {
+            generation: request.generation,
+        })));
+    }
+
+    /// A permission that went out cannot be taken back: a Stop then ends the program as before.
+    #[test]
+    fn a_run_that_was_allowed_before_the_stop_stays_allowed() {
+        let mut driver = Driver::new();
+        driver.attach();
+        let request = driver.run(1);
+        let actions = driver.send(stop_read());
+        assert!(actions.is_empty(), "{actions:?}");
+        assert!(driver.send(notice(EditorEvent::Disconnecting)).is_empty());
+        assert_eq!(
+            driver.send(about(
+                1,
+                EditorEvent::Exited {
+                    restarts: 0,
+                    exit_code: 0
+                }
+            )),
+            [Action::Notify(Event::Stopped {
+                generation: request.generation
+            })]
+        );
+        assert_eq!(reason(&driver.finish(IN_ORDER)), Some(&EndReason::Finished));
+
+        // A failure that the hook reports after the permission still counts.
+        let mut driver = Driver::new();
+        driver.attach();
+        let request = driver.run(1);
+        driver.send(stop_read());
+        driver.send(notice(EditorEvent::Disconnecting));
+        let actions = driver.fail(&request, "the program could not be resumed");
+        assert!(
+            actions.contains(&Action::Notify(Event::Stopping)),
+            "{actions:?}"
+        );
+        assert_eq!(
+            reason(&driver.finish(IN_ORDER)),
+            Some(&EndReason::LaunchFailed(
+                "the program could not be resumed".into()
+            ))
+        );
+    }
+
+    /// A Restart of an adapter that restarts itself is no Stop: the next run is allowed. A Stop
+    /// after the Restart takes the next run, which is refused without a failure.
+    #[test]
+    fn a_restart_is_no_stop_but_a_stop_after_a_restart_takes_the_next_run() {
+        let mut driver = Driver::new();
+        driver.attach();
+        driver.run(1);
+        driver.send(notice(EditorEvent::RestartRequested { restarts: 1 }));
+        driver.run(2);
+
+        driver.send(notice(EditorEvent::RestartRequested { restarts: 2 }));
+        driver.send(stop_read());
+        driver.send(notice(EditorEvent::Disconnecting));
+        let request = driver.request(3);
+        let actions = driver.send(asks(request.clone()));
+        assert!(refuses(&actions, &request), "{actions:?}");
+        assert!(!starts_something(&actions), "{actions:?}");
+        assert!(reason(&actions).is_none(), "{actions:?}");
+        // The Restart was answered, so it is not waited for.
+        assert!(driver.wait(Duration::from_secs(9)).is_empty());
+        assert_eq!(reason(&driver.finish(IN_ORDER)), Some(&EndReason::Finished));
+    }
+
+    /// The Stop of an adapter that was replaced, or of one that is not there yet, does not stop the
+    /// current one.
+    #[test]
+    fn the_stop_of_another_adapter_does_not_stop_the_current_one() {
+        let mut driver = Driver::between();
+        driver.next_adapter();
+        // About the adapter before the Restart.
+        assert!(driver.send(Input::StopNoticed { start: START }).is_empty());
+        assert!(driver.send(about(1, EditorEvent::Disconnecting)).is_empty());
+        // About an adapter after the current one, which the editor has not started.
+        assert!(
+            driver
+                .send(Input::StopNoticed {
+                    start: EditorStart(3)
+                })
+                .is_empty()
+        );
+        let request = driver.hold(2);
+        assert_eq!(
+            driver.settle(1, Settled::Gone),
+            [Action::Prepare(request.clone())]
+        );
+        assert!(proceeds(&driver.start(&request)));
+    }
+
+    /// A run that waits for the adapter before it is refused once its own adapter is stopped, and
+    /// that adapter being settled later starts nothing.
+    #[test]
+    fn a_held_run_of_a_stopped_adapter_is_refused_at_once() {
+        let mut driver = Driver::between();
+        driver.next_adapter();
+        let request = driver.hold(2);
+        let actions = driver.send(Input::StopNoticed {
+            start: EditorStart(2),
+        });
+        assert!(refuses(&actions, &request), "{actions:?}");
+        assert!(driver.send(about(2, EditorEvent::Disconnecting)).is_empty());
+        assert!(!starts_something(&driver.settle(1, Settled::Gone)));
+        // Its deadline does not count as a failure either.
+        assert!(driver.wait(Duration::from_secs(6)).is_empty());
+        let actions = driver.send(Input::End { force: false });
+        assert!(!refuses(&actions, &request), "refused once: {actions:?}");
+    }
+
+    /// A Stop does not hide an adapter that failed, a lost host, a lost guard, or a launch that
+    /// failed before the Stop.
+    #[test]
+    fn a_failure_is_not_taken_for_a_stop() {
+        for (end, expected) in [
+            (
+                CRASHED,
+                EndReason::AdapterFailed("it ended unexpectedly (signal 9)".into()),
+            ),
+            (
+                Some(AdapterEnd::Exited { code: 3 }),
+                EndReason::AdapterFailed("it ended unexpectedly (exit code 3)".into()),
+            ),
+            (None, EndReason::HostLost),
+            (
+                stopped(StopCause::OwnerGone),
+                EndReason::Failed("the session lost its lock".into()),
+            ),
+        ] {
+            let mut driver = Driver::new();
+            driver.attach();
+            let request = driver.request(1);
+            driver.send(asks(request.clone()));
+            driver.launch(&request);
+            driver.send(stop_read());
+            driver.send(notice(EditorEvent::Disconnecting));
+            assert_eq!(reason(&driver.finish(end)), Some(&expected));
+        }
+
+        let mut driver = Driver::new();
+        driver.attach();
+        let request = driver.request(1);
+        driver.send(asks(request.clone()));
+        driver.launch(&request);
+        driver.send(stop_read());
+        let actions = driver.send(Input::Unguarded {
+            generation: request.generation,
+            nonce: request.nonce.clone(),
+        });
+        assert!(
+            reason(&actions).is_none() && actions.contains(&Action::Notify(Event::Stopping)),
+            "{actions:?}"
+        );
+        assert!(matches!(
+            reason(&driver.finish(IN_ORDER)),
+            Some(EndReason::Failed(message)) if message.contains("guard")
+        ));
+
+        // The editor said that it could not start its debug session.
+        let mut driver = Driver::new();
+        driver.attach();
+        let request = driver.request(1);
+        driver.send(asks(request.clone()));
+        driver.send(notice(EditorEvent::StartFailed {
+            message: "no program".into(),
+        }));
+        driver.send(stop_read());
+        driver.send(notice(EditorEvent::Disconnecting));
+        assert_eq!(
+            reason(&driver.finish(IN_ORDER)),
+            Some(&EndReason::LaunchFailed("no program".into()))
+        );
     }
 }

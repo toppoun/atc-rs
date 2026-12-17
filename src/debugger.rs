@@ -1,13 +1,21 @@
 //! Interactive debugging in an editor.
 //!
 //! A front end resolves what to debug, calls [`start`], and then works with the returned
-//! [`SessionHandle`]: commands in, [`Event`]s out, output on request. This module does not
-//! know the front end, the debug protocol, or the scheduler of ordinary runs.
+//! [`SessionHandle`], which never makes it wait except when it is dropped:
+//!
+//! - commands: `EndHandle::end` and `EndHandle::force`, which also cancel the preparation;
+//! - queries: `SessionHandle::snapshot`, `SessionHandle::request`, and
+//!   `SessionHandle::output`;
+//! - [`Event`]s, in order, from `SessionHandle::next_event`, with a `Wake` that asks the front
+//!   end to look.
+//!
+//! This module does not know the front end, the debug protocol, or the scheduler of ordinary
+//! runs. Its contracts are in DBG2_DESIGN.md 5 to 7.
 //!
 //! ```text
-//! start ─▶ adapter, editor   can the session run here at all?
-//!       ─▶ prepare           fix the input, build the program
-//!       ─▶ owner             publish the request, then drive `session` until the end
+//! start ─▶ session thread: adapter, editor   can the session run here at all?
+//!                          prepare           fix the input, build the program
+//!                          owner             publish the request, drive `session` until the end
 //! ```
 //!
 //! What depends on the language is in `prepare`, on the debug adapter in `adapter`, on the
@@ -34,13 +42,19 @@ pub(crate) use owner::group_guard;
 #[cfg(any(target_os = "macos", windows))]
 pub(crate) use owner::{SessionHandle, adapter_host, check_request, start, state_answer};
 pub(crate) use types::DebuggerError;
-#[cfg(all(test, any(target_os = "macos", windows)))]
-pub(crate) use types::EndReason;
 #[cfg(any(target_os = "macos", windows))]
 pub(crate) use types::{
-    Completion, DebugTarget, EditorStart, Event, ExecutionGeneration, Reclaim, StartRequest, Stream,
+    Completion, DebugTarget, EditorStart, EndReason, Event, ExecutionGeneration, PrepareStep,
+    Reclaim, StartRequest, Stream,
 };
+// The rest of the boundary, for the TUI (DBG4): the CLI does not need it.
 #[cfg(any(target_os = "macos", windows))]
 pub(crate) use wording::SYSTEM;
 #[cfg(not(any(target_os = "macos", windows)))]
 pub(crate) use wording::UNAVAILABLE;
+#[cfg(any(target_os = "macos", windows))]
+#[allow(unused_imports)]
+pub(crate) use {
+    owner::{EndHandle, Wake},
+    types::{Phase, RunEnd, RunStatus, SessionSnapshot},
+};

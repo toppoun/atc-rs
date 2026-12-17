@@ -251,6 +251,11 @@ def start(lldb, debugger, session):
         check_file(grant["stdout"], stat.S_ISFIFO, "the output stream")
         check_file(grant["stderr"], stat.S_ISFIFO, "the error stream")
         with SHARED.creating:
+            # The host asked to end before the creation: nothing is created, and the record says
+            # so (I-2 of DBG2_1_REVIEW_R1.md). Read under the lock, so that a request to end that
+            # comes later finds this creation and its record.
+            if SHARED.ending:
+                raise LaunchError("the debug adapter is ending")
             try:
                 create(lldb, debugger, grant)
                 created = True
