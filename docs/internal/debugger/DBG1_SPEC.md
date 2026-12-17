@@ -4,7 +4,7 @@
 
 2026-12-12 の DBG1-WB で、Windows と共通に使う部分を変えました（ファイルの書式の版 2、アダプタの起動の順番 `start`、Restart の 2 つの方式、セッションの作成の順番、終わり方の判定と削除の差し込み口、OS ごとの文言）。下の各章はこの変更を反映しています。macOS の正常な操作で変わったのは、セッションのロックを取る時点（6 章の 3）だけです。**異常な要求に対する動作は変えました**: 現在のアダプタのものではない世代の要求・読めない要求を見つけたら、理由を表示してセッションを失敗として終えます（4.1。以前は拒否・無視して続け、次の Restart で原因の分からない失敗になっていた）。Windows 固有の部分は、アクセス制御・保存先・ロック・プロセスの同定だけを実装しました（DBG1-WC-1）。セッションはまだ開始できません。Windows の契約と、残りの実装の順番は [DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) にあります。
 
-2026-12-17 に、DBG1-W（WA〜WF）の実装・独立レビュー・両 OS の実機検証を終え、Windows の C++ では GDB を選ぶようにしました（[DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) 19 章）。この文書は macOS の正本で、Windows の動作・受け入れた制限・未確認事項は DBG1_WINDOWS_SPEC.md にあります。この変更は同日の最終独立レビュー R1 で承認されました（[DBG1_WINDOWS_ENABLE_REVIEW_R1.md](DBG1_WINDOWS_ENABLE_REVIEW_R1.md)）。DBG1 の正式な完了は、その CI の成功を確かめてから記録します。
+2026-12-17 に、DBG1-W（WA〜WF）の実装・独立レビュー・両 OS の実機検証を終え、Windows の C++ では GDB を選ぶようにしました（[DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) 19 章）。この文書は macOS の正本で、Windows の動作・受け入れた制限・未確認事項は DBG1_WINDOWS_SPEC.md にあります。この変更は同日の最終独立レビュー R1 で承認されました（[DBG1_WINDOWS_ENABLE_REVIEW_R1.md](DBG1_WINDOWS_ENABLE_REVIEW_R1.md)）。その CI の全ジョブの成功を確かめ、**2026-12-17 に DBG1（DBG1-M・DBG1-W）の正式な完了を記録しました**（[DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) 20 章）。
 
 ## 0. 参照する方針
 

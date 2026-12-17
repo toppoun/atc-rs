@@ -1,6 +1,6 @@
 # DBG1-W: Windows のインタラクティブデバッガの実装契約
 
-開発者向け。DBG1-WA（2026-12-12、基準は `feat/interactive-debugger` の `0accad9`）で、既存の PoC と現在の GDB・VS Code を使って測った結果と、それに基づく実装前の契約です。WA の時点では製品コードを変えていません。共通部分は DBG1-WB で実装し、独立レビュー R1・R2 の指摘と、R2 の後の確認で見つかった要求の番号の不整合に対応しました（14 章、[DBG1_WB_REVIEW_R1.md](DBG1_WB_REVIEW_R1.md)、[DBG1_WB_REVIEW_R2.md](DBG1_WB_REVIEW_R2.md)）。macOS 実機の回帰検証と両 OS の CI も成功しました（[DBG1_WB_MACOS_RESULTS.md](DBG1_WB_MACOS_RESULTS.md)）。**WB は 2026-12-13 に正式に完了しました。** WC は WC-1〜WC-4 の 4 段階に分け、WC-1（アクセス制御・保存先・ロック・プロセスの同定）を同日に実装しました（15 章）。独立レビュー R1 の必須の指摘に対応済みです（[DBG1_WC1_REVIEW_R1.md](DBG1_WC1_REVIEW_R1.md)）。WC-2（Job Object・プロセスの作成・名前付きパイプ）も同日に実装しました（15.8、実測は [DBG1_WC2_MEASUREMENTS.md](DBG1_WC2_MEASUREMENTS.md)）。独立レビュー R1 の必須の指摘 M-1 に対応し、限定の再レビュー R2 で確認されました（[DBG1_WC2_REVIEW_R1.md](DBG1_WC2_REVIEW_R1.md)、[DBG1_WC2_REVIEW_R2.md](DBG1_WC2_REVIEW_R2.md)）。所有者を読めない一員の見落としは `Job::end` では解決しておらず、WC-3・WC-4 の必須の対応（15.6 の R2-1）として持ち越しました。WC-3 は設計（WC-3A。[DBG1_WC3_DESIGN.md](DBG1_WC3_DESIGN.md)、2026-12-13 に追加条件付きで承認）と実装（WC-3B-1〜3）に分け、WC-3B-1（権限の構成・台帳・回収の証明）を実装し、独立レビュー R1 で承認されました（15.9、[DBG1_WC3B1_REVIEW_R1.md](DBG1_WC3B1_REVIEW_R1.md)）。WC-3B-2（Windows のホスト）を実装し、独立レビュー R1 で承認されました（15.10、[DBG1_WC3B2_REVIEW_R1.md](DBG1_WC3B2_REVIEW_R1.md)）。WC-3B-3（回収の判定・終わり方の判定・削除・パイプの期限付きの終了）を 2026-12-14 に実装し、独立レビュー R1 で承認されました（15.11、[DBG1_WC3B3_REVIEW_R1.md](DBG1_WC3B3_REVIEW_R1.md)）。これで WC-3 は完了しました。2.5・3.2〜3.4・6.4 は、承認された設計（[DBG1_WC3_DESIGN.md](DBG1_WC3_DESIGN.md) の 0.1・6・7・9・10 章）に合わせて改めました。WC-4（所有者の統合）を 2026-12-14 に実装し、独立レビュー R1 で、製品の必須の修正なしに承認されました（15.12、[DBG1_WC4_REVIEW_R1.md](DBG1_WC4_REVIEW_R1.md)）。これで WC は完了しました。DBG1-WD（GDB・起動フック・デバッグ用ビルド・ツール用のパス）を 2026-12-14 に実装し、実際の GDB と製品の `atc.exe` で確かめました（16 章）。2026-12-15 の独立レビュー R1 で、製品の必須の修正なしに承認されました（16.15、[DBG1_WD_REVIEW_R1.md](DBG1_WD_REVIEW_R1.md)）。これで WD は完了しました。DBG1-WE（VS Code 拡張機能の Windows 対応、Q-3・L-2、WD レビューの R-1・R-3〜R-5）を 2026-12-15 に実装し（17 章）、同日の独立レビュー R1 で、製品の必須の修正なしに承認されました（17.16、[DBG1_WE_REVIEW_R1.md](DBG1_WE_REVIEW_R1.md)）。これで WE は完了しました。DBG1-WF（実際の VS Code での総合検証）を同日に行い、見つかった問題（F-1・F-2）と R-2・E-1〜E-3 を実装し、Restart の安全側の失敗（F-3・F-4）を記録しました。2026-12-16 の続きで、F-3（所有者の復旧）と F-4（拡張機能の通知）に対応しました（18 章、[DBG1_WF_WINDOWS_RESULTS.md](DBG1_WF_WINDOWS_RESULTS.md)）。WF の Windows 側は、同日の独立レビュー R1 で製品の必須の修正なしに承認されました（18.10、[DBG1_WF_WINDOWS_REVIEW_R1.md](DBG1_WF_WINDOWS_REVIEW_R1.md)）。同日に macOS 実機の最終回帰検証を行い、回帰はありませんでした。2026-12-17 に利用者が承認しました（18.11、[DBG1_WF_MACOS_RESULTS.md](DBG1_WF_MACOS_RESULTS.md)）。同日、利用者の判断で、開発ブランチの `adapter::select` が Windows の C++ に GDB を選ぶようにしました（19 章）。残る VS Code の制限などは既知の制限として受け入れました（19.6）。変更していない製品のバイナリでの Windows 実機の確認は NOT RUN で、次に Windows 実機を使えるとき、遅くとも DBG6 までに行います（19.5）。この変更は同日の最終独立レビュー R1 で、製品の必須の修正なしに承認され、コミット・push しました（19.8、[DBG1_WINDOWS_ENABLE_REVIEW_R1.md](DBG1_WINDOWS_ENABLE_REVIEW_R1.md)）。DBG1 の正式な完了は、その CI の成功を確かめてから記録します。macOS の現行の動作は [DBG1_SPEC.md](DBG1_SPEC.md) が正本です。
+開発者向け。DBG1-WA（2026-12-12、基準は `feat/interactive-debugger` の `0accad9`）で、既存の PoC と現在の GDB・VS Code を使って測った結果と、それに基づく実装前の契約です。WA の時点では製品コードを変えていません。共通部分は DBG1-WB で実装し、独立レビュー R1・R2 の指摘と、R2 の後の確認で見つかった要求の番号の不整合に対応しました（14 章、[DBG1_WB_REVIEW_R1.md](DBG1_WB_REVIEW_R1.md)、[DBG1_WB_REVIEW_R2.md](DBG1_WB_REVIEW_R2.md)）。macOS 実機の回帰検証と両 OS の CI も成功しました（[DBG1_WB_MACOS_RESULTS.md](DBG1_WB_MACOS_RESULTS.md)）。**WB は 2026-12-13 に正式に完了しました。** WC は WC-1〜WC-4 の 4 段階に分け、WC-1（アクセス制御・保存先・ロック・プロセスの同定）を同日に実装しました（15 章）。独立レビュー R1 の必須の指摘に対応済みです（[DBG1_WC1_REVIEW_R1.md](DBG1_WC1_REVIEW_R1.md)）。WC-2（Job Object・プロセスの作成・名前付きパイプ）も同日に実装しました（15.8、実測は [DBG1_WC2_MEASUREMENTS.md](DBG1_WC2_MEASUREMENTS.md)）。独立レビュー R1 の必須の指摘 M-1 に対応し、限定の再レビュー R2 で確認されました（[DBG1_WC2_REVIEW_R1.md](DBG1_WC2_REVIEW_R1.md)、[DBG1_WC2_REVIEW_R2.md](DBG1_WC2_REVIEW_R2.md)）。所有者を読めない一員の見落としは `Job::end` では解決しておらず、WC-3・WC-4 の必須の対応（15.6 の R2-1）として持ち越しました。WC-3 は設計（WC-3A。[DBG1_WC3_DESIGN.md](DBG1_WC3_DESIGN.md)、2026-12-13 に追加条件付きで承認）と実装（WC-3B-1〜3）に分け、WC-3B-1（権限の構成・台帳・回収の証明）を実装し、独立レビュー R1 で承認されました（15.9、[DBG1_WC3B1_REVIEW_R1.md](DBG1_WC3B1_REVIEW_R1.md)）。WC-3B-2（Windows のホスト）を実装し、独立レビュー R1 で承認されました（15.10、[DBG1_WC3B2_REVIEW_R1.md](DBG1_WC3B2_REVIEW_R1.md)）。WC-3B-3（回収の判定・終わり方の判定・削除・パイプの期限付きの終了）を 2026-12-14 に実装し、独立レビュー R1 で承認されました（15.11、[DBG1_WC3B3_REVIEW_R1.md](DBG1_WC3B3_REVIEW_R1.md)）。これで WC-3 は完了しました。2.5・3.2〜3.4・6.4 は、承認された設計（[DBG1_WC3_DESIGN.md](DBG1_WC3_DESIGN.md) の 0.1・6・7・9・10 章）に合わせて改めました。WC-4（所有者の統合）を 2026-12-14 に実装し、独立レビュー R1 で、製品の必須の修正なしに承認されました（15.12、[DBG1_WC4_REVIEW_R1.md](DBG1_WC4_REVIEW_R1.md)）。これで WC は完了しました。DBG1-WD（GDB・起動フック・デバッグ用ビルド・ツール用のパス）を 2026-12-14 に実装し、実際の GDB と製品の `atc.exe` で確かめました（16 章）。2026-12-15 の独立レビュー R1 で、製品の必須の修正なしに承認されました（16.15、[DBG1_WD_REVIEW_R1.md](DBG1_WD_REVIEW_R1.md)）。これで WD は完了しました。DBG1-WE（VS Code 拡張機能の Windows 対応、Q-3・L-2、WD レビューの R-1・R-3〜R-5）を 2026-12-15 に実装し（17 章）、同日の独立レビュー R1 で、製品の必須の修正なしに承認されました（17.16、[DBG1_WE_REVIEW_R1.md](DBG1_WE_REVIEW_R1.md)）。これで WE は完了しました。DBG1-WF（実際の VS Code での総合検証）を同日に行い、見つかった問題（F-1・F-2）と R-2・E-1〜E-3 を実装し、Restart の安全側の失敗（F-3・F-4）を記録しました。2026-12-16 の続きで、F-3（所有者の復旧）と F-4（拡張機能の通知）に対応しました（18 章、[DBG1_WF_WINDOWS_RESULTS.md](DBG1_WF_WINDOWS_RESULTS.md)）。WF の Windows 側は、同日の独立レビュー R1 で製品の必須の修正なしに承認されました（18.10、[DBG1_WF_WINDOWS_REVIEW_R1.md](DBG1_WF_WINDOWS_REVIEW_R1.md)）。同日に macOS 実機の最終回帰検証を行い、回帰はありませんでした。2026-12-17 に利用者が承認しました（18.11、[DBG1_WF_MACOS_RESULTS.md](DBG1_WF_MACOS_RESULTS.md)）。同日、利用者の判断で、開発ブランチの `adapter::select` が Windows の C++ に GDB を選ぶようにしました（19 章）。残る VS Code の制限などは既知の制限として受け入れました（19.6）。変更していない製品のバイナリでの Windows 実機の確認は NOT RUN で、次に Windows 実機を使えるとき、遅くとも DBG6 までに行います（19.5）。この変更は同日の最終独立レビュー R1 で、製品の必須の修正なしに承認され、コミット・push しました（19.8、[DBG1_WINDOWS_ENABLE_REVIEW_R1.md](DBG1_WINDOWS_ENABLE_REVIEW_R1.md)）。そのコミット `7887cc8` の CI は Windows・macOS・メタデータの全ジョブが成功し、**2026-12-17 に DBG1 の正式な完了を記録しました**（20 章）。macOS の現行の動作は [DBG1_SPEC.md](DBG1_SPEC.md) が正本です。
 
 表記: **[実測]** は今回この環境で測った結果、**[W2]**・**[W3]** は以前の調査の結果、**[コード]** は現行コード・GDB・VS Code の読解、**[推定]** は未確認の推論、**[契約]** は DBG1-WB 以降で守る決定、**[提案]** は実装時に変えてよい手段です。再現手順は [poc/README.md](poc/README.md) の「DBG1-WA」にあります。
 
@@ -1704,7 +1704,7 @@ WF の Windows 側（CI の改行の修正、F-1〜F-4、R-2、E-1〜E-3、`tool
 
 WA〜WF の実装、各段階の独立レビュー、両 OS の実機検証（Windows は [DBG1_WF_WINDOWS_RESULTS.md](DBG1_WF_WINDOWS_RESULTS.md)・[R1](DBG1_WF_WINDOWS_REVIEW_R1.md)、macOS は [DBG1_WF_MACOS_RESULTS.md](DBG1_WF_MACOS_RESULTS.md)）が済んだので、利用者の判断で、開発ブランチの `adapter::select` が Windows の C++ に GDB を選ぶようにしました。作業は macOS の上だけで行いました。確認済みの基盤（所有者・ホスト・GDB・起動フック・拡張機能・回収）、安全性の契約、`REMOVES_AFTER_RESTART = false` は変えていません。新しい機能、任意の改善 O-1〜O-3、共通の基盤への整理、DBG2 には着手していません。commit・push はしていません。
 
-**DBG1 の正式な完了は、この変更の独立確認と CI の成功の後に記録します。** 変更していない製品のバイナリでの Windows 実機の確認は NOT RUN です（19.5）。独立確認は 19.8 で済み、残るのは CI の成功の確認です。
+**DBG1 の正式な完了は、この変更の独立確認と CI の成功の後に記録します。** 変更していない製品のバイナリでの Windows 実機の確認は NOT RUN です（19.5）。独立確認は 19.8 で済み、CI の成功を確かめて 2026-12-17 に完了を記録しました（20 章）。
 
 ### 19.1 OS と言語ごとのアダプタ [契約]
 
@@ -1806,7 +1806,7 @@ WF の実際の VS Code・GDB での総合検証（20 件の総合検証、F-3�
 
 | 事項 | 時期 |
 | --- | --- |
-| DBG1 の正式な完了の記録 | この変更の独立確認（19.8 で済み）と CI の成功の後 |
+| DBG1 の正式な完了の記録 | 2026-12-17 に記録した（20 章） |
 | 変更していない製品のバイナリでの Windows 実機の確認（19.5） | 次に Windows 実機を使えるとき。遅くとも DBG6 |
 | WF のレビュー R1 の任意の改善 O-1〜O-3（Windows 実機が要る） | 後続の保守（DBG2 以降） |
 | O-M1（世代の出力が単独の CR で終わるときの表示） | DBG2 以降の表示の改善の候補 |
@@ -1826,3 +1826,49 @@ WF の実際の VS Code・GDB での総合検証（20 件の総合検証、F-3�
 - macOS での `fmt`・`check`・`clippy`・デバッガの単体テスト（183 件）・`debugger_cli`（5 件）・`git diff --check` は成功。`doctor::probe` と `a_forced_end_does_not_wait_for_the_editor` の不安定な失敗は、今回変わったコードを通らない。原因は確定しておらず、解決済みとはしない。
 
 レビューの後、利用者の承認のとおりコミット・push しました。CI の完了は待っていません。**Windows の有効化はレビュー済みで、CI の確認待ちです。** DBG1 の正式な完了は、このコミットの CI の成功を確かめてから記録します。
+
+> 追記（2026-12-17）: コミットは `7887cc8` です。その CI の全ジョブの成功を確かめ、DBG1 の正式な完了を記録しました（20 章）。
+
+## 20. DBG1 の正式な完了（2026-12-17）
+
+基準は `7887cc89de031ffd50d4a29e46b80711bd6984c2`（Windows の有効化と最終独立レビュー R1 の記録。HEAD と origin が一致し、作業ツリーは変更なしで開始）。この章の作業では、製品のコードとテストを変えていません。
+
+### 20.1 CI の結果
+
+[run 49965502920](https://github.com/toppoun/atc-rs/actions/runs/49965502920)（`7887cc8` の push）は完了しており、全ジョブの成功を GitHub の API で確かめました。
+
+| ジョブ | 結果 |
+| --- | --- |
+| Verify / Windows x86_64 | 成功。Format・Check・Clippy・Test（`cargo test --locked --all-features --no-fail-fast`）・VS Code の拡張機能のテスト・Build・バイナリのアーキテクチャの確認 |
+| Verify / macOS Apple Silicon | 成功。手順は Windows と同じ |
+| Verify / Validate release metadata | 成功。第三者のライセンスの一覧の確認 |
+
+skip されたのは、タグの push のときだけ動く手順（メタデータのジョブのタグと版の確認、両 OS の Package・Upload artifact）だけです。19.4 とレビュー R1 の 7 章で NOT RUN とした Windows 向けのコンパイル・`clippy`・テストは、この CI の Windows のジョブで成功しました。個々のテストの結果の行は、ログの取得に認証が要るので見ていません。Test の手順の成功で確かめたものとします。
+
+### 20.2 完了した段階
+
+利用者の指示により、DBG1 の完了を正式に記録します。
+
+| 段階 | 完了 | 記録 |
+| --- | --- | --- |
+| DBG1-M（macOS の最小縦切り） | 2026-12-12、R3 で完了を承認 | [DBG1_SPEC.md](DBG1_SPEC.md)、[DBG1_MACOS_RESULTS.md](DBG1_MACOS_RESULTS.md)、[R1](DBG1_REVIEW_R1.md)・[R2](DBG1_REVIEW_R2.md)・[R3](DBG1_REVIEW_R3.md) |
+| DBG1-WA（実装契約） | 2026-12-12 | 1〜13 章 |
+| DBG1-WB（共通部分） | 2026-12-13 に正式に完了 | 14 章、[R1](DBG1_WB_REVIEW_R1.md)・[R2](DBG1_WB_REVIEW_R2.md)、[macOS の回帰](DBG1_WB_MACOS_RESULTS.md) |
+| DBG1-WC（WC-1〜WC-4） | 2026-12-14 | 15 章、各段階のレビュー |
+| DBG1-WD（GDB・起動フック・ビルド・ツール用のパス） | 2026-12-15、R1 で承認 | 16 章、[R1](DBG1_WD_REVIEW_R1.md) |
+| DBG1-WE（VS Code の拡張機能） | 2026-12-15、R1 で承認 | 17 章、[R1](DBG1_WE_REVIEW_R1.md) |
+| DBG1-WF（通しの検証） | Windows 側は 2026-12-16 に R1 で承認、macOS 実機の回帰は 2026-12-17 に承認 | 18 章、[Windows の検証](DBG1_WF_WINDOWS_RESULTS.md)・[R1](DBG1_WF_WINDOWS_REVIEW_R1.md)、[macOS の回帰](DBG1_WF_MACOS_RESULTS.md) |
+| Windows の有効化 | 2026-12-17、最終独立レビュー R1 で承認、`7887cc8` の CI が成功 | 19 章、[R1](DBG1_WINDOWS_ENABLE_REVIEW_R1.md) |
+
+**DBG1（DBG1-M・DBG1-W）は 2026-12-17 に完了しました。** macOS の C++ は `lldb-dap`、Windows の C++ は GDB でデバッグでき、その他の OS と Python は未対応です。
+
+### 20.3 完了の後も残すもの
+
+完了は、両 OS の通常の CI と、既存の実機検証（macOS は [DBG1_WF_MACOS_RESULTS.md](DBG1_WF_MACOS_RESULTS.md)、Windows は検証用ビルドでの [DBG1_WF_WINDOWS_RESULTS.md](DBG1_WF_WINDOWS_RESULTS.md)）に基づきます。次は変えずに残します。
+
+- **NOT RUN: 変更していない製品のバイナリでの Windows 実機の確認。** 既存の Windows 実機の検証（`select` だけを変えた検証用ビルド）とは別の未確認事項です。DBG1 の完了の条件にはせず、次に Windows 実機を使えるとき、遅くとも DBG6 までに行います（19.5）。
+- **既知の制限**（19.6）: Restart を続けて押した後に VS Code 自身がセッションを終えることがある。完全に固まった GDB の Restart の後にツールバーが残ることがある（Reload Window で戻る）。Step Into が libstdc++ に入る。GDB 18.1・GCC 16.2 は未検証。Windows の非 ASCII・長いパスなどの制限。
+- **`REMOVES_AFTER_RESTART = false`**。C-8 の実測と別の承認が要ります。
+- **後続への申し送り**（19.7 の表のまま）: O-1〜O-3、O-M1、R3-1（DBG3 の正式配布の前の必須修正）・R3-2・R3-3（DBG2）・R3-4、C-8、GDB 18.1・GCC 16.2・MSYS2 の更新・管理者としての実行・`subst`、macOS のゾンビを残す 6 件と Developer mode が無効な実機の確認（DBG6）、GDB の Step Into と非 ASCII のユーザー名（DBG3）、`doctor::probe` と `a_forced_end_does_not_wait_for_the_editor` の不安定な失敗（原因は未確定）。
+
+DBG2 には着手していません。merge とリリースはしていません。

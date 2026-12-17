@@ -2,6 +2,8 @@
 
 開発者向け。2026-12-17 の Windows の有効化（`adapter::select` が Windows の C++ に GDB を選ぶ変更と、文書の整理）の独立レビューの記録です。DBG1 の最後の実装レビューです。基準は `feat/interactive-debugger` の `975db0cddf2163853afecfb9252f97ab15ef1c98` で、実装担当の変更（15 ファイル）は未コミットの状態で受け取りました。実装の記録は [DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) 19 章です。前回の CI（run 49953896763、`975db0c`）は、Windows・macOS・メタデータの全ジョブの成功を利用者が確認済みです。
 
+> 追記（2026-12-17）: この記録を含むコミット `7887cc8` の CI（[run 49965502920](https://github.com/toppoun/atc-rs/actions/runs/49965502920)）は、Windows・macOS・メタデータの全ジョブが成功しました。7 章で NOT RUN とした Windows 向けのコンパイル・`clippy`・テストはこの CI で確かめられ、DBG1 の正式な完了を記録しました（[DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) 20 章）。変更していない製品のバイナリでの Windows 実機の確認は NOT RUN のままです（遅くとも DBG6）。下の 1 章・8 章の「CI の確認待ち」はその前の記述です。
+
 ## 1. 結論
 
 | 項目 | 判定 |
