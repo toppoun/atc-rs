@@ -1099,6 +1099,8 @@ TUI（DBG4）は、`wake` で自分の Message を送り、UI スレッドで `n
 | 前のアダプタの終わりを待つ世代のアダプタの Stop（GDB） | その世代をすぐに拒否し、前のアダプタの終わりが確かめられても何も動かさない（`a_held_run_of_a_stopped_adapter_is_refused_at_once`） |
 | 次のアダプタが見える前の Stop（GDB） | その Stop を次のアダプタのために保ち、要求を拒否して何も動かさない（既存のテストを I-3 の契約に合わせて改めた） |
 
+> **注記（2026-12-18、DBG3-B の独立レビュー R1）**: 表の 1 行目の「VS Code は `launch` の応答の後にしか `disconnect` しない」は、実際の VS Code 1.142.0 では成り立ちませんでした。DBG3-B の S-R の試行で、Stop を押すとすぐに `disconnect` が送られ、`launch` の応答はその後でした（3 回とも。[DBG3_DESIGN.md](DBG3_DESIGN.md) 12.6 の F-2）。今後の検証では、この推定を前提にしません。Stop の通知の後に書かれた本物の起動の失敗は、上の 2 段階目のとおり Stop の結果として扱われ得ます（「ended in the editor」と 0。プログラムは動かない側の違い）。DBG3-C の S-R で確かめます（[DBG3_B_REVIEW_R1.md](DBG3_B_REVIEW_R1.md) 7 章）。
+
 **保証しないこと**: 利用者が Stop を押した時点と、所有者がそれを認識する時点は違います。間には、拡張機能の保留（上の F-4 の場合だけ。最大 1 s）、通知の書き込み、所有者の見回り（20 ms）があります。その間に公開した `go` は取り消せません。その場合は、今までどおり lldb-dap が `disconnect` でプログラムを終わらせ、ホストとガードが回収します [推定。実際の VS Code での検証は DBG3 の正式配布の前]。
 
 `session.rs` の変更はこの対応だけです。加えたのは Stop の入力、アダプタの `is_stopped`・`withheld`、世代の `is_denied`、`deny`・`stopped`・`refuse_stopped`・`stopped_on_its_way` です。条件を変えたのは `proceed`・`launched`・`withdraw`・`settled`・`verdict`・`outcome`・`tick` です。`end` の拒否は共通の `deny` を使うように整理しました。違いは、Stop で既に拒否した世代に二度書かないことだけです（`go` と拒否の公開は名前を置き換えないので、二度目は失敗になる）。

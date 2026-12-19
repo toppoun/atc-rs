@@ -12,6 +12,8 @@ const stops = [];
 // What VS Code did with debug adapters and sessions, in order, for the checks to read (`log`).
 const events = [];
 const terminals = [];
+// Stop to press after VS Code sends a request to the next adapter (`stopAfter`).
+let pendingStop = null;
 
 function note(kind, details) {
   events.push({ at: Date.now(), kind, ...details });
@@ -30,6 +32,11 @@ const steps = {
     vscode.debug.addBreakpoints([new vscode.SourceBreakpoint(location)]);
   },
   clear: () => vscode.debug.removeBreakpoints(vscode.debug.breakpoints),
+  // Presses Stop `delay` milliseconds after VS Code sends the request `command` to the next adapter,
+  // as a user who stops a debug session that is starting (S-R of DBG3_DESIGN.md 7.3).
+  stopAfter: ({ command, delay }) => {
+    pendingStop = { command, delay };
+  },
   // Acts in the gap of the next Restart, once VS Code has ended the debug session of the old
   // adapter and before it starts the next one: Stop, or a file for the check to act on.
   gap: ({ action }) => {
@@ -74,13 +81,21 @@ function activate(context) {
           onWillReceiveMessage: (message) => {
             if (message.type === "request") {
               note("request", { id, command: message.command, restart: message.arguments?.restart, seq: message.seq });
+              if (pendingStop && message.command === pendingStop.command) {
+                const { delay } = pendingStop;
+                pendingStop = null;
+                setTimeout(() => {
+                  note("stopPressed", { id, delay });
+                  void vscode.debug.stopDebugging(session);
+                }, delay);
+              }
             }
           },
           onDidSendMessage: (message) => {
             if (message.type === "event" && message.event === "stopped") stops.push(message.body.threadId);
             if (message.type === "event" && message.event !== "output") {
               note("event", { id, event: message.event, body: message.body });
-            } else if (message.type === "response" && ["setBreakpoints", "terminate", "disconnect"].includes(message.command)) {
+            } else if (message.type === "response" && ["launch", "setBreakpoints", "terminate", "disconnect"].includes(message.command)) {
               note("response", { id, command: message.command, success: message.success, body: message.body });
             }
           },

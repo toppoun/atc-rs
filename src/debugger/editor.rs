@@ -13,12 +13,19 @@ use super::store::PrivateDir;
 /// The installed directory is `<publisher>.<name>-<version>`.
 const EXTENSION: &str = "toppoun.atc-debugger";
 
+/// Installs the extension together with the atc of the same checkout, in the root of a copy of the
+/// atc-rs repository (`tools/debugger-check/install.py`).
+#[cfg(windows)]
+const INSTALL: &str = r"python -B tools\debugger-check\install.py";
+#[cfg(not(windows))]
+const INSTALL: &str = "python3 -B tools/debugger-check/install.py";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum EditorUnavailable {
     /// No running extension, and none in VS Code's own extension directory.
     NotInstalled,
     /// Installed, but no VS Code window runs it.
-    NotRunning,
+    NotRunning { contest: PathBuf },
     /// Running, but no window shows the contest directory.
     OtherWorkspace { contest: PathBuf },
     /// A window shows the contest directory, but its extension speaks another version.
@@ -28,35 +35,38 @@ pub(crate) enum EditorUnavailable {
 impl fmt::Display for EditorUnavailable {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotInstalled => formatter.write_str(concat!(
-                "the atc debugger extension for VS Code was not found\n",
-                "The debugger needs it; every other atc command works without it.\n",
-                "It is not published yet. From a copy of the atc-rs repository, open your ",
-                "contest with:\n",
-                "  code --extensionDevelopmentPath=<atc-rs>/extensions/vscode <contest directory>\n",
-                "Then run this command again.",
-            )),
-            Self::NotRunning => {
-                formatter.write_str(concat!(
-                    "the atc debugger extension is installed, but no VS Code window is running it\n",
-                    "Open the contest directory in VS Code, trust the workspace, and run this ",
-                    "command again.",
-                ))?;
+            Self::NotInstalled => write!(
+                formatter,
+                "the atc debugger extension for VS Code was not found\n\
+                 The debugger needs it; every other atc command works without it.\n\
+                 It is not published. In a copy of the atc-rs repository, install it together with \
+                 the atc of the same copy:\n  \
+                 {INSTALL}\n\
+                 Do what it says next (set \"atc.executablePath\" in the VS Code user settings to the \
+                 atc that it installed), and run this command again with that atc."
+            ),
+            Self::NotRunning { contest } => {
+                write!(
+                    formatter,
+                    "the atc debugger extension is installed, but no VS Code window is running it\n\
+                     {}",
+                    OpenContest(contest)
+                )?;
                 // There the extension runs atc to find the state of the debugger, and it cannot
                 // register without it (DBG1_WINDOWS_SPEC.md 8.1).
                 #[cfg(windows)]
                 formatter.write_str(concat!(
                     "\nIf VS Code cannot find atc, the extension says so in its output ",
                     "(\"atc Debugger\"): set \"atc.executablePath\" in the VS Code user settings to ",
-                    "the absolute path of atc.exe, then run this command again.",
+                    "the absolute path of this atc (after install.py: ",
+                    "%LOCALAPPDATA%\\atc-dev\\atc-dev.exe), then run this command again.",
                 ))?;
                 Ok(())
             }
             Self::OtherWorkspace { contest } => write!(
                 formatter,
-                "no VS Code window with the atc debugger extension shows this contest\n\
-                 Open {} (or a folder that contains it) in VS Code and run this command again.",
-                contest.display()
+                "no VS Code window with the atc debugger extension shows this contest\n{}",
+                OpenContest(contest)
             ),
             Self::Incompatible {
                 extension,
@@ -65,9 +75,58 @@ impl fmt::Display for EditorUnavailable {
                 formatter,
                 "the atc debugger extension {extension} does not match this atc (protocol \
                  {protocol}, expected {PROTOCOL})\n\
-                 Update atc and the extension to versions that belong together."
+                 Install both again from one copy of the atc-rs repository:\n  \
+                 {INSTALL}\n\
+                 then reload every VS Code window (Developer: Reload Window), and run this command \
+                 again with the atc that it installed."
             ),
         }
+    }
+}
+
+/// How to open the contest in a window that runs the extension. The command line can be pasted as
+/// it is, also when the path has spaces or quotes.
+struct OpenContest<'a>(&'a Path);
+
+impl fmt::Display for OpenContest<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "Open {} (or a folder that contains it) in VS Code, for example in a new window with:\n  \
+             code --new-window {}\n\
+             The extension does not run in Restricted Mode: trust the folder when VS Code asks. A \
+             window that was open while the extension was installed or updated needs Developer: \
+             Reload Window. Then run this command again.",
+            self.0.display(),
+            shell_quoted(&self.0.to_string_lossy())
+        )
+    }
+}
+
+/// `text` as one argument of the usual shell: zsh or bash on macOS.
+#[cfg(not(windows))]
+fn shell_quoted(text: &str) -> String {
+    let plain =
+        |character: char| character.is_ascii_alphanumeric() || "_@%+=:,./-".contains(character);
+    if !text.is_empty() && text.chars().all(plain) {
+        return text.to_owned();
+    }
+    format!("'{}'", text.replace('\'', r#"'"'"'"#))
+}
+
+/// `text` as one argument of the usual shells on Windows. Double quotes work in both PowerShell
+/// and Command Prompt; only PowerShell, the default of Windows Terminal and VS Code, takes a path
+/// with `$`, a backquote, or `%` literally, in single quotes. Windows paths have no `"`.
+#[cfg(windows)]
+fn shell_quoted(text: &str) -> String {
+    let plain =
+        |character: char| character.is_ascii_alphanumeric() || r"_.:\/-".contains(character);
+    if !text.is_empty() && text.chars().all(plain) {
+        text.to_owned()
+    } else if text.contains(['$', '`', '%']) {
+        format!("'{}'", text.replace('\'', "''"))
+    } else {
+        format!("\"{text}\"")
     }
 }
 
@@ -85,7 +144,9 @@ pub(super) fn check(
         .collect::<Vec<_>>();
     if registrations.is_empty() {
         return Err(if is_installed() {
-            EditorUnavailable::NotRunning
+            EditorUnavailable::NotRunning {
+                contest: contest.to_path_buf(),
+            }
         } else {
             EditorUnavailable::NotInstalled
         });
@@ -177,11 +238,14 @@ mod tests {
         let contest = root.join("abc123");
         let check = |installed| check(&store.editors, &contest, |pid| pid != 9, || installed);
 
+        let not_running = Err(EditorUnavailable::NotRunning {
+            contest: contest.clone(),
+        });
         assert_eq!(check(false), Err(EditorUnavailable::NotInstalled));
-        assert_eq!(check(true), Err(EditorUnavailable::NotRunning));
+        assert_eq!(check(true), not_running);
         // Left by a window that was killed.
         register(&store, "dead", 9, PROTOCOL, &[&contest]);
-        assert_eq!(check(true), Err(EditorUnavailable::NotRunning));
+        assert_eq!(check(true), not_running);
         // A similar name is not the contest or a parent of it.
         register(
             &store,
@@ -210,7 +274,10 @@ mod tests {
     /// one whose VS Code cannot find atc.
     #[test]
     fn a_missing_window_names_the_setting_for_atc_only_where_the_extension_needs_atc() {
-        let message = EditorUnavailable::NotRunning.to_string();
+        let message = EditorUnavailable::NotRunning {
+            contest: PathBuf::from("contest"),
+        }
+        .to_string();
         assert!(
             message.contains("no VS Code window is running it"),
             "{message}"
@@ -220,6 +287,88 @@ mod tests {
             cfg!(windows),
             "{message}"
         );
+    }
+
+    /// The extension is not published: the message names the script that installs it with an atc
+    /// of the same checkout (DBG3_DESIGN.md G-2).
+    #[test]
+    fn a_missing_extension_is_installed_with_the_atc_that_belongs_to_it() {
+        let message = EditorUnavailable::NotInstalled.to_string();
+        assert!(message.contains(&format!("\n  {INSTALL}\n")), "{message}");
+        assert!(message.contains("\"atc.executablePath\""), "{message}");
+        assert!(!message.contains("extensionDevelopmentPath"), "{message}");
+        let message = EditorUnavailable::Incompatible {
+            extension: "0.0.1".into(),
+            protocol: 1,
+        }
+        .to_string();
+        assert!(message.contains(&format!("\n  {INSTALL}\n")), "{message}");
+        assert!(message.contains("Developer: Reload Window"), "{message}");
+    }
+
+    /// The window that is missing is opened with a command that the shell takes as it is
+    /// (DBG3_DESIGN.md G-3).
+    #[test]
+    fn the_contest_is_opened_with_a_command_that_can_be_pasted() {
+        let contest = if cfg!(windows) {
+            PathBuf::from(r"C:\work space\abc001")
+        } else {
+            PathBuf::from("/work 日本語/it's $HOME/abc001")
+        };
+        for unavailable in [
+            EditorUnavailable::NotRunning {
+                contest: contest.clone(),
+            },
+            EditorUnavailable::OtherWorkspace {
+                contest: contest.clone(),
+            },
+        ] {
+            let message = unavailable.to_string();
+            let line = message
+                .lines()
+                .find_map(|line| line.strip_prefix("  code --new-window "))
+                .unwrap_or_else(|| panic!("no command: {message}"));
+            assert_eq!(line, shell_quoted(&contest.to_string_lossy()), "{message}");
+            assert!(message.contains("Restricted Mode"), "{message}");
+            assert!(
+                message.contains(&format!("Open {}", contest.display())),
+                "{message}"
+            );
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_quoted_path_is_one_argument_of_the_shell() {
+        for path in [
+            "/plain/abc001",
+            "/work 日本語/abc",
+            "/it's/a \"b\" $HOME `x` \\ *",
+            "",
+        ] {
+            let quoted = shell_quoted(path);
+            let output = std::process::Command::new("/bin/sh")
+                .args(["-c", &format!("printf '%s|' {quoted}")])
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap(),
+                format!("{path}|"),
+                "{quoted}"
+            );
+        }
+        assert_eq!(shell_quoted("/plain/abc001"), "/plain/abc001");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_quoted_path_is_one_argument_of_the_shell() {
+        assert_eq!(shell_quoted(r"C:\work\abc001"), r"C:\work\abc001");
+        assert_eq!(
+            shell_quoted(r"C:\work space\abc001"),
+            r#""C:\work space\abc001""#
+        );
+        assert_eq!(shell_quoted(r"C:\it's $x\abc001"), r"'C:\it''s $x\abc001'");
     }
 
     #[test]

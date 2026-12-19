@@ -25,7 +25,9 @@ import threading
 import time
 import traceback
 
-from common import EXTENSION, HERE, REPOSITORY, WINDOWS, CheckError, Place, expect, marker, until
+from common import (EXTENSION, HERE, REPOSITORY, WINDOWS, CheckError, Place, SessionObserver, ask, classify_stop,
+                    developer_mode, expect, marker, observation, order, until)
+from vsix import vsix
 
 if WINDOWS:
     import winproc
@@ -39,6 +41,8 @@ else:
 CHECKS = {}
 WINDOWS_CHECKS = {}
 LEAVE_A_ZOMBIE = []
+# Run only when they are named: S-R, and the checks by hand with macOS's dialog (DBG3_DESIGN.md 7.3).
+ON_REQUEST = {}
 # Measurements and observations of the run, written with `--report`.
 REPORT = {}
 
@@ -53,31 +57,20 @@ def windows_check(function):
     return function
 
 
-def vsix(directory, destination):
-    """Packs the extension in `directory` as a VSIX that VS Code installs like any other."""
-    import zipfile
-    with open(os.path.join(directory, "package.json"), encoding="utf-8") as file:
-        manifest = json.load(file)
-    identity = '<Identity Language="en-US" Id="%s" Version="%s" Publisher="%s"/>' % (
-        manifest["name"], manifest["version"], manifest["publisher"])
-    with zipfile.ZipFile(destination, "w") as archive:
-        archive.writestr("[Content_Types].xml", '<?xml version="1.0" encoding="utf-8"?><Types xmlns='
-                         '"http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension=".json" '
-                         'ContentType="application/json"/><Default Extension=".js" ContentType="application/javascript"/>'
-                         '<Default Extension=".md" ContentType="text/markdown"/><Default Extension=".vsixmanifest" '
-                         'ContentType="text/xml"/></Types>')
-        archive.writestr("extension.vsixmanifest", '<?xml version="1.0" encoding="utf-8"?><PackageManifest Version="2.0.0" '
-                         'xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011"><Metadata>%s<DisplayName>%s'
-                         '</DisplayName><Description>%s</Description><Properties><Property Id="Microsoft.VisualStudio.Code.'
-                         'Engine" Value="%s"/></Properties></Metadata><Installation><InstallationTarget Id="Microsoft.'
-                         'VisualStudio.Code"/></Installation><Dependencies/><Assets><Asset Type="Microsoft.VisualStudio.'
-                         'Code.Manifest" Path="extension/package.json" Addressable="true"/></Assets></PackageManifest>'
-                         % (identity, manifest["displayName"], manifest["description"], manifest["engines"]["vscode"]))
-        for root, folders, files in os.walk(directory):
-            folders[:] = [name for name in folders if name not in ("test", "test-support", "node_modules")]
-            for name in files:
-                path = os.path.join(root, name)
-                archive.write(path, "extension/" + os.path.relpath(path, directory).replace(os.sep, "/"))
+def on_request(function):
+    ON_REQUEST[function.__name__] = function
+    return function
+
+
+def command_line_of(code):
+    """The script of VS Code's command line next to its executable, which `code` runs with
+    ELECTRON_RUN_AS_NODE: on Windows in a directory named after the build, on macOS in the bundle."""
+    if WINDOWS:
+        found = glob.glob(os.path.join(os.path.dirname(code), "*", "resources", "app", "out", "cli.js"))
+    else:
+        found = glob.glob(os.path.join(os.path.dirname(os.path.dirname(code)), "Resources", "app", "out", "cli.js"))
+    expect(len(found) == 1, "the command line of VS Code was not found next to", code, found)
+    return found[0]
 
 
 def same_file(left, right):
@@ -93,8 +86,9 @@ def leaves_a_zombie(function):
 class Editor:
     """One isolated VS Code window that shows `folder`."""
 
-    def __init__(self, place, options, folder=None, atc=None, registered=True, installed=False, **environment):
+    def __init__(self, place, options, folder=None, atc=None, registered=True, installed=None, **environment):
         self.place = place
+        installed = options.installed if installed is None else installed
         self.folder = folder or place.workspace
         self.images = options.images
         # The path of a socket in "u" has a length limit. Each window of a place has its own.
@@ -117,11 +111,11 @@ class Editor:
         if installed:
             # Installed in the profile of this window, as a user has them, rather than in development.
             extensions = []
-            cli = glob.glob(os.path.join(os.path.dirname(options.code), "*", "resources", "app", "out", "cli.js"))
+            cli = command_line_of(options.code)
             for name, directory in (("atc", EXTENSION), ("driver", os.path.join(HERE, "driver"))):
                 package = os.path.join(base, name + ".vsix")
                 vsix(directory, package)
-                result = subprocess.run([options.code, *cli[:1], *profile, "--install-extension", package],
+                result = subprocess.run([options.code, cli, *profile, "--install-extension", package],
                                         env=place.environment(ELECTRON_RUN_AS_NODE="1"), capture_output=True, text=True,
                                         timeout=120)
                 expect(result.returncode == 0, "the extension was not installed", result.stdout, result.stderr)
@@ -446,6 +440,124 @@ def refusals_reach_the_terminal(place, options):
     expect(not editor.step("start", configuration={"type": "atc", "request": "launch", "name": "x", "program": "/bin/ls"}),
            "a configuration that atc did not request was started")
     place.expect_nothing_left(pattern=DEBUGGING)
+
+
+# ---------------------------------------------------------------- Stop while the program is started
+#
+# DBG3_DESIGN.md 7.3. The session files are watched from outside (`SessionObserver`), and a round
+# whose order cannot be told from them is 判定不能, not a success or a failure.
+
+def stop_order(log):
+    """Whether VS Code sent `terminate` or `disconnect` before it had the answer to `launch`."""
+    def first(kind, commands):
+        return next((entry["at"] for entry in log if entry["kind"] == kind and entry.get("command") in commands
+                     and entry.get("restart") is not True), None)
+
+    stop, answer = first("request", ("terminate", "disconnect")), first("response", ("launch",))
+    return None if stop is None else answer is None or stop < answer
+
+
+def expect_ended_in_the_editor(place, editor, cli, result):
+    expect(result["code"] == 0 and "ended in the editor" in cli.stderr(), "result", result["code"], cli.stderr())
+    expect("every process of the session has ended" in cli.stderr(), "not reclaimed", cli.stderr())
+    expect(result["stop"][0] != "violation", "a go with proceed: true after the Stop was read", result["stop"])
+    if result["stop"][0] == "stop first":
+        expect("started (process" not in cli.stderr() and "[1:out]" not in cli.stdout(), "the program ran",
+               cli.stderr())
+    ended(place, editor)
+
+
+@on_request
+def stop_right_after_the_launch(place, options):
+    """S-R: Stop `d` ms after VS Code sends `launch`, `--rounds` times for each of `--delays`. Each
+    round ends in the editor with 0 and nothing left, and is told apart: Stop first (no go, or
+    proceed: false), go first (a normal Stop), or 判定不能."""
+    expect(developer_mode(), "S-R needs Developer mode (DevToolsSecurity -status)")
+    editor = Editor(place, options)
+    observer = SessionObserver(place.state)
+    place.closers.append(observer.close)
+    rounds = []
+    for delay in map(int, options.delays.split(",")):
+        for number in range(1, options.rounds + 1):
+            editor.step("log")
+            editor.step("stopAfter", command="launch", delay=delay)
+            began = time.monotonic()
+            cli = place.start("B")
+            cli.finish(90)
+            result = observation(observer, place, cli, began, DEBUGGING)
+            log = editor.step("log")
+            result.update(delay=delay, round=number, started="started (process" in cli.stderr(),
+                          stopBeforeTheLaunchAnswer=stop_order(log),
+                          editor=[(entry["at"], *kind) for entry, kind in zip(log, kinds(log))
+                                  if kind[1] not in ("output", "thread", "module")])
+            rounds.append(result)
+            print("  S-R d=%3d ms #%d: %s (%s), the program %s, Stop before the answer to launch: %s"
+                  % (delay, number, *result["stop"], "ran" if result["started"] else "did not run",
+                     result["stopBeforeTheLaunchAnswer"]), flush=True)
+            expect_ended_in_the_editor(place, editor, cli, result)
+    note("S-R", rounds)
+
+
+def until_the_dialog(place, cli):
+    """atc has answered the launch hook, which asks LLDB to create the program, and the person sees
+    macOS's dialog."""
+    until("atc's answer to the launch", lambda: glob.glob(os.path.join(place.state, "sessions", "*", "gen",
+                                                                       "1.ready.json")) or cli.process.poll() is not None, 60)
+    expect(cli.process.poll() is None, "atc ended", cli.stderr())
+    answer, _ = ask("macOS asks for a password to let the debugger take control. Do not answer it yet. Is the "
+                    "dialog shown?")
+    expect(answer != "no", "no dialog: stopped here (DBG3_DESIGN.md 7.1)")
+
+
+def stop_while_macos_asks(place, options, name, action):
+    """The first session of S-G and S-H. Its place stays kept: the caller lets it go only once all
+    that it checks has passed, also a later session in the same place."""
+    expect(not developer_mode(), "Developer mode is enabled, so macOS shows no dialog: %s needs it disabled "
+           "(DBG3_DESIGN.md 7.2)" % name)
+    editor = Editor(place, options)
+    observer = SessionObserver(place.state)
+    place.closers.append(observer.close)
+    # Kept until every end in the place is seen confirmed (INVARIANTS.md 12).
+    place.keep = True
+    began = time.monotonic()
+    cli = place.start("B")
+    until_the_dialog(place, cli)
+    editor.press("stop")
+    # VS Code ends an adapter host that does not answer `disconnect` after about 2 seconds.
+    time.sleep(3)
+    ask(action)
+    cli.finish(90)
+    result = observation(observer, place, cli, began, DEBUGGING)
+    files = observer.of(result["session"])
+    stops = [entry["gone"] for name, entries in files.items() if name.startswith("status/") for entry in entries
+             if (entry["content"] or {}).get("event") == "disconnecting" and entry["gone"]]
+    launched = [entry["appeared"] for entry in files.get("gen/1.launched.json", [])]
+    result["disconnecting read before launched"] = order(stops[0], launched[0]) if stops and launched else None
+    note(name, result)
+    print(json.dumps({key: result[key] for key in ("code", "seconds", "stop", "disconnecting read before launched",
+                                                     "running", "zombies")}, ensure_ascii=False), flush=True)
+    expect_ended_in_the_editor(place, editor, cli, result)
+    expect(result["stop"][0] == "stop first", "the program was let run", result["stop"])
+    expect(not result["programs"], "a program of the session is left", result["programs"])
+    return editor
+
+
+@on_request
+def stop_while_macos_asks_then_answer(place, options):
+    """S-G (by hand, Developer mode disabled): Stop in VS Code while macOS asks, then the password."""
+    editor = stop_while_macos_asks(place, options, "S-G", "Now answer the dialog with your password.")
+    # The answer is kept for a while, so the next start asks nothing and runs.
+    cli = place.start("A")
+    expect(cli.finish(90) == 0 and "exited with code 0" in cli.stderr(), "the next start", cli.stderr())
+    ended(place, editor)
+    place.keep = False
+
+
+@on_request
+def stop_while_macos_asks_then_cancel(place, options):
+    """S-H (by hand, Developer mode disabled): Stop in VS Code while macOS asks, then Cancel."""
+    stop_while_macos_asks(place, options, "S-H", "Now cancel the dialog.")
+    place.keep = False
 
 
 # ---------------------------------------------------------------- Windows (GDB)
@@ -1290,6 +1402,10 @@ def main():
     parser.add_argument("--scenarios", help="measure only these, separated by commas: normal, children, "
                         "stop_while_running, restarts, restarts_quiet")
     parser.add_argument("--report", help="a file for the measurements and observations, as JSON")
+    parser.add_argument("--installed", action="store_true", help="install the extension in each window's "
+                        "profile from a VSIX, as a user has it, instead of loading it for development")
+    parser.add_argument("--delays", default="0,10,25,50,100,200,400",
+                        help="stop_right_after_the_launch: milliseconds from `launch` to Stop")
     parser.add_argument("names", nargs="*", metavar="NAME")
     options = parser.parse_args()
     if WINDOWS:
@@ -1298,9 +1414,13 @@ def main():
     checks = WINDOWS_CHECKS if WINDOWS else CHECKS
     failures = []
     names = options.names or [name for name in checks if options.all or name not in LEAVE_A_ZOMBIE]
+    checks = {**checks, **({} if WINDOWS else ON_REQUEST)}
     for name in names:
         place = Place(options.atc)
         started = time.monotonic()
+        # Set before the check, so that `finally` can add to it when Ctrl+C (KeyboardInterrupt)
+        # passes through: that ends the run, without the line below and without the next check.
+        result = "interrupted"
         try:
             checks[name](place, options)
             result = "ok"
@@ -1317,9 +1437,11 @@ def main():
             with open(options.report, "w", encoding="utf-8") as file:
                 json.dump(REPORT, file, indent=1, ensure_ascii=False)
     print("%d of %d checks passed" % (len(names) - len(failures), len(names)))
-    skipped = [] if options.names else [name for name in checks if name not in names]
+    skipped = [] if options.names else [name for name in checks if name not in names and name not in ON_REQUEST]
     if skipped:
         print("not run (use --all): " + ", ".join(skipped))
+    if not options.names and not WINDOWS:
+        print("not run (name them): " + ", ".join(ON_REQUEST))
     return 1 if failures else 0
 
 

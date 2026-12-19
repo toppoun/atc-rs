@@ -5,6 +5,47 @@ Developer tool that runs `atc debugger start` end to end. What it has confirmed 
 (macOS) and [docs/internal/debugger/DBG1_WF_WINDOWS_RESULTS.md](../../docs/internal/debugger/DBG1_WF_WINDOWS_RESULTS.md)
 (Windows). Python 3 and Node.js 22 or later (standard libraries only) are needed on both systems.
 
+## Personal install (`install.py`)
+
+Installs the debugger of a checkout for everyday use: a release build of atc as `atc-dev` in a
+directory of its own (macOS `~/.local/share/atc-dev`, Windows `%LOCALAPPDATA%\atc-dev`) and the
+extension, packed as a VSIX, in VS Code's default profile. The stable `atc`, PATH, the shell, and the
+VS Code settings stay as they are. Design and conditions: DBG3_DESIGN.md chapters 3, 4, 11, and 12.
+
+```sh
+python3 -B tools/debugger-check/install.py               # install, or update to this checkout
+python3 -B tools/debugger-check/install.py --status      # what is installed; changes nothing
+python3 -B tools/debugger-check/install.py --uninstall   # remove what it installed
+```
+
+On Windows run `python -B tools\debugger-check\install.py` (not yet tried on Windows hardware:
+DBG3_DESIGN.md 12.5). Once, set `"atc.executablePath"` in the VS Code user settings to the path that
+it prints. After each install, reload every VS Code window (Developer: Reload Window).
+
+Quit `atc-dev` and VS Code before an update or a removal, and start no debugging until it has
+ended. It refuses, and changes nothing, while the state directory of the debugger shows a session
+(also one whose end atc could not confirm; it removes none), while that directory cannot be read,
+while a program named `atc-dev` runs, while another run works on the same directory, and when its
+directory or a file in it is a link, holds a file that it did not make, or holds an `atc-dev` that
+its records do not name. `--uninstall` also refuses while `atc-dev` is gone but the extension that
+it installed is still in VS Code, since without `atc-dev` it cannot ask atc about sessions: it says
+how to put `atc-dev` back with `install.py` and then remove both. With neither `atc-dev` nor the
+extension, it removes the records and the lock that are left. It checks again right before it
+changes anything, but a debug session that starts after that check is not ruled out. There is no
+option to skip the checks. It ends no program.
+
+`installed.json` records an install once both atc and the extension were installed: commit,
+uncommitted changes, SHA-256 of `atc-dev`, versions, and protocols. `installing.json` marks one
+that has not ended; `--status` then says NOT COMPLETE, and running `install.py` again finishes it.
+A failed build, VSIX, or `code` lookup changes nothing; a failure after `atc-dev` was replaced says
+so and what was changed.
+
+`install_check.py` checks all of this on macOS in isolated directories: a copy of the checkout in a
+git repository of its own, its own build, state, `atc-dev` directory, and VS Code profile
+(`--extensions-dir`, `--user-data-dir`), failures made from outside, and a comparison of the user's
+atc, shell files, VS Code settings and extensions before and after (`python3 -B
+tools/debugger-check/install_check.py`, about 4 minutes, the first time longer).
+
 ## macOS
 
 Requires the Command Line Tools and Developer mode. `vscode.py` also needs VS Code.
@@ -15,7 +56,41 @@ python3 -B tools/debugger-check/check.py            # about 6 minutes
 python3 -B tools/debugger-check/vscode.py           # about 2 minutes, opens windows
 python3 -B tools/debugger-check/check.py --list
 python3 -B tools/debugger-check/vscode.py --images /tmp/images debug_in_the_window
+python3 -B tools/debugger-check/vscode.py --installed --atc ~/.local/share/atc-dev/atc-dev debug_in_the_window
 ```
+
+`--installed` installs the extension in each window's isolated profile from a VSIX (`vsix.py`), as a
+user has it, instead of loading it for development.
+
+Some checks run only when they are named (DBG3_DESIGN.md 7.2 and 7.3):
+
+- `vscode.py stop_right_after_the_launch` (S-R): Stop `d` ms after VS Code sends `launch`
+  (`--delays`, `--rounds`). Each round is told apart as Stop first, go first, or 判定不能.
+- `vscode.py stop_while_macos_asks_then_answer` and `..._then_cancel` (S-G, S-H), and `check.py`
+  `r_b_...` to `r_j_...` (R-B to R-J; `check.py --list` names them): by hand, with Developer mode
+  disabled, while macOS asks for the password. The person answers or cancels the dialog when asked
+  in the terminal. They refuse to start while Developer mode is enabled. R-C and R-F leave a session
+  whose end cannot be confirmed: its directory is kept, and named, until the system restarts.
+  S-H lets its directory go only once all that it checks has passed, and S-G only once its next
+  start has ended as well; until then a failure keeps it. `--report` keeps what they observed.
+
+`python3 -B tools/debugger-check/keep_check.py` checks that last rule for S-G and S-H without the
+dialog, VS Code, or a debug session: it runs them, alone and several in a row, through `vscode.py`'s
+runner with stand-ins and lets one step fail at a time. It also checks that Ctrl+C at a question
+ends the run as Ctrl+C: no line for that check, no next check, and its directory kept.
+
+The session files are watched from outside (`SessionObserver` in `common.py`): each change is an
+interval between two looks, and a `go` with `proceed: true` and the removal of the `disconnecting`
+notice that are closer than that are reported as 判定不能 rather than put in an order. A notice can
+come and go between two looks unseen; with no `disconnecting` seen, such a `go` is 判定不能 as well.
+A `go` that was never seen counts as none (Stop first): atc removes a `go` only with the whole
+session directory, and a Stop-first round must also show that atc did not start the program (no
+"started (process" and no program output). atc itself has nothing for the checks.
+
+**F-1 (DBG3_DESIGN.md 12.6).** If LLDB starts the program only after atc has ended (a third Ctrl+C
+during a slow start, as R-J does), LLDB's `posix_spawn` waits in the kernel for a reader of the
+program's output pipes. `ps` (also these checks, which use it) and the adapter host's `kill` wait as
+well until lldb-dap is killed. R-J asks before it runs.
 
 ## Windows
 
@@ -57,11 +132,15 @@ nothing is left.
 
 | File | Role |
 | --- | --- |
+| `install.py` | Personal install, update, `--status`, and `--uninstall` (above) |
+| `install_check.py` | macOS: `install.py` in isolated directories, with failures made from outside |
+| `keep_check.py` | When S-G and S-H of `vscode.py` keep their directory, and how its runner ends on Ctrl+C, with stand-ins for the dialog, the window, and the session |
+| `vsix.py` | Packs `extensions/vscode` (or the driver) as a VSIX, for `install.py` and `vscode.py --installed` |
 | `check.py` | macOS: the real command, adapter host, launch hook, guard, and `lldb-dap`, with a stand-in for the editor. Normal sessions, Restart, every way to end, and failures |
 | `vscode.py` | The same with the extension in a real VS Code window. On Windows: GDB, Restart and its gap, every way to end of DBG1_WINDOWS_SPEC.md 2, the integrated terminal, an extension host that VS Code starts again, several windows, and measurements |
-| `common.py` | The isolated Contest, processes, and the stand-in, which uses the configuration of `extensions/vscode/lib/adapters.js` |
+| `common.py` | The isolated Contest, processes, and the stand-in, which uses the configuration of `extensions/vscode/lib/adapters.js`. The observer of session files (`SessionObserver`, `classify_stop`) and the prompts of the checks by hand |
 | `winproc.py` | Windows: the process table with start times, the job of the run, and ending, pausing, or looking at one process of it |
-| `driver/` | A development extension that presses VS Code's buttons for `vscode.py` and logs what VS Code does with debug adapters |
+| `driver/` | A development extension that presses VS Code's buttons for `vscode.py` (also Stop a given time after a request, `stopAfter`) and logs what VS Code does with debug adapters |
 | `cdp.js` | Reads and photographs the isolated window through its debugging port on `127.0.0.1` |
 | `sources/` | The debugged programs (on Windows also `spawn_windows.cpp`, `crash.cpp`, `spin.cpp`, and `stdio_probe.cpp`, a stand-in for atc that records the standard handles that VS Code gives the adapter host) |
 

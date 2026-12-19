@@ -191,6 +191,9 @@ class Place:
 
     def __init__(self, atc, flags=None, compiler=None):
         self.atc = os.path.realpath(atc)
+        # Set by a check whose session could not be confirmed to have ended: its files stay until
+        # the system restarts (INVARIANTS.md 12).
+        self.keep = False
         self.root = os.path.realpath(tempfile.mkdtemp(prefix="adc-"))
         # GDB and the compiler get only ASCII paths on Windows (DBG1_WINDOWS_SPEC.md 16.5).
         self.workspace = os.path.join(self.root, "work space" if WINDOWS else "work 日本語")
@@ -277,7 +280,10 @@ class Place:
                 close()
         self.watcher.kill_all()
         self.watcher.close()
-        shutil.rmtree(self.root, ignore_errors=True)
+        if self.keep:
+            print("kept until the system restarts: " + self.root, flush=True)
+        else:
+            shutil.rmtree(self.root, ignore_errors=True)
 
 
 def marker(path, name):
@@ -552,6 +558,172 @@ class Window:
                 self.adapter.stdin.close()
             with contextlib.suppress(subprocess.TimeoutExpired):
                 self.adapter.wait(10)
+
+
+# ---------------------------------------------------------------- watching a session from outside
+
+class SessionObserver:
+    """Watches the files of every session in a state directory from outside, in a thread of its
+    own: when each file of a session directory, `gen/`, and `status/` was first and last seen, and
+    what it held. atc is not changed for it.
+
+    A time is an interval: from the start of the last look that did not see the change to the end
+    of the first one that did. Two changes whose intervals overlap cannot be put in order, and
+    what was there for less than a look can be missed altogether: `order` and `classify_stop` say
+    so (判定不能) rather than guess. The owner looks every 20 ms; that alone orders nothing."""
+
+    def __init__(self, state, interval=0.002):
+        self.sessions = os.path.join(state, "sessions")
+        self.interval = interval
+        self.entries = {}
+        self.looks = 0
+        self.longest = 0.0
+        self.lock = threading.Lock()
+        self.stopped = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _list(self):
+        found = set()
+        with contextlib.suppress(OSError):
+            for session in os.listdir(self.sessions):
+                found.add(session + "/")
+                for part in ("", "gen", "status"):
+                    with contextlib.suppress(OSError):
+                        for name in os.listdir(os.path.join(self.sessions, session, part)):
+                            if not name.startswith(".") and not name.endswith(".tmp"):
+                                found.add("/".join(filter(None, (session, part, name))))
+        return found
+
+    def _read(self, name):
+        if not name.endswith(".json"):
+            return None
+        with contextlib.suppress(OSError, ValueError):
+            with open(os.path.join(self.sessions, name), encoding="utf-8") as file:
+                return json.load(file)
+        return None
+
+    def _run(self):
+        seen, previous = set(), time.monotonic()
+        while not self.stopped.is_set():
+            began = time.monotonic()
+            found = self._list()
+            ended = time.monotonic()
+            with self.lock:
+                self.looks += 1
+                self.longest = max(self.longest, ended - previous)
+                for name in found - seen:
+                    self.entries.setdefault(name, []).append(
+                        {"appeared": (previous, ended), "gone": None, "content": self._read(name)})
+                for name in seen - found:
+                    self.entries[name][-1]["gone"] = (previous, ended)
+                for name in found & seen:
+                    entry = self.entries[name][-1]
+                    if entry["content"] is None and name.endswith(".json"):
+                        entry["content"] = self._read(name)
+            seen, previous = found, began
+            time.sleep(self.interval)
+
+    def of(self, session):
+        """{name within the session: [entries]} of one session."""
+        with self.lock:
+            return {name[len(session) + 1:]: [dict(entry) for entry in entries]
+                    for name, entries in self.entries.items() if name.startswith(session + "/")}
+
+    def latest(self):
+        with self.lock:
+            names = [(entries[0]["appeared"][1], name[:-1]) for name, entries in self.entries.items()
+                     if name.endswith("/")]
+        return max(names)[1] if names else None
+
+    def close(self):
+        self.stopped.set()
+        self.thread.join()
+
+
+def order(first, second):
+    """Whether the change at interval `first` came before the one at `second`: True, False, or None
+    when the intervals overlap."""
+    if first[1] < second[0]:
+        return True
+    if second[1] < first[0]:
+        return False
+    return None
+
+
+def classify_stop(files):
+    """How a session ended that the editor stopped while the program was started, from what
+    `SessionObserver.of` saw: ("stop first" | "go first" | "violation" | "判定不能", why).
+
+    The owner reads a notice and removes it in one step, before it decides on the launch hook's
+    record (DBG2_DESIGN.md 17.3), so the removal of `disconnecting` is when the owner knew of the
+    Stop at the latest. A `go` with `proceed: true` that appeared after that is a violation; one
+    that appeared before is the normal Stop of a running program."""
+    gos = [(name, entry) for name, entries in files.items() if re.fullmatch(r"gen/\d+\.go\.json", name)
+           for entry in entries]
+    if any(entry["content"] is None for _, entry in gos):
+        return "判定不能", "a go file was not read"
+    proceeding = [entry for _, entry in gos if entry["content"].get("proceed") is True]
+    if not proceeding:
+        return "stop first", "no go" if not gos else "go with proceed: false"
+    go = proceeding[0]
+    notices = [entry for name, entries in files.items() if name.startswith("status/") for entry in entries]
+    stops = [entry for entry in notices if (entry["content"] or {}).get("event") == "disconnecting"]
+    unread = [entry for entry in notices if entry["content"] is None]
+    if not stops and not unread:
+        return "判定不能", "no notice of disconnecting was seen"
+    for entry in stops + unread:
+        if entry["gone"] and order(entry["gone"], go["appeared"]) is True:
+            if entry in stops:
+                return "violation", "go with proceed: true appeared after the owner removed disconnecting"
+            return "判定不能", "a notice that was not read was removed before the go"
+    if stops and all(entry["gone"] is None or order(go["appeared"], entry["gone"]) is True for entry in stops) \
+            and not unread:
+        return "go first", "go with proceed: true before the owner read disconnecting"
+    return "判定不能", "the go and the removal of disconnecting were closer than a look"
+
+
+def observation(observer, place, cli, began, pattern=""):
+    """What a check of DBG3_DESIGN.md 7.2 and 7.3 records: the output, the exit code, the time, the
+    files of the last session with their intervals in milliseconds from `began`, and what of the
+    run still runs."""
+    session = observer.latest()
+
+    def since(interval):
+        return None if interval is None else [round((at - began) * 1000, 1) for at in interval]
+
+    files = observer.of(session) if session else {}
+    return {"code": cli.process.returncode, "seconds": round(time.monotonic() - began, 1), "stdout": cli.stdout(),
+            "stderr": cli.stderr(), "session": session, "looks": observer.looks,
+            "longest look (ms)": round(observer.longest * 1000, 1),
+            "files": {name: [{"appeared": since(entry["appeared"]), "gone": since(entry["gone"]),
+                              "content": entry["content"]} for entry in entries]
+                      for name, entries in sorted(files.items())},
+            "stop": classify_stop(files) if files else None,
+            "running": sorted(place.watcher.alive(pattern).values()),
+            "zombies": sorted(place.watcher.zombies().values()),
+            "programs": programs_of(place)}
+
+
+def programs_of(place):
+    """Every process, of the run or not, whose program is one that a session of `place` built. Only
+    seen, never taken for a proof that nothing runs (DBG3_DESIGN.md 7.2)."""
+    sessions = os.path.join(place.state, "sessions") + os.sep
+    return sorted("%d %s%s" % (key[0], command, " (ended)" if ended else "")
+                  for key, (_, command, ended) in processes().items()
+                  if command.startswith(sessions) and os.sep + "program" + os.sep in command)
+
+
+def developer_mode():
+    """Whether macOS lets the debugger attach without asking for a password (`DevToolsSecurity`)."""
+    output = subprocess.run(["/usr/sbin/DevToolsSecurity", "-status"], capture_output=True, text=True).stdout
+    return "enabled" in output
+
+
+def ask(question):
+    """Waits for the person who runs a check by hand. Returns their answer and when it came."""
+    answer = input("\n>>> %s\n>>> Enter (or type \"no\" and Enter): " % question).strip().lower()
+    return answer, time.monotonic()
 
 
 def publish(path, value):

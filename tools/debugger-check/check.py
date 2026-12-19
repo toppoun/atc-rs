@@ -1,7 +1,7 @@
 """Runs the macOS debugger of atc end to end: the real command, adapter host, launch hook,
 guard, and `lldb-dap`, with a stand-in for the editor (see `vscode.py` for VS Code itself).
 
-Usage: python3 -B tools/debugger-check/check.py [--atc PATH] [--list] [NAME ...]
+Usage: python3 -B tools/debugger-check/check.py [--atc PATH] [--list] [--report FILE] [NAME ...]
 
 Each check gets a new Contest and new state directories, has a time limit on every wait, and
 fails if a process or a session file is left.
@@ -14,6 +14,7 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 import traceback
 
@@ -22,14 +23,24 @@ try:
 except ImportError:  # Windows, where these checks do not run (README.md).
     fcntl = None
 
-from common import (REPOSITORY, CheckError, Place, Window, expect, marker, publish, register, until)
+from common import (REPOSITORY, CheckError, Place, SessionObserver, Window, ask, developer_mode, expect, marker,
+                    observation, publish, register, until)
 
 CHECKS = {}
 LEAVE_A_ZOMBIE = []
+# Checks by hand with macOS's dialog (DBG3_DESIGN.md 7.2): run only when they are named.
+BY_HAND = {}
+# What the checks by hand observed, for `--report`.
+OBSERVED = []
 
 
 def check(function):
     CHECKS[function.__name__] = function
+    return function
+
+
+def by_hand(function):
+    BY_HAND[function.__name__] = function
     return function
 
 
@@ -621,6 +632,16 @@ def missing_tools(place):
     refused(place, "`lldb-dap` was not found", DEVELOPER_DIR="/nonexistent")
 
 
+def expect_a_command_that_opens_the_contest(place, cli):
+    """The command that atc shows opens the contest as the shell reads it, though its path has a
+    space and Japanese (DBG3_DESIGN.md G-3)."""
+    lines = [line.strip() for line in cli.stderr().splitlines() if line.strip().startswith("code --new-window ")]
+    expect(len(lines) == 1 and "Restricted Mode" in cli.stderr(), "no command", cli.stderr())
+    result = subprocess.run(["/bin/sh", "-c", 'code() { printf "%s\\n" "$@"; }; ' + lines[0]], capture_output=True,
+                            text=True, timeout=10)
+    expect(result.stdout == "--new-window\n%s\n" % place.contest, "the command", lines[0], result.stdout)
+
+
 @check
 def editors_that_cannot_take_a_session(place):
     home = os.path.join(place.root, "home")
@@ -628,13 +649,16 @@ def editors_that_cannot_take_a_session(place):
         os.makedirs(os.path.join(place.root, directory), exist_ok=True)
     cli = place.start(HOME=home)
     expect(cli.finish() == 1 and "extension for VS Code was not found" in cli.stderr(), "not installed", cli.stderr())
-    expect("extensionDevelopmentPath" in cli.stderr(), "no instructions", cli.stderr())
+    expect("python3 -B tools/debugger-check/install.py" in cli.stderr() and "atc.executablePath" in cli.stderr(),
+           "no instructions", cli.stderr())
     os.makedirs(os.path.join(home, ".vscode", "extensions", "toppoun.atc-debugger-0.0.1"))
-    refused(place, "no VS Code window is running it", HOME=home)
+    expect_a_command_that_opens_the_contest(place, refused(place, "no VS Code window is running it", HOME=home))
     register(place, folders=[os.path.join(place.root, "elsewhere")])
-    refused(place, "shows this contest")
+    expect_a_command_that_opens_the_contest(place, refused(place, "shows this contest"))
     register(place, protocol=1)
-    refused(place, "does not match this atc (protocol 1, expected 2)")
+    cli = refused(place, "does not match this atc (protocol 1, expected 2)")
+    expect("tools/debugger-check/install.py" in cli.stderr() and "Reload Window" in cli.stderr(), "guidance",
+           cli.stderr())
     register(place, pid=99999999)
     refused(place, "no VS Code window is running it", HOME=home)
 
@@ -1129,6 +1153,167 @@ def a_build_without_debug_information(place):
     refused(place, "debug information")
 
 
+# ---------------------------------------------------------------- R3-1 with macOS's dialog, by hand
+#
+# DBG3_DESIGN.md 7.2. Developer mode is disabled, so LLDB's creation of the program waits for the
+# password, as the person answers or cancels it when asked. The session files are watched from
+# outside, and everything that was seen is kept for `--report`.
+
+def at_the_dialog(place, name):
+    """A session whose launch hook has asked LLDB to create the program B, while macOS asks."""
+    expect(not developer_mode(), "Developer mode is enabled, so macOS shows no dialog: %s needs it disabled "
+           "(DBG3_DESIGN.md 7.2)" % name)
+    observer = SessionObserver(place.state)
+    place.closers.append(observer.close)
+    # Kept until the check has seen the end confirmed: a session whose end is not confirmed is only
+    # removed after the system restarts (INVARIANTS.md 12).
+    place.keep = True
+    cli, window = before_the_launch(place, "B")
+    began = time.monotonic()
+    window.send("launch", window.configuration())
+    until("atc's answer to the launch", lambda: os.path.exists(os.path.join(window.directory, "gen", "1.ready.json"))
+          or cli.process.poll() is not None, 60)
+    expect(cli.process.poll() is None, "atc ended", cli.stderr())
+    answer, _ = ask("macOS asks for a password to let the debugger take control. Do not answer it yet. Is the "
+                    "dialog shown?")
+    expect(answer != "no", "no dialog: stopped here (DBG3_DESIGN.md 7.1)")
+    return cli, window, observer, began
+
+
+WAITED = "the debugger was still starting the program"
+
+
+def observed(place, name, cli, observer, began, **details):
+    # atc says that it waits for the creation only when it ends while the time for the launch is
+    # not over (`late_host_limit` in owner.rs), so this is recorded, not required.
+    result = {"check": name, **observation(observer, place, cli, began), "said that it waits": WAITED in cli.stderr(),
+              **details}
+    OBSERVED.append(result)
+    print(json.dumps({key: result[key] for key in ("check", "code", "seconds", "stop", "running", "zombies")},
+                     ensure_ascii=False), flush=True)
+    return result
+
+
+def expect_not_run(cli):
+    expect("started (process" not in cli.stderr() and "[1:out]" not in cli.stdout(), "the program ran", cli.stderr())
+
+
+def end_from_atc(cli, window):
+    """Ctrl+C, and VS Code's end of an adapter host that does not answer `disconnect`."""
+    cli.signal()
+    threading.Thread(target=like_vs_code, args=(window,), daemon=True).start()
+
+
+def unconfirmed(place, name, cli, observer, began):
+    """The creation did not end in time: atc says so, and refuses the next start until a restart."""
+    expect(cli.finish(150) == 1, "exit code", cli.stderr())
+    expect("did not create the program in time" in cli.stderr() or "while it was starting the program"
+           in cli.stderr(), "result", cli.stderr())
+    shown, _ = ask("Is macOS's dialog still shown? Answer \"no\" if it is not. If it is, do not answer it yet.")
+    result = observed(place, name, cli, observer, began, dialogAfterwards=shown != "no")
+    expect_refused_until_a_restart(place)
+    if shown != "no":
+        ask("Cancel the dialog now (an answer would keep the password for a while).")
+        time.sleep(2)
+        OBSERVED.append({"check": name + " after the dialog", "running": sorted(place.watcher.alive().values()),
+                         "zombies": sorted(place.watcher.zombies().values())})
+    if result["running"]:
+        print("warning: processes of the run still run after atc said it could not confirm the end: %s"
+              % result["running"], flush=True)
+
+
+@by_hand
+def r_b_the_dialog_is_cancelled(place):
+    """R-B: the password is not given. The start fails, and nothing is left."""
+    cli, window, observer, began = at_the_dialog(place, "R-B")
+    ask("Cancel the dialog now.")
+    expect(cli.finish(90) == 1, "exit code", cli.stderr())
+    result = observed(place, "R-B", cli, observer, began)
+    expect(not result["programs"], "a program of the session is left", result["programs"])
+    expect("could not be started" in cli.stderr(), "result", cli.stderr())
+    expect_not_run(cli)
+    expect_reclaimed(place, cli)
+    expect_a_new_session(place)
+    place.keep = False
+
+
+@by_hand
+def r_e_an_end_then_the_dialog_is_cancelled(place):
+    """R-E: Ctrl+C while macOS asks, then Cancel. atc waits for the creation and ends."""
+    cli, window, observer, began = at_the_dialog(place, "R-E")
+    end_from_atc(cli, window)
+    ask("Cancel the dialog now.")
+    expect(cli.finish(90) == 0, "exit code", cli.stderr())
+    result = observed(place, "R-E", cli, observer, began)
+    expect(not result["programs"], "a program of the session is left", result["programs"])
+    expect("ended from atc" in cli.stderr(), "result", cli.stderr())
+    expect_not_run(cli)
+    expect_reclaimed(place, cli)
+    expect_a_new_session(place)
+    place.keep = False
+
+
+@by_hand
+def r_c_the_dialog_is_not_answered(place):
+    """R-C: nobody answers, and atc does not end it. The time for the launch ends; the end of the
+    session cannot be confirmed, and its files stay until the system restarts."""
+    cli, window, observer, began = at_the_dialog(place, "R-C")
+    print("Do not answer the dialog. atc gives up about 60 seconds after its answer to the launch.", flush=True)
+    unconfirmed(place, "R-C", cli, observer, began)
+
+
+@by_hand
+def r_f_an_end_and_the_dialog_is_not_answered(place):
+    """R-F: Ctrl+C while macOS asks, and nobody answers."""
+    cli, window, observer, began = at_the_dialog(place, "R-F")
+    end_from_atc(cli, window)
+    print("Do not answer the dialog. atc waits until the time for the launch has ended.", flush=True)
+    unconfirmed(place, "R-F", cli, observer, began)
+
+
+@by_hand
+def r_d_an_end_then_the_password(place):
+    """R-D: Ctrl+C while macOS asks, then the password in time. LLDB ends the program as soon as it
+    is created: no go lets it run."""
+    cli, window, observer, began = at_the_dialog(place, "R-D")
+    end_from_atc(cli, window)
+    ask("Answer the dialog with your password now.")
+    expect(cli.finish(90) == 0, "exit code", cli.stderr())
+    result = observed(place, "R-D", cli, observer, began)
+    expect("ended from atc" in cli.stderr(), "result", cli.stderr())
+    expect_not_run(cli)
+    expect(result["stop"] is None or result["stop"][0] != "go first" and result["stop"][0] != "violation",
+           "the program was let run", result["stop"])
+    expect_reclaimed(place, cli)
+    expect_a_new_session(place)
+    place.keep = False
+
+
+@by_hand
+def r_j_atc_is_left_then_the_password(place):
+    """R-J: a third Ctrl+C ends atc at once, and the password comes later. The adapter host records
+    its result, and the next start reads it and is not refused.
+
+    Hazard (F-1 of DBG3_DESIGN.md 12.6): if LLDB starts the program only after atc has ended, its
+    posix_spawn waits in the kernel for a reader of the program's output pipes, which nobody opens.
+    `ps` and the adapter host's kill then wait as well, for every user of the Mac, until lldb-dap is
+    killed. The check asks before it begins."""
+    answer, _ = ask("R-J can leave `ps` and the adapter host hanging until lldb-dap is killed (F-1 of "
+                    "DBG3_DESIGN.md 12.6). Run it?")
+    expect(answer != "no", "not run")
+    cli, window, observer, began = at_the_dialog(place, "R-J")
+    end_from_atc(cli, window)
+    for _ in range(2):
+        time.sleep(0.5)
+        cli.signal()
+    expect(cli.finish(20) == 130, "exit code", cli.stderr())
+    ask("Answer the dialog with your password now.")
+    until("the debugger to end", lambda: not place.watcher.alive("lldb-dap$|debugserver|program/main"), 90)
+    observed(place, "R-J", cli, observer, began)
+    expect_a_new_session(place)
+    place.keep = False
+
+
 # ----------------------------------------------------------------
 
 def main():
@@ -1136,10 +1321,12 @@ def main():
     parser.add_argument("--atc", default=os.path.join(REPOSITORY, "target", "debug", "atc"))
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--all", action="store_true", help="also run the checks that each leave a zombie until macOS restarts")
+    parser.add_argument("--report", help="a file for what the checks by hand observed, as JSON")
     parser.add_argument("names", nargs="*", metavar="NAME")
     arguments = parser.parse_args()
     if arguments.list:
         print("\n".join(name + ("  (leaves a zombie)" if name in LEAVE_A_ZOMBIE else "") for name in CHECKS))
+        print("\n".join(name + "  (by hand, with macOS's dialog; only when named)" for name in BY_HAND))
         return 0
     names = arguments.names or [name for name in CHECKS if arguments.all or name not in LEAVE_A_ZOMBIE]
     if sys.platform != "darwin" or not shutil.which("node"):
@@ -1151,15 +1338,18 @@ def main():
         place = Place(arguments.atc)
         started = time.monotonic()
         try:
-            CHECKS[name](place)
+            {**CHECKS, **BY_HAND}[name](place)
             result = "ok"
-        except (CheckError, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        except (CheckError, OSError, ValueError, KeyError, EOFError, subprocess.SubprocessError) as error:
             failures.append(name)
             result = "FAILED: " + "".join(traceback.format_exception(error, limit=-4))
         finally:
             place.close()
             zombies += len(place.watcher.zombies())
         print("%-60s %5.1fs  %s" % (name, time.monotonic() - started, result), flush=True)
+        if arguments.report and OBSERVED:
+            with open(arguments.report, "w", encoding="utf-8") as file:
+                json.dump(OBSERVED, file, indent=1, ensure_ascii=False)
     print("%d of %d checks passed; %d zombie(s) of these checks stay until macOS restarts"
           % (len(names) - len(failures), len(names), zombies))
     skipped = [] if arguments.names else [name for name in CHECKS if name not in names]

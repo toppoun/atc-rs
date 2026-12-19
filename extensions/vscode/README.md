@@ -7,8 +7,29 @@ On Windows atc debugs C++ with GDB. The checks with a real VS Code were done in 
 (`docs/internal/debugger/DBG1_WF_WINDOWS_RESULTS.md`), with a build of atc that chose GDB before the
 repository did; the limits that remain are in `docs/internal/debugger/DBG1_WINDOWS_SPEC.md` 19.
 
-To use it from a copy of this repository, open the Workspace or the Contest directory with the
-extension loaded, set breakpoints, and start a session from a terminal:
+For everyday use, install it together with the atc of the same checkout. In the root of a copy of
+this repository:
+
+```sh
+python3 -B tools/debugger-check/install.py               # install, or update after git pull
+python3 -B tools/debugger-check/install.py --status      # what is installed
+python3 -B tools/debugger-check/install.py --uninstall   # remove it again
+```
+
+(On Windows: `python -B tools\debugger-check\install.py`.) It builds atc in release as `atc-dev` in
+a directory of its own (macOS `~/.local/share/atc-dev`, Windows `%LOCALAPPDATA%\atc-dev`) and installs
+the extension in VS Code's default profile. The stable `atc` stays as it is. Then, once, set
+`atc.executablePath` in the VS Code user settings to the path of `atc-dev` that it prints; after each
+install, reload the VS Code windows (Developer: Reload Window). Quit `atc-dev` and VS Code before an
+update. Open the Workspace or the Contest directory in VS Code (a trusted folder: the extension does
+not run in Restricted Mode), set breakpoints, and start a session from a terminal in the Contest:
+
+```sh
+~/.local/share/atc-dev/atc-dev debugger start A --sample 1
+```
+
+`tools/debugger-check/README.md` says what the script refuses and why. For development of the
+extension itself, load it from the checkout instead, with an atc of the same checkout:
 
 ```sh
 code --extensionDevelopmentPath="$PWD/extensions/vscode" <contest directory>
