@@ -2411,6 +2411,11 @@ mod tests {
                 vec![event(KeyCode::Char('q'))],
             ],
         );
+        // `p` opens the input only once the stored state is known.
+        terminal.authentication_frame_wait = Some((
+            "Status   Not configured",
+            Instant::now() + Duration::from_secs(5),
+        ));
 
         assert_eq!(
             run_with_terminal_and_paths(
@@ -2525,29 +2530,8 @@ mod tests {
             return;
         }
         let paths = HomeActionPaths::for_test(temp.path().join("config.toml"), cookie);
-        let mut state = GlobalHomeState::new(temp.path().to_path_buf());
-        let mut terminal = ScriptedGlobalTerminal::new(
-            100,
-            30,
-            [
-                vec![event(KeyCode::Char('a'))],
-                vec![],
-                vec![event(KeyCode::Escape)],
-                vec![event(KeyCode::Char('q'))],
-            ],
-        );
+        let terminal = run_authentication_status_fixture(temp.path(), &paths, "Status   Invalid");
 
-        assert_eq!(
-            run_with_terminal_and_paths(
-                &mut terminal,
-                &mut state,
-                &paths,
-                Err("Registry unavailable in this test")
-            )
-            .unwrap(),
-            GlobalHomeExit::Quit
-        );
-        assert!(terminal.editor_targets.is_empty());
         assert!(
             terminal
                 .frames

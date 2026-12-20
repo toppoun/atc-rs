@@ -1171,6 +1171,7 @@ mod tests {
         targets: Vec<PathBuf>,
         editor_file_contents: Option<String>,
         reads: usize,
+        authentication_frame_wait: Option<(&'static str, std::time::Instant)>,
     }
 
     impl ScriptedHomeTerminal {
@@ -1182,6 +1183,7 @@ mod tests {
                 targets: Vec::new(),
                 editor_file_contents: None,
                 reads: 0,
+                authentication_frame_wait: None,
             }
         }
     }
@@ -1210,6 +1212,30 @@ mod tests {
             let Some(batch) = self.batches.pop_front() else {
                 return Err(io::Error::other("scripted Workspace Home input exhausted"));
             };
+            if batch.is_empty()
+                && let Some((expected, deadline)) = self.authentication_frame_wait
+            {
+                if self
+                    .frames
+                    .last()
+                    .is_some_and(|frame| frame.contains(expected))
+                {
+                    self.authentication_frame_wait = None;
+                } else if std::time::Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "Workspace Home did not render {expected:?} within 5 seconds ({} frames drawn)",
+                            self.frames.len()
+                        ),
+                    ));
+                } else {
+                    // Keep the next input queued while the production loop polls the worker.
+                    self.batches.push_front(batch);
+                    std::thread::yield_now();
+                }
+                return Ok(false);
+            }
             self.active_batch = batch;
             if self.active_batch.is_empty() {
                 std::thread::sleep(wait.min(Duration::from_millis(10)));
@@ -1866,6 +1892,11 @@ mod tests {
                 KeyEventKind::Press,
             ))],
         ]);
+        // `p` opens the input only once the stored state is known.
+        terminal.authentication_frame_wait = Some((
+            "Status   Not configured",
+            std::time::Instant::now() + Duration::from_secs(5),
+        ));
         let mut submissions = SubmissionHub::new();
         let mut resolve =
             |_: &str| ContestSwitchResolution::rejected(None, "enter a contest".into());
