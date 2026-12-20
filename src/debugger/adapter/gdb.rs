@@ -6,7 +6,8 @@
 //! one, whatever `PATH` the editor has. A request never names it. The record also tells the checked
 //! file from another one at that path ([`FileStamp`]): a host that finds GDB replaced or changed,
 //! as an update of MSYS2 during a session does, starts nothing (R-2 of DBG1_WD_REVIEW_R1.md). That
-//! is about `gdb.exe` alone, not the libraries and Python files that it loads.
+//! is about `gdb.exe` alone, not the libraries and Python files that it loads, and its contents are
+//! not compared.
 //!
 //! The version alone decides nothing about safety. A GDB without a debug adapter (before 14) or
 //! without what the launch hook needs is refused. One that has all of it but is not the version that
@@ -87,8 +88,9 @@ pub(in crate::debugger) struct GdbRecord {
     pub(in crate::debugger) file: FileStamp,
 }
 
-/// What tells one file from another one at the same path: replacing a file or writing to it
-/// changes at least one of these.
+/// What is compared to notice that the file at a path was replaced or changed. Another value says
+/// that it was. The same values do not prove the same contents, which are not compared: a file that
+/// was written to may keep its size and its last write time (DBG1_WINDOWS_SPEC.md 18.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::debugger) struct FileStamp {
@@ -464,9 +466,10 @@ pub(in crate::debugger) fn path_with(directory: &Path) -> std::io::Result<OsStri
     std::env::join_paths(directories).map_err(std::io::Error::other)
 }
 
-/// The recorded program, if it is still the regular file named `gdb.exe` that the owner checked, at
-/// a path whose form for tools is unchanged. The file comes open so that it stays that one until a
-/// process of it was made: then the handle can go, and an update may replace the file again.
+/// The recorded program, if it is still a regular file named `gdb.exe` with the recorded
+/// [`FileStamp`], at a path whose form for tools is unchanged. The file comes open so that it stays
+/// that one until a process of it was made: then the handle can go, and an update may replace the
+/// file again.
 pub(in crate::debugger) fn recorded_program(
     record: &GdbRecord,
 ) -> std::io::Result<(PathBuf, std::fs::File)> {
@@ -796,58 +799,154 @@ pub(in crate::debugger) mod tests {
         assert!(recorded_program(&record(&tool)).is_err());
     }
 
-    /// GDB that was replaced or written to after the owner checked it, as an update of MSYS2 during
-    /// a session does, is not started by a later host (R-2 of DBG1_WD_REVIEW_R1.md). The file that
-    /// was compared stays as it is until the host lets it go, after the process was made.
-    #[test]
-    fn a_gdb_that_changed_after_the_check_is_not_started() {
-        let temp = tempfile::tempdir().unwrap();
-        let program = temp.path().join(PROGRAM);
-        std::fs::write(&program, b"checked").unwrap();
-        let tool = tool_path::of_existing(&program).unwrap().unwrap();
-        let record = GdbRecord {
-            program: tool.clone(),
-            file: stamp(&open_unchanging(&tool).unwrap()).unwrap(),
-        };
-        let (_, held) = recorded_program(&record).unwrap();
-        // Nobody replaces, removes, or writes to it while the host holds it; others may read it.
-        let replacement = temp.path().join("new.exe");
-        std::fs::write(&replacement, b"updated").unwrap();
-        assert!(std::fs::rename(&replacement, &tool).is_err());
-        assert!(std::fs::remove_file(&tool).is_err());
-        assert!(std::fs::OpenOptions::new().write(true).open(&tool).is_err());
-        assert_eq!(std::fs::read(&tool).unwrap(), b"checked");
-        drop(held);
+    /// When the file of [`Checked`] was last written to, in seconds since the Unix epoch.
+    const WRITTEN: u64 = 1_700_000_000;
 
-        let refused = |what: &str| {
-            let error = recorded_program(&record).unwrap_err();
+    /// GDB as the owner checked it, in a directory of its own, and the record of it. It was last
+    /// written to long before, as an installed one is. The tests set every time that they need to be
+    /// the same or another one: Windows gives a write the time of a clock that moves in steps of some
+    /// milliseconds, so two writes in a test may have the same one.
+    struct Checked {
+        directory: tempfile::TempDir,
+        record: GdbRecord,
+    }
+
+    impl Checked {
+        fn new() -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            let program = directory.path().join(PROGRAM);
+            std::fs::write(&program, b"checked").unwrap();
+            set_written(&program, WRITTEN);
+            let program = tool_path::of_existing(&program).unwrap().unwrap();
+            let file = stamp(&open_unchanging(&program).unwrap()).unwrap();
+            let record = GdbRecord { program, file };
+            assert!(recorded_program(&record).is_ok());
+            Self { directory, record }
+        }
+
+        /// The file that is there now.
+        fn file(&self) -> FileStamp {
+            stamp(&open_unchanging(&self.record.program).unwrap()).unwrap()
+        }
+
+        #[track_caller]
+        fn assert_not_started(&self) {
+            let error = recorded_program(&self.record).unwrap_err();
             assert!(
                 error.to_string().contains("start a new debug session"),
-                "{what}: {error}"
+                "{error}"
             );
-        };
-        // Replaced by another file, also one with the same contents and time.
-        let modified = std::fs::metadata(&tool).unwrap().modified().unwrap();
-        std::fs::write(&replacement, b"checked").unwrap();
+        }
+    }
+
+    fn set_written(file: &Path, seconds: u64) {
+        let time = std::time::UNIX_EPOCH + Duration::from_secs(seconds);
         std::fs::File::options()
             .write(true)
-            .open(&replacement)
+            .open(file)
             .unwrap()
-            .set_modified(modified)
+            .set_modified(time)
             .unwrap();
-        std::fs::rename(&replacement, &tool).unwrap();
-        refused("replaced");
-        // Written to in place.
-        let record = GdbRecord {
-            program: tool.clone(),
-            file: stamp(&open_unchanging(&tool).unwrap()).unwrap(),
-        };
-        assert!(recorded_program(&record).is_ok());
-        std::fs::write(&tool, b"written").unwrap();
-        let error = recorded_program(&record).unwrap_err();
-        assert!(
-            error.to_string().contains("start a new debug session"),
-            "{error}"
+        assert_eq!(std::fs::metadata(file).unwrap().modified().unwrap(), time);
+    }
+
+    /// GDB that was written to after the owner checked it is not started by a later host (R-2 of
+    /// DBG1_WD_REVIEW_R1.md), also if its size is the same: the write itself gives it another time than the old one.
+    #[test]
+    fn a_gdb_that_changed_after_the_check_is_not_started() {
+        let gdb = Checked::new();
+        let checked = gdb.record.file;
+        std::fs::write(&gdb.record.program, b"written").unwrap();
+        let written = gdb.file();
+        assert_ne!(written.written, checked.written);
+        assert_eq!(
+            FileStamp {
+                written: checked.written,
+                ..written
+            },
+            checked
         );
+        gdb.assert_not_started();
+    }
+
+    #[test]
+    fn a_gdb_whose_size_alone_changed_is_not_started() {
+        let gdb = Checked::new();
+        std::fs::write(&gdb.record.program, b"checked more").unwrap();
+        set_written(&gdb.record.program, WRITTEN);
+        assert_eq!(
+            gdb.file(),
+            FileStamp {
+                size: 12,
+                ..gdb.record.file
+            }
+        );
+        gdb.assert_not_started();
+    }
+
+    #[test]
+    fn a_gdb_whose_time_alone_changed_is_not_started() {
+        let gdb = Checked::new();
+        set_written(&gdb.record.program, WRITTEN + 1);
+        assert_eq!(
+            gdb.file(),
+            FileStamp {
+                // In units of 100 ns.
+                written: gdb.record.file.written + 10_000_000,
+                ..gdb.record.file
+            }
+        );
+        gdb.assert_not_started();
+    }
+
+    /// GDB that was replaced, as an update of MSYS2 during a session does, is not started, even if
+    /// the other file has the same contents and time.
+    #[test]
+    fn another_gdb_with_the_same_contents_and_time_is_not_started() {
+        let gdb = Checked::new();
+        let checked = gdb.record.file;
+        let replacement = gdb.directory.path().join("new.exe");
+        std::fs::write(&replacement, b"checked").unwrap();
+        set_written(&replacement, WRITTEN);
+        std::fs::rename(&replacement, &gdb.record.program).unwrap();
+        let other = gdb.file();
+        assert_ne!(other.index, checked.index);
+        assert_eq!(
+            FileStamp {
+                index: checked.index,
+                ..other
+            },
+            checked
+        );
+        gdb.assert_not_started();
+
+        // A file with the same number on another volume is another one too. Only the record can say
+        // so here.
+        let mut gdb = Checked::new();
+        gdb.record.file.volume ^= 1;
+        gdb.assert_not_started();
+    }
+
+    /// The file that was compared stays as it is until the host lets it go, after the process was
+    /// made: nobody replaces, removes, or writes to it, and others may read it.
+    #[test]
+    fn the_gdb_that_was_compared_is_not_changed_until_it_is_let_go() {
+        let gdb = Checked::new();
+        let (program, held) = recorded_program(&gdb.record).unwrap();
+        let replacement = gdb.directory.path().join("new.exe");
+        std::fs::write(&replacement, b"updated").unwrap();
+        let write = || std::fs::OpenOptions::new().write(true).open(&program);
+        assert!(std::fs::rename(&replacement, &program).is_err());
+        assert!(std::fs::remove_file(&program).is_err());
+        assert!(write().is_err());
+        assert_eq!(std::fs::read(&program).unwrap(), b"checked");
+        assert_eq!(gdb.file(), gdb.record.file);
+
+        // It was the handle that refused them.
+        drop(held);
+        drop(write().unwrap());
+        std::fs::rename(&replacement, &program).unwrap();
+        assert_eq!(std::fs::read(&program).unwrap(), b"updated");
+        std::fs::remove_file(&program).unwrap();
     }
 }
