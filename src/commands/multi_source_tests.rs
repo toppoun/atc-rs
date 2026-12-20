@@ -26,23 +26,14 @@ const EXPECTED: &str = "expected output that no candidate prints\n";
 /// The run time limit of the Python programs in these tests, in seconds.
 ///
 /// These tests check which file runs, not the limit itself, which `RunnerConfig::default`
-/// sets to 2 seconds. On Windows CI the interpreter launch alone can take longer while
-/// other tests run in parallel; the program then times out, and the stdout the tests
-/// compare is never reported.
+/// sets to 2 seconds. A program that times out never reports the stdout the tests compare.
+/// The first start of the interpreter can take longer than any sensible limit, so it happens
+/// before, in `test_tools::python`.
 const RUN_TIMEOUT_SECONDS: f64 = 10.0;
 
 fn python() -> RunnerConfig {
-    let python = ["python3", "python"]
-        .into_iter()
-        .find(|name| {
-            std::process::Command::new(name)
-                .arg("--version")
-                .output()
-                .is_ok_and(|output| output.status.success())
-        })
-        .expect("multi-source executor tests require Python");
     RunnerConfig {
-        python: python.into(),
+        python: crate::test_tools::python().into(),
         timeout_seconds: RUN_TIMEOUT_SECONDS,
         ..RunnerConfig::default()
     }
@@ -242,14 +233,14 @@ fn each_requested_python_source_runs_its_own_file() {
 
 #[test]
 fn same_language_cpp_sources_build_separately() {
-    let Some(compiler) = super::tests::available_cpp_compiler() else {
+    let Some(compiler) = crate::test_tools::cpp_compiler() else {
         eprintln!("skipped: no C++ compiler");
         return;
     };
     let temp = tempfile::tempdir().unwrap();
     let problems = contest(temp.path(), &["A"]);
     let config = RunnerConfig {
-        cpp_compiler: compiler,
+        cpp_compiler: compiler.into(),
         compile_timeout_seconds: 60.0,
         ..RunnerConfig::default()
     };

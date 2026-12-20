@@ -34,6 +34,8 @@ mod settings_store;
 mod source_name;
 mod stress;
 mod template;
+#[cfg(test)]
+mod test_tools;
 mod tui;
 mod ui;
 mod user_config_fs;

@@ -397,16 +397,7 @@ mod tests {
             destination,
             &contest,
             &RunnerConfig {
-                python: ["python3", "python"]
-                    .into_iter()
-                    .find(|python| {
-                        std::process::Command::new(python)
-                            .arg("--version")
-                            .output()
-                            .is_ok_and(|output| output.status.success())
-                    })
-                    .expect("watch test requires Python")
-                    .into(),
+                python: crate::test_tools::python().into(),
                 ..RunnerConfig::default()
             },
             vec![a.clone(), b.clone()],
@@ -536,7 +527,7 @@ mod tests {
 
     #[test]
     fn watch_reports_diagnostics_only_for_the_recompile_that_produced_them() {
-        let Some(cpp_compiler) = crate::commands::tests::available_cpp_compiler() else {
+        let Some(cpp_compiler) = crate::test_tools::cpp_compiler() else {
             return;
         };
         let temp = tempfile::tempdir().unwrap();
@@ -556,7 +547,7 @@ mod tests {
         let contest = contest(vec![problem]);
         workspace::save_metadata(destination, &contest).unwrap();
         let runner = RunnerConfig {
-            cpp_compiler,
+            cpp_compiler: cpp_compiler.into(),
             compile_timeout_seconds: 60.0,
             timeout_seconds: 15.0,
             ..RunnerConfig::default()
@@ -703,15 +694,7 @@ mod tests {
 
     #[test]
     fn plain_watch_tests_the_saved_file_itself() {
-        let python = ["python3", "python"]
-            .into_iter()
-            .find(|python| {
-                std::process::Command::new(python)
-                    .arg("--version")
-                    .output()
-                    .is_ok_and(|output| output.status.success())
-            })
-            .expect("watch test requires Python");
+        let python = crate::test_tools::python();
         let temp = tempfile::tempdir().unwrap();
         let destination = temp.path();
         let mut problem = problem("D");

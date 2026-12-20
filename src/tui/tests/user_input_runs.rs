@@ -1174,17 +1174,8 @@ fn result_appearance_invalidates_detail_and_updates_bounds_without_changing_edit
 }
 
 fn python_runner() -> crate::config::RunnerConfig {
-    let python = ["python3", "python"]
-        .into_iter()
-        .find(|name| {
-            std::process::Command::new(name)
-                .arg("--version")
-                .output()
-                .is_ok_and(|output| output.status.success())
-        })
-        .expect("Python required");
     crate::config::RunnerConfig {
-        python: python.into(),
+        python: crate::test_tools::python().into(),
         ..Default::default()
     }
 }

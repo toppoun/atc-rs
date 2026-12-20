@@ -2,7 +2,7 @@ use super::*;
 use crate::workspace;
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::process::{Command as ProcessCommand, ExitStatus};
+use std::process::ExitStatus;
 
 use crate::attempt::{AttemptCancellation, AttemptOutcome, run_attempt};
 use crate::ui::NullReporter;
@@ -56,17 +56,6 @@ fn create_single_problem_fixture(root: &Path, contest_id: &str) {
         </span></div>"#,
     )
     .expect("problem fixture should be written");
-}
-
-pub(super) fn available_cpp_compiler() -> Option<String> {
-    ["g++", "clang++"].into_iter().find_map(|compiler| {
-        ProcessCommand::new(compiler)
-            .arg("--version")
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .map(|_| compiler.to_string())
-    })
 }
 
 fn test_problem_model() -> crate::model::Problem {
@@ -629,7 +618,7 @@ fn no_samples_in_debug_mode_does_not_materialize_header_or_start_compiler() {
 
 #[test]
 fn normal_cpp_build_neither_materializes_nor_requires_debug_header() {
-    let Some(compiler) = available_cpp_compiler() else {
+    let Some(compiler) = crate::test_tools::cpp_compiler() else {
         return;
     };
     let temp = tempfile::tempdir().unwrap();
@@ -657,7 +646,7 @@ fn normal_cpp_build_neither_materializes_nor_requires_debug_header() {
     )
     .unwrap();
     let runner_config = RunnerConfig {
-        cpp_compiler: compiler,
+        cpp_compiler: compiler.into(),
         compile_timeout_seconds: 60.0,
         ..RunnerConfig::default()
     };
@@ -684,7 +673,7 @@ fn normal_cpp_build_neither_materializes_nor_requires_debug_header() {
 
 #[test]
 fn debug_cpp_build_resolves_embedded_header_and_reports_debug_stderr_after_ac() {
-    let Some(compiler) = available_cpp_compiler() else {
+    let Some(compiler) = crate::test_tools::cpp_compiler() else {
         return;
     };
     let temp = tempfile::tempdir().unwrap();
@@ -713,7 +702,7 @@ fn debug_cpp_build_resolves_embedded_header_and_reports_debug_stderr_after_ac() 
     )
     .unwrap();
     let runner_config = RunnerConfig {
-        cpp_compiler: compiler,
+        cpp_compiler: compiler.into(),
         compile_timeout_seconds: 60.0,
         ..RunnerConfig::default()
     };

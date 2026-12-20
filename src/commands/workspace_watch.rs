@@ -2845,6 +2845,7 @@ mod tests {
     use crate::model::{Problem, Sample};
     use crate::tui::app::{CaseVerdict, RunPhase, UserInputState, WatchApp};
     use std::fs;
+    #[cfg(windows)]
     use std::process::Command as ProcessCommand;
 
     fn config(root: &Path, content: &str) {
@@ -4343,17 +4344,8 @@ mod tests {
     }
 
     fn python() -> RunnerConfig {
-        let python = ["python3", "python"]
-            .into_iter()
-            .find(|name| {
-                ProcessCommand::new(name)
-                    .arg("--version")
-                    .output()
-                    .is_ok_and(|output| output.status.success())
-            })
-            .expect("runner tests require Python");
         RunnerConfig {
-            python: python.into(),
+            python: crate::test_tools::python().into(),
             ..RunnerConfig::default()
         }
     }

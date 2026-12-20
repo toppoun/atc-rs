@@ -80,15 +80,6 @@ mod tests {
     use super::*;
     use std::process::Command;
 
-    fn available_cpp_compiler() -> Option<&'static str> {
-        ["g++", "clang++"].into_iter().find(|compiler| {
-            Command::new(compiler)
-                .arg("--version")
-                .output()
-                .is_ok_and(|output| output.status.success())
-        })
-    }
-
     #[test]
     fn materializes_embedded_header_at_expected_cache_path() {
         let temp = tempfile::tempdir().unwrap();
@@ -134,7 +125,7 @@ mod tests {
 
     #[test]
     fn embedded_header_formats_acl_modints_in_both_include_orders() {
-        let Some(compiler) = available_cpp_compiler() else {
+        let Some(compiler) = crate::test_tools::cpp_compiler() else {
             return;
         };
         let temp = tempfile::tempdir().unwrap();
@@ -185,7 +176,7 @@ mod tests {
 
     #[test]
     fn embedded_header_preserves_stream_state_and_formats_new_types() {
-        let Some(compiler) = available_cpp_compiler() else {
+        let Some(compiler) = crate::test_tools::cpp_compiler() else {
             return;
         };
         let temp = tempfile::tempdir().unwrap();

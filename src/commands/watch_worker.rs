@@ -1244,17 +1244,8 @@ mod tests {
             "version = 1\npaths = []\n",
         )
         .unwrap();
-        let python = ["python3", "python"]
-            .into_iter()
-            .find(|name| {
-                std::process::Command::new(name)
-                    .arg("--version")
-                    .output()
-                    .is_ok_and(|output| output.status.success())
-            })
-            .expect("runner integration tests require Python");
         let config = RunnerConfig {
-            python: python.into(),
+            python: crate::test_tools::python().into(),
             ..RunnerConfig::default()
         };
         let worker = RunWorker::start_workspace().unwrap();

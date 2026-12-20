@@ -181,22 +181,15 @@ mod tests {
     use std::sync::{Arc, mpsc};
     use std::time::{Duration, Instant};
 
-    fn executable(names: &[&str]) -> String {
-        names
-            .iter()
-            .find(|name| {
-                std::process::Command::new(name)
-                    .arg("--version")
-                    .output()
-                    .is_ok_and(|output| output.status.success())
-            })
-            .expect("runner integration tests require Python and a C++ compiler")
-            .to_string()
+    fn cpp_compiler() -> String {
+        crate::test_tools::cpp_compiler()
+            .expect("runner integration tests require a C++ compiler")
+            .into()
     }
 
     fn python_config() -> RunnerConfig {
         RunnerConfig {
-            python: executable(&["python3", "python"]),
+            python: crate::test_tools::python().into(),
             ..RunnerConfig::default()
         }
     }
@@ -325,7 +318,7 @@ mod tests {
     #[test]
     fn cpp_compiles_and_runs_without_loading_or_judging_samples() {
         let config = RunnerConfig {
-            cpp_compiler: executable(&["g++", "clang++"]),
+            cpp_compiler: cpp_compiler(),
             ..RunnerConfig::default()
         };
         let result = execute_source(
@@ -342,7 +335,7 @@ mod tests {
     #[test]
     fn cpp_compile_error_is_a_user_input_result_with_elapsed_and_diagnostics() {
         let config = RunnerConfig {
-            cpp_compiler: executable(&["g++", "clang++"]),
+            cpp_compiler: cpp_compiler(),
             ..RunnerConfig::default()
         };
         let result = execute_source("this is not C++;", request(Language::Cpp, "unused"), config);
@@ -354,7 +347,7 @@ mod tests {
     #[test]
     fn compile_failure_captures_stdout_and_stderr_without_timeout() {
         let config = RunnerConfig {
-            cpp_compiler: executable(&["python3", "python"]),
+            cpp_compiler: crate::test_tools::python().into(),
             cpp_flags: vec![
                 "-c".into(),
                 "import sys; print('compiling', flush=True); sys.stderr.write('diagnostic'); sys.stderr.flush(); sys.exit(3)".into(),
@@ -370,7 +363,7 @@ mod tests {
     #[test]
     fn compile_timeout_uses_existing_runner_deadline_and_completes_bounded() {
         let config = RunnerConfig {
-            cpp_compiler: executable(&["python3", "python"]),
+            cpp_compiler: crate::test_tools::python().into(),
             cpp_flags: vec!["-c".into(), "import time; time.sleep(30)".into()],
             compile_timeout_seconds: 0.5,
             ..RunnerConfig::default()
@@ -706,7 +699,7 @@ mod tests {
         );
         std::fs::write(&path, source).unwrap();
         let mut config = RunnerConfig {
-            cpp_compiler: executable(&["g++", "clang++"]),
+            cpp_compiler: cpp_compiler(),
             ..Default::default()
         };
         config.timeout_seconds = 10.0;
