@@ -2272,7 +2272,9 @@ impl WatchIndex {
     }
 
     /// Ends the index and closes every directory handle before the thread ends, so that a
-    /// stopped watcher no longer blocks a rename. FSEvents holds no directory handles.
+    /// stopped watcher no longer blocks a rename. A handle can stay open after an error, and
+    /// also after a success if `CancelIo` failed (see `WorkspaceFileWatcher::close`).
+    /// FSEvents holds no directory handles.
     fn release_registrations(self) -> io::Result<()> {
         #[cfg(not(target_os = "macos"))]
         {
