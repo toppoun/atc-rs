@@ -5891,6 +5891,17 @@ mod tests {
         assert_eq!(indexed, ["abc900", "abc902", "abc903"]);
     }
 
+    /// Waits until every callback for earlier changes in `directory` has been received. One
+    /// write can be reported more than once, and a duplicate that arrives while a save is
+    /// absorbed rightly counts as a possible newer write.
+    #[cfg(not(target_os = "macos"))]
+    fn wait_directory_received(index: &WatchIndex, directory: &Path) {
+        let probe = directory.join(watcher::PROBE_NAME_FOR_TEST);
+        index.file_watcher.set_probe_for_test(observed(&probe));
+        fs::write(&probe, "probe").unwrap();
+        index.file_watcher.wait_probe_for_test();
+    }
+
     /// Workspace Home during initialization: the background continues and absorbs saves.
     /// A reopen of a contest that is still waiting absorbs its held callbacks first.
     #[cfg(not(target_os = "macos"))]
@@ -5908,17 +5919,23 @@ mod tests {
         let later = root.join("abc902/A.py");
         let reopened = root.join("abc904/A.py");
         save_at(&later, "print('home')\n", 2);
-        save_at(&reopened, "print('home')\n", 2);
         index.file_watcher.wait_received_for_test(&observed(&later));
-        index
-            .file_watcher
-            .wait_received_for_test(&observed(&reopened));
+        wait_directory_received(&index, &root.join("abc902"));
         // One background slice indexes the contest with a held callback; its batch absorbs.
+        // A slice always indexes its first contest, whatever time that takes. No other contest
+        // has a held callback yet, so nothing of this window is left for a later slice.
         index.index_notified();
         assert!(index.contests.contains_key("abc902"));
+        assert_eq!(index.contests.len(), 2, "the others wait for their turn");
         admit_received(&mut index, &[]);
         assert_eq!(accepted(&index), 0, "Home runs nothing");
 
+        save_at(&reopened, "print('home')\n", 2);
+        index
+            .file_watcher
+            .wait_received_for_test(&observed(&reopened));
+        wait_directory_received(&index, &root.join("abc904"));
+        assert!(index.pending.contains_key("abc904"), "held, not indexed");
         let attached = reopen(&mut index, root, &all[4]);
         assert_eq!(attached.resumed_through, Some(0));
         assert_eq!(accepted(&index), 0, "the reopen absorbed the held save");
@@ -5930,6 +5947,96 @@ mod tests {
         assert_eq!(accepted(&index), 1);
         index.complete_initialization();
         assert_eq!(index.contests.len(), 6);
+    }
+
+    /// Workspace Home during initialization with more held saves than one slice indexes.
+    /// However the slices divide them, every save is absorbed once: by the turns in Home, or
+    /// by a reopen while the rest of the window is still held.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn home_during_initialization_absorbs_saves_divided_by_slices() {
+        for reopen_between_slices in [false, true] {
+            home_absorbs_saves_divided_by_slices(reopen_between_slices);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn home_absorbs_saves_divided_by_slices(reopen_between_slices: bool) {
+        // At least half of the contests are still held after one slice.
+        const HELD: usize = PRIORITY_INDEX_SLICE_ITEMS * 2;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        let all = contests(root, (900..=900 + HELD).map(|n| format!("abc{n}")));
+        let path = |contest: &Contest| root.join(&contest.contest_id).join("A.py");
+        let mut index = initialized_index(root);
+        index
+            .prepare_and_open(&root.join("abc900"), &all[0])
+            .unwrap();
+        suspend(&mut index);
+        // Only the callbacks below count, each once.
+        index.file_watcher.isolate_callbacks_for_test();
+        index.file_watcher.take_received();
+        let saved = &all[1..];
+        for contest in saved {
+            save_at(&path(contest), "print('home')\n", 2);
+            r1_callback(&index.file_watcher, &path(contest), Instant::now());
+        }
+
+        index.index_notified();
+        let held = index.file_watcher.notified_pending().len();
+        assert!((HELD / 2..HELD).contains(&held), "{held} of {HELD} held");
+        assert!(
+            index
+                .file_watcher
+                .take_ready_at(Instant::now() + Duration::from_secs(1))
+                .is_none(),
+            "the batch waits for the held saves of its window"
+        );
+        let last = saved
+            .iter()
+            .rfind(|contest| index.pending.contains_key(&contest.contest_id))
+            .unwrap();
+
+        if !reopen_between_slices {
+            // The turns go on in Home: they index the rest and take the batch.
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while index.has_init_work()
+                || saved.iter().any(|contest| {
+                    let path = observed(&path(contest));
+                    let epoch = index.sources[&path].epoch;
+                    index.file_watcher.has_pending_source(&path, epoch)
+                })
+            {
+                assert!(Instant::now() < deadline, "Home did not absorb the saves");
+                step(&mut index, None);
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(accepted(&index), 0, "Home runs nothing");
+        }
+        let attached = reopen(&mut index, root, last);
+        assert_eq!(attached.resumed_through, Some(0));
+        assert_eq!(accepted(&index), 0, "every save of the window was absorbed");
+
+        // Late callbacks of the absorbed writes are duplicates, also for the contests that
+        // were still held at the reopen. New writes run.
+        for contest in saved {
+            notify(&mut index, &path(contest));
+        }
+        assert_eq!(accepted(&index), 0);
+        for (runs, contest) in [last, &saved[0]].into_iter().enumerate() {
+            save_at(&path(contest), "print('after')\n", 4);
+            r1_callback(
+                &index.file_watcher,
+                &path(contest),
+                Instant::now() - Duration::from_secs(1),
+            );
+            step(&mut index, None);
+            assert_eq!(accepted(&index), runs as u64 + 1);
+            assert_eq!(latest(&index).target.scope.contest_id(), contest.contest_id);
+        }
+        index.complete_initialization();
+        assert_eq!(index.contests.len(), all.len());
     }
 
     /// Stop while the background is reading baselines: the thread ends at the next source,
