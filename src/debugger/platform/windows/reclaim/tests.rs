@@ -1370,8 +1370,7 @@ fn a_next_generation_is_permitted_only_on_a_proof_of_the_owner_in_time() {
 
     // Proved, but after the deadline: the processes are gone, but it permits nothing.
     let (watched, _) = watch(3, &account);
-    let deadline = Deadline::after(Duration::from_millis(200));
-    let Settlement::Proven(proof) = watched.settle_late(&|| Ok(true), deadline.at()) else {
+    let Settlement::Proven(proof) = watched.settle_late(&|| Ok(true), LIMIT) else {
         panic!("not proved");
     };
     assert!(!proof.is_in_time());
@@ -1384,12 +1383,21 @@ fn a_next_generation_is_permitted_only_on_a_proof_of_the_owner_in_time() {
     assert!(error.contains("only after the limit"), "{error}");
 
     // Proved in time, but the permission would come after the deadline of the end. Nothing gives
-    // the replacement a new one.
+    // the replacement a new one: what was ended keeps the one that the end was given. How long the
+    // end takes depends on the whole system, so it gets ample time here, and that its moment has
+    // come is put in afterwards instead of being waited for.
     let (watched, lock) = watch(4, &account);
-    let deadline = Deadline::after(Duration::from_millis(300));
+    let deadline = Deadline::after(LIMIT);
     let ended = end_generation(complete(), &watched, &lock, deadline);
-    assert!(matches!(ended.job, EndOfJob::Proved(_)), "{ended:?}");
-    std::thread::sleep(deadline.left() + Duration::from_millis(10));
+    assert!(
+        matches!(&ended.job, EndOfJob::Proved(proof) if proof.is_in_time()),
+        "{ended:?}"
+    );
+    assert_eq!(ended.deadline, deadline);
+    let ended = Ended {
+        deadline: Deadline::at_moment(Instant::now()),
+        ..ended
+    };
     let error = replace(ended, watched.binding()).unwrap_err();
     assert!(error.contains("has passed"), "{error}");
 

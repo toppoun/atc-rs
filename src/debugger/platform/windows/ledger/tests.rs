@@ -453,7 +453,9 @@ fn a_full_ledger_proves_nothing() {
     says(&unclear, &["more than 1 processes"]);
 }
 
-/// The count of the job decides, and one that is too large, too small, or missing proves nothing.
+/// The count of the job decides, and one that is too large, too small, or missing proves nothing,
+/// also if it was right before. Nor does an end of the job that was not confirmed. How long that end
+/// takes depends on the whole system, so it gets ample time wherever the reason is about the count.
 #[test]
 fn counts_that_differ_or_are_unknown_prove_nothing() {
     use std::cmp::Ordering::{Equal, Greater, Less};
@@ -470,29 +472,75 @@ fn counts_that_differ_or_are_unknown_prove_nothing() {
     let _member = Member::start(watched.job(), &idle_program());
     watched.until(1, 0);
     let short = Duration::from_millis(300);
-    let (_, unclear) = unproven(watched.settle_by(&alone, after(short), &|_| Ok(2)));
-    says(&unclear, &["counted 2", "heard of only 1"]);
-    let (_, unclear) = unproven(watched.settle_by(&alone, after(short), &|_| Ok(0)));
+    // A member that is missing is waited for until the deadline, so this one is short. Whether the
+    // end of the job left time to say so is not certain then, only that nothing is proved. What is
+    // said is asked for below.
+    let _ = unproven(watched.settle_by(&alone, after(short), &|_| Ok(2)));
+    let (_, unclear) = unproven(watched.settle_by(&alone, after(LIMIT), &|_| Ok(0)));
     says(&unclear, &["holds 1", "counted only 0"]);
     let failing = |_: &Job| Err(io::Error::other("no count"));
-    let (_, unclear) = unproven(watched.settle_by(&alone, after(short), &failing));
+    let (_, unclear) = unproven(watched.settle_by(&alone, after(LIMIT), &failing));
     says(&unclear, &["cannot tell how many", "no count"]);
-    // A count that changes after it matched.
+    // A count that changes after it matched, and one that cannot be told any more then.
     let calls = std::cell::Cell::new(0);
     let changing = |job: &Job| {
         calls.set(calls.get() + 1);
         job.total_processes()
             .map(|count| count + u32::from(calls.get() > 1))
     };
-    let (_, unclear) = unproven(watched.settle_by(&alone, after(short), &changing));
+    let (_, unclear) = unproven(watched.settle_by(&alone, after(LIMIT), &changing));
+    assert_eq!(calls.get(), 2);
     says(&unclear, &["instead of 1 meanwhile"]);
+    calls.set(0);
+    let vanishing = |job: &Job| {
+        calls.set(calls.get() + 1);
+        match calls.get() {
+            1 => job.total_processes(),
+            _ => Err(io::Error::other("no count any more")),
+        }
+    };
+    let (_, unclear) = unproven(watched.settle_by(&alone, after(LIMIT), &vanishing));
+    assert_eq!(calls.get(), 2);
+    says(&unclear, &["cannot tell how many", "no count any more"]);
     // Somebody may start processes again: no proof either.
     let (_, unclear) =
         unproven(watched.settle_by(&|| Ok(false), after(short), &Job::total_processes));
     says(&unclear, &["may still start processes"]);
+    // Also not if nobody does any more right after the end of the job was given up: an end that was
+    // not confirmed is not made up for by what is found out afterwards, which is not asked for.
+    let concluding = std::cell::Cell::new(false);
+    let starts = || Ok(concluding.get());
+    let counting = |job: &Job| {
+        concluding.set(true);
+        job.total_processes()
+    };
+    let (_, unclear) = unproven(watched.settle_by(&starts, after(short), &counting));
+    assert!(!concluding.get());
+    says(&unclear, &["may still start processes"]);
 
     let proof = proven(watched.settle(&alone, after(LIMIT)));
     assert_eq!(proof.members(), 1);
+
+    // The member that is missing, once the end of the job was confirmed, as it just was: it is
+    // waited for until the deadline, and what is said then is always the same, since the count is
+    // looked at once at least, however little time is left.
+    for limit in [Duration::ZERO, Duration::from_millis(50)] {
+        let sources = Sources {
+            job: watched.job(),
+            members: &watched.entry.members,
+            nobody_starts: &alone,
+            counted: &|_| Ok(2),
+            deaf: &|| watched.shared.stopped(),
+            may_hear_more: true,
+        };
+        let started = Instant::now();
+        let Err(unproved) = conclude(&sources, after(limit)) else {
+            panic!("proved with {limit:?}");
+        };
+        assert!(started.elapsed() >= limit);
+        assert!(unproved.running.is_empty());
+        says(&unproved.unclear, &["counted 2", "heard of only 1"]);
+    }
 }
 
 /// A counter of a ledger that would overflow keeps everything unproven.
@@ -810,17 +858,35 @@ fn the_end_of_a_job_keeps_to_one_deadline() {
     debugged.let_end();
     drop(watched);
 
-    let watched = self::watched(&ledger);
-    let deadline = after(Duration::from_millis(200));
-    let late = |job: &Job| {
-        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-        std::thread::sleep(Duration::from_millis(10));
-        job.total_processes()
-    };
-    let proof = proven(watched.settle_by(&alone, deadline, &late));
+    let proof = proven(self::watched(&ledger).settle_late(&alone, LIMIT));
     assert!(!proof.is_in_time());
     let proof = proven(self::watched(&ledger).settle(&alone, after(LIMIT)));
     assert!(proof.is_in_time());
+
+    // The proof keeps to the deadline that the whole end was given, not to one that begins once the
+    // job has ended: the end takes half of it here, and the count comes after it. A busy system may
+    // leave no time to confirm the end, and then nothing is proved, for that reason.
+    let watched = self::watched(&ledger);
+    let limit = Duration::from_millis(300);
+    let deadline = after(limit);
+    let asked = std::cell::Cell::new(false);
+    let slowly = || {
+        if !asked.replace(true) {
+            std::thread::sleep(limit / 2);
+        }
+        Ok(true)
+    };
+    let late = |job: &Job| {
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        job.total_processes()
+    };
+    match watched.settle_by(&slowly, deadline, &late) {
+        Settlement::Proven(proof) => assert!(!proof.is_in_time()),
+        Settlement::Unproven { running, unclear } => {
+            assert!(running.is_empty(), "{running:?}");
+            says(&unclear, &["there was no time for another look"]);
+        }
+    }
 }
 
 /// From the review R1 of DBG1-WC-3B-1 (O-2): what a job inside the watched one starts is a member

@@ -1267,7 +1267,7 @@ fn only_a_proof_of_its_own_job_is_recorded() {
             .unwrap()
             .unwrap();
         let settlement = if is_late {
-            tally.settle_late(Instant::now() + Duration::from_millis(200))
+            tally.settle_late(LIMIT)
         } else {
             tally.settle(Instant::now() + LIMIT)
         };

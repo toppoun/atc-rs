@@ -485,7 +485,22 @@ fn settle(
         return Settlement::unproven(vec![error.to_string()]);
     }
     let left = deadline.saturating_duration_since(Instant::now());
-    if let Ending::Unconfirmed { running, unclear } = sources.job.end(sources.nobody_starts, left) {
+    let ending = sources.job.end(sources.nobody_starts, left);
+    prove(ending, sources, prover, binding, same, deadline)
+}
+
+/// The second half of [`settle`], and the only place that makes a [`Proof`]: one that says whether
+/// it came by `deadline`, if `ending`, which is what [`Job::end`] found out about this job, is that
+/// the end was confirmed, and if [`conclude`] finds nothing against it.
+fn prove(
+    ending: Ending,
+    sources: &Sources<'_>,
+    prover: Prover,
+    binding: &Binding,
+    same: &SameAccount,
+    deadline: Instant,
+) -> Settlement {
+    if let Ending::Unconfirmed { running, unclear } = ending {
         return Settlement::Unproven { running, unclear };
     }
     match conclude(sources, deadline) {
@@ -978,34 +993,62 @@ impl Tally {
     }
 }
 
-/// The job is asked for its count only once `deadline` has passed, so that a proof comes late, as
-/// one does when the system is slow at the last look.
+/// Like [`settle`], for a proof that comes after its deadline. Only the proof is late: the end of the
+/// job gets `limit`, which is to be ample, since how long that takes depends on the whole system. The
+/// deadline of the proof is the moment before the end began, so it has passed without a wait for it.
 #[cfg(test)]
-fn counted_late(deadline: Instant) -> impl Fn(&Job) -> io::Result<u32> {
-    move |job| {
-        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-        std::thread::sleep(Duration::from_millis(10));
-        job.total_processes()
+fn settle_late(
+    sources: &Sources<'_>,
+    prover: Prover,
+    binding: &Binding,
+    same: &SameAccount,
+    limit: Duration,
+) -> Settlement {
+    if let Err(error) = binding.admits(same) {
+        return Settlement::unproven(vec![error.to_string()]);
     }
+    let passed = Instant::now();
+    let ending = sources.job.end(sources.nobody_starts, limit);
+    prove(ending, sources, prover, binding, same, passed)
 }
 
 #[cfg(test)]
 impl Watched {
-    /// Like [`Watched::settle`], for a proof that comes after `deadline`.
+    /// Like [`Watched::settle`], for a proof that comes after its deadline ([`settle_late`]).
     pub(in crate::debugger) fn settle_late(
         &self,
         nobody_starts: &dyn Fn() -> io::Result<bool>,
-        deadline: Instant,
+        limit: Duration,
     ) -> Settlement {
-        self.settle_by(nobody_starts, deadline, &counted_late(deadline))
+        let entry = &self.entry;
+        let sources = Sources {
+            job: &entry.job,
+            members: &entry.members,
+            nobody_starts,
+            counted: &Job::total_processes,
+            deaf: &|| self.shared.stopped(),
+            may_hear_more: true,
+        };
+        settle_late(&sources, Prover::Owner, &entry.binding, &entry.same, limit)
     }
 }
 
 #[cfg(test)]
 impl Tally {
-    /// Like [`Tally::settle`], for a proof that comes after `deadline`.
-    pub(in crate::debugger) fn settle_late(&mut self, deadline: Instant) -> Settlement {
-        self.settle_by(deadline, &counted_late(deadline))
+    /// Like [`Tally::settle`], for a proof that comes after its deadline ([`settle_late`]).
+    pub(in crate::debugger) fn settle_late(&mut self, limit: Duration) -> Settlement {
+        // As in `settle_by`: closed before the last look.
+        let _ = self.job.close();
+        self.look();
+        let sources = Sources {
+            job: &self.job,
+            members: &self.members,
+            nobody_starts: &|| Ok(true),
+            counted: &Job::total_processes,
+            deaf: &|| None,
+            may_hear_more: false,
+        };
+        settle_late(&sources, Prover::Host, &self.binding, &self.same, limit)
     }
 }
 

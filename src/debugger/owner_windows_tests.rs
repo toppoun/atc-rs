@@ -187,13 +187,18 @@ impl Fixture {
 
     fn notice(&mut self, start: u32, event: EditorEvent) {
         self.notices += 1;
+        self.numbered_notice(self.notices, start, event);
+    }
+
+    /// The same under `number`, for a test that does not write them in order.
+    fn numbered_notice(&self, number: u32, start: u32, event: EditorEvent) {
         let notice = EditorNotice {
             start: EditorStart(start),
             event,
         };
         self.files()
             .status
-            .publish(&format!("{}.json", self.notices), &notice)
+            .publish(&format!("{number}.json"), &notice)
             .unwrap();
     }
 
@@ -1096,23 +1101,43 @@ fn an_adapter_that_ends_with_its_editor_is_told_from_a_lost_one() {
 
 /// A notice that cannot be read for a moment is read later, not lost: the Stop that it announces
 /// still explains the end of the adapter.
+///
+/// The owner reads all the time, so a notice that is opened after it was published may be read, or
+/// gone, by then. But notices are read in order (`NoticeReader`): nobody touches the second one
+/// while the first one is missing. So the second one is made unreadable first, and then the first
+/// one is published. The look that reads that goes on to the second one before anything is done
+/// about either, so once the owner tells of the first one, it has tried to read the second one.
 #[test]
 fn a_notice_that_cannot_be_read_for_a_moment_is_not_lost() {
     use std::os::windows::fs::OpenOptionsExt as _;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
 
     let _quiet = quiet();
-    let mut fixture = Fixture::new(limits());
+    let fixture = Fixture::new(limits());
     fixture.claim();
     let mut host = fixture.host(1);
     let _program = fixture.run(&mut host, 1);
-    fixture.notice(1, EditorEvent::Disconnecting);
-    let path = fixture.files().status.file("1.json");
+    fixture.numbered_notice(2, 1, EditorEvent::Disconnecting);
+    let path = fixture.files().status.file("2.json");
+    // It can be removed meanwhile, so an owner that gave it up would lose it here and now.
     let kept = OpenOptions::new()
         .read(true)
-        .share_mode(0)
+        .share_mode(FILE_SHARE_DELETE)
         .open(&path)
         .unwrap();
-    std::thread::sleep(10 * POLL);
+    // The program ended by itself. That alone does not explain the end of the adapter.
+    let exited = EditorEvent::Exited {
+        restarts: 0,
+        exit_code: 3,
+    };
+    fixture.numbered_notice(1, 1, exited);
+    until("the owner to tell of the first notice", || {
+        match fixture.handle.next_event(Duration::from_millis(10))? {
+            Event::Exited { exit_code: 3, .. } => Some(()),
+            Event::Completed(completion) => panic!("{completion:?}"),
+            _ => None,
+        }
+    });
     assert!(path.exists());
     drop(kept);
     until("the notice to be read", || (!path.exists()).then_some(()));
