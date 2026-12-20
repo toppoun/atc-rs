@@ -505,10 +505,14 @@ impl WorkspaceFileWatcher {
         self.inbox.lock().unwrap().sample_version += 1;
     }
 
-    /// Returns after the backend has closed the directory handles of every earlier
-    /// `unregister`. ReadDirectoryChangesW handles block renaming an ancestor directory,
-    /// and notify 8 neither acknowledges `unwatch` nor waits for `Drop`. Its server thread
-    /// applies requests in order, so the reply to a later request is the barrier.
+    /// Returns after the backend has processed every earlier `unregister`, which closes its
+    /// directory handle if `CancelIo` succeeds. ReadDirectoryChangesW handles block renaming
+    /// an ancestor directory, and notify 8 neither acknowledges `unwatch` nor waits for
+    /// `Drop`. Its server thread applies requests in order, so the reply to a later request
+    /// is the barrier.
+    ///
+    /// The reply itself says only that the requests were processed. If `CancelIo` fails,
+    /// notify 8.2.2 keeps that handle open, logs it and still replies without an error.
     #[cfg(windows)]
     pub(crate) fn confirm_released(&mut self) -> io::Result<()> {
         self.watcher
@@ -523,10 +527,13 @@ impl WorkspaceFileWatcher {
         Ok(())
     }
 
-    /// Unregisters `directories`, confirms that their handles are closed and drops the
-    /// backend. The notify server waits for each cancelled read without a limit, so this
-    /// runs on its own thread and reports an error if it has not finished in `limit`. The
-    /// helper and backend retain the Workspace slot until they relinquish ownership.
+    /// Unregisters `directories`, waits for `confirm_released` and drops the backend. The
+    /// notify server waits for each cancelled read without a limit, so this runs on its own
+    /// thread and reports an error if it has not finished in `limit`. The helper and backend
+    /// retain the Workspace slot until they relinquish ownership.
+    ///
+    /// After a failed `CancelIo` (see `confirm_released`) the read keeps the handler, so this
+    /// times out, unless the read completes later: then it returns `Ok` with that handle open.
     #[cfg(not(target_os = "macos"))]
     pub(crate) fn close(mut self, directories: Vec<PathBuf>, limit: Duration) -> io::Result<()> {
         let (done, finished) = mpsc::channel();
@@ -1359,6 +1366,157 @@ mod tests {
         .unwrap();
 
         assert_eq!(batch, [a, b]);
+    }
+
+    /// The directory for `watch_end_helper`, which does nothing without it.
+    #[cfg(windows)]
+    const WATCH_END_DIRECTORY: &str = "ATC_TEST_WATCH_END_DIRECTORY";
+    #[cfg(windows)]
+    const WATCH_END_REPORT: &str = "watch-end: ";
+
+    /// Windows: a watch can end while a save is being reported. notify 8.2.0 then started
+    /// another read on the handle it had just closed. If another thread got the same value
+    /// for a directory it listed, both waited until something changed in that directory.
+    /// The order is left to chance, so the child ends many watches under saves and listings,
+    /// and a pass does not prove the absence of the race.
+    ///
+    /// Blocked threads cannot be joined, so they live in a child process. This side only
+    /// reads its reports, ends it if they stop, and then removes the directory.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "repeats a race for several seconds; run by hand after changing notify or the Windows watch"]
+    fn watches_end_while_files_are_saved_and_directories_are_listed() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        use wait_timeout::ChildExt;
+        // The number of reports is fixed, so this also bounds the whole run.
+        const REPORT_LIMIT: Duration = Duration::from_secs(20);
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "watcher::tests::watch_end_helper"])
+            .args(["--ignored", "--nocapture"])
+            .env(WATCH_END_DIRECTORY, temp.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = BufReader::new(child.stdout.take().unwrap());
+        let (send, reports) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            for line in output.lines().map_while(Result::ok) {
+                if let Some((_, report)) = line.split_once(WATCH_END_REPORT) {
+                    let _ = send.send(report.to_owned());
+                }
+            }
+        });
+        let mut last = "none".to_owned();
+        let stopped = loop {
+            match reports.recv_timeout(REPORT_LIMIT) {
+                Ok(report) => last = report,
+                Err(mpsc::RecvTimeoutError::Timeout) => break true,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break false,
+            }
+        };
+        if stopped {
+            child.kill().unwrap();
+        }
+        let status = child.wait_timeout(REPORT_LIMIT).unwrap();
+        assert!(
+            status.is_some(),
+            "the child did not end; last report: {last}"
+        );
+        reader.join().unwrap();
+        println!("last report: {last}");
+        assert!(!stopped, "a thread is blocked; last report: {last}");
+        assert!(status.unwrap().success(), "the child failed: {last}");
+        assert!(last.starts_with("finished"), "last report: {last}");
+        temp.close().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "launched as a child process by watches_end_while_files_are_saved_and_directories_are_listed"]
+    fn watch_end_helper() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+        const ENDS: usize = 20_000;
+        const ENDS_PER_REPORT: usize = 500;
+        let Some(root) = std::env::var_os(WATCH_END_DIRECTORY).map(PathBuf::from) else {
+            return;
+        };
+        let watched = root.join("abc100");
+        // Nothing changes here, so a thread blocked on this directory stays blocked.
+        let listed = root.join("abc101");
+        std::fs::create_dir(&watched).unwrap();
+        std::fs::create_dir(&listed).unwrap();
+
+        let running = Arc::new(AtomicBool::new(true));
+        let saves = Arc::new(AtomicUsize::new(0));
+        let lists = Arc::new(AtomicUsize::new(0));
+        let mut workers = Vec::new();
+        for name in ["A.py", "B.py"] {
+            let (running, saves, path) = (running.clone(), saves.clone(), watched.join(name));
+            workers.push(std::thread::spawn(move || {
+                while running.load(Relaxed) {
+                    if std::fs::write(&path, "pass\n").is_ok() {
+                        saves.fetch_add(1, Relaxed);
+                    }
+                }
+            }));
+        }
+        for _ in 0..3 {
+            let (running, lists, listed) = (running.clone(), lists.clone(), listed.clone());
+            workers.push(std::thread::spawn(move || {
+                while running.load(Relaxed) {
+                    assert_eq!(std::fs::read_dir(&listed).unwrap().count(), 0);
+                    lists.fetch_add(1, Relaxed);
+                }
+            }));
+        }
+        let watcher = FileWatcher::new(&watched).unwrap();
+        let batch = watcher
+            .next_batch_timeout_with_cancel(Duration::from_secs(10), &|| false)
+            .unwrap();
+        assert!(
+            batch.is_some_and(|paths| !paths.is_empty()),
+            "no save was reported"
+        );
+        drop(watcher);
+
+        // Half of the ends use the single-contest watcher, whose Drop is not confirmed, and
+        // half the Workspace watcher, as when Refresh removes one directory.
+        let mut workspace = WorkspaceFileWatcher::new().unwrap();
+        let mut reported = (0, 0);
+        for end in 1..=ENDS {
+            if end % 2 == 0 {
+                workspace.register(&watched).unwrap();
+                workspace.unregister(&watched).unwrap();
+                workspace.confirm_released().unwrap();
+            } else {
+                drop(FileWatcher::new(&watched).unwrap());
+                assert_eq!(std::fs::read_dir(&listed).unwrap().count(), 0);
+            }
+            if end % ENDS_PER_REPORT == 0 {
+                // Saves and listings must still advance. They may do so only during this wait,
+                // so this does not show that they overlapped this group of ends.
+                while saves.load(Relaxed) == reported.0 || lists.load(Relaxed) == reported.1 {
+                    std::thread::yield_now();
+                }
+                reported = (saves.load(Relaxed), lists.load(Relaxed));
+                let (saves, lists) = reported;
+                println!("\n{WATCH_END_REPORT}ends={end} saves={saves} lists={lists}");
+            }
+        }
+        workspace.register(&watched).unwrap();
+        workspace
+            .close(vec![watched], Duration::from_secs(5))
+            .unwrap();
+        running.store(false, Relaxed);
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        let (saves, lists) = reported;
+        println!("\n{WATCH_END_REPORT}finished ends={ENDS} saves={saves} lists={lists}");
     }
 
     /// Windows: `unregister` only queues the request in notify 8, and an open directory
