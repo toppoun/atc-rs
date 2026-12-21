@@ -6,8 +6,9 @@ Every check starts its own VS Code with a new profile, extension directory, and 
 directories, and ends it again. The user's VS Code, settings, and extensions are not used.
 `--images` keeps pictures of that window.
 
-macOS and Windows have their own checks (`CHECKS`, `WINDOWS_CHECKS`). On Windows the run first
-joins a job of its own that ends everything it started when it ends (`winproc.py`).
+macOS and Windows have their own checks (`CHECKS`, `WINDOWS_CHECKS`), and their own checks that run
+only when they are named (`ON_REQUEST`, `WINDOWS_ON_REQUEST`). On Windows the run first joins a job
+of its own that ends everything it started when it ends (`winproc.py`).
 """
 import argparse
 import contextlib
@@ -25,8 +26,9 @@ import threading
 import time
 import traceback
 
-from common import (EXTENSION, HERE, REPOSITORY, WINDOWS, CheckError, Place, SessionObserver, ask, classify_stop,
-                    developer_mode, expect, marker, observation, order, until)
+from common import (EXTENSION, GO_FIRST, HERE, REPOSITORY, STOP_FIRST, UNDECIDED, VIOLATION, WINDOWS, CheckError,
+                    Inconclusive, Place, SessionObserver, ask, developer_mode, event_of, expect, marker, observation,
+                    order, until)
 from vsix import vsix
 
 if WINDOWS:
@@ -41,8 +43,10 @@ else:
 CHECKS = {}
 WINDOWS_CHECKS = {}
 LEAVE_A_ZOMBIE = []
-# Run only when they are named: S-R, and the checks by hand with macOS's dialog (DBG3_DESIGN.md 7.3).
+# Run only when they are named: S-R, and the checks by hand with macOS's dialog (DBG3_DESIGN.md 7.3),
+# and on Windows S-R with GDB (DBG3_DESIGN.md 7.5).
 ON_REQUEST = {}
+WINDOWS_ON_REQUEST = {}
 # Measurements and observations of the run, written with `--report`.
 REPORT = {}
 
@@ -59,6 +63,11 @@ def windows_check(function):
 
 def on_request(function):
     ON_REQUEST[function.__name__] = function
+    return function
+
+
+def windows_on_request(function):
+    WINDOWS_ON_REQUEST[function.__name__] = function
     return function
 
 
@@ -444,8 +453,13 @@ def refusals_reach_the_terminal(place, options):
 
 # ---------------------------------------------------------------- Stop while the program is started
 #
-# DBG3_DESIGN.md 7.3. The session files are watched from outside (`SessionObserver`), and a round
-# whose order cannot be told from them is 判定不能, not a success or a failure.
+# DBG3_DESIGN.md 7.3 and 7.5. The session files are watched from outside (`SessionObserver`), and a
+# round whose order cannot be told from them is 判定不能, never a success or a failure
+# (DBG3_C_WINDOWS_TOOLS.md 4).
+
+# The program of a session, as `Watcher` and `programs_of` see it.
+PROGRAM = r"program\\main\.exe" if WINDOWS else r"program/main"
+
 
 def stop_order(log):
     """Whether VS Code sent `terminate` or `disconnect` before it had the answer to `launch`."""
@@ -457,6 +471,171 @@ def stop_order(log):
     return None if stop is None else answer is None or stop < answer
 
 
+def editor_order(log, wall):
+    """What VS Code did in one round, in milliseconds of its own clock from `wall` (`time.time()`):
+    the driver's Stop, `terminate` and `disconnect` and their answers, the answer to `launch`, and
+    the ends of the adapter and of the debug session. Its clock is not the observer's, so none of
+    this orders anything in the session files."""
+    def at(test):
+        found = next((entry for entry in log if test(entry)), None)
+        return None if found is None else found["at"] - round(wall * 1000)
+
+    def request(command):
+        return lambda entry: (entry["kind"] == "request" and entry.get("command") == command
+                              and entry.get("restart") is not True)
+
+    def response(command):
+        return lambda entry: entry["kind"] == "response" and entry.get("command") == command
+
+    launch = next((entry for entry in log if response("launch")(entry)), None)
+    return {"launch sent": at(request("launch")), "Stop pressed": at(lambda entry: entry["kind"] == "stopPressed"),
+            "terminate sent": at(request("terminate")), "disconnect sent": at(request("disconnect")),
+            "launch answered": at(response("launch")), "launch succeeded": launch.get("success") if launch else None,
+            "terminate answered": at(response("terminate")), "disconnect answered": at(response("disconnect")),
+            "adapter exited": at(lambda entry: entry["kind"] == "exit"),
+            "debug session ended": at(lambda entry: entry["kind"] == "terminated"),
+            "Stop before the answer to launch": stop_order(log),
+            "atc sessions": sorted({entry["atcSession"] for entry in log if entry.get("atcSession")})}
+
+
+def stop_round(place, editor, observer, delay, number):
+    """One round of S-R: a session of problem B that the driver stops `delay` ms after VS Code sent
+    `launch`. Everything that was seen, without judging it (`judge_round`)."""
+    editor.step("log")
+    editor.step("stopAfter", command="launch", delay=delay)
+    mark = observer.mark()
+    with place.watcher.lock:
+        before = set(place.watcher.seen)
+    began, wall = time.monotonic(), time.time()
+    cli = place.start("B")
+    cli.finish(90)
+    left = None
+    with contextlib.suppress(CheckError):
+        until("the debug session to end in the window", lambda: editor.step("state")["session"] is None, 20)
+        left = round(time.monotonic() - began, 1)
+    result = observation(observer, place, cli, began, DEBUGGING, since=mark)
+    log = editor.step("log")
+    place.watcher.look()
+    with place.watcher.lock:
+        processes = sorted(command for key, command in place.watcher.seen.items()
+                           if key not in before and re.search(PROGRAM, command))
+    files, err, out = result["files"], cli.stderr(), cli.stdout()
+    permitted = [run for run, value in result["stop basis"]["runs"].items() if value["proceed"] is True]
+    result.update({
+        "delay": delay, "round": number,
+        "ended in the editor": "ended in the editor" in err,
+        "reclaimed": "every process of the session has ended" in err,
+        "unconfirmed": "could not confirm" in err,
+        "warnings": [line for line in err.splitlines() if "warning" in line],
+        "program": {
+            # The launch hook recorded the program that GDB or LLDB created (stopped at its start).
+            "created": "gen/1.launched.json" in files,
+            "processes seen": processes,
+            "let run (go)": permitted,
+            "started (atc)": re.findall(r"run (\d+) started", err),
+            "wrote output": "[1:out]" in out or "[1:err]" in err,
+            "end (atc)": [line for line in err.splitlines() if re.match(r"atc: run \d+ (exited|was ended)", line)
+                          or re.match(r"run \d+ (exited|was ended)", line)],
+        },
+        "window left the session after (s)": left,
+        "editor": editor_order(log, wall),
+        "editor log": [(entry["at"] - round(wall * 1000), *kind) for entry, kind in zip(log, kinds(log))
+                       if kind[1] not in ("output", "thread", "module", "loadedSource")],
+    })
+    result["same session as the editor"] = result["session"] in result["editor"]["atc sessions"]
+    return result
+
+
+def judge_round(place, result, problems):
+    """Stops the run at once for a `go` with `proceed: true` after a Stop that atc had read, an end
+    that atc could not confirm, or anything of the session left (DBG3_DESIGN.md 7.1). Whatever else
+    differs from a Stop that ends in the editor with 0 is kept in `problems`, and the next round goes
+    on: nothing of this one is left by then."""
+    expect(result["stop"][0] != VIOLATION, "a go with proceed: true after the Stop was read", result["stop"])
+    if result["unconfirmed"]:
+        # Its files stay until the system restarts (INVARIANTS.md 12).
+        place.keep = True
+        raise CheckError("atc could not confirm the end of the session: " + result["stderr"])
+    place.expect_nothing_left(pattern=DEBUGGING)
+    expect(result["window left the session after (s)"] is not None, "the window did not leave the debug session")
+    found = []
+    if result["code"] != 0 or not result["ended in the editor"]:
+        found.append("ended with %s: %s" % (result["code"], result["stderr"].strip().splitlines()[-2:]))
+    if not result["reclaimed"]:
+        found.append("atc did not say that everything was reclaimed")
+    if not result["same session as the editor"]:
+        found.append("the session that was observed is not the one that VS Code debugged")
+    if found:
+        result["problems"] = found
+        problems.append({"delay": result["delay"], "round": result["round"], "problems": found})
+
+
+def tally(rounds):
+    """How many rounds of S-R ended each way. 判定不能 is counted apart, never as passed."""
+    results = {STOP_FIRST: 0, GO_FIRST: 0, VIOLATION: 0, UNDECIDED: 0}
+    for result in rounds:
+        results[result["stop"][0]] = results.get(result["stop"][0], 0) + 1
+    return {"rounds": len(rounds), "results": results,
+            "as expected": sum(1 for result in rounds if result["stop"][0] in (STOP_FIRST, GO_FIRST)
+                               and not result.get("problems")),
+            "with problems": sum(1 for result in rounds if result.get("problems")),
+            "program let run": sum(1 for result in rounds if result["program"]["let run (go)"]),
+            "program created": sum(1 for result in rounds if result["program"]["created"]),
+            "Stop before the answer to launch": sum(1 for result in rounds
+                                                    if result["editor"]["Stop before the answer to launch"])}
+
+
+def outcome(summary):
+    """"failed" for a violation or a round with problems, "inconclusive" when any round is 判定不能
+    (or none ran), else "passed"."""
+    if summary["results"].get(VIOLATION) or summary["with problems"]:
+        return "failed"
+    if not summary["rounds"] or summary["as expected"] != summary["rounds"]:
+        return "inconclusive"
+    return "passed"
+
+
+@on_request
+def stop_right_after_the_launch(place, options):
+    """S-R: Stop `d` ms after VS Code sends `launch`, `--rounds` times for each of `--delays`. Each
+    round must end in the editor with 0 and nothing left, and is told apart: Stop first (the program
+    was never let run), go first (a normal Stop of a program that was let run before atc could know
+    of the Stop), violation (let run after atc had read the Stop: the run stops at once), or 判定不能.
+    A round is recorded with what was seen and why it was judged so (`--report`) as soon as it ends.
+    The check fails for a violation or a round that ended otherwise, and is INCONCLUSIVE when any
+    round is 判定不能."""
+    if not WINDOWS:
+        expect(developer_mode(), "S-R needs Developer mode (DevToolsSecurity -status)")
+    editor = Editor(place, options)
+    observer = SessionObserver(place.state)
+    place.closers.append(observer.close)
+    rounds, problems = [], []
+    note("S-R", rounds)
+    for delay in map(int, options.delays.split(",")):
+        for number in range(1, options.rounds + 1):
+            result = stop_round(place, editor, observer, delay, number)
+            rounds.append(result)
+            program = result["program"]
+            print("  S-R d=%3d ms #%d: %s (%s); the program %s; Stop before the answer to launch: %s"
+                  % (delay, number, *result["stop"], "was let run" if program["let run (go)"] else
+                     "was created, not let run" if program["created"] else "was not created",
+                     result["editor"]["Stop before the answer to launch"]), flush=True)
+            judge_round(place, result, problems)
+    summary = tally(rounds)
+    note("S-R summary", summary)
+    print("  S-R: %d rounds: %s" % (summary["rounds"], ", ".join("%s %d" % item for item in summary["results"].items())),
+          flush=True)
+    expect(not problems, "rounds that did not end in the editor as expected", problems)
+    if outcome(summary) == "inconclusive":
+        raise Inconclusive("%d of %d rounds are 判定不能" % (summary["rounds"] - summary["as expected"], summary["rounds"]))
+
+
+@windows_on_request
+def gdb_stop_right_after_the_launch(place, options):
+    """S-R with GDB on Windows (DBG3_DESIGN.md 7.5), as `stop_right_after_the_launch`."""
+    stop_right_after_the_launch(place, options)
+
+
 def expect_ended_in_the_editor(place, editor, cli, result):
     expect(result["code"] == 0 and "ended in the editor" in cli.stderr(), "result", result["code"], cli.stderr())
     expect("every process of the session has ended" in cli.stderr(), "not reclaimed", cli.stderr())
@@ -465,37 +644,6 @@ def expect_ended_in_the_editor(place, editor, cli, result):
         expect("started (process" not in cli.stderr() and "[1:out]" not in cli.stdout(), "the program ran",
                cli.stderr())
     ended(place, editor)
-
-
-@on_request
-def stop_right_after_the_launch(place, options):
-    """S-R: Stop `d` ms after VS Code sends `launch`, `--rounds` times for each of `--delays`. Each
-    round ends in the editor with 0 and nothing left, and is told apart: Stop first (no go, or
-    proceed: false), go first (a normal Stop), or 判定不能."""
-    expect(developer_mode(), "S-R needs Developer mode (DevToolsSecurity -status)")
-    editor = Editor(place, options)
-    observer = SessionObserver(place.state)
-    place.closers.append(observer.close)
-    rounds = []
-    for delay in map(int, options.delays.split(",")):
-        for number in range(1, options.rounds + 1):
-            editor.step("log")
-            editor.step("stopAfter", command="launch", delay=delay)
-            began = time.monotonic()
-            cli = place.start("B")
-            cli.finish(90)
-            result = observation(observer, place, cli, began, DEBUGGING)
-            log = editor.step("log")
-            result.update(delay=delay, round=number, started="started (process" in cli.stderr(),
-                          stopBeforeTheLaunchAnswer=stop_order(log),
-                          editor=[(entry["at"], *kind) for entry, kind in zip(log, kinds(log))
-                                  if kind[1] not in ("output", "thread", "module")])
-            rounds.append(result)
-            print("  S-R d=%3d ms #%d: %s (%s), the program %s, Stop before the answer to launch: %s"
-                  % (delay, number, *result["stop"], "ran" if result["started"] else "did not run",
-                     result["stopBeforeTheLaunchAnswer"]), flush=True)
-            expect_ended_in_the_editor(place, editor, cli, result)
-    note("S-R", rounds)
 
 
 def until_the_dialog(place, cli):
@@ -530,7 +678,7 @@ def stop_while_macos_asks(place, options, name, action):
     result = observation(observer, place, cli, began, DEBUGGING)
     files = observer.of(result["session"])
     stops = [entry["gone"] for name, entries in files.items() if name.startswith("status/") for entry in entries
-             if (entry["content"] or {}).get("event") == "disconnecting" and entry["gone"]]
+             if event_of(entry) == "disconnecting" and entry["gone"] and entry.get("removed") == "alone"]
     launched = [entry["appeared"] for entry in files.get("gen/1.launched.json", [])]
     result["disconnecting read before launched"] = order(stops[0], launched[0]) if stops and launched else None
     note(name, result)
@@ -1405,16 +1553,18 @@ def main():
     parser.add_argument("--installed", action="store_true", help="install the extension in each window's "
                         "profile from a VSIX, as a user has it, instead of loading it for development")
     parser.add_argument("--delays", default="0,10,25,50,100,200,400",
-                        help="stop_right_after_the_launch: milliseconds from `launch` to Stop")
+                        help="stop_right_after_the_launch and gdb_stop_right_after_the_launch (S-R): "
+                        "milliseconds from `launch` to Stop, separated by commas")
     parser.add_argument("names", nargs="*", metavar="NAME")
     options = parser.parse_args()
     if WINDOWS:
         # Before anything is started, so that nothing of the run can be outside of the job.
         winproc.join_job()
     checks = WINDOWS_CHECKS if WINDOWS else CHECKS
-    failures = []
+    on_request = WINDOWS_ON_REQUEST if WINDOWS else ON_REQUEST
+    failures, inconclusive = [], []
     names = options.names or [name for name in checks if options.all or name not in LEAVE_A_ZOMBIE]
-    checks = {**checks, **({} if WINDOWS else ON_REQUEST)}
+    checks = {**checks, **on_request}
     for name in names:
         place = Place(options.atc)
         started = time.monotonic()
@@ -1424,6 +1574,10 @@ def main():
         try:
             checks[name](place, options)
             result = "ok"
+        except Inconclusive as error:
+            # Nothing wrong was seen, but not all could be told: not passed.
+            inconclusive.append(name)
+            result = "INCONCLUSIVE (判定不能): " + str(error)
         except (CheckError, OSError, ValueError, KeyError, IndexError, TypeError, AttributeError,
                 StopIteration, subprocess.SubprocessError) as error:
             failures.append(name)
@@ -1432,17 +1586,19 @@ def main():
             place.close()
             if os.path.exists(place.root):
                 result += " (files were left in %s)" % place.root
+            # Also when Ctrl+C ends the run: what was observed until then is kept.
+            if options.report:
+                with open(options.report, "w", encoding="utf-8") as file:
+                    json.dump(REPORT, file, indent=1, ensure_ascii=False)
         print("%-45s %5.1fs  %s" % (name, time.monotonic() - started, result), flush=True)
-        if options.report:
-            with open(options.report, "w", encoding="utf-8") as file:
-                json.dump(REPORT, file, indent=1, ensure_ascii=False)
-    print("%d of %d checks passed" % (len(names) - len(failures), len(names)))
-    skipped = [] if options.names else [name for name in checks if name not in names and name not in ON_REQUEST]
+    print("%d of %d checks passed" % (len(names) - len(failures) - len(inconclusive), len(names))
+          + (", %d inconclusive (判定不能)" % len(inconclusive) if inconclusive else ""))
+    skipped = [] if options.names else [name for name in checks if name not in names and name not in on_request]
     if skipped:
         print("not run (use --all): " + ", ".join(skipped))
-    if not options.names and not WINDOWS:
-        print("not run (name them): " + ", ".join(ON_REQUEST))
-    return 1 if failures else 0
+    if not options.names and on_request:
+        print("not run (name them): " + ", ".join(on_request))
+    return 1 if failures or inconclusive else 0
 
 
 if __name__ == "__main__":

@@ -34,6 +34,11 @@ class CheckError(Exception):
     pass
 
 
+class Inconclusive(CheckError):
+    """A check that saw nothing wrong, but could not tell all that it was to tell (判定不能). It is
+    reported apart, and never counted as passed."""
+
+
 def expect(condition, message, *details):
     if not condition:
         raise CheckError(" ".join([message, *map(repr, details)]))
@@ -562,144 +567,485 @@ class Window:
 
 # ---------------------------------------------------------------- watching a session from outside
 
+# At most this much of a session file is read. atc itself reads at most 64 KiB (`store.rs`).
+READ_LIMIT = 1 << 20
+
+
+def read_json(path, during=None):
+    """The JSON value in the file `path`. On Windows through a handle that lets atc and the
+    extension remove the file meanwhile (`winproc.read_shared`): with Python's `open`, atc's removal
+    of a notice that a check was reading failed (P1_NOTICE_REMOVAL_DESIGN.md 3.5). `during` is called
+    while the file is open (for tests). Raises OSError when the file cannot be read, ValueError when
+    it holds no JSON."""
+    if WINDOWS:
+        data = winproc.read_shared(path, READ_LIMIT, during)
+    else:
+        with open(path, "rb") as file:
+            if during:
+                during()
+            data = file.read(READ_LIMIT + 1)
+    if len(data) > READ_LIMIT:
+        raise ValueError("larger than %d bytes" % READ_LIMIT)
+    return json.loads(data.decode("utf-8"))
+
+
+def failure_of(error):
+    """A short name for an error of the system, to count them by kind."""
+    code = getattr(error, "winerror", None) or getattr(error, "errno", None)
+    return "%s %s" % (type(error).__name__, code) if code is not None else type(error).__name__
+
+
 class SessionObserver:
     """Watches the files of every session in a state directory from outside, in a thread of its
-    own: when each file of a session directory, `gen/`, and `status/` was first and last seen, and
-    what it held. atc is not changed for it.
+    own: when each file of a session directory, `adapters/`, `gen/`, and `status/` appeared and went,
+    how it went, and what it held. atc is not changed for it.
 
-    A time is an interval: from the start of the last look that did not see the change to the end
-    of the first one that did. Two changes whose intervals overlap cannot be put in order, and
-    what was there for less than a look can be missed altogether: `order` and `classify_stop` say
-    so (判定不能) rather than guess. The owner looks every 20 ms; that alone orders nothing."""
+    A time is an interval of `clock`: a change happened after the start of the last look that listed
+    that directory without seeing it, and before the end of the first look that saw it. A file that
+    was there when the observation began appeared at an unknown time (`None`). Only a listing that
+    succeeded counts: a directory that cannot be listed for a moment changes nothing that was seen,
+    so a failed listing is never taken for a removal. A file that is no longer listed while its
+    directory still is went `alone`; everything under a directory that went goes `with the
+    directory` (atc moves a session away as a whole, `store.rs` `discard`). Two changes whose
+    intervals overlap or touch cannot be put in order, and what was there for less than a look can
+    be missed altogether: `order` and `classify_stop` say so (判定不能) rather than guess. The owner
+    looks every 20 ms; that alone orders nothing.
 
-    def __init__(self, state, interval=0.002):
+    Each JSON file is read once it is seen, again on each look until that succeeds, and how the last
+    try ended is kept (`read`): "ok", "gone before it was read", "unreadable: <error>", or "not
+    JSON". What could not be read is never taken for anything. On Windows the files are read so that
+    atc can still remove them (`read_json`); a listing or a read can still keep atc from moving the
+    session directory away for a moment, which atc tries again (`store.rs` `retries`).
+
+    A look that fails is counted (`failures`), and the next one goes on. `start=False` and `look()`
+    let tests make every look themselves, with their own `listdir`, `read`, and `clock`."""
+
+    PARTS = ("", "adapters", "gen", "status")
+    # Reads of one file that does not become readable are given up after this many tries.
+    TRIES = 100
+
+    def __init__(self, state, interval=0.002, start=True, listdir=os.listdir, read=read_json, clock=time.monotonic):
         self.sessions = os.path.join(state, "sessions")
         self.interval = interval
+        self.listdir, self.reader, self.clock = listdir, read, clock
         self.entries = {}
+        # What is there now, by name, and when each directory was last listed.
+        self._present = {}
+        self._listed = {}
+        self._previous = None
         self.looks = 0
         self.longest = 0.0
+        self.failures = {"listing": {}, "reading": {}, "looks": 0}
+        self.errors = []
         self.lock = threading.Lock()
         self.stopped = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
-        self.thread.start()
+        self.started = start
+        if start:
+            self.thread.start()
+
+    # the directories
+
+    def _listing(self, path):
+        try:
+            return {name for name in self.listdir(path) if not name.startswith(".") and not name.endswith(".tmp")}
+        except OSError as error:
+            return error
 
     def _list(self):
-        found = set()
-        with contextlib.suppress(OSError):
-            for session in os.listdir(self.sessions):
-                found.add(session + "/")
-                for part in ("", "gen", "status"):
-                    with contextlib.suppress(OSError):
-                        for name in os.listdir(os.path.join(self.sessions, session, part)):
-                            if not name.startswith(".") and not name.endswith(".tmp"):
-                                found.add("/".join(filter(None, (session, part, name))))
-        return found
+        """{directory: its names, or the error of its listing}. "" is `sessions/`; "<s>" a session,
+        "<s>/gen" one of its parts. The parts of a session are listed only while `sessions/` shows it."""
+        listings = {"": self._listing(self.sessions)}
+        if isinstance(listings[""], set):
+            for session in sorted(listings[""]):
+                for part in self.PARTS:
+                    listings["/".join(filter(None, (session, part)))] = \
+                        self._listing(os.path.join(self.sessions, session, part))
+        return listings
 
-    def _read(self, name):
-        if not name.endswith(".json"):
+    @staticmethod
+    def _name(directory, name):
+        """The name of an entry: "<s>/" for a session, else its path below `sessions/`."""
+        return name + "/" if directory == "" else directory + "/" + name
+
+    @staticmethod
+    def _directory(name):
+        """The directory that lists the entry `name` (`_list`)."""
+        return "" if name.endswith("/") else name.rsplit("/", 1)[0]
+
+    def _lower(self, directory):
+        """The earliest time at which a file that this look finds in `directory` can have appeared."""
+        if directory in self._listed:
+            return self._listed[directory]
+        # Listed for the first time: nothing of it was there before the directory itself.
+        if directory == "":
             return None
-        with contextlib.suppress(OSError, ValueError):
-            with open(os.path.join(self.sessions, name), encoding="utf-8") as file:
-                return json.load(file)
-        return None
+        owner = self._present.get(directory + "/" if "/" not in directory else directory)
+        if owner is None and "/" in directory:
+            owner = self._present.get(directory.split("/", 1)[0] + "/")
+        return owner["appeared"][0] if owner else None
+
+    def _gone(self, name, ended, how):
+        entry = self._present.pop(name, None)
+        if entry is not None:
+            entry["gone"] = (entry["_seen"], ended)
+            entry["removed"] = how
+        if how == "alone":
+            # What it held went with it, and its directories are no longer listed.
+            prefix = name if name.endswith("/") else name + "/"
+            for child in [child for child in self._present if child.startswith(prefix)]:
+                self._gone(child, ended, "with the directory")
+            directory = name[:-1] if name.endswith("/") else name
+            for listed in [listed for listed in self._listed if listed == directory or listed.startswith(prefix)]:
+                del self._listed[listed]
+
+    def _take(self, listings, began, ended):
+        for directory, listing in listings.items():
+            if isinstance(listing, OSError):
+                kind = failure_of(listing)
+                self.failures["listing"][kind] = self.failures["listing"].get(kind, 0) + 1
+                continue
+            lower = self._lower(directory)
+            names = {self._name(directory, name) for name in listing}
+            here = {name for name in self._present if self._directory(name) == directory}
+            for name in sorted(names - here):
+                entry = {"appeared": (lower, ended), "gone": None, "removed": None, "content": None, "read": None,
+                         "tries": 0, "_seen": began}
+                self.entries.setdefault(name, []).append(entry)
+                self._present[name] = entry
+            for name in sorted(here - names):
+                self._gone(name, ended, "alone")
+            for name in names & here:
+                self._present[name]["_seen"] = began
+            self._listed[directory] = began
+
+    # the files
+
+    def read(self, path, during=None):
+        return self.reader(path, during) if during else self.reader(path)
+
+    def _read_new(self):
+        for name, entry in list(self._present.items()):
+            if not name.endswith(".json") or entry["read"] == "ok" or entry["tries"] >= self.TRIES:
+                continue
+            entry["tries"] += 1
+            try:
+                entry["content"] = self.read(os.path.join(self.sessions, *name.split("/")))
+                entry["read"] = "ok"
+                continue
+            except FileNotFoundError as error:
+                entry["read"], kind = "gone before it was read", failure_of(error)
+            except OSError as error:
+                kind = failure_of(error)
+                entry["read"] = "unreadable: " + kind
+            except ValueError:
+                entry["read"] = kind = "not JSON"
+            self.failures["reading"][kind] = self.failures["reading"].get(kind, 0) + 1
+
+    # the looks
+
+    def look(self):
+        """One look at every session: what appeared, what went, and what the new files hold."""
+        began = self.clock()
+        listings = self._list()
+        ended = self.clock()
+        with self.lock:
+            self.looks += 1
+            if self._previous is not None:
+                self.longest = max(self.longest, ended - self._previous)
+            self._previous = began
+            self._take(listings, began, ended)
+            self._read_new()
 
     def _run(self):
-        seen, previous = set(), time.monotonic()
         while not self.stopped.is_set():
-            began = time.monotonic()
-            found = self._list()
-            ended = time.monotonic()
-            with self.lock:
-                self.looks += 1
-                self.longest = max(self.longest, ended - previous)
-                for name in found - seen:
-                    self.entries.setdefault(name, []).append(
-                        {"appeared": (previous, ended), "gone": None, "content": self._read(name)})
-                for name in seen - found:
-                    self.entries[name][-1]["gone"] = (previous, ended)
-                for name in found & seen:
-                    entry = self.entries[name][-1]
-                    if entry["content"] is None and name.endswith(".json"):
-                        entry["content"] = self._read(name)
-            seen, previous = found, began
+            try:
+                self.look()
+            except Exception as error:  # noqa: BLE001 - one look that fails does not end the observation
+                with self.lock:
+                    self.failures["looks"] += 1
+                    if len(self.errors) < 10:
+                        self.errors.append(repr(error))
             time.sleep(self.interval)
 
+    # what was seen
+
     def of(self, session):
-        """{name within the session: [entries]} of one session."""
+        """{name within the session: [entries]} of one session ("" for the session directory itself),
+        or {} for none."""
+        if session is None:
+            return {}
         with self.lock:
-            return {name[len(session) + 1:]: [dict(entry) for entry in entries]
+            return {name[len(session) + 1:]: [{key: value for key, value in entry.items() if key[0] != "_"}
+                                               for entry in entries]
                     for name, entries in self.entries.items() if name.startswith(session + "/")}
 
     def latest(self):
+        """The session that was seen to appear last, or None."""
         with self.lock:
             names = [(entries[0]["appeared"][1], name[:-1]) for name, entries in self.entries.items()
                      if name.endswith("/")]
         return max(names)[1] if names else None
 
+    def mark(self):
+        """The sessions seen so far: `since` tells the ones that come after."""
+        with self.lock:
+            return frozenset(name[:-1] for name in self.entries if name.endswith("/"))
+
+    def since(self, mark):
+        """The sessions first seen after `mark`, in the order they appeared."""
+        with self.lock:
+            found = [(entries[0]["appeared"][1], name[:-1]) for name, entries in self.entries.items()
+                     if name.endswith("/") and name[:-1] not in mark]
+        return [name for _, name in sorted(found)]
+
+    def stats(self):
+        with self.lock:
+            return {"looks": self.looks, "longest look (ms)": round(self.longest * 1000, 1),
+                    "listing failures": dict(self.failures["listing"]),
+                    "reading failures": dict(self.failures["reading"]),
+                    "failed looks": self.failures["looks"], "errors": list(self.errors),
+                    "observing": self.thread.is_alive()}
+
     def close(self):
         self.stopped.set()
-        self.thread.join()
+        if self.started:
+            self.thread.join()
 
 
 def order(first, second):
     """Whether the change at interval `first` came before the one at `second`: True, False, or None
-    when the intervals overlap."""
-    if first[1] < second[0]:
+    when that cannot be told: the intervals overlap or only touch, a bound is unknown (`None`), or a
+    change was not seen at all."""
+    if not first or not second:
+        return None
+    if first[1] is not None and second[0] is not None and first[1] < second[0]:
         return True
-    if second[1] < first[0]:
+    if second[1] is not None and first[0] is not None and second[1] < first[0]:
         return False
     return None
 
 
-def classify_stop(files):
-    """How a session ended that the editor stopped while the program was started, from what
-    `SessionObserver.of` saw: ("stop first" | "go first" | "violation" | "判定不能", why).
+# ---------------------------------------------------------------- how a Stop and the start were ordered
 
-    The owner reads a notice and removes it in one step, before it decides on the launch hook's
-    record (DBG2_DESIGN.md 17.3), so the removal of `disconnecting` is when the owner knew of the
-    Stop at the latest. A `go` with `proceed: true` that appeared after that is a violation; one
-    that appeared before is the normal Stop of a running program."""
-    gos = [(name, entry) for name, entries in files.items() if re.fullmatch(r"gen/\d+\.go\.json", name)
-           for entry in entries]
-    if any(entry["content"] is None for _, entry in gos):
-        return "判定不能", "a go file was not read"
-    proceeding = [entry for _, entry in gos if entry["content"].get("proceed") is True]
-    if not proceeding:
-        return "stop first", "no go" if not gos else "go with proceed: false"
-    go = proceeding[0]
-    notices = [entry for name, entries in files.items() if name.startswith("status/") for entry in entries]
-    stops = [entry for entry in notices if (entry["content"] or {}).get("event") == "disconnecting"]
-    unread = [entry for entry in notices if entry["content"] is None]
-    if not stops and not unread:
-        return "判定不能", "no notice of disconnecting was seen"
-    for entry in stops + unread:
-        if entry["gone"] and order(entry["gone"], go["appeared"]) is True:
-            if entry in stops:
-                return "violation", "go with proceed: true appeared after the owner removed disconnecting"
-            return "判定不能", "a notice that was not read was removed before the go"
-    if stops and all(entry["gone"] is None or order(go["appeared"], entry["gone"]) is True for entry in stops) \
-            and not unread:
-        return "go first", "go with proceed: true before the owner read disconnecting"
-    return "判定不能", "the go and the removal of disconnecting were closer than a look"
+STOP_FIRST, GO_FIRST, VIOLATION, UNDECIDED = "stop first", "go first", "violation", "判定不能"
+NOTICE = re.compile(r"status/(\d+)\.json")
+GO = re.compile(r"gen/(\d+)\.go\.json")
+GENERATION = re.compile(r"gen/(\d+)\.\w+\.json")
+STARTED = re.compile(r"adapters/(\d+)\.started\.json")
 
 
-def observation(observer, place, cli, began, pattern=""):
+def was_read(entry):
+    """Whether the content of a file is known: an entry of an older record has no `read`."""
+    return entry.get("read") == "ok" if "read" in entry else entry.get("content") is not None
+
+
+def event_of(entry):
+    """The event of a notice that was read, or None."""
+    content = entry.get("content")
+    return content.get("event") if was_read(entry) and isinstance(content, dict) else None
+
+
+def stop_of(entry):
+    """The adapter (the extension's `start`) of a notice of disconnecting, or None for any other
+    notice. atc takes a notice without a valid `start` for none (`bridge.rs` `EditorNotice`)."""
+    start = entry["content"].get("start") if event_of(entry) == "disconnecting" else None
+    return start if type(start) is int and start >= 0 else None
+
+
+def classify_stop(files, stdout=None, stderr=None):
+    """How the Stop of a session was ordered with the start of its program, from what
+    `SessionObserver.of` saw and what atc printed: ("stop first" | "go first" | "violation" |
+    "判定不能", why). `judge_stop` gives the basis too."""
+    judged = judge_stop(files, stdout, stderr)
+    return judged["result"], judged["reason"]
+
+
+def judge_stop(files, stdout=None, stderr=None):
+    """What the protocol lets the files prove (DBG3_C_WINDOWS_TOOLS.md 4):
+
+    - The extension writes `status/<n>.json` in the order of `n`, each complete, before the request
+      reaches the adapter (`receiver.js`, `protocol.js`). A notice of disconnecting is the Stop of the
+      adapter that its `start` names.
+    - atc removes a notice only after it has read it (`bridge.rs` `NoticeReader`), and in the look in
+      which it read a disconnecting, it lets no program of that adapter run any more, before it looks
+      at the launch hook's records (`owner.rs` `collect`, DBG2_DESIGN.md 17.3). It may remove the
+      notice later than it read it (P-1), but never before; a session goes away as a whole only after
+      its end. atc removes no `gen/` file while the session exists.
+    - `go` is published complete, and atc prints "run <n> started" only once it published a `go` with
+      `proceed: true` for run n (DBG2_DESIGN.md 17.4). The `go` of run n belongs to the adapter that
+      asked for run n (`gen/<n>.request.json`, `adapters/<a>.started.json`).
+
+    So for each `go` with `proceed: true` and the notices of disconnecting of its adapter:
+
+    - violation: one of them was removed by itself clearly before the `go` appeared;
+    - go first: the `go` appeared clearly before the first of them appeared, and every notice before
+      that one was seen, and was read or appeared after the `go`;
+    - 判定不能: anything else, among them a `go` between the appearance and the removal of the notice
+      (atc may have read it in between), intervals that overlap or touch, a notice that was never
+      seen removed, a notice or `go` that was not read or not seen, and an adapter that is unknown.
+
+    A violation is told before anything that is 判定不能. With no `go` with `proceed: true` for the
+    last run, the Stop came first when atc also never printed that run as started and the program
+    wrote nothing: atc's output proves what a `go` that was never seen cannot (it can come and go with
+    the session between two looks). Without atc's output that is 判定不能."""
+    basis = {"notices": {}, "runs": {}}
+
+    def judged(result, reason):
+        return {"result": result, "reason": reason, "basis": basis}
+
+    if not files:
+        return judged(UNDECIDED, "the session was not observed")
+    notices, gos, adapters, generations = {}, {}, {}, {}
+    for name, entries in files.items():
+        for pattern, into in ((NOTICE, notices), (GO, gos), (STARTED, adapters)):
+            match = pattern.fullmatch(name)
+            if match:
+                if len(entries) != 1:
+                    return judged(UNDECIDED, "%s was seen to appear %d times" % (name, len(entries)))
+                into[int(match[1])] = entries[0]
+        match = GENERATION.fullmatch(name)
+        if match:
+            # Only the request and atc's answer name the adapter.
+            content = entries[-1].get("content") if was_read(entries[-1]) else None
+            adapter = content.get("adapter") if isinstance(content, dict) else None
+            if type(adapter) is int:
+                generations[int(match[1])] = adapter
+            else:
+                generations.setdefault(int(match[1]), None)
+    starts = {}
+    for adapter, entry in adapters.items():
+        content = entry.get("content") if was_read(entry) else None
+        start = content.get("start") if isinstance(content, dict) else None
+        starts[adapter] = start if type(start) is int else None
+    stops = sorted((number, stop_of(entry)) for number, entry in notices.items() if stop_of(entry) is not None)
+    for number, entry in sorted(notices.items()):
+        content = entry.get("content") if was_read(entry) else None
+        basis["notices"][number] = {"event": event_of(entry),
+                                    "start": content.get("start") if isinstance(content, dict) else None,
+                                    "read": entry.get("read", "ok" if was_read(entry) else None),
+                                    "removed": entry.get("removed")}
+
+    def prior_unknown(below, go):
+        """Why a notice before number `below` may have been a Stop that atc read before `go`, or None."""
+        missing = [number for number in range(1, below) if number not in notices]
+        if missing:
+            return "notice(s) %s were never seen" % missing
+        unread = [number for number in range(1, below) if not was_read(notices[number])
+                  and order(go["appeared"], notices[number]["appeared"]) is not True]
+        if unread:
+            return "notice(s) %s, which may have come before the go, were not read" % unread
+        return None
+
+    def judge_go(run, go, start):
+        mine = [(number, notices[number]) for number, of in stops if start is None or of == start]
+        whose = "adapter %d" % start if start is not None else "an adapter that is not known"
+        if start is not None:
+            for number, notice in mine:
+                if notice.get("removed") == "alone" and order(notice["gone"], go["appeared"]) is True:
+                    return VIOLATION, ("go %d (proceed: true, %s) appeared after notice %d (disconnecting) was removed, "
+                                       "so after atc had read that Stop" % (run, whose, number))
+        if not mine:
+            if not stops:
+                return UNDECIDED, "no notice of disconnecting was seen"
+            last = max(notices)
+            if start is not None and order(go["appeared"], notices[last]["appeared"]) is True \
+                    and prior_unknown(last + 1, go) is None:
+                return "unrelated", "go %d is of %s, which was not stopped before it" % (run, whose)
+            return UNDECIDED, "no notice of disconnecting of %s (go %d) was seen" % (whose, run)
+        number, first = mine[0]
+        if order(go["appeared"], first["appeared"]) is True:
+            unknown = prior_unknown(number, go)
+            if unknown:
+                return UNDECIDED, "go %d appeared before notice %d (disconnecting), but %s" % (run, number, unknown)
+            return GO_FIRST, "go %d (proceed: true) appeared before notice %d (disconnecting) appeared" % (run, number)
+        if order(first["appeared"], go["appeared"]) is not True:
+            return UNDECIDED, "go %d and notice %d (disconnecting) appeared closer than a look" % (run, number)
+        if first.get("removed") != "alone":
+            return UNDECIDED, ("go %d appeared after notice %d (disconnecting) appeared, and the notice was not seen "
+                               "removed by itself before the end, so when atc read it is unknown" % (run, number))
+        if order(go["appeared"], first["gone"]) is True:
+            return UNDECIDED, ("go %d appeared between the appearance and the removal of notice %d (disconnecting): "
+                               "atc may have read it before (it can remove a notice later, P-1)" % (run, number))
+        if order(first["gone"], go["appeared"]) is True:
+            return UNDECIDED, ("notice %d (disconnecting) was removed before go %d appeared, but the adapter of the "
+                               "go is not known" % (number, run))
+        return UNDECIDED, "go %d and the removal of notice %d (disconnecting) were closer than a look" % (run, number)
+
+    results = {}
+    for run, go in sorted(gos.items()):
+        content = go.get("content") if was_read(go) else None
+        proceed = content.get("proceed") if isinstance(content, dict) else None
+        adapter = generations.get(run)
+        start = starts.get(adapter) if adapter is not None else None
+        basis["runs"][run] = {"proceed": proceed, "message": content.get("message") if isinstance(content, dict)
+                              else None, "adapter": adapter, "start": start}
+        if proceed is True:
+            results[run] = judge_go(run, go, start)
+            basis["runs"][run]["judged"] = list(results[run])
+        elif type(proceed) is not bool:
+            results[run] = (UNDECIDED, "go %d was not read" % run)
+    for kind in (VIOLATION, UNDECIDED):
+        for run, (result, reason) in sorted(results.items()):
+            if result == kind:
+                return judged(kind, reason)
+    if stderr is not None:
+        for run, (result, _) in sorted(results.items()):
+            if "run %d started (process" % run not in stderr:
+                return judged(UNDECIDED, "go %d has proceed: true, but atc did not print run %d as started" % (run, run))
+    last = max([*generations, *gos], default=None)
+    basis["last run"] = last
+    if last in results:
+        result, reason = results[last]
+        if result == GO_FIRST:
+            return judged(GO_FIRST, reason)
+        return judged(UNDECIDED, "the last run was let run, and its adapter was not stopped: " + reason)
+    # The last run (if any) was not let run, as far as the files show.
+    if stderr is None or stdout is None:
+        return judged(UNDECIDED, "no go with proceed: true was seen for the last run, but the output of atc is not known")
+    said = "run %d started (process" % last if last is not None else "started (process"
+    if said in stderr:
+        return judged(UNDECIDED, "atc printed %r, but no go with proceed: true was seen for it" % said)
+    ran = [mark % last for mark in ("[%d:out]", "[%d:err]")] if last is not None else ["[1:out]", "[1:err]"]
+    if any(mark in stdout or mark in stderr for mark in ran):
+        return judged(UNDECIDED, "the program wrote output, but no go with proceed: true was seen for it")
+    if last is None:
+        return judged(STOP_FIRST, "no run was asked for")
+    if last in gos:
+        message = basis["runs"][last]["message"]
+        return judged(STOP_FIRST, "go %d has proceed: false (%s)" % (last, message))
+    return judged(STOP_FIRST, "run %d got no go, and atc did not print it as started" % last)
+
+
+def observation(observer, place, cli, began, pattern="", since=None):
     """What a check of DBG3_DESIGN.md 7.2 and 7.3 records: the output, the exit code, the time, the
-    files of the last session with their intervals in milliseconds from `began`, and what of the
-    run still runs."""
-    session = observer.latest()
+    files of the session with their intervals in milliseconds from `began` (`time.monotonic`), how
+    the Stop was ordered and why, what the observer saw and missed, and what of the run still runs.
 
-    def since(interval):
-        return None if interval is None else [round((at - began) * 1000, 1) for at in interval]
+    The session is the one that appeared after `since` (`SessionObserver.mark`), or else the one
+    that appeared last: a session that was never seen is none, never an earlier one."""
+    if since is not None:
+        sessions = observer.since(since)
+        session = sessions[0] if len(sessions) == 1 else None
+    else:
+        session = observer.latest()
+        sessions = [session] if session else []
 
-    files = observer.of(session) if session else {}
+    def since_began(interval):
+        return None if interval is None else [None if at is None else round((at - began) * 1000, 1) for at in interval]
+
+    files = observer.of(session)
+    judged = judge_stop(files, cli.stdout(), cli.stderr())
+    if len(sessions) > 1:
+        judged = {**judged, "result": UNDECIDED, "reason": "several sessions appeared: %s" % sessions}
+    stats = observer.stats()
     return {"code": cli.process.returncode, "seconds": round(time.monotonic() - began, 1), "stdout": cli.stdout(),
-            "stderr": cli.stderr(), "session": session, "looks": observer.looks,
-            "longest look (ms)": round(observer.longest * 1000, 1),
-            "files": {name: [{"appeared": since(entry["appeared"]), "gone": since(entry["gone"]),
-                              "content": entry["content"]} for entry in entries]
+            "stderr": cli.stderr(), "session": session, "sessions": sessions, "looks": stats["looks"],
+            "longest look (ms)": stats["longest look (ms)"], "observer": stats,
+            "files": {name: [{**entry, "appeared": since_began(entry["appeared"]), "gone": since_began(entry["gone"])}
+                             for entry in entries]
                       for name, entries in sorted(files.items())},
-            "stop": classify_stop(files) if files else None,
+            "stop": (judged["result"], judged["reason"]), "stop basis": judged["basis"],
             "running": sorted(place.watcher.alive(pattern).values()),
             "zombies": sorted(place.watcher.zombies().values()),
             "programs": programs_of(place)}

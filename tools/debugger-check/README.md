@@ -65,7 +65,8 @@ user has it, instead of loading it for development.
 Some checks run only when they are named (DBG3_DESIGN.md 7.2 and 7.3):
 
 - `vscode.py stop_right_after_the_launch` (S-R): Stop `d` ms after VS Code sends `launch`
-  (`--delays`, `--rounds`). Each round is told apart as Stop first, go first, or 判定不能.
+  (`--delays`, `--rounds`). Each round is told apart as Stop first, go first, violation, or 判定不能
+  (below). Windows has the same check with GDB (`gdb_stop_right_after_the_launch`, below).
 - `vscode.py stop_while_macos_asks_then_answer` and `..._then_cancel` (S-G, S-H), and `check.py`
   `r_b_...` to `r_j_...` (R-B to R-J; `check.py --list` names them): by hand, with Developer mode
   disabled, while macOS asks for the password. The person answers or cancels the dialog when asked
@@ -79,13 +80,28 @@ dialog, VS Code, or a debug session: it runs them, alone and several in a row, t
 runner with stand-ins and lets one step fail at a time. It also checks that Ctrl+C at a question
 ends the run as Ctrl+C: no line for that check, no next check, and its directory kept.
 
-The session files are watched from outside (`SessionObserver` in `common.py`): each change is an
-interval between two looks, and a `go` with `proceed: true` and the removal of the `disconnecting`
-notice that are closer than that are reported as 判定不能 rather than put in an order. A notice can
-come and go between two looks unseen; with no `disconnecting` seen, such a `go` is 判定不能 as well.
-A `go` that was never seen counts as none (Stop first): atc removes a `go` only with the whole
-session directory, and a Stop-first round must also show that atc did not start the program (no
-"started (process" and no program output). atc itself has nothing for the checks.
+The session files are watched from outside (`SessionObserver` in `common.py`, about every 2 ms):
+each change is an interval between two looks, a directory that cannot be listed for a moment is not
+taken for removals, and a file that went with its session is told apart from one that was removed by
+itself. On Windows the files are read with a handle that lets atc remove them meanwhile
+(`winproc.read_shared`). How the Stop was ordered with the start of the program (`classify_stop`,
+rules in [DBG3_C_WINDOWS_TOOLS.md](../../docs/internal/debugger/DBG3_C_WINDOWS_TOOLS.md) 4):
+
+- **violation**: a `go` with `proceed: true` appeared clearly after the `disconnecting` notice of its
+  adapter was removed by itself (atc removes a notice only after it has read it). The run stops.
+- **go first**: the `go` appeared clearly before that notice appeared, and every notice before it
+  was seen and read.
+- **Stop first**: no `go` with `proceed: true` for the last run, atc never printed that run as
+  "started (process", and the program wrote nothing. A `go` that was not seen proves nothing by
+  itself: it can come and go with the session between two looks.
+- **判定不能**: anything else, such as a `go` between the appearance and the removal of the notice
+  (atc can remove a notice later than it reads it, P-1), intervals that overlap or touch, a notice
+  that stayed until the end, or a notice or `go` that was not seen or not read. It is counted apart
+  and never as passed: a check with such a round ends as INCONCLUSIVE, with exit code 1.
+
+atc itself has nothing for the checks. What the files cannot prove is listed in that document.
+`python3 -B tools/debugger-check/observer_check.py` checks the observer and these rules without atc,
+VS Code, or a debugger (about 5 s; on Windows also the reading that lets atc remove a file).
 
 **F-1 (DBG3_DESIGN.md 12.6).** If LLDB starts the program only after atc has ended (a third Ctrl+C
 during a slow start, as R-J does), LLDB's `posix_spawn` waits in the kernel for a reader of the
@@ -114,6 +130,20 @@ python -B tools\debugger-check\vscode.py --report <file.json> --images <director
 python -B tools\debugger-check\vscode.py --rounds 5 gdb_measure_ends_and_restarts
 ```
 
+S-R with GDB (DBG3_DESIGN.md 7.5) runs only when it is named, never by default:
+
+```powershell
+python -B tools\debugger-check\vscode.py --report <file.json> --delays 0,25,100,400 --rounds 2 gdb_stop_right_after_the_launch
+```
+
+Each round starts problem B in one isolated window, and the driver presses Stop `d` ms after VS Code
+sent `launch`. The report keeps each round as soon as it ends (also when the run is stopped): the
+result and why, the session files with their intervals, what VS Code sent and when (Stop, `terminate`,
+`disconnect`, and the answer to `launch`, which may come after the Stop), whether the program was
+created, let run, and wrote output, and what atc printed. A violation, an end that atc could not
+confirm, or anything left running stops the run at once; another end than "ended in the editor"
+with 0 is recorded and the next round goes on, and the check fails at the end.
+
 `--report` writes what the checks observed (the order of VS Code's messages, the standard handles of
 the adapter host, the measurements of `gdb_measure_ends_and_restarts`) as JSON. `--scenarios` limits
 the measurement to some of `normal`, `children`, `stop_while_running`, `restarts`, and
@@ -135,12 +165,13 @@ nothing is left.
 | `install.py` | Personal install, update, `--status`, and `--uninstall` (above) |
 | `install_check.py` | macOS: `install.py` in isolated directories, with failures made from outside |
 | `keep_check.py` | When S-G and S-H of `vscode.py` keep their directory, and how its runner ends on Ctrl+C, with stand-ins for the dialog, the window, and the session |
+| `observer_check.py` | Both systems: the observer of session files and the rules of `classify_stop` on records made by hand, the tally of S-R, and on Windows the reading that lets atc remove a file |
 | `vsix.py` | Packs `extensions/vscode` (or the driver) as a VSIX, for `install.py` and `vscode.py --installed` |
 | `check.py` | macOS: the real command, adapter host, launch hook, guard, and `lldb-dap`, with a stand-in for the editor. Normal sessions, Restart, every way to end, and failures |
 | `vscode.py` | The same with the extension in a real VS Code window. On Windows: GDB, Restart and its gap, every way to end of DBG1_WINDOWS_SPEC.md 2, the integrated terminal, an extension host that VS Code starts again, several windows, and measurements |
 | `common.py` | The isolated Contest, processes, and the stand-in, which uses the configuration of `extensions/vscode/lib/adapters.js`. The observer of session files (`SessionObserver`, `classify_stop`) and the prompts of the checks by hand |
-| `winproc.py` | Windows: the process table with start times, the job of the run, and ending, pausing, or looking at one process of it |
-| `driver/` | A development extension that presses VS Code's buttons for `vscode.py` (also Stop a given time after a request, `stopAfter`) and logs what VS Code does with debug adapters |
+| `winproc.py` | Windows: the process table with start times, the job of the run, and ending, pausing, or looking at one process of it. Reading a file that others may remove meanwhile |
+| `driver/` | A development extension that presses VS Code's buttons for `vscode.py` (also Stop a given time after a request, `stopAfter`) and logs what VS Code does with debug adapters, and for which session of atc |
 | `cdp.js` | Reads and photographs the isolated window through its debugging port on `127.0.0.1` |
 | `sources/` | The debugged programs (on Windows also `spawn_windows.cpp`, `crash.cpp`, `spin.cpp`, and `stdio_probe.cpp`, a stand-in for atc that records the standard handles that VS Code gives the adapter host) |
 

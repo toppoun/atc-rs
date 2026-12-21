@@ -4,9 +4,11 @@ The process table with the start time of every process, a job that the run joins
 anything (it ends everything that is left when the run ends), and ending, pausing, or looking into
 exactly one process. A process is only touched when it is still the one with that number and start
 time, and when it is in the job of this run, so a number that another program took over is never
-signalled.
+signalled. Also a reading of a file that lets others remove it meanwhile (`read_shared`).
 """
 import ctypes
+import msvcrt
+import os
 from ctypes import wintypes
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -85,6 +87,7 @@ _query_file = _declare(ntdll, "NtQueryInformationFile", ctypes.c_long, H, ctypes
                        wintypes.ULONG, ctypes.c_int)
 _suspend = _declare(ntdll, "NtSuspendProcess", ctypes.c_long, H)
 _resume = _declare(ntdll, "NtResumeProcess", ctypes.c_long, H)
+_create_file = _declare(kernel32, "CreateFileW", H, wintypes.LPCWSTR, D, D, ctypes.c_void_p, D, D, H)
 try:
     _same = _declare(ctypes.WinDLL("kernelbase"), "CompareObjectHandles", B, H, H)
 except AttributeError:  # Before Windows 10.
@@ -216,6 +219,46 @@ def resume(key):
 def expect_handle(handle, key):
     if not handle:
         raise OSError("process %r is gone or not of this run" % (key,))
+
+
+# ---------------------------------------------------------------- files that others may remove
+
+GENERIC_READ = 0x80000000
+# FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+SHARE_ALL = 0x7
+OPEN_EXISTING = 3
+# A link is opened as itself, never followed.
+OPEN_REPARSE_POINT = 0x00200000
+
+
+def read_shared(path, limit, during=None):
+    """At most `limit` + 1 bytes of the file `path`, read through a handle that lets others read,
+    write, rename, and remove the file while it is open. Python's `open` lets nobody remove a file
+    that it has open (sharing violation, 32), which keeps atc from removing a notice that a check
+    reads (P1_NOTICE_REMOVAL_DESIGN.md 3.4 and 3.5). Removed meanwhile, the file goes at once and the
+    reading goes on. `during` is called while the file is open (for tests). Raises OSError as `open`
+    does: FileNotFoundError when it is gone, PermissionError for sharing violations and denials.
+
+    Not even this keeps a directory free: Windows refuses to rename a directory while a file in it
+    is open, whatever it shares."""
+    handle = _create_file(path, GENERIC_READ, SHARE_ALL, None, OPEN_EXISTING, OPEN_REPARSE_POINT, None)
+    if handle is None or handle == INVALID_HANDLE:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        _close(handle)
+        raise
+    # From here on the descriptor owns the handle: closing it closes both.
+    try:
+        file = os.fdopen(descriptor, "rb")
+    except BaseException:
+        os.close(descriptor)
+        raise
+    with file:
+        if during:
+            during()
+        return file.read(limit + 1)
 
 
 # ---------------------------------------------------------------- standard handles (N-5)

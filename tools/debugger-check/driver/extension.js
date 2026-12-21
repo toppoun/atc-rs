@@ -75,7 +75,8 @@ function activate(context) {
     vscode.debug.registerDebugAdapterTrackerFactory("*", {
       createDebugAdapterTracker: (session) => {
         const id = session.id;
-        note("tracker", { id });
+        // The session of atc that this debug session is for, to compare with what the checks observe.
+        note("tracker", { id, atcSession: session.configuration?.atcSession });
         return {
           onWillStartSession: () => note("willStart", { id }),
           onWillReceiveMessage: (message) => {
