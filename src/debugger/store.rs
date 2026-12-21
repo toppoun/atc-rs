@@ -164,6 +164,20 @@ impl PrivateDir {
         }
     }
 
+    /// Whether [`Self::remove_file`] can have failed with `error` only for what another process
+    /// does with the file at the moment: on Windows, the same errors as those that a session is
+    /// moved away again for. Access denied can also be for good, which the number does not tell.
+    /// On Unix, what others have open does not keep a file from being removed.
+    pub(super) fn may_be_removed_later(error: &io::Error) -> bool {
+        #[cfg(windows)]
+        return passes(Step::Leave, Some(error));
+        #[cfg(not(windows))]
+        {
+            let _ = error;
+            false
+        }
+    }
+
     /// Whether `name` is a regular file, looked at without following a link: not a link, a
     /// directory, or anything else, and on Windows no reparse point either. `None` when nothing
     /// has the name.
@@ -680,6 +694,24 @@ mod tests {
         assert_eq!(store.requests.names().unwrap(), ["a.json"]);
         store.requests.remove_file("a.json").unwrap();
         store.requests.remove_file("a.json").unwrap();
+    }
+
+    /// P-1: on Unix, what others have open does not keep a file from being removed, so no error
+    /// leaves a notice to a later removal.
+    #[cfg(unix)]
+    #[test]
+    fn no_error_leaves_a_notice_to_a_later_removal_on_unix() {
+        for code in [
+            libc::EACCES,
+            libc::EPERM,
+            libc::EBUSY,
+            libc::ETXTBSY,
+            libc::EROFS,
+            libc::ENOTEMPTY,
+        ] {
+            let error = io::Error::from_raw_os_error(code);
+            assert!(!PrivateDir::may_be_removed_later(&error), "{code}");
+        }
     }
 
     #[test]
@@ -1416,6 +1448,41 @@ mod tests {
             assert!(!retry(Step::Leave, Some(&error(ERROR_ACCESS_DENIED))));
             assert!(!retry(Step::Erase, Some(&error(ERROR_ACCESS_DENIED))));
             assert!(REMOVAL_LIMIT < STORE_LIMIT);
+        }
+
+        /// P-1: a notice that was read is left to a later removal only for the errors that pass
+        /// once another process lets go of it, the same as for the rename of a session. Any other
+        /// error, and one without a code, fails at once.
+        #[test]
+        fn only_errors_of_others_leave_a_notice_to_a_later_removal() {
+            use windows_sys::Win32::Foundation::{
+                ERROR_CANT_ACCESS_FILE, ERROR_INVALID_PARAMETER, ERROR_LOCK_VIOLATION,
+                ERROR_PATH_NOT_FOUND, ERROR_WRITE_PROTECT,
+            };
+
+            let error = |code: u32| io::Error::from_raw_os_error(code as i32);
+            for code in [ERROR_SHARING_VIOLATION, ERROR_ACCESS_DENIED] {
+                assert!(PrivateDir::may_be_removed_later(&error(code)), "{code}");
+                // Counted by its code, as for the removal of a session.
+                let wrapped = io::Error::other(error(code));
+                assert!(PrivateDir::may_be_removed_later(&wrapped), "{code}");
+            }
+            for code in [
+                // Tried again only while a session is erased.
+                ERROR_DIR_NOT_EMPTY,
+                ERROR_FILE_NOT_FOUND,
+                ERROR_PATH_NOT_FOUND,
+                ERROR_WRITE_PROTECT,
+                ERROR_LOCK_VIOLATION,
+                ERROR_INVALID_PARAMETER,
+                ERROR_CANT_ACCESS_FILE,
+            ] {
+                assert!(!PrivateDir::may_be_removed_later(&error(code)), "{code}");
+            }
+            for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::Other] {
+                let error = io::Error::from(kind);
+                assert!(!PrivateDir::may_be_removed_later(&error), "{kind:?}");
+            }
         }
 
         /// While an editor writes notices as fast as it can, a removal succeeds within its limit,

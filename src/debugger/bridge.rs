@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use super::store::{PrivateDir, SessionDir};
 use super::types::{
@@ -19,6 +20,15 @@ pub(super) const PROTOCOL: u32 = 2;
 
 /// Notices of the editor that may wait unread; the extension stops writing beyond it.
 pub(super) const MAX_PENDING_STATUS: u32 = 64;
+
+/// How many notices that were read may stay because they cannot be removed. The extension counts
+/// them among those that wait, so most of [`MAX_PENDING_STATUS`] has to be left to it.
+const MAX_UNREMOVED: usize = MAX_PENDING_STATUS as usize / 4;
+
+/// How long the removal of a notice is tried again after it failed first. As long as the removal
+/// of a session waits for other processes on Windows (`store::REMOVAL_LIMIT`), and the end of the
+/// session tries it once more as long as that.
+const UNREMOVED_LIMIT: Duration = Duration::from_secs(2);
 
 pub(super) const REQUEST: &str = "request.json";
 pub(super) const CLAIM: &str = "claim.json";
@@ -403,11 +413,25 @@ pub(super) fn stream_name(generation: ExecutionGeneration, stream: Stream) -> St
 #[derive(Debug)]
 pub(super) struct NoticeReader {
     next: u32,
+    /// At most [`MAX_UNREMOVED`].
+    unremoved: Vec<Unremoved>,
+}
+
+/// A notice that was read, but is still there because it could not be removed.
+#[derive(Debug)]
+struct Unremoved {
+    number: u32,
+    /// Until when its removal is tried again: fixed when it failed first, and never moved. `None`
+    /// after the last try.
+    until: Option<Instant>,
 }
 
 impl NoticeReader {
     pub(super) fn new() -> Self {
-        Self { next: 1 }
+        Self {
+            next: 1,
+            unremoved: Vec::new(),
+        }
     }
 
     /// The notices that are there, in order, up to the first that is not there yet.
@@ -423,7 +447,34 @@ impl NoticeReader {
     /// moment): it stays, its number stays the next one, and it is read again the next time, like
     /// a request for a generation (`requests::Requests::read`). Nothing after it is read before it,
     /// and nothing that was passed over counts as anything the editor said.
-    pub(super) fn read(&mut self, directory: &SessionDir) -> io::Result<Vec<EditorNotice>> {
+    ///
+    /// A notice that was read but cannot be removed for a moment (on Windows, another program has
+    /// it open) was said all the same (P-1): it is returned in its place, its number is used up,
+    /// and only its removal is tried again, at the start of each later call. The last try is the
+    /// first one [`UNREMOVED_LIMIT`] or more after the removal failed first. Whatever is still
+    /// there then is left to the removal of the session, whose result tells what could not be
+    /// removed. A notice that cannot be removed while [`MAX_UNREMOVED`] are left, and anything
+    /// else that cannot be removed, fails as before: its number stays the next one.
+    pub(super) fn read(
+        &mut self,
+        directory: &SessionDir,
+        now: Instant,
+    ) -> io::Result<Vec<EditorNotice>> {
+        self.unremoved.retain_mut(|left| {
+            let Some(until) = left.until else {
+                return true;
+            };
+            // Only `remove_file`: whatever replaced it meanwhile is neither read nor followed.
+            if directory
+                .status
+                .remove_file(&format!("{}.json", left.number))
+                .is_ok()
+            {
+                return false;
+            }
+            left.until = Some(until).filter(|until| now < *until);
+            true
+        });
         let mut notices = Vec::new();
         for _ in 0..MAX_PENDING_STATUS {
             let name = format!("{}.json", self.next);
@@ -442,7 +493,19 @@ impl NoticeReader {
                     Ok(Some(true) | None) | Err(_) => break,
                 },
             };
-            directory.status.remove_file(&name)?;
+            match directory.status.remove_file(&name) {
+                Err(error)
+                    if notice.is_some()
+                        && self.unremoved.len() < MAX_UNREMOVED
+                        && PrivateDir::may_be_removed_later(&error) =>
+                {
+                    self.unremoved.push(Unremoved {
+                        number: self.next,
+                        until: Some(now + UNREMOVED_LIMIT),
+                    });
+                }
+                removed => removed?,
+            }
             self.next += 1;
             notices.extend(notice);
         }
@@ -606,7 +669,7 @@ mod tests {
             2,
             json!({"start": 1, "event": "exited", "restarts": 0, "exitCode": 7}),
         );
-        assert!(reader.read(&directory).unwrap().is_empty());
+        assert!(reader.read(&directory, Instant::now()).unwrap().is_empty());
         put(
             1,
             json!({"start": 1, "event": "restartRequested", "restarts": 1}),
@@ -620,7 +683,7 @@ mod tests {
             event,
         };
         assert_eq!(
-            reader.read(&directory).unwrap(),
+            reader.read(&directory, Instant::now()).unwrap(),
             [
                 notice(1, EditorEvent::RestartRequested { restarts: 1 }),
                 notice(
@@ -636,7 +699,7 @@ mod tests {
         assert!(directory.status.names().unwrap().is_empty());
         // A number that was already read is not read again.
         put(1, json!({"start": 1, "event": "ended"}));
-        assert!(reader.read(&directory).unwrap().is_empty());
+        assert!(reader.read(&directory, Instant::now()).unwrap().is_empty());
     }
 
     /// A notice that cannot be read for a moment is neither removed nor passed over, and nothing
@@ -657,7 +720,7 @@ mod tests {
         {
             let _unreadable = unreadable(&path);
             for _ in 0..3 {
-                assert!(reader.read(&directory).unwrap().is_empty());
+                assert!(reader.read(&directory, Instant::now()).unwrap().is_empty());
             }
             assert!(directory.status.contains("1.json").unwrap());
             assert!(directory.status.contains("2.json").unwrap());
@@ -667,7 +730,7 @@ mod tests {
             event,
         };
         assert_eq!(
-            reader.read(&directory).unwrap(),
+            reader.read(&directory, Instant::now()).unwrap(),
             [
                 notice(EditorEvent::Disconnecting),
                 notice(EditorEvent::Ended)
@@ -682,7 +745,7 @@ mod tests {
             .unwrap();
         put(4, json!({"start": 1, "event": "ended"}));
         assert_eq!(
-            reader.read(&directory).unwrap(),
+            reader.read(&directory, Instant::now()).unwrap(),
             [notice(EditorEvent::Ended)]
         );
         assert!(directory.status.names().unwrap().is_empty());
@@ -747,7 +810,7 @@ mod tests {
         } else {
             vec![ended]
         };
-        assert_eq!(reader.read(&directory).unwrap(), expected);
+        assert_eq!(reader.read(&directory, Instant::now()).unwrap(), expected);
         assert!(directory.status.names().unwrap().is_empty());
         // What the links named is still there, and only the extension's notice was read.
         assert!(named.is_file());
@@ -762,7 +825,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            reader.read(&directory).unwrap(),
+            reader.read(&directory, Instant::now()).unwrap(),
             [EditorNotice {
                 start: EditorStart(1),
                 event: EditorEvent::Disconnecting
@@ -800,6 +863,305 @@ mod tests {
         }
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
         Restored(path.to_path_buf())
+    }
+
+    /// Opens `path` as the C runtime and Python do: others can read and write it meanwhile, but
+    /// nobody can remove it (32).
+    #[cfg(windows)]
+    fn unremovable(path: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(path)
+            .unwrap()
+    }
+
+    /// A session, its reader, and notices that tell their own number.
+    #[cfg(windows)]
+    struct Numbered {
+        _temp: tempfile::TempDir,
+        directory: SessionDir,
+        reader: NoticeReader,
+        began: Instant,
+    }
+
+    #[cfg(windows)]
+    impl Numbered {
+        fn new() -> Self {
+            let (temp, _id, directory) = session();
+            Self {
+                _temp: temp,
+                directory,
+                reader: NoticeReader::new(),
+                began: Instant::now(),
+            }
+        }
+
+        fn put(&self, numbers: impl IntoIterator<Item = u32>) {
+            for number in numbers {
+                let notice = json!({"start": 1, "event": "restartRequested", "restarts": number});
+                let name = format!("{number}.json");
+                self.directory.status.publish(&name, &notice).unwrap();
+            }
+        }
+
+        fn path(&self, number: u32) -> PathBuf {
+            self.directory.status.file(&format!("{number}.json"))
+        }
+
+        fn hold(&self, number: u32) -> std::fs::File {
+            unremovable(&self.path(number))
+        }
+
+        /// The numbers that are read `after` the beginning. Time is given, never waited for.
+        fn read(&mut self, after: Duration) -> io::Result<Vec<u32>> {
+            let notices = self.reader.read(&self.directory, self.began + after)?;
+            Ok(notices
+                .into_iter()
+                .map(|notice| match notice.event {
+                    EditorEvent::RestartRequested { restarts } => restarts,
+                    other => panic!("{other:?}"),
+                })
+                .collect())
+        }
+
+        fn left(&self) -> Vec<String> {
+            self.directory.status.names().unwrap()
+        }
+    }
+
+    /// P-1: what cannot be removed was said all the same. It is told once and in its place, the
+    /// ones after it are read in the same call, and only the removal is made up for.
+    #[cfg(windows)]
+    #[test]
+    fn a_notice_that_cannot_be_removed_for_a_moment_is_told_once_in_its_place() {
+        let mut status = Numbered::new();
+        status.put(1..=4);
+        let held = [status.hold(2), status.hold(3)];
+        assert_eq!(status.read(Duration::ZERO).unwrap(), [1, 2, 3, 4]);
+        assert_eq!(status.left(), ["2.json", "3.json"]);
+        // The owner reads twice in a look that sees an adapter end.
+        assert!(status.read(Duration::ZERO).unwrap().is_empty());
+        status.put([5]);
+        assert_eq!(status.read(Duration::from_millis(20)).unwrap(), [5]);
+        assert_eq!(status.left(), ["2.json", "3.json"]);
+        drop(held);
+        assert!(status.read(Duration::from_millis(40)).unwrap().is_empty());
+        assert!(status.left().is_empty());
+        status.put([6]);
+        assert_eq!(status.read(Duration::from_millis(60)).unwrap(), [6]);
+    }
+
+    /// The removal is tried until its limit, counted from when it failed first, however often it
+    /// was tried since. After that, the file is left to the end of the session, and the reading
+    /// goes on.
+    #[cfg(windows)]
+    #[test]
+    fn the_removal_of_a_notice_is_tried_for_a_limited_time() {
+        let just_before = UNREMOVED_LIMIT - Duration::from_millis(1);
+        let mut status = Numbered::new();
+        status.put([1, 2]);
+        let (first, second) = (status.hold(1), status.hold(2));
+        assert_eq!(status.read(Duration::ZERO).unwrap(), [1, 2]);
+        for after in [UNREMOVED_LIMIT / 2, just_before] {
+            assert!(status.read(after).unwrap().is_empty());
+        }
+        drop(first);
+        assert!(status.read(just_before).unwrap().is_empty());
+        assert_eq!(status.left(), ["2.json"]);
+        // The last try.
+        assert!(status.read(UNREMOVED_LIMIT).unwrap().is_empty());
+        drop(second);
+        status.put([3]);
+        assert_eq!(status.read(UNREMOVED_LIMIT).unwrap(), [3]);
+        assert_eq!(status.left(), ["2.json"]);
+
+        // The owner can be held up for longer than the limit between two looks. It tries again
+        // anyway, once.
+        status.put([4]);
+        let held = status.hold(4);
+        assert_eq!(status.read(UNREMOVED_LIMIT).unwrap(), [4]);
+        drop(held);
+        assert!(status.read(10 * UNREMOVED_LIMIT).unwrap().is_empty());
+        assert_eq!(status.left(), ["2.json"]);
+    }
+
+    /// Only so many may be left, so that the extension, which counts them too, still has room. One
+    /// more fails as before: its number stays the next one, and nothing after it is read.
+    #[cfg(windows)]
+    #[test]
+    fn only_a_few_notices_may_stay_unremoved() {
+        let most = MAX_UNREMOVED as u32;
+        assert!(most <= MAX_PENDING_STATUS / 2);
+        let mut status = Numbered::new();
+        status.put(1..=most + 2);
+        let mut held = (1..=most + 1)
+            .map(|number| status.hold(number))
+            .collect::<Vec<_>>();
+        // Also those whose last try is over count.
+        for after in [Duration::ZERO, 2 * UNREMOVED_LIMIT, 3 * UNREMOVED_LIMIT] {
+            let error = status.read(after).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(32), "{error}");
+        }
+        assert_eq!(status.left().len() as u32, most + 2);
+        held.pop();
+        let next = status.read(3 * UNREMOVED_LIMIT).unwrap();
+        assert_eq!(next, [most + 1, most + 2]);
+    }
+
+    /// Denies the removal of `path` until the value is dropped, also when the test fails on the
+    /// way: neither the file nor its directory lets this user remove it.
+    #[cfg(windows)]
+    fn removal_denied(path: &Path) -> impl Drop {
+        use crate::safe_file::windows_acl_test_support::{self as acl, Trustee, allow, deny};
+        use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_ALL_ACCESS, FILE_DELETE_CHILD};
+
+        struct Restored(Vec<PathBuf>);
+        impl Drop for Restored {
+            fn drop(&mut self) {
+                for path in self.0.iter().filter(|path| path.exists()) {
+                    acl::restore_full_control(path);
+                }
+            }
+        }
+        let parent = path.parent().unwrap();
+        let restored = Restored(vec![path.to_path_buf(), parent.to_path_buf()]);
+        let denied = |path: &Path, right| {
+            let aces = [
+                deny(Trustee::CurrentUser, right),
+                allow(Trustee::CurrentUser, FILE_ALL_ACCESS),
+            ];
+            acl::set_dacl(path, &aces, 0);
+        };
+        denied(parent, FILE_DELETE_CHILD);
+        denied(path, DELETE);
+        restored
+    }
+
+    /// Access denied can pass as well (another program is removing the file), and can be for good.
+    /// Here the access list denies it.
+    #[cfg(windows)]
+    #[test]
+    fn a_notice_that_access_is_denied_to_is_told_and_left() {
+        let mut status = Numbered::new();
+        status.put([1, 2]);
+        let path = status.path(1);
+        {
+            let _denied = removal_denied(&path);
+            let error = status.directory.status.remove_file("1.json").unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(5), "{error}");
+            assert_eq!(status.read(Duration::ZERO).unwrap(), [1, 2]);
+            assert!(status.read(Duration::from_millis(20)).unwrap().is_empty());
+            assert_eq!(status.left(), ["1.json"]);
+        }
+        assert!(status.read(Duration::from_millis(40)).unwrap().is_empty());
+        assert!(status.left().is_empty());
+    }
+
+    /// What is no notice is not left behind: it fails if it cannot be removed, its number stays,
+    /// and nothing after it is read.
+    #[cfg(windows)]
+    #[test]
+    fn what_is_no_notice_has_to_be_removed_at_once() {
+        for is_directory in [false, true] {
+            let mut status = Numbered::new();
+            let path = status.path(1);
+            let held = if is_directory {
+                std::fs::create_dir(&path).unwrap();
+                std::fs::write(path.join("inside"), b"").unwrap();
+                unremovable(&path.join("inside"))
+            } else {
+                std::fs::write(&path, b"{\"start\":").unwrap();
+                unremovable(&path)
+            };
+            status.put([2]);
+            for _ in 0..2 {
+                let error = status.read(Duration::ZERO).unwrap_err();
+                assert_eq!(error.raw_os_error(), Some(32), "{error}");
+            }
+            assert_eq!(status.left(), ["1.json", "2.json"]);
+            drop(held);
+            assert_eq!(status.read(Duration::ZERO).unwrap(), [2]);
+            assert!(status.left().is_empty());
+        }
+    }
+
+    /// Something else can have the name by the time that the removal is tried again. It is never
+    /// told, and never followed: a link is removed, not what it names, and a directory stays.
+    #[cfg(windows)]
+    #[test]
+    fn what_replaced_a_notice_is_neither_told_nor_followed() {
+        let outside = tempfile::tempdir().unwrap();
+        let kept = outside.path().join("kept");
+        std::fs::write(&kept, b"").unwrap();
+        let named = outside.path().join("notice.json");
+        std::fs::write(&named, br#"{"start": 1, "event": "disconnecting"}"#).unwrap();
+        let mut status = Numbered::new();
+        status.put(1..=4);
+        let held = [1, 2, 3, 4].map(|number| status.hold(number));
+        assert_eq!(status.read(Duration::ZERO).unwrap(), [1, 2, 3, 4]);
+        drop(held);
+        for number in 1..=4 {
+            std::fs::remove_file(status.path(number)).unwrap();
+        }
+        // A notice, a link to one, a directory with something in it, and a junction.
+        status.put([1]);
+        std::os::windows::fs::symlink_file(&named, status.path(2)).unwrap();
+        let directory = status.path(3);
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(directory.join("inside"), b"").unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([status.path(4).as_path(), outside.path()])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        status.put([5]);
+        assert_eq!(status.read(Duration::from_millis(20)).unwrap(), [5]);
+        assert_eq!(status.left(), ["3.json", "4.json"]);
+        assert!(directory.join("inside").is_file());
+        assert!(named.is_file());
+        assert!(kept.is_file());
+    }
+
+    /// On Unix, nothing that others do with a file keeps it from being removed, so a removal that
+    /// fails is a failure at once, as before.
+    #[cfg(unix)]
+    #[test]
+    fn a_notice_that_cannot_be_removed_is_a_failure_on_unix() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        /// Lets the directory be changed again when dropped, also when the test fails on the way.
+        struct Restored(PathBuf);
+        impl Drop for Restored {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let (_temp, _id, directory) = session();
+        let mut reader = NoticeReader::new();
+        let ended = json!({"start": 1, "event": "ended"});
+        directory.status.publish("1.json", &ended).unwrap();
+        // What is open can be removed.
+        let held = std::fs::File::open(directory.status.file("1.json")).unwrap();
+        assert_eq!(reader.read(&directory, Instant::now()).unwrap().len(), 1);
+        assert!(directory.status.names().unwrap().is_empty());
+        drop(held);
+        directory.status.publish("2.json", &ended).unwrap();
+        {
+            let status = directory.status.path().to_path_buf();
+            let _restored = Restored(status.clone());
+            std::fs::set_permissions(&status, std::fs::Permissions::from_mode(0o500)).unwrap();
+            for _ in 0..2 {
+                let error = reader.read(&directory, Instant::now()).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+            }
+        }
+        assert_eq!(reader.read(&directory, Instant::now()).unwrap().len(), 1);
+        assert!(directory.status.names().unwrap().is_empty());
     }
 
     #[test]

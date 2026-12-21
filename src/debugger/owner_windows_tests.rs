@@ -1181,6 +1181,143 @@ fn many_restarts_at_once_are_all_kept() {
     fixture.assert_everything_is_removed();
 }
 
+/// Opens a file as the C runtime and Python do: others can read and write it, but nobody can
+/// remove it (32).
+fn unremovable(path: &Path) -> File {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
+
+    OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(path)
+        .unwrap()
+}
+
+impl Fixture {
+    /// Publishes these notices so that the owner reads them in one look, the first one only after
+    /// the others are there: nobody touches a notice while the one before it is missing (as in
+    /// `a_notice_that_cannot_be_read_for_a_moment_is_not_lost`). Those in `kept` cannot be removed
+    /// while the result lives, so the owner reads them before it can remove them.
+    fn notices_at_once(&mut self, notices: &[(u32, EditorEvent)], kept: &[u32]) -> Vec<File> {
+        let first = self.notices + 1;
+        self.notices += notices.len() as u32;
+        let mut held = Vec::new();
+        for (number, (start, event)) in (first..).zip(notices).skip(1) {
+            self.numbered_notice(number, *start, event.clone());
+            if kept.contains(&number) {
+                held.push(unremovable(
+                    &self.files().status.file(&format!("{number}.json")),
+                ));
+            }
+        }
+        self.numbered_notice(first, notices[0].0, notices[0].1.clone());
+        held
+    }
+
+    fn until_removed(&self, notice: u32) {
+        let path = self.files().status.file(&format!("{notice}.json"));
+        until("the notice to be read", || (!path.exists()).then_some(()));
+    }
+}
+
+const EXITED: EditorEvent = EditorEvent::Exited {
+    restarts: 0,
+    exit_code: 3,
+};
+
+/// P-1: a notice that was read but cannot be removed for a moment ends nothing. What was read with
+/// it is told, and it counts itself: only the second notice tells that the editor ended the
+/// adapter.
+#[test]
+fn a_notice_that_cannot_be_removed_for_a_moment_ends_nothing() {
+    let _quiet = quiet();
+    let mut fixture = Fixture::new(limits());
+    fixture.claim();
+    let mut host = fixture.host(1);
+    let _program = fixture.run(&mut host, 1);
+    let held = fixture.notices_at_once(&[(1, EXITED), (1, EditorEvent::Disconnecting)], &[2]);
+    until("the owner to tell of the first notice", || {
+        match fixture.handle.next_event(Duration::from_millis(10))? {
+            Event::Exited { exit_code: 3, .. } => Some(()),
+            Event::Completed(completion) => panic!("{completion:?}"),
+            _ => None,
+        }
+    });
+    drop(held);
+    fixture.until_removed(2);
+    // Without a record: only the notice tells that the editor ended it.
+    host.vanish();
+    let completion = fixture.completion();
+    assert_eq!(completion.reason, EndReason::Finished, "{completion:?}");
+    assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+    fixture.assert_everything_is_removed();
+}
+
+/// P-1: what can never be removed changes what is told of the files, not why the session ended
+/// nor that nothing of it runs. A later start removes it.
+#[test]
+fn a_notice_that_is_never_removed_is_a_warning_about_the_files() {
+    let _quiet = quiet();
+    let mut fixture = Fixture::new(limits());
+    fixture.claim();
+    let mut host = fixture.host(1);
+    let program = fixture.run(&mut host, 1);
+    let held = fixture.notices_at_once(&[(1, EXITED), (1, EditorEvent::Disconnecting)], &[2]);
+    host.vanish();
+    let completion = fixture.completion();
+    assert_eq!(completion.reason, EndReason::Finished, "{completion:?}");
+    assert!(
+        matches!(
+            &completion.reclaim,
+            Reclaim::ReclaimedWithWarning { zombies: 0, files: Some(message) }
+                if message.contains("could not be moved away")
+        ),
+        "{completion:?}"
+    );
+    assert!(program.has_ended());
+    fixture.assert_kept();
+    drop(held);
+    let survey = sweep(&fixture.store()).unwrap();
+    assert!(survey.obstacle.is_none());
+    assert!(survey.notes.is_empty(), "{:?}", survey.notes);
+    fixture.assert_everything_is_removed();
+}
+
+/// P-1: a Restart and a Stop are acted on while their own notice, or one before them, cannot be
+/// removed. A program that comes after the Stop is not let run.
+#[test]
+fn a_stop_and_a_restart_do_not_wait_for_a_removal() {
+    let _quiet = quiet();
+    let mut fixture = Fixture::new(limits());
+    fixture.claim();
+    let mut first = fixture.host(1);
+    let program = fixture.run(&mut first, 1);
+    // The Restart itself, after one that nothing depends on.
+    let restart = EditorEvent::RestartRequested { restarts: 0 };
+    let held = fixture.notices_at_once(&[(1, EXITED), (1, restart)], &[2]);
+    first.end(&fixture, AdapterEnd::Exited { code: 0 });
+    let mut second = fixture.host(2);
+    let nonce = fixture.request(&second, 2);
+    fixture.granted(&mut second, 2, &nonce);
+    assert!(program.has_ended());
+    // The Stop, after one that cannot be removed. It is read before the program is there.
+    let nothing = (1, EXITED);
+    let stop = (2, EditorEvent::Disconnecting);
+    let also_held = fixture.notices_at_once(&[nothing.clone(), nothing, stop], &[4]);
+    fixture.until_removed(5);
+    let stopped = fixture.start(&second, 2, &nonce);
+    let go = fixture.read::<Go>(2, "go");
+    assert!(!go.proceed && go.nonce == nonce, "{go:?}");
+    drop((held, also_held));
+    second.end(&fixture, AdapterEnd::Exited { code: 0 });
+    let completion = fixture.completion();
+    assert_eq!(completion.reason, EndReason::Finished, "{completion:?}");
+    assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+    assert!(stopped.has_ended());
+    fixture.assert_everything_is_removed();
+}
+
 // ---------------------------------------------------------------------------------------------
 // What is not proved.
 

@@ -1401,13 +1401,13 @@ impl Owner {
     fn collect(&mut self, inputs: &mut VecDeque<Input>) -> io::Result<()> {
         // What the editor says is read first and handled after its causes: it reports a
         // failure of the adapter, the hook, or the guard only after that happened.
-        let notices = self.notices.read(&self.directory)?;
+        let notices = self.notices.read(&self.directory, Instant::now())?;
         let finished = self.collect_attachment(inputs, &mut || {})?;
         // The editor writes a notice before it acts on the adapter, so the reason why an adapter
         // ended can only have been written by now. What came after its end is in there too.
         let late = match finished.is_empty() {
             true => Vec::new(),
-            false => self.notices.read(&self.directory)?,
+            false => self.notices.read(&self.directory, Instant::now())?,
         };
         // A Stop is known from now on, although its notice is handled after its causes: no
         // program that the hook reports below gets the permission to run any more.

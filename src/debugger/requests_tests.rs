@@ -136,7 +136,7 @@ impl Desk {
     fn read(&mut self, what: Look) -> Vec<Input> {
         match what {
             Look::Notices => {
-                let notices = self.notices.read(&self.files).unwrap();
+                let notices = self.notices.read(&self.files, self.now).unwrap();
                 notices.into_iter().map(Input::Notice).collect()
             }
             Look::Host => {
