@@ -4,6 +4,8 @@
 
 **状態（2026-12-19）**: 2026-12-18 に、追加の条件付きで設計が承認されました（判断の結果と追加の条件は 11 章。条件は 1〜10 章に優先します）。続けて DBG3-B（導入スクリプト・案内の文言・実機検証の道具）を実装しました（12 章）。同日の独立レビュー R1 で、必須の修正が 2 件（X-1: 導入スクリプトの途中の失敗からの復旧、X-2: S-G の回収未確認の場所の扱い）見つかりました（13 章、[DBG3_B_REVIEW_R1.md](DBG3_B_REVIEW_R1.md)）。2026-12-19 に X-1・X-2 と文書の Y-4・Y-5 を直し（14 章）、利用者の指示で Y-3 と `vscode.py` の Ctrl+C の扱いも直しました（15 章）。同日の限定の再レビュー R2 で、新しい必須の修正はなく、**DBG3-B は承認され**、DBG3-A・DBG3-B・R1・R2 の記録をコミットしました（16 章、[DBG3_B_REVIEW_R2.md](DBG3_B_REVIEW_R2.md)）。製品のコードに必須の修正はありません。DBG3 全体の完了と、個人利用の開始は承認されていません。F-1 は DBG3-B の回帰ではなく、個人利用の開始の前の必須の対応として別に扱います。DBG3-C（実機の検証）、利用者の環境への導入には進んでいません。
 
+**追記（2026-12-21）**: DBG3-C の Windows 実機検証の前に、検証の道具（`SessionObserver` の削除の共有、`classify_stop` の判定、Windows の S-R）を直しました（17 章、[DBG3_C_WINDOWS_TOOLS.md](DBG3_C_WINDOWS_TOOLS.md)）。同日の独立レビュー R1 で承認され（必須の修正なし）、コミットしました（[DBG3_C_WINDOWS_TOOLS_REVIEW_R1.md](DBG3_C_WINDOWS_TOOLS_REVIEW_R1.md)）。DBG3-C の正式な実機検証は、まだ行っていません。
+
 根拠は次のように区別します。
 
 - **[コード]**: `7442e75` のコードを読んで確かめた。行番号はこの時点のもの。
@@ -908,3 +910,18 @@ Rust の製品のコードを変えていないので、`cargo` の全体の検�
 | コミット | DBG3-A・DBG3-B・R1・R2 の記録と修正を 1 つのコミット（「feat: add local debugger installation and VS Code verification tools」）にして push した。CI は開始だけを確かめる |
 
 次は、F-1 の対応（個人利用の開始の前の必須の対応）と、DBG3-C の前の Y-1 の対応です。どちらも利用者の指示があってから行います。
+
+## 17. DBG3-C の Windows 実機検証の道具（2026-12-21）
+
+詳細は [DBG3_C_WINDOWS_TOOLS.md](DBG3_C_WINDOWS_TOOLS.md) です。P-1 の後続タスク（[P1_NOTICE_REMOVAL_DESIGN.md](P1_NOTICE_REMOVAL_DESIGN.md) 14.1）と、7.5 の Windows の S-R の道具です。製品のコード、通信プロトコル、拡張機能の本体は変えていません。同日の独立レビュー R1 で承認され、コミットしました（[DBG3_C_WINDOWS_TOOLS_REVIEW_R1.md](DBG3_C_WINDOWS_TOOLS_REVIEW_R1.md)）。
+
+| 項目 | 内容 |
+| --- | --- |
+| `SessionObserver` | Windows では `CreateFileW` と `FILE_SHARE_DELETE` で読み、atc の通知の削除を妨げない。通知 3000 件の測定で、atc の削除の延期は変更前 6・7・16 件、変更後 0・0・0 件 [実測]。一覧の失敗を削除と見なさない、セッションと一緒の消滅を区別する、読み取りの失敗の種類を残す、観測のスレッドは例外で止まらない、試行ごとのセッションを前の記録と混ぜない |
+| `classify_stop` | 12.4 の「`disconnecting` の消滅 ＝ 所有者が Stop を知った時点」を改めた。go first は `go` が `disconnecting` の**出現**より明確に前の場合だけ、違反は `disconnecting` が**単独で消えた後**の同じアダプタの `go`、出現から消滅の間は判定不能。Stop first は atc の出力（「run N started」とプログラムの出力がない）で裏付ける |
+| Windows の S-R | `gdb_stop_right_after_the_launch`（名前を指定したときだけ）。回ごとの判定・根拠・VS Code の順序・プログラム・回収を `--report` に残す。判定不能の回があれば INCONCLUSIVE（終了コード 1）。7.3 の S-R の期待（すべて「ended in the editor」・0・完全回収、違反があれば失敗）は変えていない |
+| 試行（8 回、d = 0・25・100・400） | Stop first 4、go first 3、違反 0、判定不能 1。すべて「ended in the editor」・0・完全回収・残りなし [実測] |
+| 観察 F-C1 | d = 0 では、VS Code が `launch` の応答の前に `terminate` を送り（F-2 と同じ）、GDB はプログラムができる前に応答し、プログラムは後で作られて拒否された。VS Code は `terminated` を待ち、atc の 10 秒の期限で終わった（13〜17 秒）。結果は正しい。製品の範囲なので直していない |
+| 独立レビュー R1 | 必須の修正なしで承認。推奨は 3 件で未対応: R-1（Stop first の裏付けが最後の世代の atc の出力だけ。今の確認は 1 世代なので起きない）、R-2（`judge_round` が違反を回収未確認より先に判定し、両方の回で場所を残さない）、R-3（S-R の終わりの判断の自動テストがない）。レビューの実機の S-R 8 回（d = 0・10・50・200）は Stop first 6、go first 2、違反 0、判定不能 0。F-C1 は Stop から 10.05〜10.11 秒で、道具ではなく製品の動作。正式な S-R の判定基準への提案は、その記録の 11 章 |
+
+12.4 の「観測」と「記録」の説明は、当時の道具のものです。今の規則は上の文書の 3・4 章です。

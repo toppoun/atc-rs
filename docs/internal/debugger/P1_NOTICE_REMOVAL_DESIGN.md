@@ -464,6 +464,8 @@ NOT RUN:
 
 `classify_stop` は、`common.py` の `observation` を通じて `check.py` と `vscode.py`（Stop の直後の `go` の確認）が使います。
 
+> **追記（2026-12-21）**: この 2 点は [DBG3_C_WINDOWS_TOOLS.md](DBG3_C_WINDOWS_TOOLS.md) で対応しました（同日の独立レビュー R1 で承認。[記録](DBG3_C_WINDOWS_TOOLS_REVIEW_R1.md)）。`SessionObserver` は Windows で `FILE_SHARE_DELETE` を付けて読み、`classify_stop` の go first は `go` が `disconnecting` の出現より前の場合だけ、出現から消滅の間は判定不能にしました。上の記述は、対応の前の時点のものです。
+
 ### 14.2 受付の時の `requests/<id>.json` の削除
 
 9 章の 3 と 10 章のとおり、別の小さな修正にします。所有者が受付で `requests/<id>.json` を消せない場合（`owner.rs` の受付の処理）も、セッションが `Failed` になります [実測]。終わりの削除では、このファイルだけは再試行せずに警告になります（`reclaim.rs`）。
