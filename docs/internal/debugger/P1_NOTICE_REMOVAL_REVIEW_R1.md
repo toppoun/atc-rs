@@ -9,6 +9,8 @@
 
 **[実測]** は実行で確かめた値、**[コード]** はソースからの判断、**[推定]** は裏付けの足りない判断です。
 
+2026-12-21 追記: 1〜11 章はレビューの時点の記録で、判定は変わりません。R-1 は同日に対応しました（12 章）。CI で、9 章の NOT RUN のうち macOS の Unix だけのテストと、管理者の権限の Windows でのアクセス権のテストを確かめました（12.1）。
+
 ## 1. 判定
 
 **必須の修正なし。今回の変更の全体を承認します。**
@@ -214,3 +216,31 @@ MSYS2 の GDB 17.2 と、この作業ツリーからビルドした `atc.exe` �
 - 検証の道具の `classify_stop` と `SessionObserver`（設計書 14.1）。DBG3-C の Windows 実機の検証の前
 - 受付の時の `requests/<id>.json` の削除（設計書 14.2）
 - CI での確認（設計書 14.3）: macOS で Unix だけのテスト 2 件が動くこと、管理者の権限の Windows でアクセス権のテストが成功すること
+
+## 12. R-1 への対応（2026-12-21）
+
+利用者が製品の修正を承認し、推奨の R-1 だけの修正を求めました。O-1、O-2、受付の時の `requests/<id>.json`、検証の道具は変えていません。
+
+### 12.1 開始時の確認 [実測]
+
+- HEAD と origin は `f868147` で一致し、作業ツリーに変更はなかった
+- CI の Run 50739762556（`f868147`）は 3 つのジョブとも成功した。Windows の単体テストは 2820 件成功、macOS は 2675 件成功、失敗はなかった
+- 管理者の権限で動く Windows の CI で `a_notice_that_access_is_denied_to_is_told_and_left` が成功した。macOS で `a_notice_that_cannot_be_removed_is_a_failure_on_unix` と `no_error_leaves_a_notice_to_a_later_removal_on_unix` が実行され、成功した。4 章の見込みと、6 章の 9 番の変異を見つけるテストが macOS で動くことを確かめた
+
+### 12.2 変更
+
+`a_notice_that_cannot_be_removed_for_a_moment_ends_nothing` から、途中の `fixture.until_removed(2)` だけを外しました。ファイルは後の見回りか、最後の試行が終わっていればセッションの終わりの削除が消す、という説明の 2 行を足しました。終了理由（`Finished`）、回収の結果（`Reclaimed`）、最後に全部消えたことの確認は残しています。ほかのテストの `until_removed`（`a_stop_and_a_restart_do_not_wait_for_a_removal` の `until_removed(5)`）と製品コードは変えていません。固定の休止や条件付きのアサーションは加えていません。
+
+### 12.3 検証 [実測]
+
+| 検証 | 結果 |
+| --- | --- |
+| 対象のテストの反復 | 続けて 20/20 成功。CPU を使い続けるプロセス 128 個の負荷の下で、24 プロセス並列で 96 回、失敗 0（最長 7.3 秒） |
+| 放す前に止める（コピー。止める時間だけを環境変数で入れた） | 2.3 秒で 3/3、5 秒で 3/3 成功。修正前は 2.3 秒で毎回失敗していた（2 章の R-1） |
+| 「再試行しない」変異（コピー） | 既存の単体テスト 4 件（`the_removal_of_a_notice_is_tried_for_a_limited_time`、`a_notice_that_access_is_denied_to_is_told_and_left`、`a_notice_that_cannot_be_removed_for_a_moment_is_told_once_in_its_place`、`what_replaced_a_notice_is_neither_told_nor_followed`）が引き続き失敗する。対象のテストはこの変異では成功するようになった（所有者の全体でこの変異を見つけるテストはなくなった）。変異なしでは 17 件とも成功 |
+| `debugger::` の全テスト | 324 件成功、0 件失敗、36 件無視 |
+| `cargo fmt --all -- --check`、`cargo check --locked --all-features`、`git diff --check` | 成功 |
+| `cargo clippy --locked --all-targets --all-features` | 成功。警告は既存の 12 件で、`src/debugger` にはない |
+| `cargo test --locked --all-features --no-fail-fast` | 成功。15 個の実行ファイルで 2915 件成功、0 件失敗、54 件無視 |
+
+コピーと、その出力、専用の一時ディレクトリは、検証の後に消しました。

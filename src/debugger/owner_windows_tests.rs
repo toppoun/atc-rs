@@ -1244,8 +1244,9 @@ fn a_notice_that_cannot_be_removed_for_a_moment_ends_nothing() {
             _ => None,
         }
     });
+    // A later look removes it, or the end of the session does if its last try is over by then
+    // (the test can be held up for longer than that).
     drop(held);
-    fixture.until_removed(2);
     // Without a record: only the notice tells that the editor ended it.
     host.vanish();
     let completion = fixture.completion();
