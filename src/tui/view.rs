@@ -2418,19 +2418,20 @@ fn problem_status_line(
 }
 
 fn debug_status(app: &WatchApp) -> &'static str {
-    let next = app.debug_enabled();
+    let setting = app.debug_enabled();
     if !app.saved_view_enabled {
-        return if next { "DEBUG ON" } else { "DEBUG OFF" };
+        return if setting { "DEBUG ON" } else { "DEBUG OFF" };
     }
-    let last = app.current_problem().and_then(|problem| {
+    let result = app.current_problem().and_then(|problem| {
         (problem.run.id.is_some() && problem.run.language() == Some(Language::Cpp))
             .then_some(problem.run.debug)
     });
-    match (next, last) {
-        (true, Some(false)) => "DEBUG next ON / run OFF",
-        (false, Some(true)) => "DEBUG next OFF / run ON",
-        (true, _) => "DEBUG next ON",
-        (false, _) => "DEBUG next OFF",
+    // The setting comes first: a narrow terminal cuts the header from the right.
+    match (setting, result) {
+        (true, Some(false)) => "DEBUG ON (result: OFF)",
+        (false, Some(true)) => "DEBUG OFF (result: ON)",
+        (true, _) => "DEBUG ON",
+        (false, _) => "DEBUG OFF",
     }
 }
 
@@ -3115,6 +3116,52 @@ mod tests {
         let narrow = header(&app, 48);
         assert!(narrow.contains("A.cpp:"), "{narrow}");
         assert!(!narrow.contains("Compiling..."), "{narrow}");
+    }
+
+    #[test]
+    fn the_header_shows_the_debug_setting_and_a_result_that_differs() {
+        for ran_with in [false, true] {
+            let (ran, now) = if ran_with {
+                ("ON", "OFF")
+            } else {
+                ("OFF", "ON")
+            };
+            let mut app = app();
+            app.saved_view_enabled = true;
+            if app.debug_enabled() != ran_with {
+                app.toggle_debug();
+            }
+            assert!(app.source_saved(0, named_source("A.cpp")));
+
+            // No result yet, then one of the same setting: only the setting.
+            let same = format!(" │ C++ │ DEBUG {ran} │ ");
+            let idle = header(&app, 120);
+            assert!(idle.contains(&same), "{idle}");
+            let samples = app.queue_run(0).unwrap();
+            assert!(app.run_started(0, samples.run_id));
+            let matching = header(&app, 120);
+            assert!(matching.contains(&same), "{matching}");
+
+            // The setting changes after the run: both values, the setting first.
+            app.toggle_debug();
+            let differs = header(&app, 120);
+            assert!(
+                differs.contains(&format!(" │ C++ │ DEBUG {now} (result: {ran}) │ ")),
+                "{differs}"
+            );
+            // A narrow terminal cuts the result, not the setting.
+            let narrow = header(&app, 40);
+            assert!(narrow.contains(&format!(" │ DEBUG {now} ")), "{narrow}");
+            assert!(!narrow.contains(&format!("result: {ran}")), "{narrow}");
+
+            // Without Cross-Contest Watch the header shows only the setting.
+            app.saved_view_enabled = false;
+            let plain = header(&app, 120);
+            assert!(
+                plain.contains(&format!(" │ C++ │ DEBUG {now} │ ")),
+                "{plain}"
+            );
+        }
     }
 
     #[test]
