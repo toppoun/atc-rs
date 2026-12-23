@@ -4,7 +4,8 @@ guard, and `lldb-dap`, with a stand-in for the editor (see `vscode.py` for VS Co
 Usage: python3 -B tools/debugger-check/check.py [--atc PATH] [--list] [--report FILE] [NAME ...]
 
 Each check gets a new Contest and new state directories, has a time limit on every wait, and
-fails if a process or a session file is left.
+fails if a process or a session file is left. The checks that would have to signal a process which
+atc or its adapter host started, and not the run itself, are refused (`REFUSED`).
 """
 import argparse
 import json
@@ -23,11 +24,17 @@ try:
 except ImportError:  # Windows, where these checks do not run (README.md).
     fcntl = None
 
-from common import (REPOSITORY, CheckError, Place, SessionObserver, Window, ask, developer_mode, expect, marker,
-                    observation, publish, register, until)
+import macproc
+from common import (REFUSAL, REPOSITORY, CheckError, Place, SessionObserver, Window, ask, developer_mode, expect,
+                    marker, observation, publish, register, until)
+from ownership import NotOwned
 
 CHECKS = {}
 LEAVE_A_ZOMBIE = []
+# Checks that signal a process which another process of the run started: lldb-dap, debugserver, the
+# guards, or what a program left. Nothing proves that such a process is of the run, so
+# `macproc.signal_all` refuses, and they are never begun (README.md).
+REFUSED = []
 # Checks by hand with macOS's dialog (DBG3_DESIGN.md 7.2): run only when they are named.
 BY_HAND = {}
 # What the checks by hand observed, for `--report`.
@@ -47,6 +54,11 @@ def by_hand(function):
 def leaves_a_zombie(function):
     """It halts or kills the debugger itself, so macOS keeps the ended program until it restarts."""
     LEAVE_A_ZOMBIE.append(function.__name__)
+    return function
+
+
+def signals_a_descendant(function):
+    REFUSED.append(function.__name__)
     return function
 
 
@@ -289,11 +301,12 @@ def forced(place, act, reason, code=0, zombies=0):
 
 
 def halt(place, pattern):
-    os.kill(place.watcher.pid(pattern), signal.SIGSTOP)
+    macproc.signal_exact(place.watcher.key(pattern), signal.SIGSTOP)
 
 
 @check
 @leaves_a_zombie
+@signals_a_descendant
 def an_adapter_that_does_not_answer(place):
     def act(cli, window):
         halt(place, "lldb-dap$")
@@ -304,6 +317,7 @@ def an_adapter_that_does_not_answer(place):
 
 @check
 @leaves_a_zombie
+@signals_a_descendant
 def stop_in_the_editor_without_an_answer(place):
     """The editor's Stop alone is enough, although the adapter ignores it."""
     def act(cli, window):
@@ -326,6 +340,7 @@ def an_adapter_that_stays_after_the_editor_disconnected(place):
 
 @check
 @leaves_a_zombie
+@signals_a_descendant
 def a_debug_server_that_does_not_answer(place):
     def act(cli, window):
         halt(place, "debugserver")
@@ -352,30 +367,33 @@ def termination_of_atc_by_signal(place):
 
 @check
 @leaves_a_zombie
+@signals_a_descendant
 def the_adapter_is_killed(place):
     """The editor says the same as after a Stop, but it is a failure, and reported apart from
     what is left. Leaves a zombie: nothing else shows the warning about one."""
     def act(cli, window):
-        os.kill(place.watcher.pid("lldb-dap$"), signal.SIGKILL)
+        macproc.signal_exact(place.watcher.key("lldb-dap$"), signal.SIGKILL)
     forced(place, act, "the debug adapter failed: it ended unexpectedly (signal 9)", code=1, zombies=1)
 
 
 @check
+@signals_a_descendant
 def one_half_of_the_guard_is_killed(place):
     """The other half ends the program and its descendants and says why."""
     def act(cli, window):
-        guards = sorted(pid for pid, _ in place.watcher.alive("group-guard"))
+        guards = sorted(place.watcher.alive("group-guard"))
         expect(len(guards) == 2, "guards", guards)
-        os.kill(guards[0], signal.SIGKILL)
+        macproc.signal_exact(guards[0], signal.SIGKILL)
     forced(place, act, "the guard of the program disappeared", code=1)
 
 
 @check
 @leaves_a_zombie
+@signals_a_descendant
 def the_debug_server_is_killed(place):
     """The adapter ends in order afterwards, but it lost the program."""
     def act(cli, window):
-        os.kill(place.watcher.pid("debugserver"), signal.SIGKILL)
+        macproc.signal_exact(place.watcher.key("debugserver"), signal.SIGKILL)
     forced(place, act, "the debug adapter failed: it lost the connection to the program", code=1, zombies=1)
 
 
@@ -383,7 +401,7 @@ def the_debug_server_is_killed(place):
 def the_adapter_host_is_killed(place):
     """Only the guard is left to end the program; atc checks the records itself."""
     def act(cli, window):
-        os.kill(place.watcher.pid("adapter-host"), signal.SIGKILL)
+        macproc.signal_exact(place.watcher.key("adapter-host"), signal.SIGKILL)
         # The stand-in holds the pipes of the adapter, as VS Code does; it closes them too.
         window.adapter.stdin.close()
     forced(place, act, "the debug adapter host disappeared", code=1)
@@ -397,16 +415,16 @@ def expect_ordinary_commands_to_work(place):
 
 
 @check
+@signals_a_descendant
 def no_session_starts_while_descendants_of_an_earlier_one_run(place):
     """Both halves of the guard are killed, and the program ends and leaves its child and
     grandchild. Nobody can end them safely, so they stay, but they are not forgotten."""
     cli, window, source, thread = stopped_at(place, "spawned", problem="B", sample=3)
     until("three programs", lambda: len(place.watcher.alive("program/main")) == 3)
-    guards = [pid for pid, _ in place.watcher.alive("group-guard")]
+    guards = list(place.watcher.alive("group-guard"))
     expect(len(guards) == 2, "guards", guards)
     for number in (signal.SIGSTOP, signal.SIGKILL):
-        for pid in guards:
-            os.kill(pid, number)
+        macproc.signal_all(guards, number)
     resume(window, source, thread)
     expect(cli.finish() == 1 and "could not confirm" in cli.stderr(), "message", cli.stderr())
     expect("No new debug session starts while its program may still run" in cli.stderr(), "advice", cli.stderr())
@@ -438,12 +456,12 @@ def a_session_waits_until_the_former_owner_needs_its_files_no_more(place):
     takes its files away meanwhile."""
     cli, window, source, thread = stopped_at(place, "spawned", problem="B")
     window.obeys_stop = False
-    host = place.watcher.pid("adapter-host")
-    os.kill(host, signal.SIGSTOP)
+    host = place.watcher.key("adapter-host")
+    macproc.signal_exact(host, signal.SIGSTOP)
     cli.signal(signal.SIGTERM)
     cli.wait_for("ending the debugger without the editor")
     cli.signal(signal.SIGSTOP)
-    os.kill(host, signal.SIGCONT)
+    macproc.signal_exact(host, signal.SIGCONT)
     until("the end of everything but atc", lambda: len(place.watcher.alive()) == 1, 20)
     second = place.start()
     second.wait_for("waiting for an earlier debug session to end")
@@ -464,8 +482,8 @@ def files_that_disappear_prove_nothing(place):
     """Somebody removes the directory of the session while its host is halted. Nothing can be
     confirmed any more, and the next session is told so."""
     cli, window, source, thread = stopped_at(place, "spawned", problem="B")
-    host = place.watcher.pid("adapter-host")
-    os.kill(host, signal.SIGSTOP)
+    host = place.watcher.key("adapter-host")
+    macproc.signal_exact(host, signal.SIGSTOP)
     shutil.rmtree(window.directory)
     expect(cli.finish(60) == 1, "atc claims success", cli.stderr())
     expect(place.watcher.alive("lldb-dap$"), "the adapter ended; this shows nothing")
@@ -475,7 +493,7 @@ def files_that_disappear_prove_nothing(place):
         expect(second.finish() == 1, "a second session was started", second.stderr())
         expect("not confirmed to have ended" in second.stderr() and "restart macOS" in second.stderr(), "reason", second.stderr())
         if halted:
-            os.kill(host, signal.SIGCONT)  # It still ends everything.
+            macproc.signal_exact(host, signal.SIGCONT)  # It still ends everything.
             place.expect_nothing_left(files=False)
     expect(place.sessions() == [window.session], "sessions", place.sessions())
 
@@ -486,8 +504,8 @@ def a_session_waits_for_the_end_of_the_one_before(place):
     program itself stays halted until the debugger lets it go), but the next session is refused
     until the host has finished."""
     cli, window, source, thread = stopped_at(place, "spawned", problem="B")
-    host = place.watcher.pid("adapter-host")
-    os.kill(host, signal.SIGSTOP)
+    host = place.watcher.key("adapter-host")
+    macproc.signal_exact(host, signal.SIGSTOP)
     cli.signal(signal.SIGKILL)
     cli.finish()
     until("the descendants to end", lambda: len(place.watcher.alive("program/main")) == 1, 10)
@@ -499,7 +517,7 @@ def a_session_waits_for_the_end_of_the_one_before(place):
     expect_ordinary_commands_to_work(place)
     cli = place.start()
     cli.wait_for("waiting for an earlier debug session to end")
-    os.kill(host, signal.SIGCONT)
+    macproc.signal_exact(host, signal.SIGCONT)
     window = Window(place, cli, instance="check-2")
     expect(len(place.sessions()) == 1, "the old session was not removed", place.sessions())
     cli.signal()
@@ -565,14 +583,14 @@ def atc_is_killed(place):
 def a_host_that_hangs_is_reported_as_unconfirmed(place):
     """Files stay, atc fails, and once the host continues the next start cleans up."""
     cli, window, source, thread = stopped_at(place, "spawned", problem="B")
-    host = place.watcher.pid("adapter-host")
-    os.kill(host, signal.SIGSTOP)
+    host = place.watcher.key("adapter-host")
+    macproc.signal_exact(host, signal.SIGSTOP)
     cli.signal(signal.SIGTERM)
     expect(cli.finish(60) == 1, "atc claims success", cli.stderr())
     expect("could not confirm" in cli.stderr() and "host has not finished" in cli.stderr(), "message", cli.stderr())
     expect("ended from atc" in cli.stderr(), "the reason changed with what is left", cli.stderr())
     expect(place.sessions() == [window.session], "the files were removed")
-    os.kill(host, signal.SIGCONT)
+    macproc.signal_exact(host, signal.SIGCONT)
     place.expect_nothing_left(files=False)
     cli, window, source, thread = stopped_at(place)
     expect(len(place.sessions()) == 1, "the old session was not removed", place.sessions())
@@ -581,6 +599,7 @@ def a_host_that_hangs_is_reported_as_unconfirmed(place):
 
 
 @check
+@signals_a_descendant
 def a_descendant_that_leaves_the_group_is_a_known_limit(place):
     """Documented in DBG1_SPEC.md 9.3: `setsid` escapes, and nothing reports it."""
     register(place)
@@ -860,9 +879,10 @@ def a_guard_that_does_not_start(place):
 
 
 @check
+@signals_a_descendant
 def an_adapter_that_ends_before_it_starts_anything(place):
     cli, window = before_the_launch(place)
-    os.kill(place.watcher.pid("lldb-dap$"), signal.SIGKILL)
+    macproc.signal_exact(place.watcher.key("lldb-dap$"), signal.SIGKILL)
     expect_never_started(place, cli, window, "the debug adapter failed: it ended unexpectedly (signal 9)")
 
 
@@ -1052,13 +1072,14 @@ def a_creation_that_does_not_end_in_time_stays_unconfirmed(place):
 
 
 @check
+@signals_a_descendant
 def an_adapter_that_disappears_during_a_slow_creation(place):
     """R3-1: lldb-dap is killed while the host waits for the creation. That is not waited for."""
     cli, window = slowed_creation(place, 60)
     cli.signal()
     like_vs_code(window)
     time.sleep(2)
-    os.kill(place.watcher.pid("lldb-dap$"), signal.SIGKILL)
+    macproc.signal_exact(place.watcher.key("lldb-dap$"), signal.SIGKILL)
     expect(cli.finish(40) == 1, "exit code", cli.stderr())
     expect("while it was starting the program" in cli.stderr(), "result", cli.stderr())
     place.expect_nothing_left(files=False)
@@ -1083,18 +1104,19 @@ def a_busy_state_directory(place):
 
 
 @check
+@signals_a_descendant
 def a_stream_that_is_replaced_by_a_file(place):
     """LLDB would write to the file, or create it. The hook refuses before it starts."""
     cli, window = paused_at_the_request(place)
-    adapter = place.watcher.pid("lldb-dap$")
-    os.kill(adapter, signal.SIGSTOP)
+    adapter = place.watcher.key("lldb-dap$")
+    macproc.signal_exact(adapter, signal.SIGSTOP)
     cli.signal(signal.SIGCONT)
     until("the answer", lambda: os.path.exists(os.path.join(window.directory, "gen", "1.ready.json")))
     stream = os.path.join(window.directory, "io", "1.err")
     expect(stat.S_ISFIFO(os.lstat(stream).st_mode), "not a FIFO")
     os.unlink(stream)
     os.close(os.open(stream, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-    os.kill(adapter, signal.SIGCONT)
+    macproc.signal_exact(adapter, signal.SIGCONT)
     expect_never_started(place, cli, window, "the error stream was replaced")
 
 
@@ -1299,7 +1321,7 @@ def r_j_atc_is_left_then_the_password(place):
     `ps` and the adapter host's kill then wait as well, for every user of the Mac, until lldb-dap is
     killed. The check asks before it begins."""
     answer, _ = ask("R-J can leave `ps` and the adapter host hanging until lldb-dap is killed (F-1 of "
-                    "DBG3_DESIGN.md 12.6). Run it?")
+                    "DBG3_DESIGN.md 12.6), and this run may not kill it (README.md): you would have to. Run it?")
     expect(answer != "no", "not run")
     cli, window, observer, began = at_the_dialog(place, "R-J")
     end_from_atc(cli, window)
@@ -1325,34 +1347,57 @@ def main():
     parser.add_argument("names", nargs="*", metavar="NAME")
     arguments = parser.parse_args()
     if arguments.list:
-        print("\n".join(name + ("  (leaves a zombie)" if name in LEAVE_A_ZOMBIE else "") for name in CHECKS))
+        print("\n".join(name + ("  (leaves a zombie)" if name in LEAVE_A_ZOMBIE else "")
+                        + ("  (refused: it signals a process that is not proven to be of the run)" if name in REFUSED else "")
+                        for name in CHECKS))
         print("\n".join(name + "  (by hand, with macOS's dialog; only when named)" for name in BY_HAND))
         return 0
-    names = arguments.names or [name for name in CHECKS if arguments.all or name not in LEAVE_A_ZOMBIE]
+    names = arguments.names or [name for name in CHECKS if (arguments.all or name not in LEAVE_A_ZOMBIE)
+                                and name not in REFUSED]
     if sys.platform != "darwin" or not shutil.which("node"):
         print("these checks need macOS and Node.js")
         return 2
     failures = []
-    zombies = 0
-    for name in names:
+    passed = zombies = 0
+    for number, name in enumerate(names, 1):
+        if name in REFUSED:
+            failures.append(name)
+            print("%-60s         REFUSED: it signals a process that is not proven to be of the run" % name, flush=True)
+            continue
         place = Place(arguments.atc)
         started = time.monotonic()
+        result, good = "interrupted", False
         try:
             {**CHECKS, **BY_HAND}[name](place)
-            result = "ok"
+            result, good = "ok", True
         except (CheckError, OSError, ValueError, KeyError, EOFError, subprocess.SubprocessError) as error:
+            failures.append(name)
+            result = "FAILED: " + "".join(traceback.format_exception(error, limit=-4))
+        except NotOwned as error:
+            # Nothing was done. What the run takes for its own is not: a person has to look at it.
+            place.hold(REFUSAL)
             failures.append(name)
             result = "FAILED: " + "".join(traceback.format_exception(error, limit=-4))
         finally:
             place.close()
             zombies += len(place.watcher.zombies())
+        if place.unended:
+            result = "FAILED: %s; the check itself: %s" % (place.unended, result)
         print("%-60s %5.1fs  %s" % (name, time.monotonic() - started, result), flush=True)
         if arguments.report and OBSERVED:
             with open(arguments.report, "w", encoding="utf-8") as file:
                 json.dump(OBSERVED, file, indent=1, ensure_ascii=False)
-    print("%d of %d checks passed; %d zombie(s) of these checks stay until macOS restarts"
-          % (len(names) - len(failures), len(names), zombies))
-    skipped = [] if arguments.names else [name for name in CHECKS if name not in names]
+        if place.unended:
+            # Processes of this check may still run, and more of them would only be harder to tell apart.
+            failures += [name] if name not in failures else []
+            if names[number:]:
+                print("stopped here, not run: " + ", ".join(names[number:]))
+            break
+        passed += good
+    print("%d of %d checks passed; %d zombie(s) of these checks stay until macOS restarts" % (passed, len(names), zombies))
+    skipped = [] if arguments.names else [name for name in CHECKS if name not in names and name not in REFUSED]
+    if not arguments.names:
+        print("not run (refused, they signal processes that are not proven to be of the run): " + ", ".join(REFUSED))
     if skipped:
         print("not run (use --all): " + ", ".join(skipped))
     return 1 if failures else 0

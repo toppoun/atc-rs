@@ -33,6 +33,34 @@ explicitly authorizes the action.
 - Preserve at-most-once submission by sending at most one POST per submission
   operation. Never resend automatically when acceptance is unknown.
 
+## Process safety and experiments
+
+These rules cover the commands you run, the development tools, and the tests.
+The product's own contracts are in INVARIANTS.md.
+
+- End, suspend, resume, or signal a process only when this task started it and
+  ownership is proven: a child that is still held, or a member of a Job Object
+  that this run created. A PID, start time, name, path, or parent is not proof.
+  If ownership cannot be proven, refuse and report.
+- Do not add a dangerous experiment that the task did not ask for. The
+  detection rate of mutation tests is not a goal in itself.
+- A copy of the source or a temporary directory isolates files, not side
+  effects on the OS. Before running changed or mutated code, read every path
+  that can end a process, including initialization and cleanup after a failure.
+- In mutation tests, replace process termination with stand-ins by default.
+- Never run a mutation that weakens a safeguard against a destructive effect
+  (ending processes, deleting or overwriting files, changing permissions) in
+  the user's environment, even with stand-ins. For processes, this includes
+  target selection, identity, ownership, refusal, and cleanup. Test the decision
+  as a pure function, or use a disposable environment that the user approved.
+  When unsure, treat the mutation as one of these.
+- If an accident is suspected, stop at once. Report it to the user and preserve
+  the evidence first. Do not rerun, reproduce, or clean up.
+- When a safety finding stays optional, record the assumptions that make this
+  acceptable. Reassess it before changing any of them.
+
+Background: [DBG3_C_PROCESS_SAFETY_DESIGN.md](docs/internal/debugger/DBG3_C_PROCESS_SAFETY_DESIGN.md)
+
 ## Tests and validation
 
 Prefer tests that exercise production paths. Do not weaken assertions merely

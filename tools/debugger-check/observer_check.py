@@ -9,10 +9,15 @@ as `SessionObserver.of` gives them. The observer itself is driven look by look, 
 reading, and a clock of the test, and once in its own thread. S-R runs through `vscode.main` on
 real places, with stand-ins for VS Code, atc, and the observer, as `keep_check.py` does: how it
 ends, what the report holds, and which places stay, also when a failure or Ctrl+C ends a round
-before atc's end was read. On Windows, the reading is also
+before atc's end was read. Meanwhile every operation on processes is taken away
+(`no_processes.py`). On Windows, the reading is also
 checked on real files: atc can remove a file while the observer reads it, the handle is closed also
-when the reading fails, and none is left open. Everything is made in a temporary directory of the
-run and removed again.
+when the reading fails, and none is left open. Also on Windows, and only with `--processes`, real
+processes with the command lines of atc (cmd.exe that waits, no atc) check which of them vscode.py
+takes for the atc of its run, as `atc.exe` and as `atc-dev.exe`, and that it ends no other
+(DBG3_C_WINDOWS_RESULTS.md 3): this ends processes that it started itself. Never give `--processes`
+to changed sources that were not reviewed (AGENTS.md). Everything is made in a temporary directory of
+the run and removed again.
 """
 import contextlib
 import io
@@ -20,6 +25,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -30,10 +36,17 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import common  # noqa: E402
+import no_processes  # noqa: E402
 from common import GO_FIRST, STOP_FIRST, UNDECIDED, VIOLATION, SessionObserver, judge_stop, order  # noqa: E402
+from ownership import NotOwned  # noqa: E402
 
 if common.WINDOWS:
     import winproc
+
+# Whether the checks that start and end real processes run too.
+PROCESSES = "--processes" in sys.argv
+# A name that vscode.py takes for `--atc`. Nothing is there: these checks run no atc.
+ATC = "atc.exe" if common.WINDOWS else "atc"
 
 
 def at(look):
@@ -494,6 +507,9 @@ class Observer(unittest.TestCase):
 class Tally(unittest.TestCase):
     """S-R in vscode.py: 判定不能 is never counted as passed."""
 
+    def setUp(self):
+        self.addCleanup(no_processes.take_away())
+
     @staticmethod
     def round(result, problems=None):
         value = {"stop": (result, "why"), "program": {"let run (go)": [], "created": False},
@@ -529,8 +545,8 @@ class Tally(unittest.TestCase):
         out = io.StringIO()
         try:
             if common.WINDOWS:
-                vscode.winproc.join_job = lambda: None  # The test process joins no job.
-            sys.argv = ["vscode.py", "--atc", os.path.join(tempfile.gettempdir(), "atc"), "undecided_for_a_test"]
+                vscode.winproc.join_job = lambda: None  # The test process joins no job, and may end nothing.
+            sys.argv = ["vscode.py", "--atc", os.path.join(tempfile.gettempdir(), ATC), "undecided_for_a_test"]
             with contextlib.redirect_stdout(out):
                 code = vscode.main()
         finally:
@@ -554,6 +570,7 @@ class StopRightAfterTheLaunch(unittest.TestCase):
     NORMAL = [STOP_FIRST, GO_FIRST, STOP_FIRST, GO_FIRST]
 
     def setUp(self):
+        self.addCleanup(no_processes.take_away())
         self.temporary = tempfile.mkdtemp(prefix="asr-")
         # Of the last run, and of all runs (to remove them at the end).
         self.places, self.created = [], []
@@ -691,8 +708,8 @@ class StopRightAfterTheLaunch(unittest.TestCase):
             for name, value in stand_ins.items():
                 setattr(vscode, name, value)
             if common.WINDOWS:
-                vscode.winproc.join_job = lambda: None  # The test process joins no job.
-            sys.argv = ["vscode.py", "--atc", os.path.join(self.temporary, "atc"), "--report", report,
+                vscode.winproc.join_job = lambda: None  # The test process joins no job, and may end nothing.
+            sys.argv = ["vscode.py", "--atc", os.path.join(self.temporary, ATC), "--report", report,
                         "--delays", "0,25", "--rounds", "2", self.NAME]
             with contextlib.redirect_stdout(out):
                 try:
@@ -1100,5 +1117,156 @@ class SharedReading(unittest.TestCase):
         print("\n  400 notices: %d seen, %d read, %d looks" % (len(seen), len(read), stats["looks"]), end=" ")
 
 
+@unittest.skipUnless(common.WINDOWS, "Windows only")
+class AtcProcesses(unittest.TestCase):
+    """On Windows: vscode.py finds the owner and the adapter host of its run, and what is left of it,
+    for an `atc.exe` (cargo) and an `atc-dev.exe` (install.py), and ends nothing else. The processes
+    are real: cmd.exe, which waits on its input, with the command line under test. Windows takes the
+    program and the command line of a new process apart, so no atc is run. They are put in a job of
+    the test, which takes the place of the job of a run."""
+
+    HOST = "debugger adapter-host --session 0123 --instance 1-a --start 1"
+    OWNER = "debugger start B --sample 1"
+
+    def setUp(self):
+        import vscode
+        self.vscode = vscode
+        self.processes, self.watcher = [], None
+        if PROCESSES:
+            self.watcher = common.Watcher()
+            self.saved, winproc.JOB = winproc.JOB, winproc.make_job(ends_members=False)
+
+    def tearDown(self):
+        if PROCESSES:
+            job, winproc.JOB = winproc.JOB, self.saved
+            winproc.close_job(job)
+            self.watcher.close()
+        for process in self.processes:
+            process.stdin.close()  # cmd.exe ends at the end of its input.
+            process.wait(10)
+
+    def place(self, *names):
+        """The place of a run that was given this atc, as far as the patterns need it."""
+        return types.SimpleNamespace(atc=os.path.join("C:\\", "checks", *names), watcher=self.watcher)
+
+    def start(self, line, watched=True, member=True):
+        """A process with the command line `line`; (number, start time). `member`: of the job."""
+        process = subprocess.Popen(line, executable=os.path.join(os.environ["SystemRoot"], "System32", "cmd.exe"),
+                                   stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   creationflags=subprocess.CREATE_NO_WINDOW)
+        self.processes.append(process)
+        if member:
+            self.assertTrue(winproc._assign(winproc.JOB, int(process._handle)))
+        if watched:
+            self.watcher.add(process.pid)
+        return process.pid, winproc.start_of(process.pid)
+
+    def runs(self, key):
+        return next(process for process in self.processes if process.pid == key[0]).poll() is None
+
+    @staticmethod
+    def lines(path, command):
+        """How a check or VS Code, and how cmd.exe in the integrated terminal, start atc."""
+        return ('"%s" %s' % (path, command) if " " in path else "%s %s" % (path, command), '"%s"  %s' % (path, command))
+
+    @unittest.skipUnless(PROCESSES, "starts and ends real processes: only with --processes")
+    def test_both_names_are_found_however_they_were_started(self):
+        for names in (("atc.exe",), ("atc-dev.exe",), ("with space", "atc.exe"), ("with space", "atc-dev.exe"),
+                      ("a+b (1)", "atc-dev.exe")):
+            place = self.place(*names)
+            for number in range(2):
+                with self.subTest(atc=place.atc, terminal=bool(number)):
+                    owner = self.start(self.lines(place.atc, self.OWNER)[number])
+                    host = self.start(self.lines(place.atc, self.HOST)[number])
+                    self.assertEqual(self.watcher.key(self.vscode.owner_of(place), 2), owner)
+                    self.assertEqual(self.watcher.key(self.vscode.host_of(place), 2), host)
+                    # Either of them would be seen if it were left, and is gone once it has ended.
+                    self.assertEqual(set(self.watcher.alive(self.vscode.DEBUGGING)), {owner, host})
+                    for key in (owner, host):
+                        self.assertTrue(winproc.terminate(key))
+                    common.until("the processes to end", lambda: not self.watcher.alive(self.vscode.DEBUGGING), 5)
+
+    def test_nothing_else_is_taken_for_the_atc_of_the_run(self):
+        for name in ("atc.exe", "atc-dev.exe"):
+            place = self.place("run", name)
+            other = "atc-dev.exe" if name == "atc.exe" else "atc.exe"
+            for line in (r"C:\checks\elsewhere\%s %s" % (name, self.HOST),  # the same name, another file
+                         r"C:\checks\run\%s %s" % (other, self.HOST),  # the other name
+                         r"%s %s" % (name, self.HOST),  # which file is not told
+                         r"C:\checks\run\stdio_probe.exe %s" % self.HOST,  # a stand-in for atc
+                         r"C:\checks\run\my-%s %s" % (name, self.HOST),
+                         r"%s.old %s" % (place.atc, self.HOST),
+                         r"%s debugger adapter-hosts" % place.atc,
+                         r"%s debugger state" % place.atc,
+                         r"%s test B" % place.atc,
+                         r"python.exe watch.py %s %s" % (place.atc, self.HOST),  # it only names atc
+                         r'cmd.exe /d /q "echo %s %s"' % (place.atc, self.HOST)):
+                for pattern in (self.vscode.host_of(place), self.vscode.owner_of(place)):
+                    self.assertIsNone(re.search(pattern, line), line)
+        # Names that only look like atc's are nothing of a debug session, in what is left either.
+        for line in (r"C:\x\my-atc.exe debugger start A", r"C:\x\atc-developer.exe debugger start A",
+                     r"C:\x\atc-dev.exe test A", r"C:\x\matc-dev.exe debugger start A"):
+            self.assertIsNone(re.search(self.vscode.DEBUGGING, line), line)
+        # What is left of the run is seen under both names, also an atc that the run was not given.
+        for line in (r"atc.exe debugger state", r'"C:\a b\atc-dev.exe"  debugger start A', r"C:\x\atc-dev.exe debugger check"):
+            self.assertIsNotNone(re.search(self.vscode.DEBUGGING, line), line)
+
+    @unittest.skipUnless(PROCESSES, "starts and ends real processes: only with --processes")
+    def test_only_the_process_of_the_run_is_ended(self):
+        """What a check ends: the adapter host of the atc that the run was given, which the run
+        started, in the job of the run, with the start time that was seen."""
+        place = self.place("run", "atc-dev.exe")
+        line = "%s %s" % (place.atc, self.HOST)
+        host = self.start(line)
+        # The same command line, but not started by the run: another run, or the user's own.
+        foreign = self.start(line, watched=False, member=False)
+        owner = self.start("%s %s" % (place.atc, self.OWNER), member=False)
+        elsewhere = self.start(r"C:\checks\elsewhere\atc-dev.exe %s" % self.HOST, member=False)
+        others = (foreign, owner, elsewhere)
+        self.assertEqual(self.watcher.key(self.vscode.host_of(place), 2), host)
+        self.assertNotIn(foreign, self.watcher.alive())
+        # Not even its number and start time are enough outside of the job, also when it is one of
+        # several, nor a number with another start time, nor anything without the job.
+        for keys in ([foreign], [host, foreign], [(host[0], host[1] + 1)]):
+            with self.assertRaises(NotOwned):
+                winproc.terminate_all(keys)
+        self.assertFalse(winproc.terminate((host[0], host[1] - 1)))
+        job, winproc.JOB = winproc.JOB, None
+        try:
+            with self.assertRaises(NotOwned):
+                winproc.terminate(host)
+        finally:
+            winproc.JOB = job
+        self.assertTrue(self.runs(host) and all(map(self.runs, others)))
+        self.assertTrue(winproc.terminate(self.watcher.key(self.vscode.host_of(place), 2)))
+        common.until("the host to end", lambda: not self.runs(host), 5)
+        self.assertTrue(all(map(self.runs, others)))
+
+    @unittest.skipUnless(PROCESSES, "starts and ends real processes: only with --processes")
+    def test_two_that_match_are_never_chosen_from(self):
+        place = self.place("atc-dev.exe")
+        keys = [self.start("%s %s" % (place.atc, self.HOST)) for _ in range(2)]
+        with self.assertRaisesRegex(common.CheckError, "expected one process"):
+            self.watcher.key(self.vscode.host_of(place), 2)
+        self.assertTrue(all(map(self.runs, keys)))
+
+    def test_an_atc_of_another_name_is_refused(self):
+        """What is left of a run is looked for by name: a run with a name that would not be seen does
+        not start."""
+        join, argv = winproc.join_job, sys.argv
+        called = []
+        try:
+            winproc.join_job = lambda: called.append("the run went on")
+            for name in ("atc", "my-atc.exe", "atc-dev2.exe", "stdio_probe.exe"):
+                sys.argv = ["vscode.py", "--atc", os.path.join(tempfile.gettempdir(), name), "no_such_check"]
+                with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as ended:
+                    self.vscode.main()
+                self.assertEqual(ended.exception.code, 2)
+                self.assertIn("--atc must name an atc.exe or an atc-dev.exe", err.getvalue())
+        finally:
+            winproc.join_job, sys.argv = join, argv
+        self.assertEqual(called, [])
+
+
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    unittest.main(argv=[argument for argument in sys.argv if argument != "--processes"], verbosity=2)

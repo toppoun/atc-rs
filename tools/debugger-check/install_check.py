@@ -336,6 +336,7 @@ def sessions_stop_an_update_and_a_removal(copy):
         case.succeeds("--uninstall")
     finally:
         place.close()
+    expect(not place.unended, "processes of the check were not ended", place.unended)
 
 
 @check

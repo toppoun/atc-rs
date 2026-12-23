@@ -8,7 +8,8 @@ directories, and ends it again. The user's VS Code, settings, and extensions are
 
 macOS and Windows have their own checks (`CHECKS`, `WINDOWS_CHECKS`), and their own checks that run
 only when they are named (`ON_REQUEST`, `WINDOWS_ON_REQUEST`). On Windows the run first joins a job
-of its own that ends everything it started when it ends (`winproc.py`).
+of its own that ends everything it started when it ends (`winproc.py`). On macOS the checks that
+would have to signal a process that VS Code or atc started are refused (`REFUSED`).
 """
 import argparse
 import contextlib
@@ -26,23 +27,33 @@ import threading
 import time
 import traceback
 
-from common import (EXTENSION, GO_FIRST, HERE, REPOSITORY, STOP_FIRST, UNDECIDED, VIOLATION, WINDOWS, CheckError,
-                    Inconclusive, Place, SessionObserver, ask, developer_mode, event_of, expect, marker, observation,
-                    order, until)
+from common import (EXTENSION, GO_FIRST, HERE, REFUSAL, REPOSITORY, STOP_FIRST, UNDECIDED, VIOLATION, WINDOWS,
+                    CheckError, Inconclusive, Place, SessionObserver, ask, developer_mode, event_of, expect, marker,
+                    observation, order, until)
+from ownership import NotOwned
 from vsix import vsix
 
 if WINDOWS:
     import winproc
+else:
+    import macproc
 
 if WINDOWS:
     CODE = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Microsoft VS Code", "Code.exe")
-    DEBUGGING = r'gdb\.exe|program\\main\.exe|atc\.exe"?\s+debugger'
+    # atc by its two names, as cargo builds it and as install.py installs it: what a run left is looked
+    # for by name, whichever atc started it. A process that a check ends or looks into is told by the
+    # whole path instead (`host_of`, `owner_of`).
+    ATC = r'(?<![\w.-])atc(?:-dev)?\.exe"?\s+debugger'
+    DEBUGGING = r'gdb\.exe|program\\main\.exe|' + ATC
 else:
     CODE = "/Applications/Visual Studio Code.app/Contents/MacOS/Code"
     DEBUGGING = "lldb-dap$|debugserver|program/main|atc debugger"
 CHECKS = {}
 WINDOWS_CHECKS = {}
 LEAVE_A_ZOMBIE = []
+# Checks of macOS that signal a process which another process of the run started. Nothing there proves
+# that such a process is of the run, so `macproc.signal_all` refuses, and they are never begun.
+REFUSED = []
 # Run only when they are named: S-R, and the checks by hand with macOS's dialog (DBG3_DESIGN.md 7.3),
 # and on Windows S-R with GDB (DBG3_DESIGN.md 7.5).
 ON_REQUEST = {}
@@ -92,6 +103,11 @@ def leaves_a_zombie(function):
     return function
 
 
+def signals_a_descendant(function):
+    REFUSED.append(function.__name__)
+    return function
+
+
 class Editor:
     """One isolated VS Code window that shows `folder`."""
 
@@ -129,11 +145,10 @@ class Editor:
                                         timeout=120)
                 expect(result.returncode == 0, "the extension was not installed", result.stdout, result.stderr)
         with open(os.path.join(base, "log"), "wb") as log:
-            self.process = subprocess.Popen(
+            self.process = place.watcher.launch(
                 [options.code, *profile, *extensions, "--new-window", "--skip-welcome",
                  "--skip-release-notes", "--remote-debugging-port=%d" % self.port, self.folder],
                 env=place.environment(ATC_CHECK_DRIVER=self.steps, **environment), stdout=log, stderr=subprocess.STDOUT)
-        place.watcher.add(self.process.pid)
         place.closers.append(self.quit)
         self.next = 0
         self.lock = threading.Lock()
@@ -328,10 +343,11 @@ def interrupt_ends_the_session_in_the_window(place, options):
 
 @check
 @leaves_a_zombie
+@signals_a_descendant
 def stop_in_the_window_without_an_answer(place, options):
     """The adapter ignores Stop. atc ends it, and the window gets out of the session."""
     editor, cli = debugging(place, options, "B", "spawned")
-    os.kill(place.watcher.pid("lldb-dap$"), signal.SIGSTOP)
+    macproc.signal_exact(place.watcher.key("lldb-dap$"), signal.SIGSTOP)
     editor.press("stop")
     expect_success_with_editor(place, cli, zombies=1)
     ended(place, editor, zombies=1)
@@ -347,10 +363,10 @@ def atc_is_killed(place, options):
 
 
 @check
+@signals_a_descendant
 def the_extension_host_is_killed(place, options):
     editor, cli = debugging(place, options, "B", "spawned")
-    with open(editor.registration, encoding="utf-8") as file:
-        os.kill(json.load(file)["pid"], signal.SIGKILL)
+    macproc.signal_exact(place.watcher.recorded(editor.registered()["pid"]), signal.SIGKILL)
     expect_success_with_editor(place, cli)
     expect("the editor was closed while the program was debugged" in cli.stderr(), "reason", cli.stderr())
 
@@ -389,6 +405,7 @@ def an_adapter_that_the_window_cannot_start(place, options):
 
 
 @check
+@signals_a_descendant
 def failures_while_the_window_starts_the_program(place, options):
     """The guard fails after both streams are connected, and the adapter dies at the start."""
     copy = os.path.join(place.root, "atc-copy")
@@ -414,24 +431,24 @@ def failures_while_the_window_starts_the_program(place, options):
     for _ in range(2):
         cli = place.start()
         with open(adapter_file("1.process.json"), encoding="utf-8") as file:
-            os.kill(json.load(file)["process"]["pid"], signal.SIGKILL)
+            macproc.signal_exact(place.watcher.recorded(json.load(file)["process"]["pid"]), signal.SIGKILL)
         expect_failure(place, cli, "the debug adapter failed: it ended unexpectedly (signal 9)")
         time.sleep(1)
 
 
 @check
+@signals_a_descendant
 def a_source_that_is_saved_before_the_window_answers(place, options):
     editor = Editor(place, options)
-    with open(editor.registration, encoding="utf-8") as file:
-        host = json.load(file)["pid"]
-    os.kill(host, signal.SIGSTOP)
+    host = place.watcher.recorded(editor.registered()["pid"])
+    macproc.signal_exact(host, signal.SIGSTOP)
     cli = place.start()
     cli.wait_for("waiting for VS Code")
     source = os.path.join(place.contest, "A.cpp")
     with open(source, encoding="utf-8") as file:
         text = file.read()
     place.write(source, "// saved later\n" + text)
-    os.kill(host, signal.SIGCONT)
+    macproc.signal_exact(host, signal.SIGCONT)
     expect_failure(place, cli, "A.cpp was changed after it was built")
 
 
@@ -828,9 +845,38 @@ def stop_while_macos_asks_then_cancel(place, options):
 # ends of DBG1_WINDOWS_SPEC.md 2, 4, and 5. Until atc chooses GDB for everyone, these need an atc
 # built to choose it (DBG1_WINDOWS_SPEC.md 18).
 
-# cmd.exe starts a program with two spaces after its name.
-HOST = r'atc\.exe"?\s+debugger adapter-host'
-OWNER = r'atc\.exe"?\s+debugger start'
+def runs_of(place, command):
+    """A pattern for the processes that run `command` with the atc that the run was given, as VS Code
+    or a check starts it (its path is quoted when it holds a space) and as cmd.exe does (always
+    quoted here, and two spaces after it). The whole path counts, so neither another atc of the same
+    name nor a stand-in for atc (`stdio_probe`) is taken for it."""
+    path = re.escape(place.atc)
+    return r'^(?i:"%s"|%s)\s+debugger %s(?:\s|$)' % (path, path, command)
+
+
+def host_of(place):
+    return runs_of(place, "adapter-host")
+
+
+def owner_of(place):
+    return runs_of(place, "start")
+
+
+@contextlib.contextmanager
+def suspended(place, key):
+    """Pauses the process `key` of the run for the block. When it cannot be continued, that is told and
+    the place stays, but what ended the block (a failure, or Ctrl+C) stays what ends the check."""
+    expect(winproc.suspend(key), "the process could not be paused", key)
+    try:
+        yield
+    except BaseException:
+        try:
+            winproc.resume(key)
+        except Exception as error:  # noqa: BLE001 - told here, whatever it is
+            place.hold(REFUSAL)
+            print("warning: a paused process of the run was not continued: %s" % error, flush=True)
+        raise
+    expect(winproc.resume(key), "the process could not be continued", key)
 
 
 def note(name, value):
@@ -1244,7 +1290,7 @@ def gdb_ends_that_nobody_asked_for(place, options):
     note("GDB crashed", {"stderr": cli.stderr(), "editor": kinds(editor.step("log"))})
     editor, cli = debugging(place, options, "B", "spawned", editor=editor)
     editor.step("log")
-    winproc.terminate(place.watcher.key(HOST))
+    winproc.terminate(place.watcher.key(host_of(place)))
     finished(place, editor, cli, code=1)
     expect("the debug adapter host disappeared" in cli.stderr(), "host", cli.stderr())
     note("host killed", {"stderr": cli.stderr(), "editor": kinds(editor.step("log"))})
@@ -1274,9 +1320,8 @@ def gdb_the_owner_and_the_host_are_killed_together(place, options):
     """atc and its adapter host are killed at once. Nothing may run afterwards. A later atc decides
     about the files from what is left, and may find the end unconfirmed."""
     editor, cli = debugging(place, options, "B", "spawned")
-    owner, host = place.watcher.key(OWNER), place.watcher.key(HOST)
-    winproc.terminate(owner)
-    winproc.terminate(host)
+    owner, host = place.watcher.key(owner_of(place)), place.watcher.key(host_of(place))
+    expect(winproc.terminate_all([owner, host]) == [], "they were not ended")
     cli.finish()
     until("the debug session to end in the window", lambda: editor.step("state")["session"] is None, 20)
     place.expect_nothing_left(files=False, pattern=DEBUGGING)
@@ -1301,9 +1346,7 @@ def gdb_the_extension_host_is_killed(place, options):
     next session."""
     editor, cli = debugging(place, options, "B", "spawned", editor=Editor(place, options, installed=True))
     first = editor.registered()["pid"]
-    key = (first, winproc.start_of(first))
-    expect(key in place.watcher.seen, "the extension host is not of this run", key)
-    winproc.terminate(key)
+    winproc.terminate(place.watcher.recorded(first))
     expect(cli.finish() == 0, "atc reported a failure", cli.stderr())
     expect("the editor was closed while the program was debugged" in cli.stderr(), "reason", cli.stderr())
     expect("every process of the session has ended" in cli.stderr(), "not reclaimed", cli.stderr())
@@ -1350,7 +1393,7 @@ def gdb_the_terminal_of_atc_is_closed(place, options):
     editor.step("breakpoint", file=source, line=marker(source, "spawned"))
     index, out, err = in_terminal(place, editor, "B")
     editor.wait_stop(1)
-    owner = place.watcher.key(OWNER)
+    owner = place.watcher.key(owner_of(place))
     closed = time.monotonic()
     editor.step("closeTerminal", index=index)
     until("atc to end", lambda: owner not in place.watcher.alive(), 20)
@@ -1463,18 +1506,13 @@ def gdb_only_a_window_that_shows_the_contest_takes_it(place, options):
 @windows_check
 def gdb_a_source_that_is_saved_before_the_window_answers(place, options):
     editor = Editor(place, options)
-    pid = editor.registered()["pid"]
-    host = (pid, winproc.start_of(pid))
-    winproc.suspend(host)
-    try:
+    with suspended(place, place.watcher.recorded(editor.registered()["pid"])):
         cli = place.start()
         cli.wait_for("waiting for VS Code")
         source = os.path.join(place.contest, "A.cpp")
         with open(source, encoding="utf-8") as file:
             text = file.read()
         place.write(source, "// saved later\n" + text)
-    finally:
-        winproc.resume(host)
     expect_failure(place, cli, "A.cpp was changed after it was built")
 
 
@@ -1517,7 +1555,7 @@ def gdb_handles_of_the_host(place, options):
     expect(len(given) == 1, "what VS Code gave the host was not recorded", given)
     # After the start, the host has handed its streams to GDB, and GDB's adapter keeps the protocol
     # on handles of its own.
-    handles = {"given by VS Code": given[0], "host later": winproc.standard_handles(place.watcher.key(HOST)),
+    handles = {"given by VS Code": given[0], "host later": winproc.standard_handles(place.watcher.key(host_of(place))),
                "gdb later": winproc.standard_handles(place.watcher.key(r"gdb\.exe"))}
     editor.step("log")
     editor.step("clear")
@@ -1683,23 +1721,31 @@ def main():
                         "milliseconds from `launch` to Stop, separated by commas")
     parser.add_argument("names", nargs="*", metavar="NAME")
     options = parser.parse_args()
+    if WINDOWS and not re.search(ATC, '"%s" debugger' % os.path.realpath(options.atc)):
+        # Under another name, an adapter host that was left would not be seen (`DEBUGGING`).
+        parser.error("--atc must name an atc.exe or an atc-dev.exe: " + options.atc)
     if WINDOWS:
         # Before anything is started, so that nothing of the run can be outside of the job.
         winproc.join_job()
     checks = WINDOWS_CHECKS if WINDOWS else CHECKS
     on_request = WINDOWS_ON_REQUEST if WINDOWS else ON_REQUEST
-    failures, inconclusive, unwritten = [], [], []
-    names = options.names or [name for name in checks if options.all or name not in LEAVE_A_ZOMBIE]
+    passed, failures, inconclusive, unwritten = 0, [], [], []
+    names = options.names or [name for name in checks if (options.all or name not in LEAVE_A_ZOMBIE)
+                              and name not in REFUSED]
     checks = {**checks, **on_request}
-    for name in names:
+    for number, name in enumerate(names, 1):
+        if name in REFUSED and not WINDOWS:
+            failures.append(name)
+            print("%-45s         REFUSED: it signals a process that is not proven to be of the run" % name, flush=True)
+            continue
         place = Place(options.atc)
         started = time.monotonic()
         # Set before the check, so that `finally` can add to it when Ctrl+C (KeyboardInterrupt)
         # passes through: that ends the run, without the line below and without the next check.
-        result = "interrupted"
+        result, good = "interrupted", False
         try:
             checks[name](place, options)
-            result = "ok"
+            result, good = "ok", True
         except Inconclusive as error:
             # Nothing wrong was seen, but not all could be told: not passed.
             inconclusive.append(name)
@@ -1708,8 +1754,15 @@ def main():
                 StopIteration, subprocess.SubprocessError) as error:
             failures.append(name)
             result = "FAILED: " + "".join(traceback.format_exception(error, limit=-4))
+        except NotOwned as error:
+            # Nothing was done. What the run takes for its own is not: a person has to look at it.
+            place.hold(REFUSAL)
+            failures.append(name)
+            result = "FAILED: " + "".join(traceback.format_exception(error, limit=-4))
         finally:
             place.close()
+            if place.unended:
+                result = "FAILED: %s; the check itself: %s" % (place.unended, result)
             if os.path.exists(place.root):
                 result += " (files were left in %s)" % place.root
             # Also when Ctrl+C ends the run: what was observed until then is kept.
@@ -1717,11 +1770,24 @@ def main():
                 unwritten.append(name)
                 result += " (the report could not be written)"
         print("%-45s %5.1fs  %s" % (name, time.monotonic() - started, result), flush=True)
-    print("%d of %d checks passed" % (len(names) - len(failures) - len(inconclusive), len(names))
+        if place.unended:
+            # Processes of this check may still run, and more of them would only be harder to tell apart.
+            # On Windows the job ends them when this run ends, which is now.
+            failures += [name] if name not in failures else []
+            inconclusive = [other for other in inconclusive if other != name]
+            if names[number:]:
+                print("stopped here, not run: " + ", ".join(names[number:]))
+            break
+        passed += good
+    print("%d of %d checks passed" % (passed, len(names))
           + (", %d inconclusive (判定不能)" % len(inconclusive) if inconclusive else ""))
     if unwritten:
         print("the report could not be written: " + options.report)
-    skipped = [] if options.names else [name for name in checks if name not in names and name not in on_request]
+    refused = [] if options.names or WINDOWS else REFUSED
+    skipped = [] if options.names else [name for name in checks if name not in names and name not in on_request
+                                        and name not in refused]
+    if refused:
+        print("not run (refused, they signal processes that are not proven to be of the run): " + ", ".join(refused))
     if skipped:
         print("not run (use --all): " + ", ".join(skipped))
     if not options.names and on_request:

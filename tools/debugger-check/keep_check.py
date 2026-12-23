@@ -16,7 +16,8 @@ A place in which an end was not seen confirmed must stay, named as kept until th
 a place whose sessions were all seen to end must be gone. A failure is reported and the run goes on
 to the next check; Ctrl+C (KeyboardInterrupt) at a question leaves the runner as KeyboardInterrupt,
 with no line for that check, no next check, and no summary. The places hold no session: once looked
-at, the run removes those that stayed, and then its temporary directory.
+at, the run removes those that stayed, and then its temporary directory. No process is started, and
+every operation on processes is taken away first (`no_processes.py`).
 """
 import contextlib
 import io
@@ -29,6 +30,7 @@ import time
 import traceback
 import types
 
+import no_processes
 import vscode
 from common import CheckError, Place, expect
 
@@ -215,6 +217,7 @@ def run(names, fail, at, atc):
 
 
 def main():
+    no_processes.take_away()
     stand_in()
     temporary = tempfile.mkdtemp(prefix="akc-")
     tempfile.tempdir = temporary

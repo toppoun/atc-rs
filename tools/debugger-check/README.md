@@ -3,7 +3,8 @@
 Developer tool that runs `atc debugger start` end to end. What it has confirmed is recorded in
 [docs/internal/debugger/DBG1_MACOS_RESULTS.md](../../docs/internal/debugger/DBG1_MACOS_RESULTS.md)
 (macOS) and [docs/internal/debugger/DBG1_WF_WINDOWS_RESULTS.md](../../docs/internal/debugger/DBG1_WF_WINDOWS_RESULTS.md)
-(Windows). Python 3 and Node.js 22 or later (standard libraries only) are needed on both systems.
+and [DBG3_C_WINDOWS_RESULTS.md](../../docs/internal/debugger/DBG3_C_WINDOWS_RESULTS.md) (Windows).
+Python 3 and Node.js 22 or later (standard libraries only) are needed on both systems.
 
 ## Personal install (`install.py`)
 
@@ -18,8 +19,8 @@ python3 -B tools/debugger-check/install.py --status      # what is installed; ch
 python3 -B tools/debugger-check/install.py --uninstall   # remove what it installed
 ```
 
-On Windows run `python -B tools\debugger-check\install.py` (not yet tried on Windows hardware:
-DBG3_DESIGN.md 12.5). Once, set `"atc.executablePath"` in the VS Code user settings to the path that
+On Windows run `python -B tools\debugger-check\install.py` (tried there in isolated directories only:
+DBG3_C_WINDOWS_RESULTS.md 4). Once, set `"atc.executablePath"` in the VS Code user settings to the path that
 it prints. After each install, reload every VS Code window (Developer: Reload Window).
 
 Quit `atc-dev` and VS Code before an update or a removal, and start no debugging until it has
@@ -103,12 +104,15 @@ rules in [DBG3_C_WINDOWS_TOOLS.md](../../docs/internal/debugger/DBG3_C_WINDOWS_T
 
 atc itself has nothing for the checks. What the files cannot prove is listed in that document.
 `python3 -B tools/debugger-check/observer_check.py` checks the observer and these rules without atc,
-VS Code, or a debugger (about 5 s; on Windows also the reading that lets atc remove a file).
+VS Code, or a debugger (about 5 s; on Windows also the reading that lets atc remove a file, and which
+processes `vscode.py` takes for atc). Only with `--processes` (Windows) does it start and end real
+processes, all of them its own; never give it to changed sources that were not reviewed.
 
 **F-1 (DBG3_DESIGN.md 12.6).** If LLDB starts the program only after atc has ended (a third Ctrl+C
 during a slow start, as R-J does), LLDB's `posix_spawn` waits in the kernel for a reader of the
 program's output pipes. `ps` (also these checks, which use it) and the adapter host's `kill` wait as
-well until lldb-dap is killed. R-J asks before it runs.
+well until lldb-dap is killed. R-J asks before it runs. The run itself may not kill lldb-dap (below):
+the person has to.
 
 ## Windows
 
@@ -119,12 +123,14 @@ tests `gdb_*` in `src/debugger/owner_windows_gdb_tests.rs` play the editor there
 `check.py`.
 
 atc chooses GDB on Windows (`adapter::select`), so `vscode.py` uses the `atc.exe` of the repository
-(`target\debug\atc.exe`, or `--atc`). The checks of DBG1-WF were run before that, with a copy of
-the sources that differed only in choosing GDB and in two records for the measurements
-(DBG1_WINDOWS_SPEC.md 18.2). A run with the atc of the repository on Windows is still to be done
-(DBG1_WINDOWS_SPEC.md 19). `ATC_WF_TRACE`, which `--report` reads for the proofs and the
-replacements of `gdb_measure_ends_and_restarts`, exists only in such a copy: with the atc of the
-repository those counts stay empty, and the check still requires that every end was proved.
+(`target\debug\atc.exe`, or `--atc`, which must name an `atc.exe` or an `atc-dev.exe`: under another
+name, a process of atc that was left would not be seen). The checks of DBG1-WF were run before
+atc chose GDB, with a copy of the sources that differed only in choosing GDB and in two records
+for the measurements (DBG1_WINDOWS_SPEC.md 18.2). DBG3-C ran all of them with the unchanged
+release build that `install.py` installs (DBG3_C_WINDOWS_RESULTS.md 5). `ATC_WF_TRACE`, which
+`--report` reads for the proofs and the replacements of `gdb_measure_ends_and_restarts`, exists
+only in such a copy: with a product build those counts stay empty, and the check still requires
+that every end was proved.
 
 ```powershell
 cargo build --locked
@@ -177,6 +183,46 @@ window keeps the debug session whose Restart GDB never answered: both are limits
 (DBG1_WINDOWS_SPEC.md 18.8 and 18.9). They still require that atc ends as described and that
 nothing is left.
 
+## Which processes the checks may touch
+
+The checks end, pause, continue, signal, or look into a process only when the system itself proves that
+it is of the run. The rules are in `ownership.py`; why, and what is open, is in
+[DBG3_C_PROCESS_SAFETY_DESIGN.md](../../docs/internal/debugger/DBG3_C_PROCESS_SAFETY_DESIGN.md) 6.
+What `Watcher` remembers, a number, a start time, a name, a parent, or a file of atc only chooses a
+process and proves nothing.
+
+| | Windows (`winproc.py`) | macOS (`macproc.py`) |
+| --- | --- | --- |
+| Proof | A member of the job that this run made, asked through the handle that is then used | A child that this run started with `Popen` and has not waited for |
+| Covers | Everything that the run started, also indirectly | Only `atc`, VS Code, and the adapter host of `check.py` |
+| Refused | No job, another job, access denied, older than the run, another start time, anything not told | Every other process, also `lldb-dap`, `debugserver`, the guards, the program, and VS Code's extension host |
+
+- Of several processes, all are proven first. When one is not, none is touched (NotOwned).
+- At the end of a check, processes that are not proven get 10 s to end by themselves. If one still
+  runs, nothing is ended, the reason is told, the place is kept ("kept for the processes that were not
+  ended"), the check fails, and the run stops. On Windows the job then ends what is left when the
+  run ends. On macOS it keeps running, and a person has to look at the numbers that were told.
+- A refusal never takes the place of the failure or the Ctrl+C that ended a check.
+
+On macOS, the checks that have to signal something else than such a child are refused before they
+start. They count as failed when they are named, and are listed at the end otherwise. `--list` of
+`check.py` marks its own.
+
+- `check.py` (11 of 56): `an_adapter_that_does_not_answer`, `stop_in_the_editor_without_an_answer`,
+  `a_debug_server_that_does_not_answer`, `the_adapter_is_killed`, `one_half_of_the_guard_is_killed`,
+  `the_debug_server_is_killed`, `no_session_starts_while_descendants_of_an_earlier_one_run`,
+  `a_descendant_that_leaves_the_group_is_a_known_limit`,
+  `an_adapter_that_ends_before_it_starts_anything`,
+  `an_adapter_that_disappears_during_a_slow_creation`, `a_stream_that_is_replaced_by_a_file`
+- `vscode.py` (4 of 14): `stop_in_the_window_without_an_answer`, `the_extension_host_is_killed`,
+  `failures_while_the_window_starts_the_program`, `a_source_that_is_saved_before_the_window_answers`
+
+`python3 -B tools/debugger-check/safety_check.py` checks all this on both systems without a real
+process (about 10 s): it first takes every operation on processes away from itself
+(`no_processes.py`). It also lists every place in the tools that operates on a process; a new one
+fails until it is judged. A mutation test of these rules must not be run in the user's environment
+([AGENTS.md](../../AGENTS.md)).
+
 ## Files
 
 | File | Role |
@@ -184,12 +230,16 @@ nothing is left.
 | `install.py` | Personal install, update, `--status`, and `--uninstall` (above) |
 | `install_check.py` | macOS: `install.py` in isolated directories, with failures made from outside |
 | `keep_check.py` | When S-G and S-H of `vscode.py` keep their directory, and how its runner ends on Ctrl+C, with stand-ins for the dialog, the window, and the session |
-| `observer_check.py` | Both systems: the observer of session files and the rules of `classify_stop` on records made by hand, the tally and the whole flow of S-R with stand-ins for VS Code and atc (how it ends, which places it keeps, also when a failure or Ctrl+C ends a round before atc's end was read, and what a report that cannot be written changes), and on Windows the reading that lets atc remove a file |
+| `observer_check.py` | Both systems: the observer of session files and the rules of `classify_stop` on records made by hand, the tally and the whole flow of S-R with stand-ins for VS Code and atc (how it ends, which places it keeps, also when a failure or Ctrl+C ends a round before atc's end was read, and what a report that cannot be written changes), and on Windows the reading that lets atc remove a file, and which processes `vscode.py` takes for atc (with real processes only with `--processes`) |
+| `safety_check.py` | Both systems: the rules of `ownership.py`, the gates of `winproc.py` and `macproc.py`, how a place is closed, and how the runners end, with made-up processes only |
+| `no_processes.py` | Takes away every operation on processes, for the checks that need none (`safety_check.py`, `observer_check.py`, `keep_check.py`) |
 | `vsix.py` | Packs `extensions/vscode` (or the driver) as a VSIX, for `install.py` and `vscode.py --installed` |
 | `check.py` | macOS: the real command, adapter host, launch hook, guard, and `lldb-dap`, with a stand-in for the editor. Normal sessions, Restart, every way to end, and failures |
 | `vscode.py` | The same with the extension in a real VS Code window. On Windows: GDB, Restart and its gap, every way to end of DBG1_WINDOWS_SPEC.md 2, the integrated terminal, an extension host that VS Code starts again, several windows, and measurements |
 | `common.py` | The isolated Contest, processes, and the stand-in, which uses the configuration of `extensions/vscode/lib/adapters.js`. The observer of session files (`SessionObserver`, `classify_stop`) and the prompts of the checks by hand |
-| `winproc.py` | Windows: the process table with start times, the job of the run, and ending, pausing, or looking at one process of it. Reading a file that others may remove meanwhile |
+| `ownership.py` | Which processes may be touched: the decision alone, from facts, without touching any |
+| `winproc.py` | Windows: the process table with start times, the job of the run, and ending, pausing, or looking at processes that are proven to be in it. Reading a file that others may remove meanwhile |
+| `macproc.py` | macOS: the process table, and the only signals by number, to children that the run still holds |
 | `driver/` | A development extension that presses VS Code's buttons for `vscode.py` (also Stop a given time after a request, `stopAfter`) and logs what VS Code does with debug adapters, and for which session of atc |
 | `cdp.js` | Reads and photographs the isolated window through its debugging port on `127.0.0.1` |
 | `sources/` | The debugged programs (on Windows also `spawn_windows.cpp`, `crash.cpp`, `spin.cpp`, and `stdio_probe.cpp`, a stand-in for atc that records the standard handles that VS Code gives the adapter host) |
@@ -198,13 +248,12 @@ Every check uses a new temporary directory for the Contest, the state and config
 and the VS Code profile, and removes it. The user's atc state, VS Code, settings, and extensions
 are not used: on Windows `%LOCALAPPDATA%` and `%APPDATA%` point into that directory for atc and for
 the VS Code that the check starts. Every wait has a time limit, a check fails if a running process
-or a session file is left, and only processes that the run started are signalled. On Windows the
-run first joins a job of its own that ends everything that it started when the run ends, and a
-process is only ended, paused, or looked at when it still has the start time that the run saw and
-is in that job.
+or a session file is left, and only processes that are proven to be of the run are signalled (above).
+On Windows the run first joins a job of its own that ends everything that it started when the run
+ends.
 
 Ended processes that stay in the process table (zombies, macOS only) are counted apart from running
 ones, and every check expects an exact number of them. A check that halts or kills `lldb-dap` or
 `debugserver` leaves one: macOS does not reap a traced program whose debug server was killed. It
-holds no memory and goes away with the next boot. These checks are skipped, and named at the end,
-unless they are asked for by name or with `--all`.
+holds no memory and goes away with the next boot. These checks were skipped unless they were named or
+`--all` was given; now they are refused with the others above.

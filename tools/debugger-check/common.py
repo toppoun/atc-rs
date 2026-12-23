@@ -2,9 +2,10 @@
 processes, and a stand-in for the editor that speaks the debug protocol.
 
 Everything lives in one new temporary directory. The state and configuration of the user's
-atc and VS Code are not used. A process is only signalled when it was started by this run
-and its start time still matches; on Windows it also has to be in the job of the run
-(`winproc.py`).
+atc and VS Code are not used. A process is only ended, paused, or signalled when the system
+proves that it is of this run: on Windows it is in the job of the run (`winproc.py`), on macOS
+it is a child that the run still holds (`macproc.py`). `Watcher` only chooses among processes.
+Whatever is not proven is refused (`ownership.py`), and the files of the run then stay.
 """
 import contextlib
 import json
@@ -18,9 +19,13 @@ import tempfile
 import threading
 import time
 
+from ownership import NotOwned
+
 WINDOWS = os.name == "nt"
 if WINDOWS:
     import winproc
+else:
+    import macproc
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPOSITORY = os.path.normpath(os.path.join(HERE, "..", ".."))
@@ -59,31 +64,45 @@ def until(what, poll, limit=LIMIT, interval=0.02):
 
 def processes():
     """{(pid, start time): (parent, command, whether it has ended)} of the process table."""
-    if WINDOWS:
-        return winproc.table()
-    output = subprocess.run(["/bin/ps", "-axww", "-o", "pid=,ppid=,stat=,lstart=,command="],
-                            capture_output=True, text=True, errors="replace", env={"LC_ALL": "C"}).stdout
-    table = {}
-    for line in output.splitlines():
-        fields = line.split(None, 8)
-        if len(fields) == 9:
-            table[int(fields[0]), " ".join(fields[3:8])] = (int(fields[1]), fields[8], fields[2].startswith("Z"))
-    return table
+    return winproc.table() if WINDOWS else macproc.table()
 
 
 class Watcher:
     """Remembers every descendant of the processes this run started. A process that has ended
-    but is still in the process table (a zombie) is not running, and is counted apart."""
+    but is still in the process table (a zombie) is not running, and is counted apart.
+
+    It is worked out from the process table, so it chooses which process a check means and shows what
+    is left, but proves nothing: what is ended or signalled is proven apart (`kill_all_but`)."""
+
+    # Seconds that processes which the run may not end get to end by themselves.
+    SETTLE = 10
 
     def __init__(self):
         self.roots = set()
         # On Windows a number names a process only together with its start time.
         self.root_keys = set()
         self.seen = {}
+        # Whether a process may have been started that was not added yet (`launch`).
+        self.launching = False
         self.lock = threading.Lock()
         self.stopped = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
+
+    def launch(self, *arguments, **options):
+        """Starts a process (`subprocess.Popen`) of this run, and remembers it. When something ends
+        this on the way (Ctrl+C), `launching` stays, and `Place.close` keeps the place."""
+        self.launching = True
+        try:
+            process = subprocess.Popen(*arguments, **options)
+        except OSError:
+            self.launching = False  # No process was made.
+            raise
+        self.add(process.pid)
+        if not WINDOWS:
+            macproc.hold(process)
+        self.launching = False
+        return process
 
     def add(self, pid):
         with self.lock:
@@ -151,27 +170,36 @@ class Watcher:
         with self.lock:
             return {key: self.seen[key] for key in self.seen if key in table and table[key][2] and table[key][0] == 1}
 
-    def pid(self, pattern):
-        """The only running process of this run whose command matches."""
-        return self.key(pattern)[0]
-
     def key(self, pattern, limit=LIMIT):
         """(number, start time) of the only running process of this run whose command matches."""
         found = until("a process that matches %r" % pattern, lambda: self.alive(pattern), limit)
         expect(len(found) == 1, "expected one process", pattern, found)
         return next(iter(found))
 
+    def recorded(self, pid):
+        """(number, start time) of the running process of this run whose number a file of atc or the
+        extension holds. The file may be old or wrong: a number that this run did not see is refused."""
+        found = [key for key in self.alive() if type(pid) is int and key[0] == pid]
+        expect(len(found) == 1, "a file names a process that is not a running one of this run", pid)
+        return found[0]
+
     def kill_all(self):
-        self.kill_all_but()
+        return self.kill_all_but()
 
     def kill_all_but(self, *spared):
-        for pid, start in self.alive():
-            if pid not in spared:
-                if WINDOWS:
-                    winproc.terminate((pid, start))
-                    continue
-                with contextlib.suppress(ProcessLookupError):
-                    os.kill(pid, signal.SIGKILL)
+        """Ends every running process of this run, or none. Each is proven to be of the run first, by
+        the system and not by this class (`winproc.terminate_all`, `macproc.signal_all`). While one is
+        not, nothing is ended: it gets `SETTLE` seconds to end by itself, then NotOwned is raised.
+        Returns those that are of the run but could not be ended."""
+        deadline = time.monotonic() + self.SETTLE
+        while True:
+            keys = [key for key in self.alive() if key[0] not in spared]
+            try:
+                return winproc.terminate_all(keys) if WINDOWS else macproc.signal_all(keys, signal.SIGKILL)
+            except NotOwned:
+                if time.monotonic() > deadline:
+                    raise
+            time.sleep(0.2)
 
     def close(self):
         self.stopped.set()
@@ -191,6 +219,12 @@ if WINDOWS:
     SAMPLES = {**SAMPLES, "D": ["abort\n", "null\n"], "E": ["quiet\n"]}
 
 
+# Why a place stays whose processes could not all be ended, or in which an operation on a process was
+# refused (`Place.held`).
+UNENDED = "the processes that were not ended"
+REFUSAL = "an operation on a process that was refused"
+
+
 class Place:
     """A Workspace with one Contest, and the state and configuration directories of one run."""
 
@@ -201,6 +235,8 @@ class Place:
         self.keep = False
         # Why else the place stays for a person to look at (a violation), however the check ends.
         self.held = []
+        # Why processes of the run were not ended when it was closed, or None.
+        self.unended = None
         self.root = os.path.realpath(tempfile.mkdtemp(prefix="adc-"))
         # GDB and the compiler get only ASCII paths on Windows (DBG1_WINDOWS_SPEC.md 16.5).
         self.workspace = os.path.join(self.root, "work space" if WINDOWS else "work 日本語")
@@ -281,12 +317,49 @@ class Place:
             live = os.path.join(self.state, "live")
             expect(not os.path.isdir(live) or os.listdir(live) == [], "a session record was left", live)
 
+    def hold(self, reason):
+        """Keeps the files for a person to look at, however the check ends."""
+        if reason not in self.held:
+            self.held.append(reason)
+
+    def end_processes(self):
+        """Ends what of the run still runs. When that is refused or fails, `unended` says why, and the
+        place stays: something may still use it."""
+        reasons = []
+        try:
+            left = self.watcher.kill_all()
+            if left:
+                reasons.append("the system did not end process(es) %s" % ", ".join(str(pid) for pid, _ in left))
+        except NotOwned as error:
+            reasons.append(str(error))
+        except Exception as error:  # noqa: BLE001 - whatever it is, what runs is not known then
+            reasons.append("what of the run still runs is not known: %s" % type(error).__name__)
+        if self.watcher.launching:
+            reasons.append("a process may have been started that the run does not know")
+        if reasons:
+            self.unended = "; ".join(reasons)
+            self.hold(UNENDED)
+            print("warning: processes that the run started may still run: " + self.unended, flush=True)
+
     def close(self):
-        for close in reversed(self.closers):
-            with contextlib.suppress(Exception):
-                close()
-        self.watcher.kill_all()
-        self.watcher.close()
+        """Ends what is left of the run and removes its files, unless they have to stay. This runs in a
+        `finally`: a process that cannot be ended is told and kept in `unended`, never raised, so that
+        it does not take the place of what ends the check (its failure, or Ctrl+C)."""
+        ended = False
+        try:
+            if not WINDOWS:
+                with contextlib.suppress(Exception):
+                    macproc.continue_held()
+            for close in reversed(self.closers):
+                with contextlib.suppress(Exception):
+                    close()
+            self.end_processes()
+            ended = True
+        finally:
+            self.watcher.close()
+            if not ended:  # Ctrl+C meanwhile.
+                print("kept, as the end of the run was interrupted and processes of it may still run: " + self.root,
+                      flush=True)
         if self.keep:
             print("kept until the system restarts: " + self.root, flush=True)
         if self.held:
@@ -310,10 +383,9 @@ class Cli:
     def __init__(self, place, arguments, read=True, environment=None):
         # On Windows, Ctrl+Break reaches only a group of its own (`signal`).
         flags = subprocess.CREATE_NEW_PROCESS_GROUP if WINDOWS else 0
-        self.process = subprocess.Popen([place.atc, *arguments], cwd=place.contest, stdin=subprocess.DEVNULL,
-                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                        env=place.environment(**(environment or {})), creationflags=flags)
-        place.watcher.add(self.process.pid)
+        self.process = place.watcher.launch([place.atc, *arguments], cwd=place.contest, stdin=subprocess.DEVNULL,
+                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                            env=place.environment(**(environment or {})), creationflags=flags)
         self.started = time.monotonic()
         # When each piece of the output came, to measure how long things took.
         self.arrivals = []
@@ -447,12 +519,11 @@ class Window:
     def start_host(self, atc=None, **environment):
         self.starts += 1
         self.restarts = 0
-        self.adapter = subprocess.Popen(
+        self.adapter = self.place.watcher.launch(
             [atc or self.place.atc, "debugger", "adapter-host", "--session", self.session, "--instance", self.instance,
              "--start", str(self.starts)],
             cwd=self.described()["hostDirectory"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=self.place.environment(**environment))
-        self.place.watcher.add(self.adapter.pid)
         threading.Thread(target=self._read_messages, daemon=True).start()
         threading.Thread(target=self._obey, daemon=True).start()
 

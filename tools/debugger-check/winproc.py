@@ -2,14 +2,23 @@
 
 The process table with the start time of every process, a job that the run joins before it starts
 anything (it ends everything that is left when the run ends), and ending, pausing, or looking into
-exactly one process. A process is only touched when it is still the one with that number and start
-time, and when it is in the job of this run, so a number that another program took over is never
-signalled. Also a reading of a file that lets others remove it meanwhile (`read_shared`).
+processes of the run. A process is only touched when it is still the one with that number and start
+time, and when the system says that it is in the job that this run made. Without such a job, or when
+any of this cannot be told, nothing is done and NotOwned is raised (`ownership.py` decides), also for
+whoever uses this module directly. The handle that was checked is the one that is used, and of
+several processes either all are proven first or none is touched (`open_all`). Also a reading of a
+file that lets others remove it meanwhile (`read_shared`).
+
+Nothing is opened or touched when this module is imported.
 """
+import contextlib
 import ctypes
 import msvcrt
 import os
 from ctypes import wintypes
+
+import ownership
+from ownership import NotOwned
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 ntdll = ctypes.WinDLL("ntdll")
@@ -75,6 +84,7 @@ _set_job = _declare(kernel32, "SetInformationJobObject", B, H, ctypes.c_int, cty
 _assign = _declare(kernel32, "AssignProcessToJobObject", B, H, H)
 _in_job = _declare(kernel32, "IsProcessInJob", B, H, H, ctypes.POINTER(B))
 _current = _declare(kernel32, "GetCurrentProcess", H)
+_wait = _declare(kernel32, "WaitForSingleObject", D, H, D)
 _read_memory = _declare(kernel32, "ReadProcessMemory", B, H, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
                         ctypes.POINTER(ctypes.c_size_t))
 _duplicate = _declare(kernel32, "DuplicateHandle", B, H, H, H, ctypes.POINTER(H), D, B, D)
@@ -93,23 +103,44 @@ try:
 except AttributeError:  # Before Windows 10.
     _same = None
 
+# The job of this run: only one that `make_job` made proves anything.
 JOB = None
+_made = set()
 _commands = {}
+
+
+def make_job(ends_members=True):
+    """A new job without a name, so that nothing outside of this run can open it. With
+    `ends_members`, the system ends all of its members when this process ends."""
+    job = _create_job(None, None)
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+    if ends_members:
+        limit = EXTENDED_LIMIT()
+        limit.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not _set_job(job, 9, ctypes.byref(limit), ctypes.sizeof(limit)):
+            error = ctypes.WinError(ctypes.get_last_error())
+            _close(job)
+            raise error
+    _made.add(job)
+    return job
+
+
+def close_job(job):
+    """Closes a job of `make_job`, which proves nothing any more."""
+    _made.discard(job)
+    _close(job)
 
 
 def join_job():
     """Puts this process in a new job that ends all of its members when this process ends. Must be
     called before anything is started, so that nothing of the run can be outside of it."""
     global JOB
-    job = _create_job(None, None)
-    if not job:
-        raise ctypes.WinError(ctypes.get_last_error())
-    limit = EXTENDED_LIMIT()
-    limit.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-    if not _set_job(job, 9, ctypes.byref(limit), ctypes.sizeof(limit)):
-        raise ctypes.WinError(ctypes.get_last_error())
+    job = make_job()
     if not _assign(job, _current()):
-        raise ctypes.WinError(ctypes.get_last_error())
+        error = ctypes.WinError(ctypes.get_last_error())
+        close_job(job)
+        raise error
     JOB = job
 
 
@@ -173,52 +204,93 @@ def start_of(pid):
         _close(handle)
 
 
-def open_exact(key, access):
-    """A handle of the process `key` (number, start time), or None when that process is gone or is
-    not in the job of this run."""
-    pid, start = key
-    handle = _open(access | QUERY_LIMITED, False, pid)
-    if not handle:
-        return None
+def _has_job():
+    """Whether `JOB` is a job that this run made. Without one, IsProcessInJob would ask about any job."""
+    return JOB is not None and JOB in _made
+
+
+def _ended(handle, milliseconds=0):
+    """Whether the process has ended (or does within that time), or None when that cannot be told."""
+    return {0: True, 0x102: False}.get(_wait(handle, milliseconds))
+
+
+def _member(handle):
+    """Whether the process is in the job of this run, or None when that cannot be told."""
     member = B(False)
-    if _start(handle) != start or (JOB and not (_in_job(handle, JOB, ctypes.byref(member)) and member.value)):
-        _close(handle)
+    if not _has_job() or not _in_job(handle, JOB, ctypes.byref(member)):
         return None
-    return handle
+    return bool(member.value)
+
+
+def open_exact(key, access, what="opening it"):
+    """A handle of the process `key` (number, start time) of this run, or None when it has ended.
+    NotOwned when it is not proven to be the same process, and in the job of this run."""
+    run = os.getpid(), _start(_current())
+    reason = ownership.refused_before_opening(key, run, _has_job())
+    if reason:
+        raise NotOwned(what, [(key, reason)])
+    handle = _open(access | QUERY_LIMITED | SYNCHRONIZE, False, key[0])
+    if not handle:
+        verdict, reason = ownership.judge_windows(key, run, _has_job(), error=ctypes.get_last_error())
+    else:
+        try:
+            verdict, reason = ownership.judge_windows(key, run, _has_job(), start=_start(handle), ended=_ended(handle),
+                                                      member=_member(handle))
+        except BaseException:
+            _close(handle)
+            raise
+        if verdict == ownership.OWNED:
+            return handle
+        _close(handle)
+    if verdict == ownership.GONE:
+        return None
+    raise NotOwned(what, [(key, reason)])
+
+
+@contextlib.contextmanager
+def open_all(keys, access, what):
+    """{key: handle} of those of `keys` that still run, each opened and proven by `open_exact`, and
+    open until the end of the block. NotOwned, before the block begins, when one is not proven."""
+    handles, refusals = {}, []
+    try:
+        for key in dict.fromkeys(keys):
+            try:
+                handle = open_exact(key, access, what)
+            except NotOwned as error:
+                refusals += error.refusals
+                continue
+            if handle:
+                handles[key] = handle
+        if refusals:
+            raise NotOwned(what, refusals)
+        yield handles
+    finally:
+        for handle in handles.values():
+            _close(handle)
+
+
+def terminate_all(keys, code=1):
+    """Ends every process of `keys`, or none (NotOwned). One that has ended is left out. Returns those
+    that the system did not let end and that still run."""
+    with open_all(keys, TERMINATE, "ending it") as handles:
+        return [key for key, handle in handles.items() if not _terminate(handle, code) and not _ended(handle, 2000)]
 
 
 def terminate(key, code=1):
-    handle = open_exact(key, TERMINATE)
-    if not handle:
-        return False
-    try:
-        return bool(_terminate(handle, code))
-    finally:
-        _close(handle)
+    """Whether the process was ended: False when it had ended already or the system refused, NotOwned
+    when it is not proven to be of this run. So for `suspend` and `resume`."""
+    with open_all([key], TERMINATE, "ending it") as handles:
+        return any([bool(_terminate(handle, code)) for handle in handles.values()])
 
 
 def suspend(key):
-    handle = open_exact(key, SUSPEND_RESUME)
-    expect_handle(handle, key)
-    try:
-        return _suspend(handle) == 0
-    finally:
-        _close(handle)
+    with open_all([key], SUSPEND_RESUME, "pausing it") as handles:
+        return any([_suspend(handle) == 0 for handle in handles.values()])
 
 
 def resume(key):
-    handle = open_exact(key, SUSPEND_RESUME)
-    if not handle:
-        return False
-    try:
-        return _resume(handle) == 0
-    finally:
-        _close(handle)
-
-
-def expect_handle(handle, key):
-    if not handle:
-        raise OSError("process %r is gone or not of this run" % (key,))
+    with open_all([key], SUSPEND_RESUME, "continuing it") as handles:
+        return any([_resume(handle) == 0 for handle in handles.values()])
 
 
 # ---------------------------------------------------------------- files that others may remove
@@ -287,8 +359,9 @@ def _describe(handle):
 
 def standard_handles(key):
     """What the standard input, output, and error of process `key` are, and which are one object."""
-    process = open_exact(key, QUERY | VM_READ | DUP_HANDLE)
-    expect_handle(process, key)
+    process = open_exact(key, QUERY | VM_READ | DUP_HANDLE, "looking into it")
+    if not process:
+        raise OSError("process %r has ended" % (key,))
     copies = []
     try:
         basic = BASIC_INFORMATION()
