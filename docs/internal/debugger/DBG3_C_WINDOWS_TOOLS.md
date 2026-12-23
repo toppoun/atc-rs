@@ -1,6 +1,6 @@
 # DBG3-C の Windows 実機検証に向けた検証ツールの改善
 
-開発者向け。2026-12-21 に行った、検証の道具（`tools/debugger-check/`）の調査・設計・実装・検証の記録です。対象は、[P-1 の設計](P1_NOTICE_REMOVAL_DESIGN.md) 14.1 の後続タスク（`SessionObserver` の削除の共有と `classify_stop`）と、[DBG3_DESIGN.md](DBG3_DESIGN.md) 7.5 の Windows の S-R の道具です。**2026-12-21 の独立レビュー R1 で承認され（必須の修正なし。推奨 R-1〜R-3 は未対応）、コミットしました（[レビューの記録](DBG3_C_WINDOWS_TOOLS_REVIEW_R1.md)）。** 本文はレビューの前の時点の記録です（「未コミット」「レビュー待ち」の記述を含む）。DBG3-C の正式な実機検証と完了の判定は行っていません。
+開発者向け。2026-12-21 に行った、検証の道具（`tools/debugger-check/`）の調査・設計・実装・検証の記録です。対象は、[P-1 の設計](P1_NOTICE_REMOVAL_DESIGN.md) 14.1 の後続タスク（`SessionObserver` の削除の共有と `classify_stop`）と、[DBG3_DESIGN.md](DBG3_DESIGN.md) 7.5 の Windows の S-R の道具です。**2026-12-21 の独立レビュー R1 で承認され（必須の修正なし。推奨 R-1〜R-3 は未対応）、コミットしました（[レビューの記録](DBG3_C_WINDOWS_TOOLS_REVIEW_R1.md)）。** 1〜10 章はレビューの前の時点の記録です（「未コミット」「レビュー待ち」の記述を含む）。**同日、利用者の指示で R-1〜R-3 に対応し（R-2 は必須として扱った）、Windows の正式な S-R の合格条件が承認されました（11 章）。限定の再レビュー R2 で必須の修正 R2-M1（回収を確かめる前の Ctrl+C・タイムアウトで場所が消える）が見つかり（[記録](DBG3_C_WINDOWS_TOOLS_REVIEW_R2.md)）、同日に R2-M1 と任意の N-2〜N-4 に対応しました（12 章）。2026-12-23 の最終の限定再レビュー R3 で、必須の修正なしに改善の全体が承認され、11・12 章の対応をコミットしました（[記録](DBG3_C_WINDOWS_TOOLS_REVIEW_R3.md)）。** 11・12 章は R3 の前の時点の記録です（「未コミット」「待っています」の記述を含む）。DBG3-C の正式な実機検証と完了の判定は行っていません。
 
 - 基準: `feat/interactive-debugger` の `c5118ddb48bc43c4f3f673a4a9cf595bfd51b068`（origin と一致、開始時の作業ツリーは変更なし）
 - 環境: Windows 11（26300）、NTFS、16 論理プロセッサ、通常の権限、PowerShell。Python 3.14.4、Node.js 24.12.0、VS Code 1.151.1、MSYS2 の GDB 17.2・g++ 16.1.0
@@ -347,3 +347,318 @@ python -B tools\debugger-check\vscode.py --report <scratch>\report-1.json --dela
 - プロセス: 確認の後、隔離した VS Code・GDB・atc・プログラム・一時ディレクトリの名前を持つプロセスは残っていない（`Win32_Process` の一覧で確かめた）。実行は Job の中で行った
 - 一時ディレクトリ: `vscode.py` の各確認は自分の一時ディレクトリを消した。8 章の 13 個の空のディレクトリ（変異テストの不完全なコピーのもの）は、作った時刻と中身を確かめてから消した。利用者の `%LOCALAPPDATA%\atc\debugger` は存在しないまま
 - 測定のコピー（`c5118dd` の展開、専用のビルドのディレクトリ）と変異のコピーは、作業ツリーの外のスクラッチの場所にだけ作り、結果の JSON を残して消した
+
+## 11. 独立レビュー R1 の R-1〜R-3 への対応と、正式な S-R の合格条件（2026-12-21）
+
+利用者の指示で、R1 の推奨 R-1・R-2・R-3 に対応しました。R-2 は、回収未確認の保護に関わるので必須として扱いました。O-1〜O-6 と F-C1 の製品の修正は対象外です。製品のコード（Rust・Service・拡張機能の本体）、通信プロトコル、CI の設定は変えていません。[レビューの記録](DBG3_C_WINDOWS_TOOLS_REVIEW_R1.md)の判定と検証の結果は、当時のまま残しています。**未コミットで、R-1〜R-3 の限定の再レビューを待っています。**
+
+### 11.1 開始時の確認 [実測]
+
+| 項目 | 結果 |
+| --- | --- |
+| HEAD・origin | どちらも `89ee821`（`git fetch` の後も一致） |
+| 作業ツリー | 変更なし |
+| CI Run 50754273795（`89ee821`） | 開始時は実行中。後で確かめ、**3 つのジョブとも成功**（Windows x86_64 13 分 5 秒、macOS Apple Silicon 11 分 11 秒、リリースのメタデータ 2 分 43 秒） |
+| レビューの記録 | `DBG3_C_WINDOWS_TOOLS_REVIEW_R1.md` を読んだ（R-1〜R-3 は 2 章、変異 I3・J・K は 9 章、正式な S-R の提案は 11 章） |
+
+### 11.2 R-1: atc の出力のすべての世代の照合（`common.py` の `judge_stop`）
+
+- **変更**: atc の出力に現れる世代をすべて集める（`runs_in_output`: stderr の「run N started (process」、stdout と stderr の「[N:out]」「[N:err]」）。どの世代にも、観測した `proceed: true` の `go` があり、その判定が go first か関係しない（別のアダプタの Stop より前）でなければ判定不能にする。判定の根拠（`stop basis`）に「runs in the output」を残す
+- **go first にも同じ見落としがあった。** 観測した最後の世代が go first でも、その後の世代のファイルを観測できていなければ、その世代の違反を見逃しうる。同じ照合を、go first を確定する前にも行う
+- **atc の出力がなければ、violation 以外は確定しない。** 前は、出力がなくても go first を確定していた。観測できなかった世代は出力にしか現れないので、出力がなければ判定不能にする（S-R・S-G・S-H・R-* は、いつも出力を渡す）
+- **violation は先に返す。** 照合は violation と判定不能な `go` の後に行うので、確定した violation を判定不能で隠さない（出力がなくても violation になる）
+- **正当な過去の世代の出力で誤判定しない。** Stop の前に許可された世代（go first）や、別のアダプタの世代（関係しない）の「run N started」と出力は、その `go` が観測されていれば照合を通る
+- 回帰テスト（`observer_check.py` の `Rules`、5 件）: レビューの合成の記録（世代 1 が `proceed: false`、出力に「run 2 started」と「[2:out]」→ 前は Stop first、今は判定不能）、`[N:err]` だけ・世代がない場合、go first の後の観測できなかった世代、atc の出力なし、Restart（同じアダプタ）の後の Stop で前の世代の出力がある場合（Stop first のまま）、GDB の Restart（別のアダプタ）の後の Stop、拒否された世代を atc が「started」と表示した場合、出力の不一致があっても violation
+
+### 11.3 R-2: 回収未確認の場所の保護（`vscode.py`、`common.py` の `Place`）
+
+- **認識したらすぐに保護する**（`protect`）: `stop_round` は、atc が終わった直後に、出力の「could not confirm」で回収未確認を認識し、`place.keep = True` にする。観測の後に violation を認識したら、場所を調査のために残す（`Place.held` に「the investigation of a violation」）。どちらも、ウィンドウの待ち・観測・判定・例外・Ctrl+C より前
+- **`judge_round` も最初に同じ保護をする**（二重の守り）。その後で、回収未確認と violation の**両方**を確かめ、両方の理由を記録（`stopped the run`）してから止める。前は violation の `expect` が先で、回収未確認の場所を残さずに止まった
+- **記録を残す**: 回は atc が終わった時点で `rounds` に入り（`--report` の対象）、観測の結果は同じ記録に足す。場所が残る場合は、`Place.close` の前に全部の回を場所の中の「S-R rounds.json」に書く（`keep_rounds`。`--report` を付けなくても調べられる）
+- **`Place.held`**: 回収未確認以外の理由（violation）で場所を残す。`Place.close` は「kept for the investigation of a violation: <場所>」と表示する。回収未確認の「kept until the system restarts」とは別の表示で、こちらは再起動を待たずに消してよい。`keep` の動作は変えていない
+- 後続の試行は始めない（`judge_round` が例外で止める）。回収未確認の場所は自動では消さない
+- S-G・S-H の保護（最初に `keep = True`、すべての確認の後でだけ外す）は変えていない。`keep_check.py` を Windows で macOS の経路のまま動かし、17/17 成功 [実測]
+
+> **追記（R2 の後、2026-12-21）**: R2-M1 に対応し、保護の開始を atc の起動の前に移しました。atc の終了の直後の認識より前の Ctrl+C・タイムアウトでも、場所は残ります。保護を外すのは、atc が回収を表示し、道具も何も残っていないと確かめた後だけです（12.2）。**回収未確認と violation が同じ回なら、再起動まで残す扱いが優先します。** 上の「再起動を待たずに消してよい」は、violation だけの場合です。両方のときの 2 行目の表示は「also kept for the investigation of a violation」に変えました（N-4。12.4）。
+
+### 11.4 R-3: S-R の最終判定の自動テスト（`observer_check.py` の `StopRightAfterTheLaunch`）
+
+`keep_check.py` と同じ方法で、`vscode.main` から `stop_right_after_the_launch`・`stop_round`・`judge_round` の実際の流れを動かします。本物の `Place`（一時ディレクトリ、`Place.close`）を使い、VS Code（`Editor`）、atc（`Place.start` と CLI）、観測（`SessionObserver`・`observation`）を代役にします。`--report` も本物です。2 つの遅延 × 2 回の 4 回で、回ごとの観測の判定と atc の出力を与えます。
+
+| テスト | 確かめること |
+| --- | --- |
+| 全試行が正常 | 成功（終了コード 0）。4 回とも開始、場所は消える。集計・表示・JSON が一致 |
+| 判定不能を含む | INCONCLUSIVE、終了コード 1、「0 of 1 checks passed, 1 inconclusive」。集計・表示・JSON が一致 |
+| violation | FAILED、2 回目で止まり 3 回目を始めない。JSON に 2 回と violation の理由。場所が残り（調査のため）、「S-R rounds.json」がある |
+| 回収未確認 | FAILED、次の回を始めない。場所が「kept until the system restarts」で残る |
+| violation と回収未確認が同じ回 | 両方の理由を記録。両方の表示で場所が残る |
+| 通常の失敗と判定不能 | FAILED（INCONCLUSIVE で隠れない）。集計の「with problems」が 1 |
+| 残ったもの | FAILED、その場で止まる |
+| 途中の例外・Ctrl+C | それまでの回が JSON に残る。Ctrl+C では「checks passed」の行を出さない |
+| 回収未確認・violation を認識した後の Ctrl+C | 場所が残り、記録がある |
+
+**最終判定の二重の守り**: S-R の終わりは `expect(not problems)` の代わりに `expect(outcome(summary) != "failed", …)` にしました（`problems` があれば `outcome` は `failed` なので、重複はない）。途中の violation の判定が将来誤って外されても、最後の集計で失敗になり、成功にはならない。
+
+### 11.5 変異テスト（隔離したコピー）[実測]
+
+作業ツリーの `tools/debugger-check` をスクラッチの場所に複写し、変えて `observer_check.py`（51 件）を動かしました。変更なし（M0）は 51/51 成功。
+
+| # | 変異 | 結果 | 検出したテスト |
+| --- | --- | --- | --- |
+| I3 | S-R が `Inconclusive` を出さない（レビューの I3） | 検出 | 判定不能を含む |
+| J | `judge_round` が violation で止めない（レビューの J） | 検出 | violation、両方が同じ回 |
+| K1 | `judge_round` が場所を残さない（`stop_round` は残す） | **影響なし（想定どおり）** | 二重の守りの片方だけの変異 |
+| K2 | `judge_round` も `stop_round` も場所を残さない（レビューの K と同じ結果） | 検出 | violation、回収未確認、両方、Ctrl+C |
+| K3 | 回収未確認で `keep` を立てない（`protect`） | 検出 | 回収未確認、両方、Ctrl+C |
+| R1 | R-1 の前の判定に戻す | 検出 | 11.2 の 3 件 |
+| R2a | `judge_round` を R-2 の前の順序に戻す（`stop_round` は残す） | 検出 | violation、両方（理由の記録がない） |
+| R2b | R2a に加えて、`stop_round` の保護も外す | 検出 | violation、両方、Ctrl+C |
+| U | 判定不能を成功扱いにする（集計） | 検出 | 判定不能を含む、`test_outcomes` |
+| J+F | violation を無視して試行を続け、最終判定の `failed` も無視する | 検出 | violation、両方、通常の失敗 |
+| D | 回収未確認の場所を消す（`Place.close` が `keep` を見ない） | 検出 | 回収未確認、Ctrl+C |
+| F | 最終判定の `failed` を無視する | 検出 | 通常の失敗と判定不能 |
+
+- **レビューの I3・J・K は、リポジトリの自動テストで検出される。** K は、片方だけの変異（K1）では二重の守りのため結果が変わらず、両方を外す組み合わせ（K2）で検出する。J は、単独でも「次の回を始めない」の確認で検出し、最終判定の守りがあるため失敗のまま（成功にはならない）
+- 変異のコピーは各回の後に消した
+
+### 11.6 実際の VS Code での代表の確認 [実測]
+
+```powershell
+python -B tools\debugger-check\vscode.py --report <scratch>\report-r1fix.json --delays 0,200 --rounds 1 gdb_stop_right_after_the_launch
+```
+
+26.2 秒、`ok`、`1 of 1 checks passed`、終了コード 0。d = 0 は Stop first（`proceed: false`、`launch` の応答の前の Stop）、d = 200 は go first（atc の出力の世代 1 の開始と出力が、観測した go first の `go` と照合を通った）。2 回とも 0・ended in the editor・完全回収・セッションの一致・回収未確認なし。プロセスと一時ディレクトリの残りなし。
+
+F-C1 の値（VS Code の記録から）: d = 0 は、アダプタの `terminated` の事件がなく、Stop からデバッグセッションの終わりまで 10,592 ms。d = 200 は、Stop の 10 ms 後に `terminated`、終わりまで 267 ms。`editor_order` に「Stop to the end of the debug session (ms)」と「adapter sent terminated」を加えた（この実行の後に加えたので、この実行の値は記録の `editor log` から求めた。新しい欄の計算は合成の記録で確かめた）。
+
+### 11.7 Windows の正式な S-R の合格条件（2026-12-21 承認）
+
+レビューの記録 11 章の提案を、利用者が次の内容で承認しました。**今回は条件を記録しただけで、追加の試行の自動化と正式な S-R の実行はしていません。**
+
+- 遅延は d = 0・10・25・50・100・200・400 ms、各 3 回、合計 21 回を基本とする
+- 判定不能が出た遅延だけ、追加の試行を認める。追加は各遅延で最大 3 回、全体で最大 7 回。基本と追加を合わせて最大 28 回。追加は置き換えではない
+- すべての試行の記録を残す
+- violation が 1 件でもあれば、その場で止め、不合格
+- その他の失敗（0・ended in the editor・完全回収・セッションの一致でない回）が 1 件でもあれば不合格
+- 回収未確認、残ったプロセスなどがあれば、直ちに止める
+- 判定不能は、成功にも失敗にも数えない
+- 各遅延で、判定でき（Stop first か go first）、かつ正常な結果が 3 件以上要る
+- 全体で、Stop first と go first がそれぞれ 1 件以上要る
+- 上限まで行っても条件を満たせなければ、正式な S-R は INCONCLUSIVE とする
+
+**道具の判定と正式な検証の判定は別です。** 道具（`gdb_stop_right_after_the_launch`）の 1 回の実行は、今までどおり、判定不能の回があれば INCONCLUSIVE・終了コード 1、violation か失敗があれば FAILED です（変えていない）。正式な検証は、基本の 21 回と追加の試行の記録を合わせて、上の条件で判定します。追加の試行は、判定不能の出た遅延を `--delays` に指定して道具を再び動かす形を想定しています（自動化していない）。
+
+この条件は Windows のものです。macOS の正式な合格条件には、自動的には当てはめません。
+
+### 11.8 F-C1 の扱い（2026-12-21 の利用者の判断）
+
+- 製品の修正は、今は延期する。既存の期限の短縮や、製品のコードの変更はしない
+- 正式な Windows の S-R では、試行ごとに、Stop から終わりまでの時間、`launch` の応答との順序、`terminated` の有無を記録する。道具の `editor` に「Stop pressed」「launch answered」「Stop before the answer to launch」「adapter sent terminated」「Stop to the end of the debug session (ms)」「debug session ended」がある
+- 2 つの時間を区別する（N-2 で直した。12.5）。「Stop to the end of the debug session (ms)」は、VS Code の時計で、ドライバの Stop からデバッグセッションの終わりまで。記録の `seconds` は、atc の開始から観測を取った時点までで、観測はウィンドウがデバッグセッションを離れるのを待った後（最大 20 秒）に取るので、atc の終わりとウィンドウの終わりの遅いほうになる（「window left the session after (s)」と同じ値になることが多い）。atc 自身の終わりの時刻は、回ごとには記録していない
+- 安全性、終了理由、回収の条件を満たす場合は、約 10 秒の待ち時間だけを理由に不合格にしない
+
+### 11.9 変更したファイル
+
+| ファイル | 変更 |
+| --- | --- |
+| `tools/debugger-check/common.py` | `judge_stop` の atc の出力の照合（R-1）と `runs_in_output`。`Place.held` と `Place.close` の表示（R-2） |
+| `tools/debugger-check/vscode.py` | `protect`・`keep_rounds`、`stop_round` の早い記録と保護、`judge_round` の順序（R-2）、S-R の最終判定の守り（R-3）、`editor_order` の F-C1 の 2 欄 |
+| `tools/debugger-check/observer_check.py` | R-1 の 5 件、R-3 の 9 件（計 51 件） |
+| `tools/debugger-check/README.md` | 判定と場所の保持の説明 |
+| 文書 | この章、[DBG3_DESIGN.md](DBG3_DESIGN.md) 7.5 の注記と 17 章、[DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md) の DBG3 の行、[内部文書の索引](../README.md) |
+
+`driver/extension.js`、`winproc.py`、`keep_check.py`、`check.py` は変えていません。
+
+### 11.10 検証 [実測]
+
+| 確認 | 結果 |
+| --- | --- |
+| `observer_check.py` の全件 | **51/51 成功**（約 2 秒。前回の 37 件と、R-1 の 5 件、R-3 の 9 件） |
+| `keep_check.py`（Windows で `vscode.WINDOWS = False`、macOS の経路のまま） | 17/17 成功 |
+| 変異テスト | 11.5。12 種類のうち 11 種類を検出、1 種類（K1）は二重の守りのため想定どおり影響なし |
+| 実際の VS Code と GDB | 11.6（2 回、成功） |
+| Python の構文（`py_compile`） | `common.py`・`vscode.py`・`observer_check.py`・`winproc.py`・`keep_check.py`・`check.py` で成功 |
+| `node --check` | JavaScript を変えていないので行っていない |
+| `git diff --check` | 成功 |
+
+### 11.11 残る制限と NOT RUN
+
+- 1〜10 章と、レビューの記録 12 章の制限は変わらない（外からの観測だけでは証明できないこと、観測が atc の移動を一瞬妨げうること、O-1〜O-6）
+- R-1 で、atc の出力がない場合は go first も判定不能になった。今の確認はすべて出力を渡すので、影響はない
+- R-3 のテストは代役を使う。実際の回収未確認と violation は発生させていない（11.6 の実機の 2 回は正常な回だけ）
+- 正式な S-R の追加の試行は自動化していない（11.7）
+- NOT RUN: 正式な S-R（21〜28 回）と完了の判定、macOS のすべて（`observer_check.py`、S-R・S-G・S-H、`check.py`、`keep_check.py` の macOS での実行）、通知 3000 件の再測定、`cargo` の全体の検証（Rust のコードは変えていない）、CI（push していない）
+
+### 11.12 後片付け [実測]
+
+- プロセス: 確認の後、隔離した VS Code・GDB・atc・プログラムのプロセスは残っていない（`Win32_Process` で確認）。実機の確認は Job の中で動かした
+- 一時ディレクトリ: `adc-*`（`vscode.py`・R-3 のテストの場所）、`asr-*`（R-3 のテストの一時ディレクトリ）は残っていない。R-3 のテストは、残す場合の場所も最後に消す。`%LOCALAPPDATA%\atc\debugger` は存在しないまま
+- 変異のコピーは、作業ツリーの外のスクラッチの場所にだけ作り、各回の後に消した
+
+## 12. 限定再レビュー R2 の R2-M1・N-2〜N-4 への対応（2026-12-21）
+
+利用者が、[R2](DBG3_C_WINDOWS_TOOLS_REVIEW_R2.md) の必須の修正 R2-M1 と、任意の N-2・N-3・N-4 を承認しました。この範囲だけに対応しています。N-1・N-5、O-1〜O-6、F-C1 の製品の修正は対象外です。R1 で承認したほかの処理、製品のコード（Rust・Service・拡張機能の本体）、通信プロトコル、CI の設定は変えていません。R1・R2 のレビューの記録と判定は、当時のまま残しています。**未コミットで、R2-M1 を中心とする限定の再レビュー R3 を待っています。**
+
+### 12.1 開始時の確認 [実測]
+
+| 項目 | 結果 |
+| --- | --- |
+| ブランチ・HEAD・origin | `feat/interactive-debugger`。HEAD と origin はどちらも `89ee821` |
+| 作業ツリー | R-1〜R-3 の未コミットの変更（8 ファイル）と、R2 の記録（新規、未追跡）。そのまま残した |
+| 上書きの事故の防止 | 編集の前に、変更のある 8 ファイル・R2 の記録・`git diff` を、作業ツリーの外（スクラッチの場所）に控え、SHA-256 を記録した。作業ツリーのファイルは、置き換えの編集でだけ変えた。ファイルを書き込み用に開いてから読む一括の処理は使っていない |
+| レビューの記録 | `DBG3_C_WINDOWS_TOOLS_REVIEW_R2.md` を読んだ（R2-M1・N-1〜N-5 は 2 章） |
+
+### 12.2 R2-M1: 回収を確かめる前の中断に対する保護（`vscode.py`）
+
+R2 の指摘: 保護は `cli.finish(90)` が正常に戻った後に始まっていた。Windows では、回の途中の Ctrl+C は atc が終わった直後に `finish` から出る（`Popen.wait` は子が終わるまで SIGINT を処理しない）。そのため、atc が「could not confirm」と表示していても、場所が消え、回の記録も残らなかった。
+
+- **保護の開始**: `stop_round` は、回の始めに回を `rounds` に入れる（`reclaim` は「atc was not started」）。`place.start("B")` の直前に、回を「not known」・`unconfirmed: true` にし、`place.keep = True` にする（`protect`）。ここから後の中断では、場所は再起動まで残る
+- **回収の確認（既存の契約）**: atc が終わった後に、atc 自身の行（「atc: 」で始まる行）だけで判断する（`reclaim_of`）。[INVARIANTS.md](../INVARIANTS.md) 12 の「回収の結果」のとおり、完全回収（「every process of the session has ended」）と警告付き回収（「nothing of the session runs any more」）だけを確認とする。**「could not confirm」がないことは確認にしない**
+- **保護の解除**: atc の確認だけでは外さない。`judge_round` が、道具自身でも何も残っていないこと（`expect_nothing_left`）を確かめた後で、回の前の値に戻す。S-G・S-H と同じく、確認がすべて済んだ後でだけ外す。violation は `Place.held` で残る（調査のため）
+- **止める理由**: 回収未確認（「could not confirm」）、atc が回収を言わずに終わった場合、何かが残った場合は、再起動まで残し、その場で止める。violation と同じ回なら、両方の理由を `stopped the run` に記録して表示する
+- **起動しなかったことが確実な場合**は、保護を外す（不要に残さない）
+  - ウィンドウの操作など、atc の起動の前に失敗した場合は、保護を始めていない
+  - `place.start` が `OSError` になり、監視（`Watcher`）にプロセスが渡っていない場合は、`Popen` がプロセスを作れなかった。前の値に戻す。`Cli` は、プロセスを作った直後に監視に渡すので、作った後の失敗はこの条件に当たらず、残す
+  - atc が要求を公開する前に終わり（「waiting for VS Code」がない。`Reclaim::NotStarted` で、エディタ・アダプタ・プログラムは起動していない）、状態ディレクトリの `sessions`・`partial`・`requests`・`live` が空で、デバッグのプロセスも動いていない場合（「nothing started」）。回は失敗として記録し、次の回に進む
+- **中断**: Ctrl+C、`finish` のタイムアウト、atc の異常終了、起動の直後の例外、観測の例外、レポートの書き込みの失敗のどれでも、確認の前なら場所は残る。`KeyboardInterrupt` は捕まえずに通し、ほかの失敗に置き換えない
+- **中断した回の記録**: `reclaim` が「not known」で、atc がそれまでに出した出力（`output so far`）だけを持つ。判定（`stop`）・終了コード・`problems` は作らない。それまでの回の記録はそのまま。後続の回は始めない（例外がループを抜ける）
+- S-G・S-H の保護は変えていない
+
+| `reclaim` | 状況 | 場所 |
+| --- | --- | --- |
+| atc was not started | atc の起動の前の失敗、`Popen` の失敗 | 回の前の値（通常は消える） |
+| not known: the round ended before atc did | atc の起動から `finish` が戻るまでの中断 | 再起動まで残す |
+| atc said that nothing of the session runs any more | atc の回収の表示（完全・警告付き） | 道具が何も残っていないと確かめた後で、回の前の値。その前の中断と、何かが残った場合は再起動まで |
+| atc ended before it published the session, and nothing of a session is left | 公開の前の終了で、何も残っていない | 回の前の値。回は失敗 |
+| atc could not confirm the end of the session | 「could not confirm」 | 再起動まで。その場で止める |
+| atc ended without saying that nothing of the session runs any more | 上のどれでもない終わり（atc の異常終了など） | 再起動まで。その場で止める |
+
+### 12.3 レポートと `S-R rounds.json` の書き込みの失敗（N-3 と Ctrl+C）
+
+- **N-3**: `keep_rounds` は、`S-R rounds.json` を書けなければ「warning: the rounds could not be written to <パス>: <理由>」と表示する。例外にしないので、場所の保持、本来の失敗の理由、`KeyboardInterrupt`、`--report` のレポートは変わらない
+- **`--report` の書き込みの失敗**: 前は `main` の `finally` から例外が出て、Ctrl+C の `KeyboardInterrupt` と確認の本来の結果を置き換えた [コード、変異 W で実測]。`write_report` にまとめ、失敗は「warning: the report could not be written to <パス>: <理由>」と表示する。その確認の行に「(the report could not be written)」を付け、最後に「the report could not be written: <パス>」を出して、終了コードを 1 にする。`KeyboardInterrupt` はそのまま通る。場所は、前から `Place.close` が先なので残っていた（R2 で確認済み）
+- 振る舞いの変化: 前は、レポートを書けないと、その時点で例外で実行が終わった。今は、警告の後に次の確認に進み、最後に終了コード 1 になる
+
+### 12.4 N-4: 回収未確認と violation が同じ回の場合
+
+- **再起動まで残す扱いが優先する。** 11.3 の「調査用の場所は再起動を待たずに消してよい」は、violation だけの場合に限る
+- 表示: 両方のとき、`Place.close` は「kept until the system restarts: <場所>」の次に「also kept for the investigation of a violation: <場所>」と出す。前は 2 行目が「kept for …」で、再起動を待たずに消せる場所と同じ表示だった。violation だけなら「kept for the investigation of a violation: <場所>」のまま
+- violation だけの回でも、道具が回収を確かめる前に中断した場合は、再起動まで残す（同じく「also kept for」）
+
+### 12.5 N-2: 11.8 の `seconds` の説明
+
+11.8 を直しました。`seconds` は、atc の開始から観測を取った時点までの時間です。観測は、ウィンドウがデバッグセッションを離れるのを待った後（最大 20 秒）に取るので、atc の終わりとウィンドウの終わりの遅いほうになります。atc 自身の終わりの時刻は、回ごとには記録していません。今回の実機でも、d = 0 は `seconds` と「window left the session after (s)」がどちらも 16.0、d = 200 はどちらも 2.6 でした [実測]。「Stop to the end of the debug session (ms)」は、VS Code の時計で、ドライバの Stop からデバッグセッションの終わりまでです。
+
+### 12.6 回帰テスト（`observer_check.py` の `StopRightAfterTheLaunch`）[実測]
+
+本物の `vscode.main`（`--report` も本物）、S-R の流れ、本物の `Place` と `Place.close` を通し、VS Code・atc・観測を代役にします。代役の atc は、要求の公開（「waiting for VS Code」）、回収の表示（完全・警告付き・回収未確認・なし）、`finish` の例外を、回ごとに変えられます。全体で 57 件（前回の 51 件に 6 件を追加）。
+
+| テスト | 確かめること |
+| --- | --- |
+| 全試行が正常（更新） | 成功。各回の `reclaim` が確認済み、場所が残らない（「kept」の表示もない） |
+| finish からの Ctrl+C（新規。atc の表示が回収未確認・なし・完全回収の 3 通り） | Ctrl+C で終わる。2 回目で止まり、3 回目を始めない。場所は再起動まで残り、`S-R rounds.json` に 2 回。中断した回は「not known」で、`stop`・終了コード・`problems` がない。atc の出力は `output so far` にそのまま |
+| finish のタイムアウトと、4 回のうち 3 回目の Ctrl+C（`test_the_rounds_before_a_failure_or_ctrl_c_stay_in_the_report` を新しい契約に改めた） | それまでの 2 回と中断した 3 回目が JSON と `S-R rounds.json` に残る。4 回目を始めない。場所は再起動まで残る（前は消えることを期待していた）。タイムアウトは FAILED、Ctrl+C は Ctrl+C |
+| 起動と起動の直後（新規。5 通り） | ウィンドウの失敗・atc を起動できない（`Popen` の失敗）は、場所が消え、回は「atc was not started」。起動の後の `OSError`・起動中の Ctrl+C・`finish` の例外は、再起動まで残る |
+| 回収を確かめる前の例外（新規。観測の例外、atc の終了の後の Ctrl+C） | atc が完全回収と表示していても、道具が確かめる前なら再起動まで残る |
+| atc の終わりの表示（新規。4 通り） | 警告付き回収は確認で、場所は消え、回は失敗で次へ進む。表示なしは「atc ended without saying …」でその場で止め、残す。公開の前の終了で何も残らなければ「nothing started」で消え、次へ進む。セッションのディレクトリが残っていれば止めて残す |
+| レポートを書けない（新規。回収未確認・Ctrl+C・全試行が正常） | 警告が出る。本来の理由（回収未確認）・Ctrl+C・場所・`S-R rounds.json` を失わない。正常でも終了コード 1 |
+| `S-R rounds.json` を書けない（新規。回収未確認・Ctrl+C） | 理由つきの警告が出る。本来の理由・Ctrl+C・場所・レポートの回の記録を失わない |
+| violation だけ（更新） | 「kept for the investigation of a violation」だけで、「kept until the system restarts」は出ない（道具が回収を確かめた後なので） |
+| violation と回収未確認が同じ回（更新） | 両方の理由を記録・表示。「kept until the system restarts」と「also kept for …」 |
+| 何かが残った（更新） | その場で止め、再起動まで残す。理由を `stopped the run` に記録 |
+| 回収未確認・violation を認識した後の Ctrl+C（更新） | どちらも、道具が確かめる前の中断なので再起動まで残る。violation は「also kept for …」も |
+
+S-G・S-H の既存の保護は、`keep_check.py`（17 件）で確かめます。
+
+### 12.7 変異テスト（隔離したコピー）[実測]
+
+作業ツリーの `tools/debugger-check` を作業ツリーの外に複写し、変えて `observer_check.py`（57 件）を動かしました。変更なし（M0）は 57/57 成功。
+
+| # | 変異 | 結果 | 検出したテスト（主なもの） |
+| --- | --- | --- | --- |
+| R2M1-0 | R2-M1 の修正の前の `vscode.py`・`common.py` に戻す | 検出 | 12 件（finish からの Ctrl+C、途中の失敗、起動の直後、確認の前の例外ほか） |
+| P1 | 保護の開始を `finish` の正常な戻りの後に戻す | 検出 | 8 件 |
+| P2 | 「could not confirm」がないことを確認とみなす | 検出 | atc の終わりの表示 |
+| P3 | 道具が確かめる前（atc の終了の時点）に保護を外す | 検出 | 確認の前の例外、何かが残った、認識の後の Ctrl+C |
+| C1 | Ctrl+C のときに場所を消す | 検出 | finish からの Ctrl+C、途中の Ctrl+C、書き込みの失敗 2 件 |
+| C2 | タイムアウトのときに場所を消す | 検出 | 途中の失敗 |
+| R | 中断した回の記録を残さない | 検出 | finish からの Ctrl+C、起動の直後、途中の失敗ほか |
+| B | violation と回収未確認が同じ回で保護を外す | 検出 | 同じ回 |
+| G | `KeyboardInterrupt` を通常の失敗として次の回に進む | 検出 | 7 件 |
+| I3 | `Inconclusive` を出さない（R1 の I3） | 検出 | 判定不能を含む |
+| J | violation で止めない（R1 の J） | 検出 | violation、同じ回 |
+| K1 | `judge_round` だけ保護しない | **影響なし（想定どおり）** | 二重の守りの片方。開始前の保護が残る |
+| K2 | すべての `protect` を外す（R1 の K と同じ結果） | 検出 | 12 件 |
+| K3 | `protect` が `keep` を立てない | 検出 | 11 件 |
+| S | 起動のどの `OSError` でも保護を外す | 検出 | 起動の直後 |
+| NS | 「nothing started」で状態ディレクトリを見ない | 検出 | atc の終わりの表示 |
+| N3 | `S-R rounds.json` の失敗を表示しない | 検出 | `S-R rounds.json` を書けない |
+| W | レポートの失敗を例外にする（前の動作） | 検出 | レポートを書けない（Ctrl+C が `OSError` に置き換わる） |
+| N4 | 両方のときの 2 行目を「kept for」に戻す | 検出 | 同じ回、認識の後の Ctrl+C |
+
+19 種類のうち 18 種類を検出し（R3 で数を直した。前は変更なしの M0 を含めて数えていた）、1 種類（K1）は二重の守りのため想定どおり影響がありませんでした。レビューの I3・J・K（K2）の検出は保たれています。変異のコピーは各回の後に消しました。
+
+### 12.8 実際の割り込みでの確認（独立した検証用のプロセスの中だけ）[実測]
+
+R2-M1 の起きる順序を、本物の `Cli`（`Popen.wait`・別のプロセスグループ・読み取りのスレッド）と本物の SIGINT で確かめました。atc の代わりの子プロセスは、2 秒後に「could not confirm」を表示して終わります。SIGINT は、検証用の Python のプロセスの中で、タイマーのスレッドから `signal.raise_signal` で起こしました（コンソールの事件ではないので、ほかのプロセスには届かない）。VS Code と観測は代役です。
+
+| | 修正の前（作業ツリーの外のコピー） | 修正の後 |
+| --- | --- | --- |
+| SIGINT を起こした時点 | 0.30 秒 | 0.31 秒 |
+| `KeyboardInterrupt` が出た時点 | 2.08 秒（子が終わった後） | 2.07 秒（同じ） |
+| 実行の終わり | `KeyboardInterrupt` | `KeyboardInterrupt` |
+| 場所 | **消えた** | 残った（「kept until the system restarts」、`S-R rounds.json` あり） |
+| レポートの回 | 0 | 1（「not known」、`output so far` に「could not confirm」） |
+
+R2 の観察（遅れて届く Ctrl+C）と R2-M1 の現象を、修正の前のコードで再現し、修正の後に起きないことを確かめました。
+
+### 12.9 実際の VS Code と GDB での代表の確認 [実測]
+
+atc の本物の出力の行を、回収の確認として正しく読むことを確かめるために、1 回だけ動かしました。
+
+```powershell
+python -B tools\debugger-check\vscode.py --report <scratch>\report-r2m1.json --delays 0,200 --rounds 1 gdb_stop_right_after_the_launch
+```
+
+24.3 秒、`ok`、`1 of 1 checks passed`、終了コード 0。d = 0 は Stop first、d = 200 は go first。2 回とも `reclaim` は「atc said that nothing of the session runs any more」、0・ended in the editor・完全回収・セッションの一致。場所は残らず（保護は回ごとに外れた）、プロセスと一時ディレクトリの残りもない。F-C1 の値: d = 0 は Stop から終わりまで 10,481 ms でアダプタの `terminated` なし、d = 200 は 200 ms。
+
+### 12.10 変更したファイル
+
+| ファイル | 変更 |
+| --- | --- |
+| `tools/debugger-check/vscode.py` | `reclaim` の値、`nothing_of_a_session`・`reclaim_of`、`stop_round` の保護の開始と記録、`judge_round` の保護の解除と停止の理由、`keep_rounds` の警告（N-3）、`write_report` と `main` の書き込みの失敗の扱い |
+| `tools/debugger-check/common.py` | `Place.close` の両方のときの表示（N-4） |
+| `tools/debugger-check/observer_check.py` | 代役の atc と場所の拡張、6 件の追加と 9 件の更新（計 57 件） |
+| `tools/debugger-check/README.md` | S-R の場所の保持と書き込みの失敗の説明 |
+| 文書 | この章、11.3 の追記と 11.8 の修正（N-2）、冒頭の状態、[DBG3_DESIGN.md](DBG3_DESIGN.md) の追記と 17 章、[DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md) の DBG3 の行、[内部文書の索引](../README.md)（R2 の記録の行を加えた） |
+
+`driver/extension.js`、`winproc.py`、`keep_check.py`、`check.py` は変えていません。
+
+### 12.11 検証 [実測]
+
+| 確認 | 結果 |
+| --- | --- |
+| `observer_check.py` の全件 | **57/57 成功**（約 3.5 秒） |
+| `keep_check.py`（Windows で macOS の経路のまま） | 17/17 成功 |
+| 変異テスト | 12.7。19 種類のうち 18 種類を検出、K1 は想定どおり影響なし |
+| 実際の割り込み | 12.8（修正の前は再現、修正の後は成功） |
+| 実際の VS Code と GDB | 12.9（2 回、成功） |
+| Python の構文（`py_compile`） | `common.py`・`vscode.py`・`observer_check.py`・`winproc.py`・`keep_check.py`・`check.py` で成功 |
+| `node --check` | JavaScript を変えていないので行っていない |
+| `git diff --check`、変更した文書の相対リンク | 成功 |
+
+### 12.12 残る制限と NOT RUN
+
+- 「could not confirm」は、atc の行に限らず探す（プログラムの出力も数える）。残す側に倒れるだけで、消す側にはならない。回収の確認は「atc: 」で始まる行に限る
+- 「nothing started」は、atc の「waiting for VS Code」の表示と、状態ディレクトリと、監視で決める。atc が要求を公開した直後、表示の前に強制終了された場合は、セッションのディレクトリが残るので、残す側になる
+- `Popen` の失敗の判断は、`Cli` がプロセスを作った直後に監視に渡す実装に頼る。`Cli` を変えるときは見直す
+- 道具が回収を確かめる前の中断では、atc が回収を表示していても再起動まで残す（S-G・S-H と同じ、安全側）。その場合も「kept until the system restarts」と表示する
+- macOS では、Ctrl+C は atc にも届き、Python はすぐに `KeyboardInterrupt` になる。場所は残る（`keep` は atc の起動の前から立っている）が、macOS では動かしていない [コード]
+- 本物の回収未確認と violation は発生させていない（代役）。本物の SIGINT は、検証用のプロセスの中だけで起こした。コンソールの Ctrl+C そのものは使っていない
+- N-1（F-C1 の欄の細部）・N-5（atc の表示とプログラムの出力の区別）、O-1〜O-6 は未対応
+- NOT RUN: 正式な S-R（21〜28 回）と完了の判定、macOS のすべて、通知 3000 件の再測定、`cargo` の全体の検証（Rust は変えていない）、CI（push していない）、`node --check`
+
+### 12.13 後片付け [実測]
+
+- 隔離した VS Code・GDB・atc・プログラムのプロセスは残っていない。`adc-*`・`asr-*`・`akc-*` の一時ディレクトリは残っていない。`%LOCALAPPDATA%\atc\debugger` は存在しないまま
+- 変異のコピー、修正の前のコピー、割り込みの確認の場所は、作業ツリーの外のスクラッチの場所にだけ作り、消した。編集の前の控えはスクラッチの場所に残している（作業ツリーには入れていない）
