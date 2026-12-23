@@ -19,6 +19,22 @@ changes, and preserve unrelated work. Do not commit, push, stash, reset, restore
 checkout, discard, or otherwise remove existing changes unless the user
 explicitly authorizes the action.
 
+## Task workflow in Notion
+
+Specifications, plans, progress, and decisions live in Notion task pages.
+
+- When given a task page, first read it and the shared instructions linked from
+  it. Do only the phase that matches its current status.
+- Never change a task's status. Only the user moves a task to the next phase.
+- For a task whose status is 実装中, the user authorizes local commits of that
+  task's changes after validation passes. This does not authorize pushing or
+  any other action restricted above.
+- Put lasting design and contracts in `docs/internal/`, and update them in the
+  same commit as the code. Do not duplicate the same content in Notion and the
+  repository; link to it instead.
+- If documents disagree about current behavior, follow the source and tests,
+  and report the mismatch.
+
 ## Filesystem, credential, and submission safety
 
 - Do not weaken filesystem safety. Preserve existing safeguards for symlinks,
