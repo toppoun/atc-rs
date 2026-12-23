@@ -357,6 +357,7 @@ impl HomeTerminal for TerminaSession {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_with_terminal<T>(
     terminal: &mut impl HomeTerminal,
     workspace_root: &Path,
@@ -364,6 +365,7 @@ pub(crate) fn run_with_terminal<T>(
     resolve: &mut dyn FnMut(&str) -> ContestSwitchResolution,
     task: ContestSwitchTask,
     start_contest: impl FnMut() -> Result<T, String>,
+    background: impl FnMut(),
     first_draw: impl FnOnce() -> Option<String>,
 ) -> io::Result<HomeExit<T>> {
     let paths = HomeActionPaths::current();
@@ -374,11 +376,13 @@ pub(crate) fn run_with_terminal<T>(
         resolve,
         task,
         start_contest,
+        background,
         &paths,
         first_draw,
     )
 }
 
+/// `background` is called in every turn, after the input of the one before was handled.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_with_terminal_and_paths<T>(
     terminal: &mut impl HomeTerminal,
@@ -387,6 +391,7 @@ pub(crate) fn run_with_terminal_and_paths<T>(
     resolve: &mut dyn FnMut(&str) -> ContestSwitchResolution,
     task: ContestSwitchTask,
     mut start_contest: impl FnMut() -> Result<T, String>,
+    mut background: impl FnMut(),
     paths: &HomeActionPaths,
     first_draw: impl FnOnce() -> Option<String>,
 ) -> io::Result<HomeExit<T>> {
@@ -399,6 +404,7 @@ pub(crate) fn run_with_terminal_and_paths<T>(
     let mut dirty = true;
 
     loop {
+        background();
         // Submission-only changes stay invisible on Home, so intentionally ignore dirtiness.
         let _ = submissions.handle_events();
         dirty |= state.handle_operation_messages();
@@ -1596,6 +1602,7 @@ mod tests {
             &mut resolve,
             Arc::new(|_, _| Ok(())),
             || Ok::<(), String>(()),
+            || {},
             &paths,
             || None,
         )
@@ -1649,6 +1656,7 @@ mod tests {
             &mut resolve,
             Arc::new(|_, _| Ok(())),
             || Ok::<(), String>(()),
+            || {},
             &paths,
             || None,
         )
@@ -1707,6 +1715,7 @@ mod tests {
             &mut resolve,
             Arc::new(|_, _| Ok(())),
             || Ok::<(), String>(()),
+            || {},
             &paths,
             || None,
         )
@@ -1765,6 +1774,7 @@ mod tests {
             &mut resolve,
             Arc::new(|_, _| Ok(())),
             || Ok::<(), String>(()),
+            || {},
             &paths,
             || None,
         )
@@ -1828,6 +1838,7 @@ mod tests {
             &mut resolve,
             Arc::new(|_, _| Ok(())),
             || Ok::<(), String>(()),
+            || {},
             &paths,
             || None,
         )
@@ -1908,6 +1919,7 @@ mod tests {
             &mut resolve,
             Arc::new(|_, _| Ok(())),
             || Ok::<(), String>(()),
+            || {},
             &paths,
             || None,
         )

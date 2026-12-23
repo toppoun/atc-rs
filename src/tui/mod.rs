@@ -29,10 +29,12 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -2697,6 +2699,7 @@ pub(crate) struct SessionFrontend<R> {
     refresh_task: RefreshContestTask,
     refresh_prepared_check: RefreshPreparedCheck,
     saved_view: Option<SavedViewFrontend>,
+    debug: Option<Rc<RefCell<debug_hub::DebugHub>>>,
 }
 
 #[derive(Clone)]
@@ -2746,6 +2749,7 @@ impl<R> SessionFrontend<R> {
             refresh_task,
             refresh_prepared_check,
             saved_view: None,
+            debug: None,
         }
     }
 
@@ -2754,9 +2758,19 @@ impl<R> SessionFrontend<R> {
         self
     }
 
+    pub(crate) fn with_debug(mut self, debug: Rc<RefCell<debug_hub::DebugHub>>) -> Self {
+        self.debug = Some(debug);
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn take_saved_view(&mut self) -> Option<SavedViewFrontend> {
         self.saved_view.take()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_debug(&mut self) -> Option<Rc<RefCell<debug_hub::DebugHub>>> {
+        self.debug.take()
     }
 }
 
@@ -3506,6 +3520,22 @@ pub(crate) fn poll_saved_view(
     }
 }
 
+/// Lets what is debugged go on. While input that was read still waits, it does nothing: that input
+/// can end a generation of runs, which comes before a hold of its tests is released.
+pub(crate) fn poll_debug(
+    debug: &RefCell<debug_hub::DebugHub>,
+    terminal_events: &VecDeque<TerminalEvent>,
+) {
+    if terminal_events.is_empty() {
+        debug.borrow_mut().poll(Instant::now());
+    }
+}
+
+/// Waits a moment for one input, and tells whether it asks to quit.
+pub(crate) fn wait_for_quit(terminal: &mut impl HomeTerminal) -> io::Result<bool> {
+    Ok(terminal.poll_home(TERMINAL_POLL_INTERVAL)? && is_quit_event(&terminal.read_home()?))
+}
+
 pub(crate) fn run<R>(
     terminal: &mut TerminaSession,
     app_context: &AppContext,
@@ -3523,6 +3553,7 @@ where
         refresh_task,
         refresh_prepared_check,
         mut saved_view,
+        debug,
     } = frontend;
     let SessionRuntime {
         current_destination,
@@ -3848,6 +3879,13 @@ where
         if resize_event_count(&terminal_events) < resize_count_before {
             discard_stale_pixel_events(&mut terminal_events);
             terminal.note_resize_dispatched();
+        }
+        if app.should_quit() {
+            break;
+        }
+        // Last, after everything that leaves the contest was looked at.
+        if let Some(debug) = &debug {
+            poll_debug(debug, &terminal_events);
         }
     }
 

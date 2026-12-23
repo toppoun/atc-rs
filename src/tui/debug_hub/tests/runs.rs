@@ -18,8 +18,7 @@ impl Runs {
     /// Every source has the content `1`, and nothing is debugged.
     fn new() -> Self {
         let runs = ControlledRuns::start();
-        let (world, mut hub) = StandIn::new();
-        hub.holds = runs.debug_holds();
+        let (world, hub) = StandIn::with_holds(runs.debug_holds());
         let contest = Contest {
             contest_id: CONTEST.into(),
             problems: ["A", "B"]

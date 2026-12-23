@@ -17,7 +17,7 @@ use crate::debugger::{
 };
 use crate::model::Problem;
 use crate::source_name::SourceName;
-use crate::tui::message::RunScope;
+use crate::tui::message::{DebugHolds, RunScope};
 
 /// Where the contests of [`target`] are. Nothing reads it.
 const ROOT: &str = "/contests";
@@ -46,7 +46,7 @@ pub(crate) fn target(scope: &RunScope, problem: &str, source: &str, sample: usiz
 }
 
 pub(crate) fn task_id(contest_id: &str, problem: &str) -> String {
-    format!("{contest_id}_{problem}")
+    format!("{contest_id}_{}", problem.to_ascii_lowercase())
 }
 
 pub(crate) fn path(contest_id: &str, source: &str) -> PathBuf {
@@ -82,8 +82,14 @@ pub(crate) struct StandInSession {
 
 impl StandIn {
     pub(crate) fn new() -> (Rc<Self>, DebugHub) {
+        Self::with_holds(DebugHolds::default())
+    }
+
+    /// `holds` are those of a run worker that exists already.
+    pub(crate) fn with_holds(holds: DebugHolds) -> (Rc<Self>, DebugHub) {
         let stand_in = Rc::new(Self::default());
-        let hub = DebugHub::with_service(Box::new(Service(stand_in.clone())));
+        let mut hub = DebugHub::with_service(Box::new(Service(stand_in.clone())));
+        hub.holds = holds;
         (stand_in, hub)
     }
 

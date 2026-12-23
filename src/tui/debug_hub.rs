@@ -20,7 +20,7 @@
 //! Whether to go on after a save is decided by the content of the source alone, never by the time
 //! or the order of the notices: a notice of a save from before the start can come after it.
 
-// The keys (C1) and the notices of saves (C2) are not connected yet.
+// The keys (C1) and the notices of saves (C2) are not connected yet, so nothing starts a session.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::collections::HashMap;
@@ -309,7 +309,6 @@ impl DebugHub {
     }
 
     /// For the run workers of the same runtime.
-    #[allow(dead_code)]
     pub(crate) fn holds(&self) -> DebugHolds {
         self.holds.clone()
     }

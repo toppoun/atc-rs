@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::attempt_executor::RunContext;
 use super::contest::{ContestTargetHealth, inspect_contest_view_target};
@@ -31,14 +31,16 @@ use super::refresh::PreparedRefresh;
 use super::watch_worker::RunWorker;
 use super::workspace_watch::{WatchSlotRef, WorkspaceWatcher};
 use crate::tui::app::{PersistedUserInputState, UserInputState};
+use crate::tui::debug_hub::DebugHub;
 use crate::tui::detail_analysis::DetailAnalysisWorker;
-use crate::tui::message::{DebugHolds, Message, RunGeneration, RunResults};
+use crate::tui::message::{Message, RunGeneration, RunResults};
 use crate::ui::Reporter;
 use crate::watcher;
 
 use super::watch_source::ContestSources;
 
 const WATCHER_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const DEBUG_END_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 #[derive(Debug)]
 struct WatchCleanupError {
@@ -555,8 +557,9 @@ struct WorkspaceRuntime<S = crate::tui::SubmissionHub> {
 #[derive(Default)]
 struct WorkspaceRuns {
     worker: OnceCell<Arc<RunWorker>>,
-    /// Kept when Workspace Home replaces the worker: the next one registers held generations.
-    debug_holds: DebugHolds,
+    /// What is debugged. Every worker of the runtime shares its holds, so that a generation is held
+    /// from its registration on, also when Workspace Home replaced the worker.
+    debug: Rc<RefCell<DebugHub>>,
     closed: Cell<bool>,
     // Keep the chosen mode through display switches and Refresh until Workspace Home.
     cross_contest: Cell<Option<bool>>,
@@ -580,7 +583,7 @@ impl WorkspaceRuns {
             assert!(
                 self.worker
                     .set(Arc::new(RunWorker::start_workspace_with(
-                        self.debug_holds.clone()
+                        self.debug.borrow().holds()
                     )?))
                     .is_ok()
             );
@@ -696,6 +699,9 @@ impl WorkspaceRuns {
     }
 
     fn return_home(&mut self, session: ContestSession) -> io::Result<()> {
+        // Only asks for the end. The hold of its tests is released by a later poll, when their
+        // generations have ended.
+        self.debug.borrow_mut().leave_all();
         // Close admission and stop the attempt before the view is shut down.
         let home = self.enter_home();
         let view = self.retire_contest(session);
@@ -709,6 +715,7 @@ impl WorkspaceRuns {
         if session.workspace_watched {
             return session.shutdown();
         }
+        (self.debug.borrow_mut()).leave_contest(session.run_generation.scope().contest_id());
         let retirement = self.worker.get().map_or(Ok(()), |worker| {
             worker.invalidate_and_join(session.run_generation.scope())
         });
@@ -1425,7 +1432,56 @@ where
     .map_err(AppError::from)
 }
 
+/// Runs the Workspace until atc ends, also with an error. What was debugged is over then: while the
+/// terminal is there, the user can ask for a forced end.
 fn run_workspace_runtime<S, T>(
+    runtime: &mut WorkspaceRuntime<S>,
+    terminal: &mut T,
+    preferences: &mut crate::tui::FrontendPreferences,
+    first_home_draw: impl FnOnce() -> Option<String>,
+) -> io::Result<WorkspaceExit>
+where
+    S: WorkspaceSubmissionLifetime,
+    T: WorkspaceTerminal,
+{
+    let result = run_workspace_locations(runtime, terminal, preferences, first_home_draw);
+    end_debugging(runtime, terminal);
+    result
+}
+
+/// Asks for the end of the debug session, if there is one, and waits for it.
+fn end_debugging<S, T>(runtime: &mut WorkspaceRuntime<S>, terminal: &mut T)
+where
+    S: WorkspaceSubmissionLifetime,
+    T: WorkspaceTerminal,
+{
+    let debug = Rc::clone(&runtime.runs.debug);
+    if debug.borrow().is_active() {
+        // First, so that no normal test starts when the session is over.
+        runtime.submissions.request_stop();
+        runtime.request_stop_active_contest();
+    }
+    debug.borrow_mut().request_exit();
+    let mut readable = true;
+    while debug.borrow().is_active() {
+        let force = if readable {
+            // Without the terminal nobody can ask for it any more.
+            crate::tui::wait_for_quit(terminal).unwrap_or_else(|_| {
+                readable = false;
+                true
+            })
+        } else {
+            thread::sleep(DEBUG_END_POLL_INTERVAL);
+            false
+        };
+        if force {
+            debug.borrow_mut().force_end();
+        }
+        debug.borrow_mut().poll(Instant::now());
+    }
+}
+
+fn run_workspace_locations<S, T>(
     runtime: &mut WorkspaceRuntime<S>,
     terminal: &mut T,
     preferences: &mut crate::tui::FrontendPreferences,
@@ -1439,6 +1495,7 @@ where
     let submissions = &mut runtime.submissions;
     let location = &mut runtime.location;
     let runs = &mut runtime.runs;
+    let debug = Rc::clone(&runs.debug);
     let prepared_switch = Arc::new(Mutex::new(None));
     let prepared_home_open = Arc::new(Mutex::new(None));
     let prepared_refresh = Arc::new(Mutex::new(None));
@@ -1473,6 +1530,7 @@ where
                     let prepared = take_prepared_open(&start_prepared)?;
                     start_home_entry(prepared, app_context, runs).map_err(|error| error.to_string())
                 },
+                || debug.borrow_mut().poll(Instant::now()),
                 || first_home_draw.take().and_then(|record| record()),
             ) {
                 Err(error) => break Err(error),
@@ -1544,7 +1602,8 @@ where
             refresh_task,
             refresh_check,
         )
-        .with_saved_view(saved_frontend);
+        .with_saved_view(saved_frontend)
+        .with_debug(Rc::clone(&debug));
         let frontend_result = terminal.run_contest_frontend(
             active_session,
             app_context,
@@ -1720,6 +1779,7 @@ fn rebuild_active_contest_session_after_refresh(
         resume,
         RefreshRebuildHooks {
             shutdown: |session| {
+                runs.debug.borrow_mut().leave_contest(&refresh_contest_id);
                 if workspace_watched && let Some(watcher) = runs.workspace_watcher.borrow().as_ref()
                 {
                     watcher.pause(&refresh_contest_id)?;
@@ -3797,6 +3857,8 @@ mod tests {
         )
     }
 
+    #[cfg(any(target_os = "macos", windows))]
+    mod debugging;
     #[path = "launcher_tests.rs"]
     mod launcher;
     mod run_hold;
@@ -4977,6 +5039,7 @@ mod tests {
                 start_prepared_contest_entry(prepared, &app_context, &runs)
                     .map_err(|error| error.to_string())
             },
+            || {},
             &paths,
             || None,
         )

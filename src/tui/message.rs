@@ -115,7 +115,6 @@ impl SourceHold {
 pub(crate) struct RunHoldGuard(Option<SourceHold>);
 
 impl RunHoldGuard {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn release(mut self) {
         if let Some(hold) = self.0.take() {
             hold.end(false);
@@ -185,6 +184,8 @@ impl HeldSource {
     }
 }
 
+// Without a debugger nothing begins a hold.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 impl DebugHolds {
     fn lock(&self) -> std::sync::MutexGuard<'_, DebugHoldState> {
         self.0
@@ -210,7 +211,6 @@ impl DebugHolds {
         self.lock().generations.remove(scope);
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn is_registered(&self, scope: &RunScope) -> bool {
         self.lock().generations.contains_key(scope)
     }
@@ -218,7 +218,6 @@ impl DebugHolds {
     /// Holds `source`, and then releases what was held before. The same source just stays
     /// held. Changes nothing and returns `false` if the generation of `target` has ended.
     #[must_use]
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn hold_only(&self, target: &RunTarget, source: &SourceName) -> bool {
         let mut state = self.lock();
         let DebugHoldState { generations, held } = &mut *state;
@@ -237,7 +236,6 @@ impl DebugHolds {
 
     /// Lets the latest held test of every generation start. An exit that ends a generation has
     /// to end it before this is called ("待機の所有者の条件" in INVARIANTS.md, section 5).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn release(&self) {
         if let Some(held) = self.lock().held.take() {
             held.release();
