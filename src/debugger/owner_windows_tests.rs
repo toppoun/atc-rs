@@ -14,7 +14,10 @@ use crate::debugger::bridge::{
     AdapterEnd, AdapterProcess, AdapterResult, AdapterStarted, EditorEvent, EditorNotice, Go, LOST,
     Left, Lost, REQUEST, Ready, Request, STOP, StopCause,
 };
-use crate::debugger::owner::{Comparison, Launch, Prepared, SessionHandle, spawn, tests_support};
+use crate::debugger::output::Outputs;
+use crate::debugger::owner::{
+    Action, Comparison, Launch, Prepared, Publisher, SessionHandle, Shared, spawn, tests_support,
+};
 use crate::debugger::platform::host::{HostProof, HostResult};
 use crate::debugger::platform::test_support::{Helper, Member, hiding, idle_program, quiet};
 use crate::debugger::platform::{Debugged, Observed, job_name, observe, pipe_name, restrict};
@@ -22,10 +25,12 @@ use crate::debugger::session::Limits;
 use crate::debugger::types::{EndKind, EndReason, SourceState};
 use serde::Serialize;
 use serde_json::json;
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io::{BufRead as _, BufReader, Read, Write as _};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Stdio};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -206,6 +211,7 @@ impl Fixture {
         let notice = EditorNotice {
             start: EditorStart(start),
             certain: false,
+            launch_failed: false,
             event,
         };
         self.files()
@@ -220,6 +226,7 @@ impl Fixture {
         let notice = EditorNotice {
             start: EditorStart(start),
             certain: true,
+            launch_failed: false,
             event,
         };
         let name = format!("{}.json", self.notices);
@@ -786,6 +793,152 @@ fn the_kind_of_an_end_comes_from_the_notices_that_are_certain() {
             reclaim: Reclaim::Reclaimed,
         };
         assert_eq!(fixture.completion(), expected, "{event:?} {certain}");
+    }
+}
+
+/// The hook fails and the user stops the session at about the same moment. The real files are read in
+/// one look, which cannot tell the order: only what the extension says of it does, or that no Stop
+/// was there yet when the failure had been read.
+#[test]
+fn a_failed_start_is_told_from_a_stop_only_if_the_order_is_known() {
+    // What the hook and the editor write, in this order, and whether that is there before the look
+    // or comes after its first look at the notices.
+    let notice = |certain, launch_failed, event| EditorNotice {
+        start: EditorStart(1),
+        certain,
+        launch_failed,
+        event,
+    };
+    let stop = |certain, failed| vec![notice(certain, failed, EditorEvent::Disconnecting)];
+    let exited = EditorEvent::Exited {
+        restarts: 0,
+        exit_code: 1,
+    };
+    let after_exit = [vec![notice(true, false, exited)], stop(false, false)].concat();
+    let unknown = EndKind::Unidentified;
+    for (notices, failure_first, kind) in [
+        (stop(true, false), true, unknown),
+        (stop(true, false), false, unknown),
+        (stop(false, false), true, unknown),
+        (stop(false, true), true, EndKind::StartFailed),
+        // The program had ended before the Stop, which the order of the notices tells.
+        (after_exit, true, EndKind::StartFailed),
+        // The Stop is written only after the look that found the failure.
+        (Vec::new(), true, EndKind::StartFailed),
+    ] {
+        for late in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let store = store(&temp.path().join("state"));
+            let account = standard();
+            let (id, directory, locks) = create(&store, &account).unwrap();
+            prepare_files(&store, &id, &directory, &temp.path().join("contest"));
+            let files = SessionDir::open(&store.sessions, &id).unwrap();
+            let prepared = Prepared {
+                launch: Launch {
+                    adapter: AdapterKind::Gdb,
+                    files: HeldFiles::open(&directory).unwrap(),
+                },
+                windows: State::new(&directory).unwrap(),
+                store,
+                id: id.clone(),
+                directory,
+                locks,
+                case: tests_support::case(),
+            };
+            let (_, commands) = mpsc::channel();
+            let mut owner = Owner::new(
+                prepared,
+                Publisher {
+                    shared: Arc::new(Shared::default()),
+                    wake: None,
+                },
+                commands,
+                Arc::new(Outputs::default()),
+                limits(),
+            );
+
+            let claim = Claim {
+                session: id.clone(),
+                instance: INSTANCE.parse().unwrap(),
+            };
+            files.root.publish(CLAIM, &claim).unwrap();
+            let adapter = AdapterInstanceId(1);
+            let _lock = FileLock::create(&files.adapters.file(&bridge::adapter_lock(adapter)));
+            let started = HostStarted {
+                started: AdapterStarted {
+                    protocol: PROTOCOL,
+                    adapter,
+                    nonce: Nonce::random().unwrap(),
+                    start: EditorStart(1),
+                },
+                account,
+            };
+            let name = numbered(1, "started");
+            files.adapters.publish(&name, &started).unwrap();
+            let request = GenerationRequest {
+                session: id.clone(),
+                adapter,
+                adapter_nonce: started.started.nonce.clone(),
+                generation: ExecutionGeneration::FIRST,
+                nonce: Nonce::random().unwrap(),
+            };
+            let name = numbered(1, "request");
+            files.generations.publish(&name, &request).unwrap();
+            until("the answer", || {
+                assert_eq!(owner.look(), None);
+                let ready = files.generations.read::<Ready>(&numbered(1, "ready"));
+                ready.unwrap()
+            });
+
+            let failed = Failed {
+                nonce: request.nonce.clone(),
+                message: "no such file".into(),
+                launched: false,
+                process: None,
+                pid: None,
+            };
+            let fail = || {
+                let name = numbered(1, "failed");
+                files.generations.publish(&name, &failed).unwrap();
+            };
+            let mut write = || {
+                if failure_first {
+                    fail();
+                }
+                for (index, notice) in notices.iter().enumerate() {
+                    let name = format!("{}.json", index + 1);
+                    files.status.publish(&name, notice).unwrap();
+                }
+                if !failure_first {
+                    fail();
+                }
+            };
+            let mut inputs = VecDeque::new();
+            if late {
+                owner.collect(&mut inputs, &mut write).unwrap();
+            } else {
+                write();
+                owner.collect(&mut inputs, &mut || {}).unwrap();
+            }
+            inputs.push_back(Input::AdapterFinished {
+                adapter: AdapterInstanceId(1),
+                end: Some(AdapterEnd::Exited { code: 0 }),
+            });
+            let mut ended = None;
+            for input in inputs {
+                for action in owner.state.handle(input, Instant::now()) {
+                    if let Action::Finish(end) = action {
+                        ended = Some(end);
+                    }
+                }
+            }
+            let ended = ended.expect("the session ended");
+            let case = format!("{notices:?}, failure first: {failure_first}, late: {late}");
+            assert_eq!(ended.kind, kind, "{case}");
+            // What is shown does not depend on it.
+            let reason = EndReason::LaunchFailed("no such file".into());
+            assert_eq!(ended.reason, reason, "{case}");
+        }
     }
 }
 

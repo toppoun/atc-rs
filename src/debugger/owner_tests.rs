@@ -90,6 +90,7 @@ impl Fixture {
         let notice = EditorNotice {
             start: EditorStart(start),
             certain: false,
+            launch_failed: false,
             event,
         };
         self.files
@@ -106,6 +107,7 @@ impl Fixture {
         let notice = EditorNotice {
             start: EditorStart(1),
             certain: false,
+            launch_failed: false,
             event,
         };
         match self
@@ -1260,6 +1262,7 @@ fn the_kind_of_an_end_comes_from_the_notices_that_are_certain() {
         let notice = EditorNotice {
             start: EditorStart(1),
             certain,
+            launch_failed: false,
             event: event.clone(),
         };
         let name = format!("{}.json", fixture.notices);
@@ -3216,6 +3219,7 @@ impl Driven {
         let notice = EditorNotice {
             start: EditorStart(1),
             certain: false,
+            launch_failed: false,
             event,
         };
         self.files
@@ -3266,6 +3270,92 @@ fn register_in(files: &SessionDir) -> Host {
         .publish(&numbered(1, "started"), &started)
         .unwrap();
     host
+}
+
+/// The hook fails and the user stops the session at about the same moment. The real files are read in
+/// one look, which cannot tell the order: only what the extension says of it does, or that no Stop
+/// was there yet when the failure had been read.
+#[test]
+fn a_failed_start_is_told_from_a_stop_only_if_the_order_is_known() {
+    // What the hook and the editor write, in this order, and whether that is there before the look
+    // or comes after its first look at the notices.
+    let notice = |certain, launch_failed, event| EditorNotice {
+        start: EditorStart(1),
+        certain,
+        launch_failed,
+        event,
+    };
+    let stop = |certain, failed| vec![notice(certain, failed, EditorEvent::Disconnecting)];
+    let exited = EditorEvent::Exited {
+        restarts: 0,
+        exit_code: 1,
+    };
+    let after_exit = [vec![notice(true, false, exited)], stop(false, false)].concat();
+    let unknown = EndKind::Unidentified;
+    for (notices, failure_first, kind) in [
+        (stop(true, false), true, unknown),
+        (stop(true, false), false, unknown),
+        (stop(false, false), true, unknown),
+        (stop(false, true), true, EndKind::StartFailed),
+        // The end of a program can be that of the run before, so it tells no order here.
+        (after_exit, true, EndKind::Unidentified),
+        // The Stop is written only after the look that found the failure.
+        (Vec::new(), true, EndKind::StartFailed),
+    ] {
+        for late in [false, true] {
+            let mut driven = Driven::new();
+            let (_host, nonce, _streams) = driven.launch();
+            let Driven { owner, files, .. } = &mut driven;
+            let failed = Failed {
+                nonce,
+                message: "no such file".into(),
+                launched: true,
+                process: Some(GONE),
+                pid: Some(GONE.pid),
+            };
+            let fail = || {
+                let name = numbered(1, "failed");
+                files.generations.publish(&name, &failed).unwrap();
+            };
+            let mut write = || {
+                if failure_first {
+                    fail();
+                }
+                for (index, notice) in notices.iter().enumerate() {
+                    let name = format!("{}.json", index + 1);
+                    files.status.publish(&name, notice).unwrap();
+                }
+                if !failure_first {
+                    fail();
+                }
+            };
+            let mut inputs = VecDeque::new();
+            if late {
+                owner.collect(&mut inputs, &mut write).unwrap();
+            } else {
+                write();
+                owner.collect(&mut inputs, &mut || {}).unwrap();
+            }
+            inputs.push_back(Input::AdapterFinished {
+                adapter: AdapterInstanceId(1),
+                end: Some(AdapterEnd::Exited { code: 0 }),
+            });
+            let mut ended = None;
+            for input in inputs {
+                for action in owner.state.handle(input, Instant::now()) {
+                    if let Action::Finish(end) = action {
+                        ended = Some(end);
+                    }
+                }
+            }
+            let ended = ended.expect("the session ended");
+            let case = format!("{notices:?}, failure first: {failure_first}, late: {late}");
+            assert_eq!(ended.kind, kind, "{case}");
+            // What is shown does not depend on it.
+            let reason = EndReason::LaunchFailed("no such file".into());
+            assert_eq!(ended.reason, reason, "{case}");
+        }
+    }
 }
 
 /// 8.4 of DBG2_DESIGN.md, deterministically: the editor claims and its host registers between the

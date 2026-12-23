@@ -146,6 +146,11 @@ pub(super) struct EditorNotice {
     /// for [`EndKind`](super::types::EndKind).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) certain: bool,
+    /// Only with [`EditorEvent::Disconnecting`]: the adapter had already said that it could not
+    /// launch the program, so a failure of the start that is read together with this notice did
+    /// not come of it (DBG1_WINDOWS_SPEC.md 4.5). Without it, this notice tells no order.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) launch_failed: bool,
     #[serde(flatten)]
     pub(super) event: EditorEvent,
 }
@@ -687,6 +692,7 @@ mod tests {
         let notice = |start, event| EditorNotice {
             start: EditorStart(start),
             certain: false,
+            launch_failed: false,
             event,
         };
         assert_eq!(
@@ -707,6 +713,26 @@ mod tests {
         // A number that was already read is not read again.
         put(1, json!({"start": 1, "event": "ended"}));
         assert!(reader.read(&directory, Instant::now()).unwrap().is_empty());
+    }
+
+    /// The same for the mark that the launch had failed before.
+    #[test]
+    fn a_notice_follows_a_failed_launch_only_if_it_says_so() {
+        for (value, launch_failed) in [
+            (json!({"start": 1, "event": "disconnecting"}), false),
+            (
+                json!({"start": 1, "event": "disconnecting", "certain": true}),
+                false,
+            ),
+            (
+                json!({"start": 1, "event": "disconnecting", "launchFailed": true}),
+                true,
+            ),
+        ] {
+            let notice: EditorNotice = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(notice.launch_failed, launch_failed, "{value}");
+            assert_eq!(serde_json::to_value(&notice).unwrap(), value);
+        }
     }
 
     /// The mark of a notice that is certain is one more field of it, which an older extension does
@@ -763,6 +789,7 @@ mod tests {
         let notice = |event| EditorNotice {
             start: EditorStart(1),
             certain: false,
+            launch_failed: false,
             event,
         };
         assert_eq!(
@@ -840,6 +867,7 @@ mod tests {
         let ended = EditorNotice {
             start: EditorStart(1),
             certain: false,
+            launch_failed: false,
             event: EditorEvent::Ended,
         };
         let expected = if cfg!(unix) {
@@ -866,6 +894,7 @@ mod tests {
             [EditorNotice {
                 start: EditorStart(1),
                 certain: false,
+                launch_failed: false,
                 event: EditorEvent::Disconnecting
             }]
         );

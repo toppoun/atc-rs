@@ -376,6 +376,7 @@ impl Session<'_> {
         let notice = EditorNotice {
             start: EditorStart(start),
             certain,
+            launch_failed: false,
             event,
         };
         self.files()

@@ -586,10 +586,10 @@ const exited = (body) => ({ type: "event", event: "exited", body });
 const TERMINATED = { type: "event", event: "terminated" };
 
 /**
- * What atc is told after `steps`: messages of the adapter (events and responses) and of VS Code
- * (requests), in their order. Every notice as its event, its exit code, and whether it is certain.
+ * The notices that atc gets after `steps`: messages of the adapter (events and responses) and of VS
+ * Code (requests), in their order.
  */
-async function told(t, adapter, steps) {
+async function sent(t, adapter, steps) {
   const place = setUp(t);
   const editor = await place.open();
   place.request({ adapter });
@@ -601,7 +601,12 @@ async function told(t, adapter, steps) {
     if (step.type === "request") tracker.onWillReceiveMessage(step);
     else tracker.onDidSendMessage(step);
   }
-  return place.notices().map(({ event, restarts, exitCode, certain }) => {
+  return place.notices();
+}
+
+/** The same, every notice as its event, its exit code, and whether it is certain. */
+async function told(t, adapter, steps) {
+  return (await sent(t, adapter, steps)).map(({ event, restarts, exitCode, certain }) => {
     assert.ok(certain === undefined || certain === true, String(certain));
     return [event, ...(event === "disconnecting" ? [] : [restarts]), ...(event === "exited" ? [exitCode] : []), certain === true];
   });
@@ -643,6 +648,23 @@ for (const [adapter, stop, other] of [
     assert.deepEqual(await last(response("launch", false), request(stop)), ["disconnecting", false]);
     assert.deepEqual(await last(response("launch", true), request(stop)), ["disconnecting", true]);
     assert.deepEqual(await last(response("evaluate", false), request(stop)), ["disconnecting", true]);
+  });
+
+  // atc reads a failure of the start and this notice in one look, and cannot tell the order.
+  test(`${adapter}: what VS Code asks after a failed launch says so`, async (t) => {
+    const launch = (success) => ({ type: "response", command: "launch", success });
+    for (const [steps, launchFailed] of [
+      [[launch(false), request(stop)], true],
+      [[launch(false), request(other)], true],
+      [[launch(true), request(stop)], undefined],
+      [[request(stop), launch(false)], undefined],
+      [[exited({ exitCode: 1 }), TERMINATED, request(stop)], undefined],
+      // Another run, which the failure says nothing about.
+      [[launch(false), request("restart"), request(stop)], undefined],
+    ]) {
+      const notices = (await sent(t, adapter, steps)).filter(({ event }) => event === "disconnecting");
+      assert.deepEqual(notices.map((notice) => notice.launchFailed), [launchFailed], JSON.stringify(steps));
+    }
   });
 
   test(`${adapter}: a restart in the same adapter starts anew what is certain`, async (t) => {

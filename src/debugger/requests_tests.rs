@@ -273,6 +273,7 @@ impl Desk {
         let notice = EditorNotice {
             start: EditorStart(start),
             certain: false,
+            launch_failed: false,
             event,
         };
         let name = format!("{}.json", self.written);

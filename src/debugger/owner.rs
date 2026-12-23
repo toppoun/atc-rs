@@ -31,9 +31,7 @@ use super::platform::{self, EndEvidence, FileLock, is_locked};
 use super::platform::{Sinks, guard, host};
 use super::prepare::{self, Resolved, ToolPaths};
 use super::requests::{self, Requests};
-#[cfg(target_os = "macos")]
-use super::session::Settled;
-use super::session::{Action, End, Input, Limits, Session};
+use super::session::{Action, End, Input, Limits, Session, Settled};
 use super::store::{PrivateDir, SessionDir, Store};
 use super::types::{
     AdapterInstanceId, Completion, DebugCase, DebuggerError, EditorInstanceId, EditorStart,
@@ -1200,6 +1198,42 @@ impl Shared {
     }
 }
 
+/// Whether this is a failure that a Stop in the editor can also be the cause of, so that it matters
+/// which of the two came first.
+fn is_failed_start(input: &Input) -> bool {
+    matches!(
+        input,
+        Input::LaunchFailed { .. }
+            | Input::Settled {
+                found: Settled::Never(_),
+                ..
+            }
+    )
+}
+
+/// The Stops among `notices`, which were read in one look, each with what is known of the order.
+///
+/// A hook that gives up records that before it ends the program, so once the editor saw the end of
+/// the program, a later Stop is not why the hook gave up. That counts only where an adapter has one
+/// run: elsewhere, the end can be that of the run before.
+fn stops<'a>(notices: impl Iterator<Item = &'a EditorNotice>, restarts: Restarts) -> Vec<Input> {
+    let mut ended = Vec::new();
+    let mut stops = Vec::new();
+    for notice in notices {
+        match notice.event {
+            EditorEvent::Exited { .. } if restarts == Restarts::NewAdapter => {
+                ended.push(notice.start);
+            }
+            EditorEvent::Disconnecting => stops.push(Input::StopNoticed {
+                start: notice.start,
+                after_end: notice.launch_failed || ended.contains(&notice.start),
+            }),
+            _ => {}
+        }
+    }
+    stops
+}
+
 /// How the session thread adds events: it never waits for the front end.
 #[derive(Clone)]
 struct Publisher {
@@ -1458,7 +1492,7 @@ impl Owner {
         while let Ok(Command::End { force }) = self.commands.try_recv() {
             inputs.push_back(Input::End { force });
         }
-        if let Err(error) = self.collect(&mut inputs) {
+        if let Err(error) = self.collect(&mut inputs, &mut || {}) {
             inputs.push_back(requests::files_unusable(&error));
         }
         inputs.push_back(Input::Tick);
@@ -1476,31 +1510,36 @@ impl Owner {
         None
     }
 
-    /// Reads what the editor, the host, and the hook wrote since the last time.
-    fn collect(&mut self, inputs: &mut VecDeque<Input>) -> io::Result<()> {
+    /// Reads what the editor, the host, and the hook wrote since the last time. `between` comes
+    /// after the first look at the notices: only tests do something there.
+    fn collect(
+        &mut self,
+        inputs: &mut VecDeque<Input>,
+        between: &mut dyn FnMut(),
+    ) -> io::Result<()> {
         // What the editor says is read first and handled after its causes: it reports a
         // failure of the adapter, the hook, or the guard only after that happened.
         let notices = self.notices.read(&self.directory, Instant::now())?;
-        let finished = self.collect_attachment(inputs, &mut || {})?;
+        let finished = self.collect_attachment(inputs, between)?;
         // The editor writes a notice before it acts on the adapter, so the reason why an adapter
         // ended can only have been written by now. What came after its end is in there too.
-        let late = match finished.is_empty() {
+        let mut late = match finished.is_empty() {
             true => Vec::new(),
             false => self.notices.read(&self.directory, Instant::now())?,
         };
+        let mut found = VecDeque::new();
+        self.collect_settling(&mut found);
+        let launched = self.collect_launch(&mut found);
+        // A Stop that was written since the look above may be why the start failed. If none is
+        // there now either, the failure came first.
+        if found.iter().any(is_failed_start) {
+            late.extend(self.notices.read(&self.directory, Instant::now())?);
+        }
         // A Stop is known from now on, although its notice is handled after its causes: no
-        // program that the hook reports below gets the permission to run any more.
-        inputs.extend(
-            notices
-                .iter()
-                .chain(&late)
-                .filter(|notice| notice.event == EditorEvent::Disconnecting)
-                .map(|notice| Input::StopNoticed {
-                    start: notice.start,
-                }),
-        );
-        self.collect_settling(inputs);
-        self.collect_launch(inputs)?;
+        // program that the hook reported above gets the permission to run any more.
+        inputs.extend(stops(notices.iter().chain(&late), self.launch.restarts()));
+        inputs.append(&mut found);
+        launched?;
         #[cfg(windows)]
         self.end_programs_left_running();
         // A host that disappeared takes the program with it. What the editor then says about the
@@ -1534,8 +1573,7 @@ impl Owner {
         Ok(())
     }
 
-    /// Reports new and ended adapters, and the claim. `between` comes between the two looks: only
-    /// tests do something there.
+    /// Reports new and ended adapters, and the claim. `between` comes between the two looks.
     fn collect_attachment(
         &mut self,
         inputs: &mut VecDeque<Input>,

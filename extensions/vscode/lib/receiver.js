@@ -479,7 +479,13 @@ class Receiver {
             this.hold(session, start, restarts);
           } else {
             const certain = !exited && !terminated && !refused && adapters.isStop(session.adapter, message.command);
-            session.notices.send(start, "disconnecting", certain ? { certain } : {});
+            // atc can read a failure of the start together with this notice, and then cannot tell by
+            // itself which came first. A `restart` starts another run, which can fail for this.
+            const launchFailed = refused && restarts === 0;
+            session.notices.send(start, "disconnecting", {
+              ...(certain ? { certain } : {}),
+              ...(launchFailed ? { launchFailed } : {}),
+            });
           }
         }
       },

@@ -440,12 +440,16 @@ pub(crate) enum EndKind {
 
 - 根拠にする通知は、拡張機能が `certain` を付けたものだけです（条件は [DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) 4.5）。印のない通知しか書かない古い拡張機能では `Unidentified` になります。
 - 判定は `session.rs` が `reason` と同じ場所で行い、`Action::Finish(End { reason, kind })` で渡します。終了コードは世代に、利用者の Stop はアダプタに記録するので、どちらも Restart の後に残りません。同じアダプタの中の Restart（lldb-dap）では、予告を読んだ時点で前の終了コードを捨てます。
-- `reason` が `Finished`・`Requested`・`EditorGone` のとき、atc の終了の求めより前に届いた確実な終了コードを最優先にし、次に `Requested`、最後に確実な Stop を見ます。落ちたプログラムを Stop で閉じても `RuntimeError` です。
+- `reason` が `Finished`・`Requested`・`EditorGone` のとき、atc の終了の求めより前に届いた確実な終了コードを最優先にし、次に `Requested`、最後に確実な Stop を見ます。`RuntimeError` になるのは、確実な終了コードが Stop より先に届いた場合だけです。不正アクセスなどでデバッガがプログラムを止めている間は、プログラムはまだ終わっておらず終了コードもないので、そこで Stop を押すと `StoppedInEditor` です。
 - 起動の失敗の証拠は、`disconnecting` より前に届いたものだけです。Stop の後の `startFailed`・フックの失敗・ホストの `NotStarted` は、Stop の結果でも起きるので証拠にしません。確実な Stop なら `StoppedInEditor`、そうでなければ `Unidentified` です。`reason` と表示は変えません。期限切れ・受付の拒否は証拠になります。証拠なしに動く前に終わっただけなら `StartFailed` にしません。
+- 起動の失敗（フックの失敗、ホストの `NotStarted`、前の実行の終了を確認できないこと）と Stop を同じ見回りで読むと、ファイルからは順番が分かりません。次のどれかで失敗が先だと分かる場合だけ `StartFailed` にし、それ以外は、確実な Stop でも `Unidentified` にします。`reason` と表示は変えません。
+  - 失敗を読んだ後に通知を読み直しても、Stop がない（`Owner::collect`）。
+  - `disconnecting` に `launchFailed` が付いている。拡張機能が、失敗した `launch` の応答をその前に見た（[DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) 4.5）。
+  - 同じアダプタの `exited` の通知が `disconnecting` より前にある。フックは失敗を記録してからプログラムを終わらせるため。1 つのアダプタが 1 回だけ実行する方式（GDB）に限る。lldb-dap では、前の実行の終わりのことがある。
 - `AdapterFailed`・`HostLost`・`Failed`・`RestartNotConfirmed` は `Unidentified` です。
 - `StartFailed` は、すべて回収できたことを意味しません。残ったものは `reclaim` だけが示します。
 
-分かっている限界: GDB は、終了コードのない終わり方（Debug Console の `kill` など）も 0 と報告するので、`Finished` になります。macOS では、所有者が遅れると、届いていた通知より先にアダプタの終わりを処理することがあり、`Unidentified` になります。VS Code のウィンドウを閉じた場合は、macOS では `Unidentified`、Windows では Stop と同じになることがあります（受け入れ済み）。
+分かっている限界: GDB は、終了コードのない終わり方（Debug Console の `kill` など）も 0 と報告するので、`Finished` になります。macOS では、所有者が遅れると、届いていた通知より先にアダプタの終わりを処理することがあり、`Unidentified` になります。所有者は、atc の終了の求めを、まだ読んでいない通知より先に処理します。そのため、終了コードの通知が書かれてから所有者が読むまでの短い間（見回りは 20 ms ごと）に atc が終了を求めると、終了コードが先に書かれていても `EndedByCaller` になります。VS Code のウィンドウを閉じた場合は、macOS では `Unidentified`、Windows では Stop と同じになることがあります（受け入れ済み）。
 
 ### 5.5 Event の順序の契約
 

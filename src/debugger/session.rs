@@ -133,6 +133,9 @@ pub(super) enum Input {
     /// end means. A notice about another adapter than the current one changes nothing here.
     StopNoticed {
         start: EditorStart,
+        /// The launch had failed, or the program had ended, before the editor told the adapter to end:
+        /// a failure of the start that was read together with this came first.
+        after_end: bool,
     },
     AdapterStarted {
         adapter: AdapterInstanceId,
@@ -297,6 +300,10 @@ struct Adapter {
     /// ([`Input::StopNoticed`]), which can be before `is_disconnected`. None of its programs is
     /// allowed to run from then on, and none of its requests gets a run.
     is_stopped: bool,
+    /// The notice of that was read together with what is handled before it, and nothing tells that
+    /// the start had failed by then (`after_end`). Until it is handled in its place, nobody can tell
+    /// whether a failure came before the Stop or of it.
+    is_order_unknown: bool,
     /// A run of it was on its way when the editor stopped it, before it was allowed to run, or it
     /// asked for one afterwards: what comes of that run is the Stop, not a failure to start it.
     /// Known only once the notice was handled in its place, so that a failure that came before it
@@ -563,8 +570,12 @@ impl Session {
                 }
             }
             Input::Notice(notice) => self.notice(notice, now, &mut actions),
-            Input::StopNoticed { start } => {
-                if matches!(&self.stage, Stage::Attached(adapter) if adapter.start == start) {
+            Input::StopNoticed { start, after_end } => {
+                if let Stage::Attached(adapter) = &mut self.stage
+                    && adapter.start == start
+                {
+                    // Only the first one counts, as for what the Stop was.
+                    adapter.is_order_unknown |= !adapter.is_stopped && !after_end;
                     self.stopped(&mut actions);
                 }
             }
@@ -582,6 +593,7 @@ impl Session {
                     is_replaced: false,
                     is_disconnected: false,
                     is_stopped: false,
+                    is_order_unknown: false,
                     withheld: false,
                     stopped_by_user: false,
                     failed_to_start: false,
@@ -1013,6 +1025,7 @@ impl Session {
         let EditorNotice {
             start,
             certain,
+            launch_failed: _,
             event,
         } = notice;
         let restarts_itself = self.restarts == Restarts::WithinAdapter;
@@ -1166,12 +1179,13 @@ impl Session {
     }
 
     /// A program could not be started. What fails after the editor told the adapter to end can be
-    /// a consequence of that, so then it is no evidence of a failure.
+    /// a consequence of that, so then it is no evidence of a failure. Nor is what may have failed
+    /// after it, but then it is not known to be a Stop either.
     fn not_started(&self) -> EndKind {
         match &self.stage {
-            Stage::Attached(adapter) if adapter.is_disconnected && !adapter.failed_to_start => {
-                self.stopped_by_user()
-            }
+            Stage::Attached(adapter) if adapter.failed_to_start => EndKind::StartFailed,
+            Stage::Attached(adapter) if adapter.is_disconnected => self.stopped_by_user(),
+            Stage::Attached(adapter) if adapter.is_order_unknown => EndKind::Unidentified,
             _ => EndKind::StartFailed,
         }
     }
@@ -1703,6 +1717,7 @@ mod tests {
         Input::Notice(EditorNotice {
             start: EditorStart(start),
             certain: false,
+            launch_failed: false,
             event,
         })
     }
@@ -2407,7 +2422,7 @@ mod tests {
             if created {
                 driver.launch(&request);
             }
-            driver.send(Input::StopNoticed { start: START });
+            driver.send(stop_read());
             if failed_before {
                 driver.send(Input::LaunchFailed {
                     generation: request.generation,
@@ -4053,7 +4068,15 @@ mod tests {
 
     /// The owner read the Stop of the current adapter, and passes it on ahead of the rest.
     fn stop_read() -> Input {
-        Input::StopNoticed { start: START }
+        stop_read_of(START.0, false)
+    }
+
+    /// `after_end` as the owner found it.
+    fn stop_read_of(start: u32, after_end: bool) -> Input {
+        Input::StopNoticed {
+            start: EditorStart(start),
+            after_end,
+        }
     }
 
     #[test]
@@ -4194,16 +4217,10 @@ mod tests {
         let mut driver = Driver::between();
         driver.next_adapter();
         // About the adapter before the Restart.
-        assert!(driver.send(Input::StopNoticed { start: START }).is_empty());
+        assert!(driver.send(stop_read()).is_empty());
         assert!(driver.send(about(1, EditorEvent::Disconnecting)).is_empty());
         // About an adapter after the current one, which the editor has not started.
-        assert!(
-            driver
-                .send(Input::StopNoticed {
-                    start: EditorStart(3)
-                })
-                .is_empty()
-        );
+        assert!(driver.send(stop_read_of(3, false)).is_empty());
         let request = driver.hold(2);
         assert_eq!(
             driver.settle(1, Settled::Gone),
@@ -4219,9 +4236,7 @@ mod tests {
         let mut driver = Driver::between();
         driver.next_adapter();
         let request = driver.hold(2);
-        let actions = driver.send(Input::StopNoticed {
-            start: EditorStart(2),
-        });
+        let actions = driver.send(stop_read_of(2, false));
         assert!(refuses(&actions, &request), "{actions:?}");
         assert!(driver.send(about(2, EditorEvent::Disconnecting)).is_empty());
         assert!(!starts_something(&driver.settle(1, Settled::Gone)));
@@ -4304,6 +4319,7 @@ mod tests {
         Input::Notice(EditorNotice {
             start: EditorStart(start),
             certain: true,
+            launch_failed: false,
             event,
         })
     }
@@ -4646,6 +4662,88 @@ mod tests {
                 driver.send(marked(1, stop.clone()));
                 assert_eq!(driver.over(nothing()), (reason, after_stop));
             }
+        }
+    }
+
+    /// The owner passes a Stop on first, then what it read with it, and the notice of the Stop last.
+    /// A failure in between can have come before the Stop or of it, so it is no evidence of either,
+    /// unless it is known that the launch had failed or the program had ended before.
+    #[test]
+    fn a_failure_read_together_with_a_stop_is_one_only_if_it_is_known_to_be_first() {
+        let stop = EditorEvent::Disconnecting;
+        let marks: [(fn(_, _) -> _, bool, EndKind); 3] = [
+            (sure, false, EndKind::Unidentified),
+            (about, false, EndKind::Unidentified),
+            (about, true, EndKind::StartFailed),
+        ];
+        for (marked, after_end, kind) in marks {
+            for restarts in EITHER {
+                // Before the program is created, when it is, and once it was allowed to run.
+                for step in 0..3 {
+                    let mut driver = Driver::attached(restarts);
+                    let request = if step == 2 {
+                        driver.run(1)
+                    } else {
+                        let request = driver.request(1);
+                        driver.send(asks(request.clone()));
+                        request
+                    };
+                    if step == 1 {
+                        driver.launch(&request);
+                    }
+                    driver.send(stop_read_of(1, after_end));
+                    driver.fail(&request, "no such file");
+                    driver.send(marked(1, stop.clone()));
+                    // What is shown is as before.
+                    let failed = EndReason::LaunchFailed("no such file".into());
+                    assert_eq!(driver.over(IN_ORDER), (failed, kind), "step {step}");
+                }
+
+                // The host started no adapter, and its end is handled before the notice.
+                let mut driver = Driver::attached(restarts);
+                driver.send(stop_read_of(1, after_end));
+                let nothing = Some(AdapterEnd::NotStarted {
+                    message: "no debugger".into(),
+                });
+                let reason = EndReason::AdapterNotStarted(Some("no debugger".into()));
+                assert_eq!(driver.over(nothing), (reason, kind));
+
+                // A failure that was read before the Stop came first.
+                let mut driver = Driver::attached(restarts);
+                let request = driver.request(1);
+                driver.send(asks(request.clone()));
+                driver.fail(&request, "no such file");
+                driver.send(stop_read_of(1, after_end));
+                driver.send(marked(1, stop.clone()));
+                assert_eq!(driver.over(IN_ORDER).1, EndKind::StartFailed);
+
+                // Without a failure, the notice alone tells what the end was.
+                let mut driver = Driver::attached(restarts);
+                driver.send(asks(driver.request(1)));
+                driver.send(stop_read_of(1, after_end));
+                driver.send(sure(1, stop.clone()));
+                let stopped = (EndReason::Finished, EndKind::StoppedInEditor);
+                assert_eq!(driver.over(IN_ORDER), stopped);
+            }
+
+            // After a Restart: the run before it is not confirmed to have ended.
+            let mut driver = Driver::between();
+            driver.next_adapter();
+            driver.hold(2);
+            driver.send(stop_read_of(2, after_end));
+            driver.settle(1, Settled::Never("it still runs".into()));
+            driver.send(marked(2, stop.clone()));
+            let (reason, found) = driver.over(IN_ORDER);
+            assert!(matches!(reason, EndReason::LaunchFailed(_)), "{reason:?}");
+            assert_eq!(found, kind);
+
+            // The Stop of another adapter says nothing about the failure of the current one.
+            let mut driver = Driver::attached(Restarts::NewAdapter);
+            let request = driver.request(1);
+            driver.send(asks(request.clone()));
+            driver.send(stop_read_of(7, after_end));
+            driver.fail(&request, "no such file");
+            assert_eq!(driver.over(IN_ORDER).1, EndKind::StartFailed);
         }
     }
 
