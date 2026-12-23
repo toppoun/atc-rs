@@ -85,7 +85,6 @@ impl SourceHold {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     fn begin(&self) -> Option<RunHoldGuard> {
         let mut state = self.lock();
         if state.active.is_some() {
@@ -113,7 +112,6 @@ impl SourceHold {
 /// Section 5 of INVARIANTS.md ("通常テストの開始の待機") lists what its owner has to keep.
 #[must_use = "dropping the guard ends the hold and discards the requests issued during it"]
 #[derive(Debug)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct RunHoldGuard(Option<SourceHold>);
 
 impl RunHoldGuard {
@@ -130,6 +128,128 @@ impl Drop for RunHoldGuard {
         if let Some(hold) = self.0.take() {
             hold.end(true);
         }
+    }
+}
+
+/// Holds back the normal tests of the source that is debugged, in whatever generation its
+/// contest has. A Refresh and Workspace Home end a generation while a session is still being
+/// ended, and the next generation can accept a save before anyone looks at it, so a new
+/// generation is held from its registration on.
+///
+/// Every run worker of a Workspace runtime tells it which generations accept runs, under the
+/// control lock of the worker. Only the owner of the debug session begins and ends holds.
+/// Locks are taken in this order: control of the worker, this, holds of a generation, hold.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DebugHolds(Arc<Mutex<DebugHoldState>>);
+
+#[derive(Debug, Default)]
+struct DebugHoldState {
+    generations: HashMap<RunScope, RunGeneration>,
+    held: Option<HeldSource>,
+}
+
+#[derive(Debug)]
+struct HeldSource {
+    contest_id: Arc<str>,
+    task_id: Arc<str>,
+    source: SourceName,
+    /// One of each generation since the hold began. Those of ended generations are kept too,
+    /// so that nothing ends before the release.
+    guards: Vec<RunHoldGuard>,
+}
+
+impl HeldSource {
+    fn new(target: &RunTarget, source: &SourceName) -> Self {
+        Self {
+            contest_id: target.scope.contest_id.clone(),
+            task_id: target.task_id.clone(),
+            source: source.clone(),
+            guards: Vec::new(),
+        }
+    }
+
+    fn is(&self, target: &RunTarget, source: &SourceName) -> bool {
+        self.contest_id == target.scope.contest_id
+            && self.task_id == target.task_id
+            && self.source.file_name() == source.file_name()
+    }
+
+    fn hold_in(&mut self, generation: &RunGeneration) {
+        let target = generation.scope().target(&self.task_id);
+        self.guards
+            .extend(generation.hold_samples(&target, &self.source));
+    }
+
+    fn release(self) {
+        self.guards.into_iter().for_each(RunHoldGuard::release);
+    }
+}
+
+impl DebugHolds {
+    fn lock(&self) -> std::sync::MutexGuard<'_, DebugHoldState> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Called before anyone can issue a request in `generation`.
+    pub(crate) fn registered(&self, generation: &RunGeneration) {
+        let mut state = self.lock();
+        if let Some(held) = &mut state.held
+            && *held.contest_id == *generation.scope().contest_id
+        {
+            held.hold_in(generation);
+        }
+        state
+            .generations
+            .insert(generation.scope().clone(), generation.clone());
+    }
+
+    /// `scope` accepts no more runs. A hold of it stays until the release.
+    pub(crate) fn retired(&self, scope: &RunScope) {
+        self.lock().generations.remove(scope);
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn is_registered(&self, scope: &RunScope) -> bool {
+        self.lock().generations.contains_key(scope)
+    }
+
+    /// Holds `source`, and then releases what was held before. The same source just stays
+    /// held. Changes nothing and returns `false` if the generation of `target` has ended.
+    #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn hold_only(&self, target: &RunTarget, source: &SourceName) -> bool {
+        let mut state = self.lock();
+        let DebugHoldState { generations, held } = &mut *state;
+        let Some(generation) = generations.get(&target.scope) else {
+            return false;
+        };
+        if !held.as_ref().is_some_and(|held| held.is(target, source)) {
+            let mut next = HeldSource::new(target, source);
+            next.hold_in(generation);
+            if let Some(previous) = held.replace(next) {
+                previous.release();
+            }
+        }
+        true
+    }
+
+    /// Lets the latest held test of every generation start. An exit that ends a generation has
+    /// to end it before this is called ("待機の所有者の条件" in INVARIANTS.md, section 5).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn release(&self) {
+        if let Some(held) = self.lock().held.take() {
+            held.release();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> Option<(String, String)> {
+        self.lock()
+            .held
+            .as_ref()
+            .map(|held| (held.contest_id.to_string(), held.source.file_name().into()))
     }
 }
 
@@ -318,7 +438,6 @@ impl RunGeneration {
     /// Holds back the normal tests of `source` until the guard ends. Saves and `r` are still
     /// admitted meanwhile and replace each other, so only the latest one runs afterwards. A
     /// test that the worker already selected is not stopped. `None` if a hold is in progress.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn hold_samples(
         &self,
         target: &RunTarget,

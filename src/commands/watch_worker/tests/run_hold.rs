@@ -487,3 +487,209 @@ fn consecutive_holds_abandon_only_their_own_tests() {
     bench.run_through(&save);
     bench.stop();
 }
+
+/// The holds of a debug session, which last through the generations of a contest.
+mod debug_holds {
+    use super::*;
+
+    impl Bench {
+        /// Registers the next generation of the contest, as a Refresh or Workspace Home does
+        /// after it ended the last one.
+        fn register_next(&mut self) {
+            (self.generation, self.results) = self.runs.register(&self.contest);
+            (self.app, self.messages) = Self::view(&self.contest, &self.generation, &self.results);
+        }
+
+        #[track_caller]
+        fn debug(&self, problem: usize) {
+            assert!(
+                self.runs
+                    .debug_holds()
+                    .hold_only(&self.target(problem), &Self::source(problem))
+            );
+        }
+
+        fn is_held(&self, problem: usize) -> bool {
+            self.saved(problem, Instant::now()).is_held()
+        }
+    }
+
+    #[test]
+    fn a_new_generation_is_held_from_its_registration_and_runs_only_the_latest_save() {
+        for renewals in [1, 3] {
+            let mut bench = Bench::new();
+            let holds = bench.runs.debug_holds();
+            bench.debug(D);
+            for _ in 0..renewals {
+                bench.test(D);
+                bench.runs.invalidate(bench.generation.scope());
+                bench.register_next();
+                assert!(bench.is_held(D) && !bench.is_held(E));
+            }
+            bench.test(D);
+            let latest = bench.test(D);
+            let other = bench.test(E);
+            bench.run_through(&other);
+            bench.runs.assert_none_started();
+            holds.release();
+            bench.run_through(&latest);
+            bench.runs.assert_none_started();
+            // Nothing is left of the hold.
+            bench.runs.invalidate(bench.generation.scope());
+            bench.register_next();
+            let next = bench.test(D);
+            bench.run_through(&next);
+            bench.stop();
+        }
+    }
+
+    #[test]
+    fn a_release_after_the_generation_ended_starts_nothing() {
+        let bench = Bench::new();
+        let holds = bench.runs.debug_holds();
+        bench.debug(D);
+        bench.test(D);
+        bench.runs.invalidate(bench.generation.scope());
+        assert!(!holds.is_registered(bench.generation.scope()));
+        assert!(bench.is_held(D), "a hold ends only with the release");
+        holds.release();
+        assert!(!bench.is_held(D));
+        bench.runs.assert_none_started();
+        bench.stop();
+    }
+
+    #[test]
+    fn a_hold_begins_only_for_a_generation_that_accepts_runs() {
+        let mut bench = Bench::new();
+        let holds = bench.runs.debug_holds();
+        assert!(holds.is_registered(bench.generation.scope()));
+        let ended = bench.target(D);
+        bench.runs.invalidate(bench.generation.scope());
+        assert!(!holds.hold_only(&ended, &Bench::source(D)));
+        assert_eq!(holds.held(), None);
+        bench.register_next();
+        assert!(!bench.is_held(D));
+
+        // A refused hold leaves the present one as it is.
+        bench.debug(E);
+        assert!(!holds.hold_only(&ended, &Bench::source(D)));
+        assert!(bench.is_held(E) && !bench.is_held(D));
+        holds.release();
+        bench.stop();
+    }
+
+    #[test]
+    fn a_hold_and_a_renewal_that_overlap_never_leave_a_generation_without_the_hold() {
+        let source = Bench::source(D);
+        for _ in 0..200 {
+            let holds = DebugHolds::default();
+            let [ended, next] = [0; 2].map(|_| RunGeneration::new("abc123"));
+            let target = ended.scope().target(&Bench::task(D));
+            holds.registered(&ended);
+            let (barrier, other) = (Arc::new(std::sync::Barrier::new(2)), holds.clone());
+            let renewal = std::thread::spawn({
+                let (barrier, next) = (barrier.clone(), next.clone());
+                move || {
+                    barrier.wait();
+                    other.retired(ended.scope());
+                    other.registered(&next);
+                }
+            });
+            barrier.wait();
+            let held = holds.hold_only(&target, &source);
+            renewal.join().unwrap();
+            let request =
+                next.samples_request(&Bench::task(D), source.clone(), false, Instant::now());
+            assert_eq!(request.is_held(), held);
+        }
+    }
+
+    #[test]
+    fn moving_the_hold_lets_only_the_previous_source_run() {
+        let bench = Bench::new();
+        let holds = bench.runs.debug_holds();
+        bench.debug(D);
+        let previous = bench.test(D);
+        // The same source stays held, without a gap.
+        bench.debug(D);
+        bench.runs.assert_none_started();
+        bench.debug(E);
+        bench.run_through(&previous);
+        let next = bench.test(E);
+        bench.runs.assert_none_started();
+        holds.release();
+        bench.run_through(&next);
+        bench.stop();
+    }
+
+    #[test]
+    fn a_hold_does_not_reach_another_contest_or_another_source_of_the_problem() {
+        let bench = Bench::new();
+        let holds = bench.runs.debug_holds();
+        bench.debug(D);
+        let mut contest = bench.contest.clone();
+        contest.contest_id = "abc124".into();
+        let (generation, _) = bench.runs.register(&contest);
+        let same_names =
+            generation.samples_request(&Bench::task(D), Bench::source(D), false, Instant::now());
+        assert!(!same_names.is_held());
+        let alternate = bench.generation.samples_request(
+            &Bench::task(D),
+            SourceName::fixture(&["D"], "D.2.cpp"),
+            false,
+            Instant::now(),
+        );
+        assert!(!alternate.is_held());
+        // The end of the other contest leaves the hold alone.
+        bench.runs.invalidate(generation.scope());
+        assert!(bench.is_held(D));
+        holds.release();
+        bench.stop();
+    }
+
+    #[test]
+    fn a_stopped_or_failed_worker_accepts_no_runs() {
+        for fails in [false, true] {
+            let generation = RunGeneration::new("abc123");
+            let holds = DebugHolds::default();
+            holds.registered(&generation);
+            let (messages, _messages) = mpsc::channel();
+            let contexts = RunWorker::fixture_contexts(generation.scope().clone(), messages);
+            let control = WorkerControl {
+                debug_holds: holds.clone(),
+                ..WorkerControl::new(contexts)
+            };
+            if fails {
+                report_worker_failure(&control, &io::Error::other("failed"));
+            } else {
+                control.begin_shutdown();
+            }
+            assert!(!holds.is_registered(generation.scope()));
+        }
+    }
+
+    #[test]
+    fn the_next_worker_of_the_runtime_registers_held_generations() {
+        let holds = DebugHolds::default();
+        let register = |worker: &RunWorker| {
+            let scope = RunScope::new("abc123");
+            let context =
+                RunContext::fixture(PathBuf::new(), scope, Vec::new(), RunnerConfig::default());
+            worker.register_retained(context).unwrap().0
+        };
+        let first = RunWorker::start_workspace_with(holds.clone()).unwrap();
+        let ended = register(&first);
+        let source = Bench::source(D);
+        assert!(holds.hold_only(&ended.scope().target(&Bench::task(D)), &source));
+        first.stop_and_join().unwrap();
+        assert!(!holds.is_registered(ended.scope()));
+
+        let second = RunWorker::start_workspace_with(holds.clone()).unwrap();
+        let next = register(&second);
+        let request = next.samples_request(&Bench::task(D), source, false, Instant::now());
+        assert!(holds.is_registered(next.scope()) && request.is_held());
+        holds.release();
+        assert!(!request.is_held());
+        second.stop_and_join().unwrap();
+    }
+}

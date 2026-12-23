@@ -32,7 +32,7 @@ use super::watch_worker::RunWorker;
 use super::workspace_watch::{WatchSlotRef, WorkspaceWatcher};
 use crate::tui::app::{PersistedUserInputState, UserInputState};
 use crate::tui::detail_analysis::DetailAnalysisWorker;
-use crate::tui::message::{Message, RunGeneration, RunResults};
+use crate::tui::message::{DebugHolds, Message, RunGeneration, RunResults};
 use crate::ui::Reporter;
 use crate::watcher;
 
@@ -555,6 +555,8 @@ struct WorkspaceRuntime<S = crate::tui::SubmissionHub> {
 #[derive(Default)]
 struct WorkspaceRuns {
     worker: OnceCell<Arc<RunWorker>>,
+    /// Kept when Workspace Home replaces the worker: the next one registers held generations.
+    debug_holds: DebugHolds,
     closed: Cell<bool>,
     // Keep the chosen mode through display switches and Refresh until Workspace Home.
     cross_contest: Cell<Option<bool>>,
@@ -577,7 +579,9 @@ impl WorkspaceRuns {
         if self.worker.get().is_none() {
             assert!(
                 self.worker
-                    .set(Arc::new(RunWorker::start_workspace()?))
+                    .set(Arc::new(RunWorker::start_workspace_with(
+                        self.debug_holds.clone()
+                    )?))
                     .is_ok()
             );
         }

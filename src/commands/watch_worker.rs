@@ -13,8 +13,8 @@ use std::time::Duration;
 use crate::attempt::AttemptOutcome;
 use crate::tui::message::WorkspaceSavePermit;
 use crate::tui::message::{
-    Message, RunGeneration, RunId, RunKind, RunRequest, RunResults, RunScope, RunTarget,
-    RunWorkerCommand,
+    DebugHolds, Message, RunGeneration, RunId, RunKind, RunRequest, RunResults, RunScope,
+    RunTarget, RunWorkerCommand,
 };
 use crate::tui::run_results::{RunResultRetention, RunResultStore};
 #[cfg(test)]
@@ -51,6 +51,8 @@ struct ScopeRetirement {
 struct WorkerControl {
     stopping: AtomicBool,
     lifecycle_gate: Mutex<RunContexts>,
+    /// Told under `lifecycle_gate` which generations accept runs.
+    debug_holds: DebugHolds,
 }
 
 impl WorkerControl {
@@ -58,6 +60,7 @@ impl WorkerControl {
         Self {
             stopping: AtomicBool::new(false),
             lifecycle_gate: Mutex::new(contexts),
+            debug_holds: DebugHolds::default(),
         }
     }
 
@@ -67,7 +70,8 @@ impl WorkerControl {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.stopping.store(true, Ordering::Release);
-        for entry in contexts.values() {
+        for (scope, entry) in &*contexts {
+            self.debug_holds.retired(scope);
             entry.results.invalidate();
         }
     }
@@ -96,8 +100,13 @@ enum RequestDrain {
 }
 
 impl RunWorker {
-    pub(super) fn start_workspace() -> io::Result<Self> {
-        Self::launch(RunContexts::new(), |entry, request, completion| {
+    /// `debug_holds` outlives this worker and is given to the next one of the runtime.
+    pub(super) fn start_workspace_with(debug_holds: DebugHolds) -> io::Result<Self> {
+        let control = WorkerControl {
+            debug_holds,
+            ..WorkerControl::new(RunContexts::new())
+        };
+        Self::launch_with(control, |entry, request, completion| {
             AttemptExecutor::spawn(
                 entry.context.clone(),
                 entry.results.clone(),
@@ -105,6 +114,11 @@ impl RunWorker {
                 completion,
             )
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn start_workspace() -> io::Result<Self> {
+        Self::start_workspace_with(DebugHolds::default())
     }
 
     #[cfg(test)]
@@ -152,8 +166,22 @@ impl RunWorker {
         )])
     }
 
+    #[cfg(test)]
     fn launch(
         contexts: RunContexts,
+        spawn_attempt: impl FnMut(
+            &RegisteredRun,
+            RunRequest,
+            Sender<AttemptCompletion>,
+        ) -> io::Result<ActiveAttempt>
+        + Send
+        + 'static,
+    ) -> io::Result<Self> {
+        Self::launch_with(WorkerControl::new(contexts), spawn_attempt)
+    }
+
+    fn launch_with(
+        control: WorkerControl,
         spawn_attempt: impl FnMut(
             &RegisteredRun,
             RunRequest,
@@ -165,7 +193,7 @@ impl RunWorker {
         let (command_tx, command_rx) = mpsc::channel();
         let (completion_tx, completion_rx) = mpsc::channel();
         let (retire_tx, retire_rx) = mpsc::channel();
-        let control = Arc::new(WorkerControl::new(contexts));
+        let control = Arc::new(control);
         let thread_control = Arc::clone(&control);
 
         let handle = thread::Builder::new()
@@ -273,6 +301,7 @@ impl RunWorker {
                     ));
                 }
                 let results = make_results(scope);
+                self.control.debug_holds.registered(&generation);
                 contexts.insert(
                     scope.clone(),
                     RegisteredRun {
@@ -298,6 +327,7 @@ impl RunWorker {
             .while_running(|contexts| {
                 for scope in &scopes {
                     if let Some(entry) = contexts.remove(scope) {
+                        self.control.debug_holds.retired(scope);
                         entry.results.invalidate();
                     }
                 }
@@ -318,6 +348,11 @@ impl RunWorker {
 
     pub(super) fn is_stopping(&self) -> bool {
         self.control.is_stopping()
+    }
+
+    #[cfg(test)]
+    pub(super) fn debug_holds(&self) -> DebugHolds {
+        self.control.debug_holds.clone()
     }
 
     fn join(&mut self) -> io::Result<()> {
@@ -861,7 +896,8 @@ fn retire_matching(scheduler: &mut RunScheduler, request: RunRequest) -> io::Res
 fn report_worker_failure(control: &WorkerControl, error: &io::Error) {
     control.while_running(|contexts| {
         control.stopping.store(true, Ordering::Release);
-        for entry in contexts.values() {
+        for (scope, entry) in &*contexts {
+            control.debug_holds.retired(scope);
             let _ = entry.results.send(Message::WorkerFailed(io::Error::new(
                 error.kind(),
                 error.to_string(),

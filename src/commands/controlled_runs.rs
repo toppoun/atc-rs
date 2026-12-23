@@ -14,8 +14,8 @@ use crate::language::Language;
 use crate::model::Contest;
 use crate::source_name::SourceName;
 use crate::tui::message::{
-    Message, RunGeneration, RunKind, RunRequest, RunResults, RunScope, RunWorkerCommand,
-    UserInputRunSnapshot, UserInputRunTarget,
+    DebugHolds, Message, RunGeneration, RunKind, RunRequest, RunResults, RunScope,
+    RunWorkerCommand, UserInputRunSnapshot, UserInputRunTarget,
 };
 
 const LIMIT: Duration = Duration::from_secs(8);
@@ -206,6 +206,10 @@ impl ControlledRuns {
 
     pub(super) fn worker(&self) -> Arc<RunWorker> {
         self.worker.clone()
+    }
+
+    pub(crate) fn debug_holds(&self) -> DebugHolds {
+        self.worker.debug_holds()
     }
 
     #[track_caller]
