@@ -19,6 +19,21 @@ changes, and preserve unrelated work. Do not commit, push, stash, reset, restore
 checkout, discard, or otherwise remove existing changes unless the user
 explicitly authorizes the action.
 
+## Commit messages
+
+- Write commit messages in Japanese. Keep the existing `type:` prefix, such as
+  `feat:` or `fix:`, in English.
+- Make the subject say what changes, in words the user can understand from the
+  log alone.
+- Write the body in plain Japanese that is clear months later without reading
+  the diff. Start with one or two sentences on what changed and whether the
+  behavior the user sees changes. Then list the main points, up to about five,
+  and the reason.
+- Describe behavior, not implementation. Mention function or type names only
+  when the reader needs them. Leave internal details to the code and docs.
+- Omit the body when the subject alone is enough.
+- Keep trailers such as `Co-Authored-By` unchanged.
+
 ## Task workflow in Notion
 
 Specifications, plans, progress, and decisions live in Notion task pages.
