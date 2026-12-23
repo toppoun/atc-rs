@@ -3795,6 +3795,7 @@ mod tests {
 
     #[path = "launcher_tests.rs"]
     mod launcher;
+    mod run_hold;
 
     fn run_scripted_bare_application(
         launch_root: &Path,
@@ -7890,6 +7891,7 @@ mod tests {
             .send(RunWorkerCommand::Run(RunRequest {
                 source_lifetime: Default::default(),
                 issued_at: std::time::Instant::now(),
+                hold: None,
                 run_id: 1,
                 target,
                 source: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),

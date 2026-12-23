@@ -3,7 +3,7 @@ use std::hash::{Hash, Hasher};
 use std::io;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -60,6 +60,86 @@ impl SourceRunLifetime {
         drop(retired);
         Some(started)
     }
+}
+
+/// Holds back the start of normal tests of one source, while a debug session uses it. All
+/// Samples requests of the source in one generation share this state, also those issued
+/// before a hold began.
+///
+/// Its lock is the innermost one: no other lock is taken while it is held.
+#[derive(Debug, Clone, Default)]
+struct SourceHold(Arc<Mutex<HoldState>>);
+
+#[derive(Debug, Default)]
+struct HoldState {
+    /// The hold in progress. Its mark is shared with the requests issued during it.
+    active: Option<Arc<AtomicBool>>,
+    /// The end of the last hold. A save detected before it can be admitted after it.
+    ended_at: Option<Instant>,
+}
+
+impl SourceHold {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HoldState> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn begin(&self) -> Option<RunHoldGuard> {
+        let mut state = self.lock();
+        if state.active.is_some() {
+            return None;
+        }
+        state.active = Some(Arc::default());
+        drop(state);
+        Some(RunHoldGuard(Some(self.clone())))
+    }
+
+    fn end(&self, abandon: bool) {
+        let mut state = self.lock();
+        if let Some(mark) = state.active.take() {
+            // Under the lock, so whoever sees the hold ended also sees the mark.
+            mark.store(abandon, Ordering::Release);
+        }
+        state.ended_at = Some(Instant::now());
+    }
+}
+
+/// Keeps the normal tests of one source from starting. `release` lets the latest one start.
+/// Dropping the guard instead ends the hold too, but discards the requests issued during it,
+/// so an owner that ends abnormally leaves neither a hold nor an old run behind.
+///
+/// Section 5 of INVARIANTS.md ("通常テストの開始の待機") lists what its owner has to keep.
+#[must_use = "dropping the guard ends the hold and discards the requests issued during it"]
+#[derive(Debug)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct RunHoldGuard(Option<SourceHold>);
+
+impl RunHoldGuard {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn release(mut self) {
+        if let Some(hold) = self.0.take() {
+            hold.end(false);
+        }
+    }
+}
+
+impl Drop for RunHoldGuard {
+    fn drop(&mut self) {
+        if let Some(hold) = self.0.take() {
+            hold.end(true);
+        }
+    }
+}
+
+/// The part of a Samples request in the holds of its source.
+#[derive(Debug, Clone)]
+pub(crate) struct RequestHold {
+    source: SourceHold,
+    /// The mark of the hold during which the request was issued. Holds before and after it
+    /// have their own marks, so abandoning one never affects requests of another.
+    issued_during: Option<Arc<AtomicBool>>,
 }
 
 impl PartialEq for GenerationToken {
@@ -120,6 +200,9 @@ struct RunGenerationState {
     next_run_id: AtomicU64,
     source_gates: Mutex<HashMap<String, UserInputRunStartGate>>,
     source_lifetimes: SourceRunLifetimes,
+    /// Kept until the generation ends, because the end of the last hold still matters to
+    /// saves that are admitted later. Bounded by the sources that were run.
+    source_holds: Mutex<HashMap<(Arc<str>, String), SourceHold>>,
 }
 
 impl RunGeneration {
@@ -143,6 +226,7 @@ impl RunGeneration {
                 next_run_id: AtomicU64::new(1),
                 source_gates: Mutex::default(),
                 source_lifetimes: Mutex::default(),
+                source_holds: Mutex::default(),
             }),
         }
     }
@@ -185,6 +269,14 @@ impl RunGeneration {
         issued_at: Instant,
     ) -> RunRequest {
         let target = self.scope.target(task_id);
+        let hold = matches!(kind, RunKind::Samples).then(|| {
+            let source = self.source_hold(&target, &source);
+            let issued_during = source.lock().active.clone();
+            RequestHold {
+                source,
+                issued_during,
+            }
+        });
         let mut lifetimes = self
             .state
             .source_lifetimes
@@ -207,9 +299,33 @@ impl RunGeneration {
             source,
             source_lifetime: SourceRunLifetime(lifetime),
             issued_at,
+            hold,
             debug,
             kind,
         }
+    }
+
+    fn source_hold(&self, target: &RunTarget, source: &SourceName) -> SourceHold {
+        self.state
+            .source_holds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry((target.task_id.clone(), source.file_name().to_owned()))
+            .or_default()
+            .clone()
+    }
+
+    /// Holds back the normal tests of `source` until the guard ends. Saves and `r` are still
+    /// admitted meanwhile and replace each other, so only the latest one runs afterwards. A
+    /// test that the worker already selected is not stopped. `None` if a hold is in progress.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn hold_samples(
+        &self,
+        target: &RunTarget,
+        source: &SourceName,
+    ) -> Option<RunHoldGuard> {
+        debug_assert_eq!(self.scope(), &target.scope);
+        self.source_hold(target, source).begin()
     }
 
     pub(crate) fn retire_source(&self, target: &RunTarget, source: &SourceName) -> bool {
@@ -293,13 +409,14 @@ pub struct RunRequest {
     pub(crate) source_lifetime: SourceRunLifetime,
     /// When the user asked for this run: the detection of the save, or the issue of any
     /// other request.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) issued_at: Instant,
+    /// Only Samples requests take part in holds.
+    pub(crate) hold: Option<RequestHold>,
     pub debug: bool,
     pub kind: RunKind,
 }
 
-// The time only orders requests. It is not part of their identity.
+// The time and the hold only decide when a request starts. They are not part of its identity.
 impl PartialEq for RunRequest {
     fn eq(&self, other: &Self) -> bool {
         self.run_id == other.run_id
@@ -320,6 +437,30 @@ impl RunRequest {
 
     pub(crate) fn language(&self) -> Language {
         self.source.language()
+    }
+
+    /// A hold of the source keeps this request from starting now.
+    pub(crate) fn is_held(&self) -> bool {
+        self.hold
+            .as_ref()
+            .is_some_and(|hold| hold.source.lock().active.is_some())
+    }
+
+    /// The source is held now, or this was asked for before its last hold ended. Such a
+    /// request must not stop what the user started on another problem after asking for it.
+    pub(crate) fn concerns_hold(&self) -> bool {
+        self.hold.as_ref().is_some_and(|hold| {
+            let state = hold.source.lock();
+            state.active.is_some() || state.ended_at.is_some_and(|ended| self.issued_at <= ended)
+        })
+    }
+
+    /// The hold during which this was issued ended without a release.
+    pub(crate) fn hold_abandoned(&self) -> bool {
+        self.hold
+            .as_ref()
+            .and_then(|hold| hold.issued_during.as_ref())
+            .is_some_and(|mark| mark.load(Ordering::Acquire))
     }
 }
 
@@ -735,6 +876,53 @@ mod user_input_start_gate_tests {
         // A second start of the old request after the change does not happen.
         assert!(!spawned(&gate, old, &name("D.2.cpp")));
         assert!(spawned(&gate, switched, &name("D.cpp")));
+    }
+}
+
+#[cfg(test)]
+mod source_hold_tests {
+    use super::*;
+
+    #[test]
+    fn requests_concern_a_hold_until_one_is_detected_after_its_end() {
+        let generation = RunGeneration::fixture(RunScope::fixture());
+        let source = SourceName::primary_fixture("A", Language::Cpp);
+        let target = RunTarget::fixture(0);
+        let samples = |detected_at| {
+            generation.samples_request(&target.task_id, source.clone(), false, detected_at)
+        };
+        let before = Instant::now();
+        assert!(!samples(before).concerns_hold(), "never held");
+
+        // Released without a request. Only saves detected until then still concern it.
+        generation.hold_samples(&target, &source).unwrap().release();
+        let late = samples(before);
+        assert!(late.concerns_hold() && !late.is_held() && !late.hold_abandoned());
+        let next = samples(Instant::now() + Duration::from_millis(1));
+        assert!(!next.concerns_hold());
+
+        // The end of an abandoned hold counts as well, and marks only its own requests.
+        let hold = generation.hold_samples(&target, &source).unwrap();
+        let during = samples(Instant::now());
+        assert!(next.is_held() && during.is_held());
+        drop(hold);
+        assert!(during.concerns_hold() && during.hold_abandoned() && !during.is_held());
+        assert!(!next.hold_abandoned() && !late.hold_abandoned());
+
+        let other = SourceName::fixture(&["A"], "A.2.cpp");
+        let _hold = generation.hold_samples(&target, &source).unwrap();
+        let alternate = generation.samples_request(&target.task_id, other, false, Instant::now());
+        assert!(!alternate.is_held() && !alternate.concerns_hold());
+        let stress = generation.request(
+            &target.task_id,
+            source.clone(),
+            false,
+            RunKind::Stress {
+                base_seed: 1,
+                count: None,
+            },
+        );
+        assert!(!stress.is_held() && !stress.concerns_hold());
     }
 }
 

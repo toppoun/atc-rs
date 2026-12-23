@@ -9,6 +9,38 @@ pub(super) enum RequestArrival {
     Accepted { cancel_active: bool },
 }
 
+/// How an arriving request treats the work of other problems. Decided once per arrival, so
+/// what is displayed as cancelled is what the scheduler cancels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ArrivalOrder {
+    /// The latest request goes first and preempts everything else.
+    Preempt,
+    /// A normal test whose source is held, or was held when the test was asked for. It
+    /// cannot start before the hold ends, or arrives late because of it.
+    AfterHold,
+}
+
+impl ArrivalOrder {
+    /// Whether `other`, active or in the foreground, goes on when `request` arrives.
+    fn keeps(self, request: &RunRequest, other: &RunRequest) -> bool {
+        self == Self::AfterHold
+            && other.target != request.target
+            && (other.kind.preserve_on_preemption() || other.issued_at >= request.issued_at)
+    }
+
+    /// Whether `other` is a Stress or User Input that `request` waits behind.
+    fn yields(self, request: &RunRequest, other: &RunRequest) -> bool {
+        !other.kind.preserve_on_preemption() && self.keeps(request, other)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartState {
+    Ready,
+    Held,
+    Retired,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StressCancellation {
     Ignored,
@@ -102,7 +134,40 @@ impl RunScheduler {
         discarded
     }
 
+    pub(super) fn arrival_order(request: &RunRequest) -> ArrivalOrder {
+        if request.concerns_hold() {
+            ArrivalOrder::AfterHold
+        } else {
+            ArrivalOrder::Preempt
+        }
+    }
+
+    /// The Stress and User Input runs that `request_arrived_in` ends if it accepts `request`.
+    /// They are never queued again, unlike a preempted Samples run.
+    pub(super) fn displaced_by(
+        &self,
+        request: &RunRequest,
+        order: ArrivalOrder,
+    ) -> Vec<RunRequest> {
+        self.foreground
+            .iter()
+            .chain(self.active.as_ref().map(|active| &active.request))
+            .filter(|other| !other.kind.preserve_on_preemption() && !order.keeps(request, other))
+            .cloned()
+            .collect()
+    }
+
+    #[cfg(test)]
     pub(super) fn request_arrived(&mut self, request: RunRequest) -> RequestArrival {
+        let order = Self::arrival_order(&request);
+        self.request_arrived_in(request, order)
+    }
+
+    pub(super) fn request_arrived_in(
+        &mut self,
+        request: RunRequest,
+        order: ArrivalOrder,
+    ) -> RequestArrival {
         if self.request_retired(&request)
             || matches!(&request.kind, RunKind::UserInput(snapshot)
                 if !snapshot.start_gate.is_current(snapshot.source_revision, &request.source))
@@ -118,7 +183,24 @@ impl RunScheduler {
             .insert(request.target.clone(), request.run_id);
         self.remove_pending_problem(&request.target);
 
-        if let Some(previous_foreground) = self.foreground.take()
+        let waits_behind = self
+            .foreground
+            .iter()
+            .chain(
+                self.active
+                    .as_ref()
+                    .filter(|active| !active.cancel_requested)
+                    .map(|active| &active.request),
+            )
+            .any(|other| order.yields(&request, other));
+        if waits_behind {
+            // The foreground keeps its place, unless this request replaces or ends it.
+            if self.foreground.as_ref().is_some_and(|foreground| {
+                foreground.target == request.target || !order.keeps(&request, foreground)
+            }) {
+                self.foreground = None;
+            }
+        } else if let Some(previous_foreground) = self.foreground.take()
             && previous_foreground.target != request.target
             && previous_foreground.kind.preserve_on_preemption()
         {
@@ -130,7 +212,7 @@ impl RunScheduler {
                 active.logical_state = ActiveLogicalState::Obsolete;
             }
 
-            if active.cancel_requested {
+            if active.cancel_requested || order.keeps(&request, &active.request) {
                 false
             } else {
                 active.cancel_requested = true;
@@ -140,7 +222,11 @@ impl RunScheduler {
             false
         };
 
-        self.foreground = Some(request);
+        if waits_behind {
+            self.pending.push_back(request);
+        } else {
+            self.foreground = Some(request);
+        }
         debug_assert!(self.invariants_hold());
 
         RequestArrival::Accepted { cancel_active }
@@ -172,10 +258,41 @@ impl RunScheduler {
 
     fn request_retired(&self, request: &RunRequest) -> bool {
         request.source_lifetime.is_retired()
+            || request.hold_abandoned()
             || matches!(&request.kind, RunKind::UserInput(snapshot)
             if snapshot.start_gate.is_retired(snapshot.source_revision)
                 || self.retired_user_input_revisions.get(&request.target)
                     .is_some_and(|minimum| snapshot.source_revision < *minimum))
+    }
+
+    fn start_state(&self, request: &RunRequest) -> StartState {
+        // The hold first: once it is seen ended, a mark left by its end is seen as well.
+        let held = request.is_held();
+        if self.request_retired(request) {
+            StartState::Retired
+        } else if held {
+            StartState::Held
+        } else {
+            StartState::Ready
+        }
+    }
+
+    /// Takes out the waiting requests of holds that ended without a release.
+    pub(super) fn take_abandoned(&mut self) -> Vec<RunRequest> {
+        let mut abandoned: Vec<_> = self
+            .foreground
+            .take_if(|request| request.hold_abandoned())
+            .into_iter()
+            .collect();
+        self.pending.retain(|request| {
+            let discard = request.hold_abandoned();
+            if discard {
+                abandoned.push(request.clone());
+            }
+            !discard
+        });
+        debug_assert!(self.invariants_hold());
+        abandoned
     }
 
     pub(super) fn discard_removed_source(&mut self, target: &RunTarget, source: &SourceName) {
@@ -245,16 +362,7 @@ impl RunScheduler {
             return None;
         }
 
-        let request = loop {
-            let request = self
-                .foreground
-                .take()
-                .or_else(|| self.pending.pop_front())?;
-            if !self.request_retired(&request) {
-                break request;
-            }
-            retired(&request);
-        };
+        let request = self.take_startable(&mut retired)?;
 
         debug_assert_eq!(self.latest_seen.get(&request.target), Some(&request.run_id));
 
@@ -266,6 +374,29 @@ impl RunScheduler {
         debug_assert!(self.invariants_hold());
 
         Some(request)
+    }
+
+    /// The foreground, then the queue in its order. Held requests keep their places.
+    fn take_startable(&mut self, retired: &mut impl FnMut(&RunRequest)) -> Option<RunRequest> {
+        if let Some(request) = self.foreground.take() {
+            match self.start_state(&request) {
+                StartState::Ready => return Some(request),
+                StartState::Held => self.foreground = Some(request),
+                StartState::Retired => retired(&request),
+            }
+        }
+        let mut position = 0;
+        while let Some(request) = self.pending.get(position) {
+            match self.start_state(request) {
+                StartState::Ready => return self.pending.remove(position),
+                StartState::Held => position += 1,
+                StartState::Retired => {
+                    retired(request);
+                    self.pending.remove(position);
+                }
+            }
+        }
+        None
     }
 
     pub(super) fn retire_active(&mut self) -> Option<RetiredActive> {
@@ -288,7 +419,7 @@ impl RunScheduler {
         let request = retired.request;
 
         if !retired.requeue_eligible
-            || request.source_lifetime.is_retired()
+            || self.request_retired(&request)
             || self.latest_seen.get(&request.target) != Some(&request.run_id)
             || self.has_logical_request_for(&request.target)
         {
@@ -380,6 +511,8 @@ impl RunScheduler {
 
 #[cfg(test)]
 mod tests {
+    mod run_hold;
+
     use super::*;
     use crate::language::Language;
     use crate::tui::message::RunKind;
@@ -388,6 +521,7 @@ mod tests {
         RunRequest {
             source_lifetime: Default::default(),
             issued_at: std::time::Instant::now(),
+            hold: None,
             run_id,
             target: RunTarget::fixture(problem),
             source: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),
@@ -820,6 +954,7 @@ mod tests {
         let duplicate = RunRequest {
             source_lifetime: Default::default(),
             issued_at: std::time::Instant::now(),
+            hold: None,
             run_id: 3,
             target: RunTarget::fixture(0),
             source: crate::source_name::SourceName::primary_fixture("A", Language::Python),
@@ -1101,6 +1236,7 @@ mod tests {
         let python_debug = RunRequest {
             source_lifetime: Default::default(),
             issued_at: std::time::Instant::now(),
+            hold: None,
             run_id: 1,
             target: RunTarget::fixture(0),
             source: crate::source_name::SourceName::primary_fixture("A", Language::Python),

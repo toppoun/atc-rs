@@ -431,6 +431,15 @@ fn scheduler_loop_inner(
             return Ok(());
         }
 
+        let abandoned = scheduler.take_abandoned();
+        if !abandoned.is_empty() {
+            control.while_running(|contexts| {
+                for request in &abandoned {
+                    cancel_result(contexts, request);
+                }
+            });
+        }
+
         if active.is_none() {
             let spawned = control.while_running(|contexts| {
                 let next = scheduler
@@ -553,13 +562,6 @@ fn process_command(
             let Some(sample_count) = entry.context.sample_count(&request.target.task_id) else {
                 return entry.results.rejected(&request, None);
             };
-            let previous_foreground = scheduler
-                .foreground_request()
-                .filter(|request| !request.kind.preserve_on_preemption())
-                .cloned();
-            let previous_active = scheduler
-                .active_request()
-                .filter(|request| !request.kind.preserve_on_preemption());
             if let Some(active) = active {
                 ensure_identity(scheduler, active)?;
             } else if scheduler.active_request().is_some() {
@@ -567,33 +569,29 @@ fn process_command(
                     "logical active request has no physical attempt",
                 ));
             }
-            let displaced = [previous_foreground.as_ref(), previous_active.as_ref()];
+            let order = RunScheduler::arrival_order(&request);
+            let displaced = scheduler.displaced_by(&request, order);
             let mut rejection = None;
-            let accepted = entry.results.admit(
-                &request,
-                sample_count,
-                displaced.into_iter().flatten(),
-                || {
-                    if entry.context.is_stale() {
-                        rejection = Some(
-                            "contest data or Workspace route changed; reopen the contest and retry"
-                                .into(),
-                        );
-                        return false;
-                    }
-                    let RequestArrival::Accepted { cancel_active } =
-                        scheduler.request_arrived(request.clone())
-                    else {
-                        return false;
-                    };
-                    if cancel_active {
-                        active
-                            .expect("active attempt identity was verified")
-                            .request_cancel();
-                    }
-                    true
-                },
-            );
+            let accepted = entry.results.admit(&request, sample_count, &displaced, || {
+                if entry.context.is_stale() {
+                    rejection = Some(
+                        "contest data or Workspace route changed; reopen the contest and retry"
+                            .into(),
+                    );
+                    return false;
+                }
+                let RequestArrival::Accepted { cancel_active } =
+                    scheduler.request_arrived_in(request.clone(), order)
+                else {
+                    return false;
+                };
+                if cancel_active {
+                    active
+                        .expect("active attempt identity was verified")
+                        .request_cancel();
+                }
+                true
+            });
             if !accepted {
                 entry.results.rejected(&request, rejection)?;
             }
@@ -875,6 +873,8 @@ fn report_worker_failure(control: &WorkerControl, error: &io::Error) {
 
 #[cfg(test)]
 mod tests {
+    mod run_hold;
+
     use super::*;
     use crate::attempt::{AttemptCancellation, clean_cancellation_io_error, run_attempt};
     use crate::commands::attempt_executor::spawn_with;
@@ -1016,6 +1016,7 @@ mod tests {
         RunRequest {
             source_lifetime: Default::default(),
             issued_at: std::time::Instant::now(),
+            hold: None,
             run_id,
             target: RunTarget::fixture(problem),
             source: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),
@@ -3229,6 +3230,7 @@ mod tests {
             let request = RunRequest {
                 source_lifetime: Default::default(),
                 issued_at: std::time::Instant::now(),
+                hold: None,
                 run_id,
                 target: scopes[((run_id as usize) / 3) % scopes.len()]
                     .target(&format!("task_{problem}")),
@@ -3249,6 +3251,7 @@ mod tests {
         let sentinel = RunRequest {
             source_lifetime: Default::default(),
             issued_at: std::time::Instant::now(),
+            hold: None,
             run_id: 1_002,
             target: RunTarget::fixture(3),
             source: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),

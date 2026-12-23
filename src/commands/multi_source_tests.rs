@@ -86,6 +86,7 @@ fn request(problems: &[Problem], name: SourceName, kind: RunKind) -> RunRequest 
     RunRequest {
         source_lifetime: Default::default(),
         issued_at: std::time::Instant::now(),
+        hold: None,
         run_id: 1,
         target: RunScope::fixture().target(task),
         source: name,
