@@ -183,6 +183,43 @@ pub(crate) struct StartRequest {
     pub(crate) runner: RunnerConfig,
 }
 
+/// What a session debugs, as it was fixed when the session was prepared: nothing that is saved or
+/// fetched later changes it. See [`SessionHandle::case`](super::SessionHandle::case).
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct DebugCase {
+    /// What every run of the session reads.
+    pub(crate) input: String,
+    /// The expected output of the sample, read together with the input.
+    pub(crate) expected: String,
+    pub(crate) source: PathBuf,
+    /// Of the source that the program was built from.
+    pub(crate) source_sha256: String,
+}
+
+/// Samples can be long and are nobody's business in a message: only how long they are is shown.
+impl fmt::Debug for DebugCase {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("DebugCase")
+            .field("input", &format_args!("{} bytes", self.input.len()))
+            .field("expected", &format_args!("{} bytes", self.expected.len()))
+            .field("source", &self.source)
+            .field("source_sha256", &self.source_sha256)
+            .finish()
+    }
+}
+
+/// How the source is now, compared with the one that the program was built from. Only its content
+/// counts, and only that of this one file: changed headers are not noticed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SourceState {
+    Same,
+    Changed,
+    Missing,
+    /// It cannot be told, with the reason.
+    Unreadable(String),
+}
+
 /// One output stream of the debugged program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Stream {
@@ -797,6 +834,19 @@ mod tests {
         let mut snapshot = folded(&running[..3]);
         snapshot.apply(&Event::Expired { generation: ONE });
         assert_eq!((snapshot.phase, snapshot.run), (Phase::BetweenRuns, None));
+    }
+
+    #[test]
+    fn a_case_shows_no_text_of_the_sample() {
+        let case = DebugCase {
+            input: "secret input".into(),
+            expected: "secret".into(),
+            source: "A.cpp".into(),
+            source_sha256: "abc".into(),
+        };
+        let shown = format!("{case:?}");
+        assert!(!shown.contains("secret"), "{shown}");
+        assert!(shown.contains("12 bytes") && shown.contains("6 bytes"));
     }
 
     #[test]

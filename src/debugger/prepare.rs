@@ -8,11 +8,11 @@ use aws_lc_rs::digest;
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use super::store::SessionDir;
-use super::types::{DebugTarget, DebuggerError, StartRequest};
+use super::types::{DebugCase, DebugTarget, DebuggerError, SourceState, StartRequest};
 use crate::language::Language;
 use crate::source_name::parse_source_name;
 use crate::workspace::{self, ContestTaskSnapshot, SourceFileCheck};
@@ -22,7 +22,7 @@ mod cpp;
 #[cfg(windows)]
 pub(super) use cpp::PROGRAM;
 
-/// A checked request. Reading it again later gives the same input.
+/// A checked request. Reading it again later gives the same input and expected output.
 #[derive(Debug)]
 pub(super) struct Resolved {
     /// The contest directory without links, and the source in it. Debug information and the
@@ -30,6 +30,7 @@ pub(super) struct Resolved {
     pub(super) contest_directory: PathBuf,
     pub(super) source: PathBuf,
     input: String,
+    expected: String,
     metadata: ContestTaskSnapshot,
 }
 
@@ -37,6 +38,16 @@ impl Resolved {
     /// Fails if the contest's metadata is no longer what the input was read under.
     pub(super) fn revalidate(&self) -> io::Result<()> {
         self.metadata.revalidate(&self.contest_directory)
+    }
+
+    /// What the session debugs, with the source that its program was built from.
+    pub(super) fn case(&self, source_sha256: String) -> DebugCase {
+        DebugCase {
+            input: self.input.clone(),
+            expected: self.expected.clone(),
+            source: self.source.clone(),
+            source_sha256,
+        }
     }
 }
 
@@ -48,7 +59,7 @@ pub(super) fn resolve(request: &StartRequest) -> Result<Resolved, DebuggerError>
     let (samples, metadata) =
         workspace::load_test_samples(&contest_directory, &target.contest_id, &target.problem)?;
     let count = samples.len();
-    let input = samples
+    let sample = samples
         .into_iter()
         .nth(request.sample.get() - 1)
         .ok_or_else(|| {
@@ -59,12 +70,12 @@ pub(super) fn resolve(request: &StartRequest) -> Result<Resolved, DebuggerError>
                     target.problem.index, request.sample
                 ),
             })
-        })?
-        .input;
+        })?;
     Ok(Resolved {
         contest_directory,
         source,
-        input,
+        input: sample.input,
+        expected: sample.output,
         metadata,
     })
 }
@@ -195,6 +206,19 @@ pub(super) fn check_unchanged(source: &Path, expected: &str) -> Result<(), Strin
     }
 }
 
+/// The same comparison as [`check_unchanged`], for a front end that asks at any time.
+pub(super) fn compare_source(source: &Path, expected: &str) -> SourceState {
+    match sha256(source) {
+        Ok(found) if found == expected => SourceState::Same,
+        Ok(_) => SourceState::Changed,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => SourceState::Missing,
+        Err(error) => SourceState::Unreadable(error.to_string()),
+    }
+}
+
+/// How much of a source is read at once.
+const CHUNK: usize = 64 * 1024;
+
 fn sha256(source: &Path) -> io::Result<String> {
     // The name can have come to mean something that cannot be read to its end.
     if !fs::metadata(source)?.is_file() {
@@ -203,7 +227,18 @@ fn sha256(source: &Path) -> io::Result<String> {
             "not a regular file",
         ));
     }
-    let hash = digest::digest(&digest::SHA256, &fs::read(source)?);
+    let mut file = fs::File::open(source)?;
+    let mut context = digest::Context::new(&digest::SHA256);
+    let mut chunk = vec![0; CHUNK];
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(length) => context.update(&chunk[..length]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let hash = context.finish();
     let mut text = String::with_capacity(2 * hash.as_ref().len());
     for byte in hash.as_ref() {
         write!(text, "{byte:02x}").expect("a string can be written to");
@@ -361,10 +396,13 @@ pub(super) mod tests {
         let sample = destination.join("tests").join("A").join("sample-2.in");
         let expected = fs::read(&sample).unwrap();
         assert_eq!(resolved.input.as_bytes(), expected);
+        let output = sample.with_extension("out");
+        let expected_output = fs::read_to_string(&output).unwrap();
 
         let store = Store::open_at(&temp.path().join("state"), &["atc", "debugger"]).unwrap();
         let directory = SessionDir::create(&store.sessions, &SessionId::random().unwrap()).unwrap();
         fs::write(&sample, "changed\n").unwrap();
+        fs::write(&output, "changed too\n").unwrap();
         directory
             .root
             .create_file(SessionDir::INPUT, resolved.input.as_bytes())
@@ -372,6 +410,13 @@ pub(super) mod tests {
         assert_eq!(
             fs::read(directory.root.file(SessionDir::INPUT)).unwrap(),
             expected
+        );
+        let case = resolved.case("hash".into());
+        assert_eq!(case.input.as_bytes(), expected);
+        assert_eq!(case.expected, expected_output);
+        assert_eq!(
+            (case.source, case.source_sha256.as_str()),
+            (resolved.source.clone(), "hash")
         );
         // The metadata itself is checked again before the request is published.
         resolved.revalidate().unwrap();
@@ -403,6 +448,46 @@ pub(super) mod tests {
         assert!(check_unchanged(&source, &built).is_err());
         fs::create_dir(&source).unwrap();
         assert!(check_unchanged(&source, &built).is_err());
+    }
+
+    #[test]
+    fn a_source_is_the_same_changed_missing_or_unreadable() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("A.cpp");
+        fs::write(&source, "abc").unwrap();
+        let built = sha256(&source).unwrap();
+        assert_eq!(compare_source(&source, &built), SourceState::Same);
+        fs::write(&source, "abd").unwrap();
+        assert_eq!(compare_source(&source, &built), SourceState::Changed);
+        fs::write(&source, "abc").unwrap();
+        assert_eq!(compare_source(&source, &built), SourceState::Same);
+        fs::remove_file(&source).unwrap();
+        assert_eq!(compare_source(&source, &built), SourceState::Missing);
+        fs::create_dir(&source).unwrap();
+        assert_eq!(
+            compare_source(&source, &built),
+            SourceState::Unreadable("not a regular file".into())
+        );
+    }
+
+    /// A source is read in parts, and every part counts.
+    #[test]
+    fn the_hash_of_a_source_does_not_depend_on_how_it_is_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("A.cpp");
+        for length in [0, 1, CHUNK - 1, CHUNK, CHUNK + 1, 2 * CHUNK, 3 * CHUNK + 7] {
+            let content = (0..length)
+                .map(|index| u8::try_from(index % 251).unwrap())
+                .collect::<Vec<_>>();
+            fs::write(&source, &content).unwrap();
+            let whole = digest::digest(&digest::SHA256, &content);
+            let expected = whole
+                .as_ref()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            assert_eq!(sha256(&source).unwrap(), expected, "{length}");
+        }
     }
 
     /// Tools get the contest and the source without the prefix of a canonical path, and a contest

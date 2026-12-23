@@ -14,11 +14,12 @@ use crate::debugger::bridge::{
     AdapterEnd, AdapterProcess, AdapterResult, AdapterStarted, EditorEvent, EditorNotice, Go, LOST,
     Left, Lost, REQUEST, Ready, Request, STOP, StopCause,
 };
-use crate::debugger::owner::{Launch, SessionHandle};
-use crate::debugger::platform::host::HostResult;
+use crate::debugger::owner::{Comparison, Launch, Prepared, SessionHandle, spawn, tests_support};
+use crate::debugger::platform::host::{HostProof, HostResult};
 use crate::debugger::platform::test_support::{Helper, Member, hiding, idle_program, quiet};
 use crate::debugger::platform::{Debugged, Observed, job_name, observe, pipe_name, restrict};
 use crate::debugger::session::Limits;
+use crate::debugger::types::SourceState;
 use serde::Serialize;
 use serde_json::json;
 use std::ffi::OsString;
@@ -147,6 +148,16 @@ impl Fixture {
     fn with(limits: Limits, account: Account) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path().join("state");
+        Self::made(temp, base, limits, account)
+    }
+
+    /// In the state directory `base`, which another session used before.
+    fn in_state(base: &Path, limits: Limits) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        Self::made(temp, base.to_path_buf(), limits, standard())
+    }
+
+    fn made(temp: tempfile::TempDir, base: PathBuf, limits: Limits, account: Account) -> Self {
         let work = temp.path().join("work");
         std::fs::create_dir(&work).unwrap();
         let store = store(&base);
@@ -399,6 +410,39 @@ impl Host {
             account: fixture.account.clone(),
             boot: boot_session().unwrap(),
             proof: None,
+        };
+        fixture
+            .files()
+            .adapters
+            .publish(&numbered(self.adapter.0, "result"), &result)
+            .unwrap();
+        self.vanish();
+    }
+
+    /// The same once it proved the end of the job, whose program has ended.
+    fn end_with_proof(mut self, fixture: &Fixture) {
+        let result = HostResult {
+            result: AdapterResult {
+                nonce: self.nonce.clone(),
+                end: AdapterEnd::Stopped {
+                    cause: StopCause::OwnerGone,
+                },
+                left: Left {
+                    reclaimed: true,
+                    ..Left::default()
+                },
+            },
+            session: fixture.id.clone(),
+            adapter: self.adapter,
+            job: Some(job_name(&fixture.id, self.adapter)),
+            generation: Some(ExecutionGeneration::FIRST),
+            account: fixture.account.clone(),
+            boot: boot_session().unwrap(),
+            proof: Some(HostProof {
+                members: 1,
+                support: Support::Standard,
+                in_time: false,
+            }),
         };
         fixture
             .files()
@@ -690,6 +734,51 @@ fn restarts_get_jobs_and_streams_of_their_own_and_every_job_is_proved() {
     assert_eq!(completion.reclaim, Reclaim::Reclaimed);
     assert!(program.has_ended());
     fixture.assert_everything_is_removed();
+}
+
+/// The case is there from the publication on, also after the end, and a comparison that never ends
+/// holds up neither the end nor the drop of the handle.
+#[test]
+fn a_published_session_has_its_case_and_compares_one_at_a_time() {
+    let fixture = Fixture::new(limits());
+    assert_eq!(tests_support::published(&fixture.handle), Ok(Vec::new()));
+    tests_support::compares_one_at_a_time(&fixture.handle);
+    let (keep, blocked) = mpsc::channel::<()>();
+    let comparison = fixture.handle.compare_with(move |_| {
+        let _ = blocked.recv();
+        SourceState::Same
+    });
+    assert!(matches!(comparison, Comparison::Started(_)));
+    fixture.handle.end_handle().end();
+    assert_eq!(fixture.completion().reason, EndReason::Requested);
+    assert!(fixture.handle.case().is_some());
+    drop(fixture);
+    drop(keep);
+}
+
+/// Two sessions of one state directory have the same generation numbers, but nothing of one is
+/// told through the handle of the other.
+#[test]
+fn the_output_of_an_earlier_session_is_not_taken_for_that_of_the_next_one() {
+    let _quiet = quiet();
+    let temp = tempfile::tempdir().unwrap();
+    let mut fixtures = Vec::new();
+    for text in ["first", "second"] {
+        let mut fixture = Fixture::in_state(&temp.path().join("state"), limits());
+        fixture.claim();
+        let mut host = fixture.host(1);
+        assert_eq!(fixture.output(1, Stream::Stdout), None, "{text}");
+        let mut program = fixture.run(&mut host, 1);
+        program.write(Stream::Stdout, text);
+        fixture.wait_for_output(1, Stream::Stdout, format!("{text}\n").as_bytes());
+        fixture.notice(1, EditorEvent::Disconnecting);
+        host.end(&fixture, AdapterEnd::Exited { code: 0 });
+        assert_eq!(fixture.completion().reclaim, Reclaim::Reclaimed);
+        fixtures.push(fixture);
+    }
+    for (fixture, text) in fixtures.iter().zip(["first\n", "second\n"]) {
+        assert_eq!(fixture.output(1, Stream::Stdout).unwrap(), text.as_bytes());
+    }
 }
 
 /// A Stop that the editor carries out, and an end without the editor.
@@ -1352,6 +1441,104 @@ fn a_member_that_hides_and_does_not_end_keeps_the_session_unconfirmed() {
     fixture.assert_kept();
     assert!(!fixture.files().root.contains("reclaimed.json").unwrap());
     debugged.let_end();
+}
+
+/// The names and the content of the files of a session that nobody writes to any more.
+fn contents(directory: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut directories = vec![directory.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                directories.push(path);
+            } else {
+                // A lock that is held cannot be read, and it has no content.
+                let content = std::fs::read(&path).unwrap_or_default();
+                found.insert(path, content);
+            }
+        }
+    }
+    found
+}
+
+/// While the end of a session is not confirmed, a start through the handle is refused and leaves
+/// the files of that session alone. Once its host proved the end, the next start works.
+#[test]
+fn a_start_after_an_unconfirmed_end_waits_for_the_confirmation() {
+    let _quiet = quiet();
+    let fixture = Fixture::new(limits());
+    fixture.claim();
+    let mut host = fixture.host(1);
+    let program = fixture.run(&mut host, 1);
+    fixture.handle.end_handle().force();
+    // The host stays, and may still start something as far as the owner can tell.
+    let completion = fixture.completion();
+    assert!(
+        matches!(completion.reclaim, Reclaim::Unconfirmed { .. }),
+        "{completion:?}"
+    );
+    assert!(program.has_ended());
+    fixture.assert_kept();
+
+    let start = || {
+        let base = fixture.base.clone();
+        spawn(
+            tests_support::request(),
+            None,
+            limits(),
+            move |_, preparation| {
+                let contest = tempfile::tempdir().unwrap();
+                let store = store(&base);
+                let (id, directory, locks) = begin(
+                    &store,
+                    &standard(),
+                    Duration::ZERO,
+                    &|| preparation.is_cancelled(),
+                    &mut |_| {},
+                )
+                .map_err(crate::debugger::owner::Unprepared::nothing)?;
+                prepare_files(&store, &id, &directory, contest.path());
+                Ok(Prepared {
+                    launch: Launch {
+                        adapter: AdapterKind::Gdb,
+                        files: HeldFiles::open(&directory).unwrap(),
+                    },
+                    windows: State::new(&directory).unwrap(),
+                    store,
+                    id,
+                    directory,
+                    locks,
+                    case: tests_support::case(),
+                })
+            },
+        )
+        .unwrap()
+    };
+    let kept = fixture.store().sessions.file(fixture.id.as_str());
+    let before = contents(&kept);
+    assert!(!before.is_empty());
+    let refused = start();
+    let error = tests_support::published(&refused).unwrap_err();
+    assert!(
+        matches!(&error, DebuggerError::Busy(message) if message.contains("has not ended yet")),
+        "{error:?}"
+    );
+    tests_support::has_no_case(&refused);
+    assert_eq!(contents(&kept), before);
+
+    host.end_with_proof(&fixture);
+    let next = start();
+    assert_eq!(tests_support::published(&next), Ok(Vec::new()));
+    assert!(!kept.exists(), "the confirmed session stayed");
+    next.end_handle().end();
+    let completion = until("the end of the next session", || {
+        match next.next_event(Duration::from_millis(10)) {
+            Some(Event::Completed(completion)) => Some(completion),
+            _ => None,
+        }
+    });
+    assert_eq!(completion.reclaim, Reclaim::Reclaimed);
 }
 
 // ---------------------------------------------------------------------------------------------

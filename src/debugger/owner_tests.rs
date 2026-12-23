@@ -2305,6 +2305,7 @@ fn start_returns_at_once_and_an_end_cancels_the_preparation() {
             (1, Phase::Preparing(PrepareStep::Checking)),
             "{how}"
         );
+        tests_support::has_no_case(&handle);
         let ended = Instant::now();
         match how {
             "end" => handle.end_handle().end(),
@@ -2386,6 +2387,7 @@ fn an_end_on_either_side_of_the_publication_is_not_lost() {
                     directory,
                     locks,
                     launch,
+                    case: tests_support::case(),
                 })
             },
         )
@@ -2465,6 +2467,7 @@ fn a_failed_preparation_removes_what_it_made_or_says_what_is_left() {
         let events = follow_to_the_end(&handle);
         let completion = completed(&events);
         assert_eq!(completion.reason, EndReason::NotPrepared(build.clone()));
+        tests_support::has_no_case(&handle);
         assert!(!events.contains(&Event::Published));
         let store = store(&base);
         match &completion.reclaim {
@@ -2556,6 +2559,7 @@ fn starts_at_the_same_time_through_the_handle_make_one_session() {
                         directory,
                         locks,
                         launch,
+                        case: tests_support::case(),
                     })
                 },
             )
@@ -2615,6 +2619,156 @@ fn an_old_end_handle_never_reaches_the_next_session() {
     std::thread::sleep(10 * POLL);
     assert_eq!(second.handle.next_event(Duration::ZERO), None);
     assert_eq!(second.handle.snapshot().phase, Phase::StartingDebugger);
+}
+
+/// The case is there from the publication on, also after the end, and a comparison that never ends
+/// holds up neither the end nor the drop of the handle.
+#[test]
+fn a_published_session_has_its_case_and_compares_one_at_a_time() {
+    let fixture = Fixture::new(limits());
+    assert_eq!(tests_support::published(&fixture.handle), Ok(Vec::new()));
+    tests_support::compares_one_at_a_time(&fixture.handle);
+    let (keep, blocked) = mpsc::channel::<()>();
+    let comparison = fixture.handle.compare_with(move |_| {
+        let _ = blocked.recv();
+        SourceState::Same
+    });
+    assert!(matches!(comparison, Comparison::Started(_)));
+    fixture.handle.end_handle().end();
+    assert_eq!(fixture.completion().reason, EndReason::Requested);
+    assert!(fixture.handle.case().is_some());
+    drop(fixture);
+    drop(keep);
+}
+
+/// Two sessions of one state directory have the same generation numbers, but nothing of one is
+/// told through the handle of the other.
+#[test]
+fn the_output_of_an_earlier_session_is_not_taken_for_that_of_the_next_one() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("state");
+    let mut handles = Vec::new();
+    for text in ["first", "second"] {
+        let store = store(&base);
+        let (id, directory, locks) = begin(&store, Duration::ZERO, &|| false, &mut |_| {}).unwrap();
+        let contest = temp.path().join("contest");
+        let launch = publish(&store, &id, &directory, &contest, Restarts::WithinAdapter);
+        let files = SessionDir::open(&store.sessions, &id).unwrap();
+        let handle = Owner::spawn(store, id.clone(), directory, locks, launch, limits()).unwrap();
+        let fixture = Fixture {
+            base: base.clone(),
+            id,
+            files,
+            handle,
+            notices: 0,
+            _temp: tempfile::tempdir().unwrap(),
+        };
+        fixture.claim();
+        let host = fixture.host(1);
+        assert_eq!(fixture.output(1, Stream::Stdout), None, "{text}");
+        let (mut stdout, _stderr) = fixture.run(&host, 1, GONE);
+        stdout.write_all(text.as_bytes()).unwrap();
+        until("the output", || {
+            (fixture.output(1, Stream::Stdout)? == text.as_bytes()).then_some(())
+        });
+        drop((stdout, _stderr));
+        fixture.handle.end_handle().end();
+        fixture.report(host, nothing());
+        assert_eq!(fixture.completion().reclaim, Reclaim::Reclaimed);
+        handles.push(fixture);
+    }
+    for (fixture, text) in handles.iter().zip(["first", "second"]) {
+        assert_eq!(fixture.output(1, Stream::Stdout).unwrap(), text.as_bytes());
+    }
+}
+
+/// While the end of a session is not confirmed, a start through the handle is refused and leaves
+/// the files of that session alone. Once its program is gone, the next start works.
+#[test]
+fn a_start_after_an_unconfirmed_end_waits_for_the_confirmation() {
+    let fixture = Fixture::new(limits());
+    fixture.claim();
+    let host = fixture.host(1);
+    let adapter = bridge::AdapterProcess { process: GONE };
+    fixture
+        .files
+        .adapters
+        .publish(&numbered(1, "process"), &adapter)
+        .unwrap();
+    let (mut program, process) = running_program();
+    let _streams = fixture.run(&host, 1, process);
+    let left = Left {
+        running: vec![process],
+        ..Left::default()
+    };
+    fixture.report(host, left);
+    let completion = fixture.completion();
+    assert!(
+        matches!(completion.reclaim, Reclaim::Unconfirmed { .. }),
+        "{completion:?}"
+    );
+    let start = || {
+        let base = fixture.base.clone();
+        let contest = tempfile::tempdir().unwrap();
+        spawn(
+            tests_support::request(),
+            None,
+            limits(),
+            move |_, preparation| {
+                let store = store(&base);
+                let (id, directory, locks) = begin(
+                    &store,
+                    Duration::ZERO,
+                    &|| preparation.is_cancelled(),
+                    &mut |_| {},
+                )
+                .map_err(not_prepared)?;
+                let restarts = Restarts::WithinAdapter;
+                let launch = publish(&store, &id, &directory, contest.path(), restarts);
+                Ok(Prepared {
+                    store,
+                    id,
+                    directory,
+                    locks,
+                    launch,
+                    case: tests_support::case(),
+                })
+            },
+        )
+        .unwrap()
+    };
+    let names = |directory: &PrivateDir| {
+        let mut names = directory.names().unwrap();
+        names.sort();
+        names
+    };
+    let before = (
+        names(&fixture.files.root),
+        names(&fixture.files.generations),
+        names(&fixture.files.adapters),
+    );
+    let refused = start();
+    let error = tests_support::published(&refused).unwrap_err();
+    assert!(matches!(error, DebuggerError::Busy(_)), "{error:?}");
+    tests_support::has_no_case(&refused);
+    let after = (
+        names(&fixture.files.root),
+        names(&fixture.files.generations),
+        names(&fixture.files.adapters),
+    );
+    assert_eq!(after, before);
+    assert!(program.try_wait().unwrap().is_none(), "it was ended");
+
+    program.kill().unwrap();
+    program.wait().unwrap();
+    let next = start();
+    assert_eq!(tests_support::published(&next), Ok(Vec::new()));
+    next.end_handle().end();
+    assert_eq!(
+        completed(&the_rest(&next)).reclaim,
+        Reclaim::Reclaimed,
+        "the next session"
+    );
 }
 
 /// Opens both streams of a run as its program would, and records the program.
@@ -2924,6 +3078,7 @@ impl Driven {
             directory,
             locks,
             launch,
+            case: tests_support::case(),
         };
         let (_, commands) = mpsc::channel();
         let outputs = Arc::new(Outputs::default());

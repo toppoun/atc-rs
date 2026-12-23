@@ -17,10 +17,10 @@
 use super::*;
 use crate::debugger::bridge::{AdapterProcess, AdapterResult, EditorEvent, EditorNotice, Go, STOP};
 use crate::debugger::owner::tests_support::published;
-use crate::debugger::owner::{SessionHandle, start_with};
+use crate::debugger::owner::{Comparison, SessionHandle, start_with};
 use crate::debugger::platform::pipe_name;
 use crate::debugger::platform::test_support::quiet;
-use crate::debugger::types::{Completion, Event, StartRequest};
+use crate::debugger::types::{Completion, Event, SourceState, StartRequest};
 use crate::model::{Contest, Problem, Sample};
 use crate::source_name::SourceName;
 use crate::workspace;
@@ -951,6 +951,19 @@ fn gdb_a_run_stops_steps_shows_values_and_ends() {
     }));
     assert!(machine.reached_main());
     session.assert_removed();
+    // What was debugged stays known after the end, and the source is compared with that.
+    let case = session.handle().case().unwrap();
+    assert_eq!(
+        (case.input.as_str(), case.expected.as_str()),
+        ("plain\n", "")
+    );
+    let compared = || match session.handle().compare_source() {
+        Comparison::Started(state) => state.recv_timeout(WAIT).unwrap(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(compared(), SourceState::Same);
+    std::fs::write(machine.contest.join("A.cpp"), "int main() {}\n").unwrap();
+    assert_eq!(compared(), SourceState::Changed);
     eprintln!("notes: {:?}", session.notes);
 }
 

@@ -4,8 +4,8 @@
 //! [`SessionHandle`], which never makes it wait except when it is dropped:
 //!
 //! - commands: `EndHandle::end` and `EndHandle::force`, which also cancel the preparation;
-//! - queries: `SessionHandle::snapshot`, `SessionHandle::request`, and
-//!   `SessionHandle::output`;
+//! - queries: `SessionHandle::snapshot`, `SessionHandle::request`, `SessionHandle::case`,
+//!   `SessionHandle::output`, and `SessionHandle::compare_source`, whose result comes later;
 //! - [`Event`]s, in order, from `SessionHandle::next_event`, with a `Wake` that asks the front
 //!   end to look.
 //!
@@ -55,6 +55,7 @@ pub(crate) use wording::UNAVAILABLE;
 #[cfg(any(target_os = "macos", windows))]
 #[allow(unused_imports)]
 pub(crate) use {
-    owner::{EndHandle, Wake},
-    types::{Phase, RunEnd, RunStatus, SessionSnapshot},
+    output::{OutputChunk, StreamState},
+    owner::{Comparison, EndHandle, Wake},
+    types::{DebugCase, Phase, RunEnd, RunStatus, SessionSnapshot, SourceState},
 };

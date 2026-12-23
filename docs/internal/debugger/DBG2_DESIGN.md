@@ -295,6 +295,8 @@ impl SessionHandle {
     pub(crate) fn request(&self) -> &StartRequest;      // 不変
     pub(crate) fn output(&self, generation: ExecutionGeneration, stream: Stream,
                          offset: usize, max: usize) -> Option<OutputChunk>; // 既存
+    pub(crate) fn case(&self) -> Option<Arc<DebugCase>>;  // `Published` から。不変
+    pub(crate) fn compare_source(&self) -> Comparison;    // すぐに戻り、結果は後で届く
 }
 
 /// それまでに出した Event（`revision` 個）だけから作る。
@@ -354,6 +356,26 @@ pub(crate) enum RunEnd {
 ```
 
 `DebugTarget` は `PartialEq` を持たないので Snapshot に入れず、`request()` で返します。
+
+**固定した内容とソースの照合（DBG4-B2）**
+
+```rust
+/// 準備で固定した内容。`Debug` は入力と期待出力の長さだけを示す。
+pub(crate) struct DebugCase { input: String, expected: String, source: PathBuf, source_sha256: String }
+
+pub(crate) enum Comparison {
+    Started(Receiver<SourceState>), // 結果は 1 回。来ないまま切断されたら「分からない」
+    Running,                        // 前の照合がまだ読んでいる
+    NoCase,                         // 比べる相手がない（`case()` が `None`）
+}
+
+pub(crate) enum SourceState { Same, Changed, Missing, Unreadable(String) }
+```
+
+- 期待出力は、入力と同じ 1 回の読み取り（`prepare::resolve`）の値です。後から読み直しません。
+- `case()` は `Published` を加える直前に置くので、`Published` を見た人は必ず受け取れます。終了の後も残り、`NotPrepared` のセッションでは常に `None` です。Event と Snapshot には本文を入れません。
+- `compare_source()` は専用のスレッドで今のソースを読み、ビルドしたソースのハッシュと比べます。同時に 1 つだけで、そのスレッドは誰も待ちません（`Drop` も）。読み終わらないソースがあっても、残るのはスレッド 1 本です。判定の基準は `check_unchanged` と同じで、ヘッダーの変更は見ません。
+- 使う側（DBG4-B3）の約束: 準備中に保存されたソースは `Published` の後に照合する。照合の間に保存されたら、もう一度照合する。`Changed` と決める前に 1 回だけ読み直す（エディタの保存の途中を読むことがあるため）。
 
 ### 5.3 Event
 
