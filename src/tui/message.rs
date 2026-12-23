@@ -5,7 +5,7 @@ use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::language::Language;
 use crate::model::Sample;
@@ -161,6 +161,29 @@ impl RunGeneration {
         debug: bool,
         kind: RunKind,
     ) -> RunRequest {
+        self.request_issued_at(task_id, source, debug, kind, Instant::now())
+    }
+
+    /// A Samples request with the time it counts from. For a save that is its detection, not
+    /// the end of its admission, so what the user started in between is the later operation.
+    pub(crate) fn samples_request(
+        &self,
+        task_id: &str,
+        source: SourceName,
+        debug: bool,
+        issued_at: Instant,
+    ) -> RunRequest {
+        self.request_issued_at(task_id, source, debug, RunKind::Samples, issued_at)
+    }
+
+    fn request_issued_at(
+        &self,
+        task_id: &str,
+        source: SourceName,
+        debug: bool,
+        kind: RunKind,
+        issued_at: Instant,
+    ) -> RunRequest {
         let target = self.scope.target(task_id);
         let mut lifetimes = self
             .state
@@ -183,6 +206,7 @@ impl RunGeneration {
             target,
             source,
             source_lifetime: SourceRunLifetime(lifetime),
+            issued_at,
             debug,
             kind,
         }
@@ -257,7 +281,7 @@ impl RunKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct RunRequest {
     pub run_id: RunId,
     pub target: RunTarget,
@@ -267,9 +291,27 @@ pub struct RunRequest {
     /// when the scheduler requeues the request.
     pub(crate) source: SourceName,
     pub(crate) source_lifetime: SourceRunLifetime,
+    /// When the user asked for this run: the detection of the save, or the issue of any
+    /// other request.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) issued_at: Instant,
     pub debug: bool,
     pub kind: RunKind,
 }
+
+// The time only orders requests. It is not part of their identity.
+impl PartialEq for RunRequest {
+    fn eq(&self, other: &Self) -> bool {
+        self.run_id == other.run_id
+            && self.target == other.target
+            && self.source == other.source
+            && self.source_lifetime == other.source_lifetime
+            && self.debug == other.debug
+            && self.kind == other.kind
+    }
+}
+
+impl Eq for RunRequest {}
 
 impl RunRequest {
     pub(crate) fn matches(&self, target: &RunTarget, run_id: RunId) -> bool {
@@ -869,11 +911,13 @@ pub enum Message {
         snapshot: Arc<UserInputRunSnapshot>,
         event: UserInputRunEvent,
     },
-    /// A save of `name`, a regular file at `path` directly in the Contest directory.
+    /// A save of `name`, a regular file at `path` directly in the Contest directory, first
+    /// noticed at `detected_at`.
     SourceChanged {
         problem: usize,
         path: PathBuf,
         name: SourceName,
+        detected_at: Instant,
     },
     /// `path` is gone or no longer a runnable source.
     SourceRemoved {

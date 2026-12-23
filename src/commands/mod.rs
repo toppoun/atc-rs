@@ -236,6 +236,8 @@ fn resolve_language(cli_language: Option<Language>, config: &Config) -> Language
 }
 
 #[cfg(test)]
+pub(crate) mod controlled_runs;
+#[cfg(test)]
 mod multi_source_tests;
 #[cfg(test)]
 mod tests;

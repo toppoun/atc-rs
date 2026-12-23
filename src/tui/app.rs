@@ -4,7 +4,7 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::detail::DetailSectionKind;
 use super::message::{
@@ -2948,6 +2948,15 @@ impl WatchApp {
     }
 
     pub fn queue_run(&mut self, problem: usize) -> Option<RunRequest> {
+        self.queue_run_at(problem, Instant::now())
+    }
+
+    /// `issued_at` is the time that this run counts from: for a save, its detection.
+    pub(super) fn queue_run_at(
+        &mut self,
+        problem: usize,
+        issued_at: Instant,
+    ) -> Option<RunRequest> {
         if self.watch_generation_invalid {
             return None;
         }
@@ -2959,11 +2968,11 @@ impl WatchApp {
         }
         let debug = self.debug && source.language() == Language::Cpp;
 
-        let request = self.run_generation.request(
+        let request = self.run_generation.samples_request(
             &self.problems[problem].task_id,
             source,
             debug,
-            RunKind::Samples,
+            issued_at,
         );
 
         let previous_detail_case = self.displayed_detail_case();

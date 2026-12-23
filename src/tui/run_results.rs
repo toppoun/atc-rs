@@ -954,6 +954,7 @@ mod tests {
     fn sample(scope: &RunScope, task: &str, run_id: RunId) -> RunRequest {
         RunRequest {
             source_lifetime: Default::default(),
+            issued_at: std::time::Instant::now(),
             run_id,
             target: scope.target(task),
             source: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),

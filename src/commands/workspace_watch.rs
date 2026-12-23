@@ -14,9 +14,7 @@ use crate::model::Contest;
 use crate::safe_file::WatchedFileStamp;
 use crate::source_name::SourceName;
 use crate::tui::message::WorkspaceSavePermit;
-use crate::tui::message::{
-    Message, RunGeneration, RunKind, RunResults, RunTarget, RunWorkerCommand,
-};
+use crate::tui::message::{Message, RunGeneration, RunResults, RunTarget, RunWorkerCommand};
 use crate::watcher::{
     self, WatchInterests, WorkspaceBatch, WorkspaceFileWatcher, WorkspaceRegistration,
 };
@@ -731,6 +729,16 @@ pub(super) enum StartupPoint<'a> {
 #[cfg(test)]
 pub(super) type StartupHook = dyn FnMut(StartupPoint<'_>, &WorkspaceFileWatcher) + Send;
 
+/// A notification that arrives now.
+#[cfg(test)]
+fn notified_path(path: PathBuf, epoch: u64) -> watcher::NotifiedPath {
+    watcher::NotifiedPath {
+        path,
+        epoch,
+        detected_at: Instant::now(),
+    }
+}
+
 #[cfg(test)]
 type BeforeAdmitHook = dyn FnOnce(&WorkspaceFileWatcher) + Send;
 
@@ -752,7 +760,8 @@ struct SourcePass {
 
 #[derive(Clone, Copy)]
 enum SourceEvent {
-    Notification,
+    /// A callback, first received at this time.
+    Notification(Instant),
     Recovery,
 }
 
@@ -805,6 +814,8 @@ struct Admission {
     path: PathBuf,
     epoch: u64,
     notified: bool,
+    /// When the save was first noticed, before this wait.
+    detected_at: Instant,
     /// Reserved for an existing source. A removal takes no sequence, as before.
     sequence: Option<u64>,
 }
@@ -826,6 +837,10 @@ struct SourceEntry {
     /// Last save refused at capacity, including a known removal (`Some(None)`).
     /// A Home transition absorbs this already-observed write without reading the disk.
     overflow_stamp: Option<Option<WatchedFileStamp>>,
+    /// The latest notification of a write that is not consumed yet, because the file could
+    /// not be read, its route did not check out, or the save was refused at capacity. Only
+    /// the pass that recovers this write uses it; a new notification has its own time.
+    unconsumed_since: Option<Instant>,
     /// Indexed and its baseline not taken yet. A notification admits a write like one between
     /// registration and baseline. A fingerprint pass skips it: its baseline is the start state.
     baseline_pending: bool,
@@ -1068,7 +1083,7 @@ impl WatchIndex {
                     .into_iter()
                     .map(|path| {
                         let epoch = self.sources[&path].epoch;
-                        (path, epoch)
+                        notified_path(path, epoch)
                     })
                     .collect();
                 let _ = reply.send(self.process(WorkspaceBatch {
@@ -1203,7 +1218,8 @@ impl WatchIndex {
                 .is_some_and(|registration| registration.identity == notification.directory)
                 && contest.epoch == epoch
             {
-                self.source_event(path, epoch, SourceEvent::Notification, &mut HashMap::new())?;
+                let event = SourceEvent::Notification(notification.detected_at);
+                self.source_event(path, epoch, event, &mut HashMap::new())?;
             }
         }
         Ok(())
@@ -1282,6 +1298,7 @@ impl WatchIndex {
         for source in self.sources.values_mut() {
             if let Some(stamp) = source.overflow_stamp.take() {
                 source.stamp = stamp;
+                source.unconsumed_since = None;
                 source.baseline_pending = false;
                 source.require_new_write = true;
             }
@@ -1422,8 +1439,9 @@ impl WatchIndex {
         }
         let mut verified = HashMap::new();
         let previous_budget = self.immediate_remaining;
-        for (path, epoch) in batch.paths {
-            self.source_event(&path, epoch, SourceEvent::Notification, &mut verified)?;
+        for changed in batch.paths {
+            let event = SourceEvent::Notification(changed.detected_at);
+            self.source_event(&changed.path, changed.epoch, event, &mut verified)?;
         }
         if self.immediate_remaining != previous_budget
             && (self.immediate_remaining != 0 || self.admissions.is_empty())
@@ -1514,7 +1532,7 @@ impl WatchIndex {
         if self.is_stopping() {
             return Ok(());
         }
-        let notified = matches!(event, SourceEvent::Notification);
+        let notified = matches!(event, SourceEvent::Notification(_));
         let Some(source) = self
             .sources
             .get_mut(path)
@@ -1553,6 +1571,14 @@ impl WatchIndex {
         if pending_notification() {
             return Ok(());
         }
+        let detected_at = match event {
+            SourceEvent::Notification(at) => {
+                // Kept until this write is consumed below.
+                source.unconsumed_since = Some(at);
+                at
+            }
+            SourceEvent::Recovery => source.unconsumed_since.unwrap_or_else(Instant::now),
+        };
         let stamp = match contest.context.source_stamp(&source.path) {
             Ok(stamp) => stamp,
             Err(error)
@@ -1576,6 +1602,7 @@ impl WatchIndex {
         if let (Some(current), Some(previous)) = (&stamp, &source.stamp)
             && current.metadata_only_change_from(previous)
         {
+            source.unconsumed_since = None;
             return Ok(());
         }
         if self.suspended {
@@ -1583,6 +1610,7 @@ impl WatchIndex {
             // deduplicated like a late notification of a recovered write.
             source.stamp = stamp;
             source.overflow_stamp = None;
+            source.unconsumed_since = None;
             source.baseline_pending = false;
             // A newer callback can be in the live inbox while an older Home-side
             // callback is being absorbed. Do not deduplicate that later notification.
@@ -1595,6 +1623,7 @@ impl WatchIndex {
             }
             source.stamp = None;
             source.overflow_stamp = None;
+            source.unconsumed_since = None;
             source.baseline_pending = false;
             source.require_new_write = !notified;
             // The bound directory was checked by source_stamp. The baseline can be empty
@@ -1613,6 +1642,7 @@ impl WatchIndex {
             && (!notified || source.require_new_write)
             && stamp.same_write_as(previous)
         {
+            source.unconsumed_since = None;
             return Ok(());
         }
         let previous_fingerprint = source.stamp.as_ref().map(|stamp| &stamp.fingerprint);
@@ -1649,12 +1679,13 @@ impl WatchIndex {
             source.require_new_write = false;
             source.stamp = Some(stamp);
             source.overflow_stamp = None;
+            source.unconsumed_since = None;
             return Ok(());
         }
 
         let admitted = ready
             && self.immediate_remaining > 0
-            && self.try_admit(path, epoch, notified, None, false)?;
+            && self.try_admit(path, epoch, notified, detected_at, None, false)?;
         let waiting = if admitted {
             self.immediate_remaining -= 1;
             None
@@ -1664,6 +1695,7 @@ impl WatchIndex {
                 path: path.to_path_buf(),
                 epoch,
                 notified,
+                detected_at,
                 sequence: None,
             };
             #[cfg(test)]
@@ -1689,6 +1721,7 @@ impl WatchIndex {
         let source = self.sources.get_mut(path).expect("live source");
         source.stamp = Some(stamp);
         source.overflow_stamp = None;
+        source.unconsumed_since = None;
         source.baseline_pending = false;
         source.require_new_write = !notified;
         let Some(mut admission) = waiting else {
@@ -1716,6 +1749,7 @@ impl WatchIndex {
         path: &Path,
         epoch: u64,
         notified: bool,
+        detected_at: Instant,
         sequence: Option<u64>,
         revalidate: bool,
     ) -> io::Result<bool> {
@@ -1752,7 +1786,7 @@ impl WatchIndex {
                 let Some(permit) = self.worker.reserve_workspace_save() else {
                     return Ok(false);
                 };
-                self.admit(path, epoch, notified, sequence, permit)?;
+                self.admit(path, epoch, notified, detected_at, sequence, permit)?;
                 Ok(true)
             })
             .unwrap_or(Ok(false))
@@ -1765,6 +1799,7 @@ impl WatchIndex {
         path: &Path,
         epoch: u64,
         notified: bool,
+        detected_at: Instant,
         sequence: Option<u64>,
         permit: WorkspaceSavePermit,
     ) -> io::Result<()> {
@@ -1786,11 +1821,11 @@ impl WatchIndex {
         let gate = generation.source_gate(&source.target.task_id);
         let sender = self.worker.sender();
         let revision = gate.select_source(&source.name);
-        let request = generation.request(
+        let request = generation.samples_request(
             &source.target.task_id,
             source.name.clone(),
             source.name.language() == Language::Cpp && contest.results.debug_enabled(),
-            RunKind::Samples,
+            detected_at,
         );
         contest.results.send(Message::WorkspaceSource {
             target: source.target.clone(),
@@ -2082,8 +2117,9 @@ impl WatchIndex {
             let path = admission.path.clone();
             let epoch = admission.epoch;
             let notified = admission.notified;
+            let detected_at = admission.detected_at;
             let sequence = admission.sequence;
-            if !self.try_admit(&path, epoch, notified, sequence, true)? {
+            if !self.try_admit(&path, epoch, notified, detected_at, sequence, true)? {
                 self.synchronize_sample_checks();
                 self.restart_sample_checks();
                 blocked = true;
@@ -2558,6 +2594,7 @@ impl WatchIndex {
                     // coalesced FSEvents notification from before this watch existed.
                     require_new_write: cfg!(target_os = "macos"),
                     overflow_stamp: None,
+                    unconsumed_since: None,
                     baseline_pending: true,
                 },
             );
@@ -2729,6 +2766,7 @@ impl WatchIndex {
             && entry.baseline_pending
         {
             entry.stamp = stamp;
+            entry.unconsumed_since = None;
             entry.baseline_pending = false;
         }
     }
@@ -2842,10 +2880,12 @@ impl Diagnostics {
 mod tests {
     #[cfg(target_os = "macos")]
     mod macos_regression;
+    mod run_order;
 
     use super::*;
     use crate::model::{Problem, Sample};
     use crate::tui::app::{CaseVerdict, RunPhase, UserInputState, WatchApp};
+    use crate::tui::message::RunKind;
     use std::fs;
     #[cfg(windows)]
     use std::process::Command as ProcessCommand;
@@ -2918,11 +2958,15 @@ mod tests {
     }
 
     fn stepped_index(root: &Path) -> WatchIndex {
+        stepped_index_with(root, Arc::new(RunWorker::start_workspace().unwrap()))
+    }
+
+    fn stepped_index_with(root: &Path, worker: Arc<RunWorker>) -> WatchIndex {
         let mut index = WatchIndex::new(
             std::path::absolute(root).unwrap(),
             workspace::contest_directory_identity(root).unwrap(),
             RunnerConfig::default(),
-            Arc::new(RunWorker::start_workspace().unwrap()),
+            worker,
             WorkspaceFileWatcher::new().unwrap(),
             Arc::new(AtomicBool::new(false)),
             Arc::new(Mutex::new(WatchStatus::default())),
@@ -3836,7 +3880,7 @@ mod tests {
         fs::write(&path, "pass\n").unwrap();
         index
             .process(WorkspaceBatch {
-                paths: vec![(path, old_epoch)],
+                paths: vec![notified_path(path, old_epoch)],
                 reconcile: false,
                 rescan: false,
                 synthetic: true,
@@ -3992,7 +4036,7 @@ mod tests {
         let epoch = index.sources[&observed].epoch;
         index
             .process(WorkspaceBatch {
-                paths: vec![(observed, epoch)],
+                paths: vec![notified_path(observed, epoch)],
                 reconcile: false,
                 rescan: false,
                 synthetic: true,
@@ -4297,7 +4341,7 @@ mod tests {
             let epoch = index.sources[&observed].epoch;
             index
                 .process(WorkspaceBatch {
-                    paths: vec![(observed, epoch)],
+                    paths: vec![notified_path(observed, epoch)],
                     reconcile: false,
                     rescan: false,
                     synthetic: true,
@@ -4596,7 +4640,7 @@ mod tests {
             .source_event(
                 &watched_path,
                 old_epoch,
-                SourceEvent::Notification,
+                SourceEvent::Notification(Instant::now()),
                 &mut HashMap::new(),
             )
             .unwrap();
@@ -7422,7 +7466,7 @@ mod tests {
             index.index_notified();
         }
         let batch = index.file_watcher.take_ready_at(after_window).unwrap();
-        assert_eq!(batch.paths.last().unwrap().0, observed(&source));
+        assert_eq!(batch.paths.last().unwrap().path, observed(&source));
     }
 
     #[test]

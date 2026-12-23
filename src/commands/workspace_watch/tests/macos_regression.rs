@@ -19,7 +19,8 @@ fn deliver_native_source(index: &mut WatchIndex, path: &Path) {
             .then_some(())
     });
     let batch = wait_for(|| index.file_watcher.take_ready());
-    assert!(batch.paths.contains(&(path, epoch)));
+    let expected = (path, epoch);
+    assert!(batch.paths.iter().any(|changed| *changed == expected));
     index.process(batch).unwrap();
     index.settle_admissions();
 }

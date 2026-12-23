@@ -1015,6 +1015,7 @@ mod tests {
     fn request(problem: usize, run_id: u64) -> RunRequest {
         RunRequest {
             source_lifetime: Default::default(),
+            issued_at: std::time::Instant::now(),
             run_id,
             target: RunTarget::fixture(problem),
             source: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),
@@ -3227,6 +3228,7 @@ mod tests {
             let problem = (run_id as usize) % 3;
             let request = RunRequest {
                 source_lifetime: Default::default(),
+                issued_at: std::time::Instant::now(),
                 run_id,
                 target: scopes[((run_id as usize) / 3) % scopes.len()]
                     .target(&format!("task_{problem}")),
@@ -3246,6 +3248,7 @@ mod tests {
         }
         let sentinel = RunRequest {
             source_lifetime: Default::default(),
+            issued_at: std::time::Instant::now(),
             run_id: 1_002,
             target: RunTarget::fixture(3),
             source: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),
