@@ -459,6 +459,17 @@ def refusals_reach_the_terminal(place, options):
 
 # The program of a session, as `Watcher` and `programs_of` see it.
 PROGRAM = r"program\\main\.exe" if WINDOWS else r"program/main"
+# Why a place with a violation stays (`Place.held`).
+INVESTIGATION = "the investigation of a violation"
+# What a round of S-R knows of the end of its session (`reclaim` in its record). Only atc's own
+# words confirm it (INVARIANTS.md 12, "回収の結果"); before atc has ended, nothing does (R2-M1 of
+# DBG3_C_WINDOWS_TOOLS_REVIEW_R2.md).
+ATC_NOT_STARTED = "atc was not started"
+NOT_KNOWN = "not known: the round ended before atc did"
+CONFIRMED = "atc said that nothing of the session runs any more"
+NOTHING_STARTED = "atc ended before it published the session, and nothing of a session is left"
+COULD_NOT_CONFIRM = "atc could not confirm the end of the session"
+NOT_TOLD = "atc ended without saying that nothing of the session runs any more"
 
 
 def stop_order(log):
@@ -488,32 +499,118 @@ def editor_order(log, wall):
         return lambda entry: entry["kind"] == "response" and entry.get("command") == command
 
     launch = next((entry for entry in log if response("launch")(entry)), None)
-    return {"launch sent": at(request("launch")), "Stop pressed": at(lambda entry: entry["kind"] == "stopPressed"),
+    pressed, ended = at(lambda entry: entry["kind"] == "stopPressed"), at(lambda entry: entry["kind"] == "terminated")
+    return {"launch sent": at(request("launch")), "Stop pressed": pressed,
+            # F-C1 (DBG3_C_WINDOWS_TOOLS.md 11.8): how long the end took, and whether the adapter said
+            # that the program ended (DAP `terminated`).
+            "Stop to the end of the debug session (ms)": ended - pressed if None not in (pressed, ended) else None,
+            "adapter sent terminated": at(lambda entry: entry["kind"] == "event" and entry.get("event") == "terminated"),
             "terminate sent": at(request("terminate")), "disconnect sent": at(request("disconnect")),
             "launch answered": at(response("launch")), "launch succeeded": launch.get("success") if launch else None,
             "terminate answered": at(response("terminate")), "disconnect answered": at(response("disconnect")),
             "adapter exited": at(lambda entry: entry["kind"] == "exit"),
-            "debug session ended": at(lambda entry: entry["kind"] == "terminated"),
+            "debug session ended": ended,
             "Stop before the answer to launch": stop_order(log),
             "atc sessions": sorted({entry["atcSession"] for entry in log if entry.get("atcSession")})}
 
 
-def stop_round(place, editor, observer, delay, number):
+def protect(place, result):
+    """Keeps the place of a round while its end is not confirmed (until the system restarts,
+    INVARIANTS.md 12), from before atc starts, and once it shows a violation (for a person to look
+    at), before anything can fail or Ctrl+C can end the run. The records of the rounds go with it
+    (`keep_rounds`). Only `judge_round` and a round that surely started nothing let it go again."""
+    if result.get("unconfirmed"):
+        place.keep = True
+    if (result.get("stop") or (None,))[0] == VIOLATION and INVESTIGATION not in place.held:
+        place.held.append(INVESTIGATION)
+
+
+def keep_rounds(place, rounds):
+    """Writes the rounds into a place that stays (`Place.close` calls it before it decides). A failure
+    is told and changes nothing else: the place stays, and the run ends as it would have (N-3 of
+    DBG3_C_WINDOWS_TOOLS_REVIEW_R2.md)."""
+    if place.keep or place.held:
+        path = os.path.join(place.root, "S-R rounds.json")
+        try:
+            place.write(path, json.dumps(rounds, indent=1, ensure_ascii=False, default=repr))
+        except (OSError, TypeError, ValueError) as error:
+            print("warning: the rounds could not be written to %s: %s" % (path, error), flush=True)
+
+
+def nothing_of_a_session(place):
+    """No session, removal, request, or record of one in the state directory, and no process of the
+    run that debugs (`DEBUGGING`)."""
+    for name in ("sessions", "partial", "requests", "live"):
+        path = os.path.join(place.state, name)
+        if os.path.lexists(path) and (os.path.islink(path) or not os.path.isdir(path) or os.listdir(path)):
+            return False
+    return not place.watcher.alive(DEBUGGING)
+
+
+def reclaim_of(place, cli):
+    """What atc, once it has ended, said of the end of the round's session. Only its own lines confirm
+    it: every process of the session has ended (reclaimed) or nothing of it runs any more (reclaimed
+    with a warning). That "could not confirm" is missing confirms nothing. NOTHING_STARTED needs
+    atc never to have published the session (no "waiting for VS Code": `Reclaim::NotStarted`, no
+    editor, adapter, or program of it was started), and nothing of a session left."""
+    err = cli.stderr()
+    if "could not confirm" in err:
+        return COULD_NOT_CONFIRM
+    if re.search(r"^atc: (every process of the session has ended|nothing of the session runs any more)", err, re.M):
+        return CONFIRMED
+    if not re.search(r"^atc: waiting for VS Code", err, re.M) and nothing_of_a_session(place):
+        return NOTHING_STARTED
+    return NOT_TOLD
+
+
+def stop_round(place, editor, observer, delay, number, rounds, kept):
     """One round of S-R: a session of problem B that the driver stops `delay` ms after VS Code sent
-    `launch`. Everything that was seen, without judging it (`judge_round`)."""
+    `launch`. Everything that was seen, without judging it (`judge_round`). The round is in `rounds`
+    from its start, filled in as it is seen, so that it stays recorded whatever ends the run.
+
+    From just before atc starts, the place is kept until the system restarts: until atc has said how
+    the session ended, nothing proves that nothing of it runs, also when Ctrl+C, a timeout, or a
+    failure ends the run first (R2-M1 of DBG3_C_WINDOWS_TOOLS_REVIEW_R2.md; on Windows, Ctrl+C reaches
+    the run only once atc has ended). `judge_round` lets it go back to `kept` once the end is
+    confirmed; a round that surely started nothing does so at once."""
+    result = {"delay": delay, "round": number, "reclaim": ATC_NOT_STARTED, "unconfirmed": False}
+    rounds.append(result)
     editor.step("log")
     editor.step("stopAfter", command="launch", delay=delay)
     mark = observer.mark()
     with place.watcher.lock:
-        before = set(place.watcher.seen)
+        before, roots = set(place.watcher.seen), set(place.watcher.roots)
+    result.update({"reclaim": NOT_KNOWN, "unconfirmed": True})
+    protect(place, result)
     began, wall = time.monotonic(), time.time()
-    cli = place.start("B")
-    cli.finish(90)
+    try:
+        cli = place.start("B")
+    except OSError:
+        with place.watcher.lock:
+            created = place.watcher.roots != roots
+        if not created:
+            # The process could not be made (`Cli` gives it to the watcher first of all): no atc ran.
+            result.update({"reclaim": ATC_NOT_STARTED, "unconfirmed": False})
+            place.keep = kept
+        raise
+    try:
+        cli.finish(90)
+    except BaseException:
+        # Ctrl+C, or an atc that does not end: what atc said until then, and nothing more.
+        with contextlib.suppress(Exception):
+            result["output so far"] = {"stdout": cli.stdout(), "stderr": cli.stderr()}
+        raise
+    result.update({"code": cli.process.returncode, "stdout": cli.stdout(), "stderr": cli.stderr(),
+                   "reclaim": reclaim_of(place, cli)})
+    result["unconfirmed"] = result["reclaim"] not in (CONFIRMED, NOTHING_STARTED)
+    if result["reclaim"] == NOTHING_STARTED:
+        place.keep = kept
     left = None
     with contextlib.suppress(CheckError):
         until("the debug session to end in the window", lambda: editor.step("state")["session"] is None, 20)
         left = round(time.monotonic() - began, 1)
-    result = observation(observer, place, cli, began, DEBUGGING, since=mark)
+    result.update(observation(observer, place, cli, began, DEBUGGING, since=mark))
+    protect(place, result)
     log = editor.step("log")
     place.watcher.look()
     with place.watcher.lock:
@@ -522,10 +619,8 @@ def stop_round(place, editor, observer, delay, number):
     files, err, out = result["files"], cli.stderr(), cli.stdout()
     permitted = [run for run, value in result["stop basis"]["runs"].items() if value["proceed"] is True]
     result.update({
-        "delay": delay, "round": number,
         "ended in the editor": "ended in the editor" in err,
         "reclaimed": "every process of the session has ended" in err,
-        "unconfirmed": "could not confirm" in err,
         "warnings": [line for line in err.splitlines() if "warning" in line],
         "program": {
             # The launch hook recorded the program that GDB or LLDB created (stopped at its start).
@@ -546,17 +641,29 @@ def stop_round(place, editor, observer, delay, number):
     return result
 
 
-def judge_round(place, result, problems):
+def judge_round(place, result, problems, kept):
     """Stops the run at once for a `go` with `proceed: true` after a Stop that atc had read, an end
-    that atc could not confirm, or anything of the session left (DBG3_DESIGN.md 7.1). Whatever else
-    differs from a Stop that ends in the editor with 0 is kept in `problems`, and the next round goes
-    on: nothing of this one is left by then."""
-    expect(result["stop"][0] != VIOLATION, "a go with proceed: true after the Stop was read", result["stop"])
+    that atc could not confirm or did not tell, or anything of the session left (DBG3_DESIGN.md
+    7.1). The place is kept first, and every reason is told when several come together (R-2 of
+    DBG3_C_WINDOWS_TOOLS_REVIEW_R1.md). Only when atc confirmed the end and nothing of the session is
+    seen left does the place go back to `kept`, as S-G and S-H let theirs go (R2-M1 of ..._R2.md); a
+    violation still holds it (`Place.held`). Whatever else differs from a Stop that ends in the editor
+    with 0 is kept in `problems`, and the next round goes on: nothing of this one is left by then."""
+    protect(place, result)
+    stopped = []
     if result["unconfirmed"]:
-        # Its files stay until the system restarts (INVARIANTS.md 12).
-        place.keep = True
-        raise CheckError("atc could not confirm the end of the session: " + result["stderr"])
-    place.expect_nothing_left(pattern=DEBUGGING)
+        stopped.append(result["reclaim"])
+    else:
+        try:
+            place.expect_nothing_left(pattern=DEBUGGING)
+            place.keep = kept
+        except CheckError as error:
+            stopped.append(str(error))
+    if result["stop"][0] == VIOLATION:
+        stopped.append("a go with proceed: true after the Stop was read: " + result["stop"][1])
+    if stopped:
+        result["stopped the run"] = stopped
+        raise CheckError("; ".join(stopped) + "\n" + result["stderr"])
     expect(result["window left the session after (s)"] is not None, "the window did not leave the debug session")
     found = []
     if result["code"] != 0 or not result["ended in the editor"]:
@@ -601,32 +708,39 @@ def stop_right_after_the_launch(place, options):
     round must end in the editor with 0 and nothing left, and is told apart: Stop first (the program
     was never let run), go first (a normal Stop of a program that was let run before atc could know
     of the Stop), violation (let run after atc had read the Stop: the run stops at once), or 判定不能.
-    A round is recorded with what was seen and why it was judged so (`--report`) as soon as it ends.
+    A round is recorded (`--report`) from its start, with what was seen and why it was judged so.
     The check fails for a violation or a round that ended otherwise, and is INCONCLUSIVE when any
-    round is 判定不能."""
+    round is 判定不能. The place stays, with the rounds in "S-R rounds.json": until the system
+    restarts while the end of a round is not confirmed (also when Ctrl+C or a failure ends the run
+    first), and for a violation."""
     if not WINDOWS:
         expect(developer_mode(), "S-R needs Developer mode (DevToolsSecurity -status)")
+    rounds, problems = [], []
+    note("S-R", rounds)
+    place.closers.append(lambda: keep_rounds(place, rounds))
+    # What the place was before the rounds: each lets it go back to this once its end is confirmed.
+    kept = place.keep
     editor = Editor(place, options)
     observer = SessionObserver(place.state)
     place.closers.append(observer.close)
-    rounds, problems = [], []
-    note("S-R", rounds)
     for delay in map(int, options.delays.split(",")):
         for number in range(1, options.rounds + 1):
-            result = stop_round(place, editor, observer, delay, number)
-            rounds.append(result)
+            result = stop_round(place, editor, observer, delay, number, rounds, kept)
             program = result["program"]
             print("  S-R d=%3d ms #%d: %s (%s); the program %s; Stop before the answer to launch: %s"
                   % (delay, number, *result["stop"], "was let run" if program["let run (go)"] else
                      "was created, not let run" if program["created"] else "was not created",
                      result["editor"]["Stop before the answer to launch"]), flush=True)
-            judge_round(place, result, problems)
+            judge_round(place, result, problems, kept)
     summary = tally(rounds)
     note("S-R summary", summary)
     print("  S-R: %d rounds: %s" % (summary["rounds"], ", ".join("%s %d" % item for item in summary["results"].items())),
           flush=True)
-    expect(not problems, "rounds that did not end in the editor as expected", problems)
-    if outcome(summary) == "inconclusive":
+    verdict = outcome(summary)
+    # Also what `judge_round` should have stopped already: a round that failed never passes.
+    expect(verdict != "failed", "rounds with a violation or that did not end in the editor as expected",
+           problems or summary["results"])
+    if verdict == "inconclusive":
         raise Inconclusive("%d of %d rounds are 判定不能" % (summary["rounds"] - summary["as expected"], summary["rounds"]))
 
 
@@ -1537,6 +1651,18 @@ def gdb_measure_ends_and_restarts(place, options):
            "a scenario failed or an end was not proved", failures)
 
 
+def write_report(path):
+    """Writes `REPORT` to `path`. A failure is told at once and returned, but never takes the place of
+    what ends a check (its failure, or Ctrl+C) (R2-M1 of DBG3_C_WINDOWS_TOOLS_REVIEW_R2.md)."""
+    try:
+        with open(path, "w", encoding="utf-8") as file:
+            json.dump(REPORT, file, indent=1, ensure_ascii=False)
+    except (OSError, TypeError, ValueError) as error:
+        print("warning: the report could not be written to %s: %s" % (path, error), flush=True)
+        return str(error)
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--atc", default=os.path.join(REPOSITORY, "target", "debug", "atc.exe" if WINDOWS else "atc"))
@@ -1562,7 +1688,7 @@ def main():
         winproc.join_job()
     checks = WINDOWS_CHECKS if WINDOWS else CHECKS
     on_request = WINDOWS_ON_REQUEST if WINDOWS else ON_REQUEST
-    failures, inconclusive = [], []
+    failures, inconclusive, unwritten = [], [], []
     names = options.names or [name for name in checks if options.all or name not in LEAVE_A_ZOMBIE]
     checks = {**checks, **on_request}
     for name in names:
@@ -1587,18 +1713,20 @@ def main():
             if os.path.exists(place.root):
                 result += " (files were left in %s)" % place.root
             # Also when Ctrl+C ends the run: what was observed until then is kept.
-            if options.report:
-                with open(options.report, "w", encoding="utf-8") as file:
-                    json.dump(REPORT, file, indent=1, ensure_ascii=False)
+            if options.report and write_report(options.report) is not None:
+                unwritten.append(name)
+                result += " (the report could not be written)"
         print("%-45s %5.1fs  %s" % (name, time.monotonic() - started, result), flush=True)
     print("%d of %d checks passed" % (len(names) - len(failures) - len(inconclusive), len(names))
           + (", %d inconclusive (判定不能)" % len(inconclusive) if inconclusive else ""))
+    if unwritten:
+        print("the report could not be written: " + options.report)
     skipped = [] if options.names else [name for name in checks if name not in names and name not in on_request]
     if skipped:
         print("not run (use --all): " + ", ".join(skipped))
     if not options.names and on_request:
         print("not run (name them): " + ", ".join(on_request))
-    return 1 if failures or inconclusive else 0
+    return 1 if failures or inconclusive or unwritten else 0
 
 
 if __name__ == "__main__":

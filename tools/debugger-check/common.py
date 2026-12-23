@@ -199,6 +199,8 @@ class Place:
         # Set by a check whose session could not be confirmed to have ended: its files stay until
         # the system restarts (INVARIANTS.md 12).
         self.keep = False
+        # Why else the place stays for a person to look at (a violation), however the check ends.
+        self.held = []
         self.root = os.path.realpath(tempfile.mkdtemp(prefix="adc-"))
         # GDB and the compiler get only ASCII paths on Windows (DBG1_WINDOWS_SPEC.md 16.5).
         self.workspace = os.path.join(self.root, "work space" if WINDOWS else "work 日本語")
@@ -287,7 +289,10 @@ class Place:
         self.watcher.close()
         if self.keep:
             print("kept until the system restarts: " + self.root, flush=True)
-        else:
+        if self.held:
+            # An end that could not be confirmed comes first: then the place waits for the restart too.
+            print("%s for %s: %s" % ("also kept" if self.keep else "kept", "; ".join(self.held), self.root), flush=True)
+        if not self.keep and not self.held:
             shutil.rmtree(self.root, ignore_errors=True)
 
 
@@ -853,6 +858,17 @@ def stop_of(entry):
     return start if type(start) is int and start >= 0 else None
 
 
+def runs_in_output(stdout, stderr):
+    """{run: what atc's output shows of it}: "run N started (process", and the program's own output,
+    which atc prefixes with "[N:out]" and "[N:err]" (`commands/debugger.rs`)."""
+    shown = {}
+    for run in re.findall(r"run (\d+) started \(process", stderr):
+        shown.setdefault(int(run), []).append("its start")
+    for run in sorted({int(run) for text in (stdout, stderr) for run in re.findall(r"\[(\d+):(?:out|err)\]", text)}):
+        shown.setdefault(run, []).append("output of its program")
+    return {run: sorted(set(what), key=what.index) for run, what in shown.items()}
+
+
 def classify_stop(files, stdout=None, stderr=None):
     """How the Stop of a session was ordered with the start of its program, from what
     `SessionObserver.of` saw and what atc printed: ("stop first" | "go first" | "violation" |
@@ -885,10 +901,12 @@ def judge_stop(files, stdout=None, stderr=None):
       (atc may have read it in between), intervals that overlap or touch, a notice that was never
       seen removed, a notice or `go` that was not read or not seen, and an adapter that is unknown.
 
-    A violation is told before anything that is 判定不能. With no `go` with `proceed: true` for the
-    last run, the Stop came first when atc also never printed that run as started and the program
-    wrote nothing: atc's output proves what a `go` that was never seen cannot (it can come and go with
-    the session between two looks). Without atc's output that is 判定不能."""
+    A violation is told before anything that is 判定不能, and needs nothing else. Anything else needs
+    atc's output: a run whose files were never seen (they can come and go with the session between
+    two looks) shows only there. Every run that atc printed as started, or whose program wrote
+    output ("[N:out]", "[N:err]"), must have a `go` with `proceed: true` that was seen and judged go
+    first or unrelated to the Stop; else it is 判定不能. Then the last run decides: go first if its
+    `go` was, Stop first if it has no `go` with `proceed: true`. Without atc's output, 判定不能."""
     basis = {"notices": {}, "runs": {}}
 
     def judged(result, reason):
@@ -989,10 +1007,22 @@ def judge_stop(files, stdout=None, stderr=None):
         for run, (result, reason) in sorted(results.items()):
             if result == kind:
                 return judged(kind, reason)
-    if stderr is not None:
-        for run, (result, _) in sorted(results.items()):
-            if "run %d started (process" % run not in stderr:
-                return judged(UNDECIDED, "go %d has proceed: true, but atc did not print run %d as started" % (run, run))
+    # Neither go first nor Stop first is final without atc's output: only it tells of a run whose
+    # files were never seen (R-1 of DBG3_C_WINDOWS_TOOLS_REVIEW_R1.md).
+    if stderr is None or stdout is None:
+        return judged(UNDECIDED, "the output of atc is not known, so a run that was not observed cannot be ruled out")
+    for run, (result, _) in sorted(results.items()):
+        if "run %d started (process" % run not in stderr:
+            return judged(UNDECIDED, "go %d has proceed: true, but atc did not print run %d as started" % (run, run))
+    # Every run that atc printed as started, or whose program wrote output, was let run by a go that
+    # was seen and judged: a run of an earlier adapter or before the Stop counts, one that was not
+    # seen does not.
+    printed = runs_in_output(stdout, stderr)
+    basis["runs in the output"] = printed
+    for run, what in sorted(printed.items()):
+        if results.get(run, (None,))[0] not in (GO_FIRST, "unrelated"):
+            return judged(UNDECIDED, "atc's output shows %s of run %d, but no go with proceed: true was seen for it"
+                          % (" and ".join(what), run))
     last = max([*generations, *gos], default=None)
     basis["last run"] = last
     if last in results:
@@ -1000,15 +1030,7 @@ def judge_stop(files, stdout=None, stderr=None):
         if result == GO_FIRST:
             return judged(GO_FIRST, reason)
         return judged(UNDECIDED, "the last run was let run, and its adapter was not stopped: " + reason)
-    # The last run (if any) was not let run, as far as the files show.
-    if stderr is None or stdout is None:
-        return judged(UNDECIDED, "no go with proceed: true was seen for the last run, but the output of atc is not known")
-    said = "run %d started (process" % last if last is not None else "started (process"
-    if said in stderr:
-        return judged(UNDECIDED, "atc printed %r, but no go with proceed: true was seen for it" % said)
-    ran = [mark % last for mark in ("[%d:out]", "[%d:err]")] if last is not None else ["[1:out]", "[1:err]"]
-    if any(mark in stdout or mark in stderr for mark in ran):
-        return judged(UNDECIDED, "the program wrote output, but no go with proceed: true was seen for it")
+    # The last run (if any) was not let run, and atc's output shows no run that was not seen.
     if last is None:
         return judged(STOP_FIRST, "no run was asked for")
     if last in gos:

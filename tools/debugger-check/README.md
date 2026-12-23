@@ -91,9 +91,11 @@ rules in [DBG3_C_WINDOWS_TOOLS.md](../../docs/internal/debugger/DBG3_C_WINDOWS_T
   adapter was removed by itself (atc removes a notice only after it has read it). The run stops.
 - **go first**: the `go` appeared clearly before that notice appeared, and every notice before it
   was seen and read.
-- **Stop first**: no `go` with `proceed: true` for the last run, atc never printed that run as
-  "started (process", and the program wrote nothing. A `go` that was not seen proves nothing by
-  itself: it can come and go with the session between two looks.
+- **Stop first**: no `go` with `proceed: true` for the last run. A `go` that was not seen proves
+  nothing by itself: it can come and go with the session between two looks.
+- For go first and Stop first, every run that atc printed as "started (process", or whose program
+  wrote output ("[N:out]", "[N:err]"), must have a `go` with `proceed: true` that was seen and judged
+  before the Stop. Without atc's output, only a violation is final.
 - **判定不能**: anything else, such as a `go` between the appearance and the removal of the notice
   (atc can remove a notice later than it reads it, P-1), intervals that overlap or touch, a notice
   that stayed until the end, or a notice or `go` that was not seen or not read. It is counted apart
@@ -137,12 +139,29 @@ python -B tools\debugger-check\vscode.py --report <file.json> --delays 0,25,100,
 ```
 
 Each round starts problem B in one isolated window, and the driver presses Stop `d` ms after VS Code
-sent `launch`. The report keeps each round as soon as it ends (also when the run is stopped): the
+sent `launch`. The report keeps each round from its start (also when the run is stopped): the
 result and why, the session files with their intervals, what VS Code sent and when (Stop, `terminate`,
 `disconnect`, and the answer to `launch`, which may come after the Stop), whether the program was
-created, let run, and wrote output, and what atc printed. A violation, an end that atc could not
-confirm, or anything left running stops the run at once; another end than "ended in the editor"
-with 0 is recorded and the next round goes on, and the check fails at the end.
+created, let run, and wrote output, and what atc printed, the time from Stop to the end of the
+debug session, whether the adapter sent `terminated`, and what is known of the end of the session
+(`reclaim`). A violation, an end that atc could not confirm or did not tell, or anything left
+running stops the run at once; another end than "ended in the editor" with 0 is recorded and the
+next round goes on, and the check fails at the end.
+
+From just before atc starts, the place of the run is kept until the system restarts. It goes again
+only once atc said that nothing of the session runs any more ("every process of the session has
+ended" or "nothing of the session runs any more") and the run saw nothing of it left; that atc did
+not say "could not confirm" is no proof. So Ctrl+C, a timeout, or a failure before that (on
+Windows, Ctrl+C during a round reaches the run only once atc has ended) leaves the place, with the
+interrupted round recorded as "not known". A round that surely started nothing (atc could not be
+started, or ended before it published the session and nothing of one is left) keeps nothing. The
+place of a violation stays for a person to look at ("kept for the investigation of a violation");
+with an unconfirmed end as well, the restart comes first ("also kept for ..."). A place that stays
+holds the rounds in `S-R rounds.json`; when that or `--report` cannot be written, a warning says
+why, and the run still ends as it would have (Ctrl+C stays Ctrl+C), with exit code 1 for the
+report. The conditions of the formal S-R, which may add rounds for a delay with 判定不能, are in
+[DBG3_C_WINDOWS_TOOLS.md](../../docs/internal/debugger/DBG3_C_WINDOWS_TOOLS.md) 11.7, and this
+protection in chapter 12.
 
 `--report` writes what the checks observed (the order of VS Code's messages, the standard handles of
 the adapter host, the measurements of `gdb_measure_ends_and_restarts`) as JSON. `--scenarios` limits
@@ -165,7 +184,7 @@ nothing is left.
 | `install.py` | Personal install, update, `--status`, and `--uninstall` (above) |
 | `install_check.py` | macOS: `install.py` in isolated directories, with failures made from outside |
 | `keep_check.py` | When S-G and S-H of `vscode.py` keep their directory, and how its runner ends on Ctrl+C, with stand-ins for the dialog, the window, and the session |
-| `observer_check.py` | Both systems: the observer of session files and the rules of `classify_stop` on records made by hand, the tally of S-R, and on Windows the reading that lets atc remove a file |
+| `observer_check.py` | Both systems: the observer of session files and the rules of `classify_stop` on records made by hand, the tally and the whole flow of S-R with stand-ins for VS Code and atc (how it ends, which places it keeps, also when a failure or Ctrl+C ends a round before atc's end was read, and what a report that cannot be written changes), and on Windows the reading that lets atc remove a file |
 | `vsix.py` | Packs `extensions/vscode` (or the driver) as a VSIX, for `install.py` and `vscode.py --installed` |
 | `check.py` | macOS: the real command, adapter host, launch hook, guard, and `lldb-dap`, with a stand-in for the editor. Normal sessions, Restart, every way to end, and failures |
 | `vscode.py` | The same with the extension in a real VS Code window. On Windows: GDB, Restart and its gap, every way to end of DBG1_WINDOWS_SPEC.md 2, the integrated terminal, an extension host that VS Code starts again, several windows, and measurements |

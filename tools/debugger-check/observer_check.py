@@ -1,18 +1,24 @@
 """Checks the observer of session files and how a Stop is ordered with the start of the program
-(`SessionObserver`, `order`, `judge_stop` in common.py, and the tally of S-R in vscode.py), without
-atc, VS Code, or a debugger (DBG3_C_WINDOWS_TOOLS.md).
+(`SessionObserver`, `order`, `judge_stop` in common.py, and the tally and the flow of S-R in
+vscode.py), without atc, VS Code, or a debugger (DBG3_C_WINDOWS_TOOLS.md 7.1, 11, and 12).
 
 Usage: python3 -B tools/debugger-check/observer_check.py   (Windows: python -B tools\\debugger-check\\observer_check.py)
 
 The rules are checked on records made by hand: the intervals in which each file appeared and went,
 as `SessionObserver.of` gives them. The observer itself is driven look by look, with a listing, a
-reading, and a clock of the test, and once in its own thread. On Windows, the reading is also
+reading, and a clock of the test, and once in its own thread. S-R runs through `vscode.main` on
+real places, with stand-ins for VS Code, atc, and the observer, as `keep_check.py` does: how it
+ends, what the report holds, and which places stay, also when a failure or Ctrl+C ends a round
+before atc's end was read. On Windows, the reading is also
 checked on real files: atc can remove a file while the observer reads it, the handle is closed also
 when the reading fails, and none is left open. Everything is made in a temporary directory of the
 run and removed again.
 """
 import contextlib
+import io
+import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -241,6 +247,59 @@ class Rules(unittest.TestCase):
 
     def test_a_session_that_was_not_observed(self):
         self.assertEqual(judged({}), (UNDECIDED, "the session was not observed"))
+
+    # R-1 of DBG3_C_WINDOWS_TOOLS_REVIEW_R1.md: every run in atc's output is checked, not only the
+    # last one that was observed.
+
+    def test_a_run_that_was_never_observed_but_shows_in_atcs_output(self):
+        # The review's record: run 1 was denied, and atc let a run 2 run that the observer never saw.
+        files = session((1, 1, entry(at(9), content=go(False))), notices=[entry(at(5), at(7), stop())])
+        self.assertEqual(judged(files, NOT_STARTED)[0], STOP_FIRST)
+        self.assertEqual(judged(files, NOT_STARTED + "atc: run 2 started (process 5)\n", "[2:out] hello\n")[0], UNDECIDED)
+        self.assertEqual(judged(files, NOT_STARTED + "atc: run 2 started (process 5)\n")[0], UNDECIDED)
+        self.assertEqual(judged(files, NOT_STARTED, "[2:out] hello\n")[0], UNDECIDED)
+        self.assertEqual(judged(files, NOT_STARTED + "[2:err] hello\n")[0], UNDECIDED)
+        # Not even a run was observed.
+        files = session(notices=[entry(at(5), at(7), stop())])
+        self.assertEqual(judged(files, NOT_STARTED, "[1:out] hello\n")[0], UNDECIDED)
+
+    def test_go_first_also_needs_every_run_in_atcs_output(self):
+        files = session((1, 1, entry(at(5), content=go())), notices=[entry(at(8), at(10), stop())])
+        self.assertEqual(judged(files)[0], GO_FIRST)
+        self.assertEqual(judged(files, STARTED + "atc: run 2 started (process 6)\n")[0], UNDECIDED)
+        self.assertEqual(judged(files, STARTED, "[3:out] x\n")[0], UNDECIDED)
+        # Without atc's output, only a violation is final.
+        self.assertEqual(judge_stop(files)["result"], UNDECIDED)
+
+    def test_the_output_of_an_earlier_run_does_not_decide_the_stop(self):
+        # Run 1 ran before the Stop and wrote output; the Stop came while run 2 started (a Restart
+        # within the adapter, as LLDB does).
+        notices = [entry(at(6), at(8), {"start": 1, "event": "restartRequested", "restarts": 1}),
+                   entry(at(20), at(22), stop())]
+        files = session((1, 1, entry(at(4), content=go())), (2, 1, entry(at(24), content=go(False))), notices=notices)
+        earlier = "atc: run 1 started (process 4)\n[1:err] start\n"
+        self.assertEqual(judged(files, earlier, "[1:out] spawned\n")[0], STOP_FIRST)
+        # atc printed the denied run 2 as started, or its program wrote output: the files disagree.
+        self.assertEqual(judged(files, earlier + "atc: run 2 started (process 5)\n", "[1:out] spawned\n")[0], UNDECIDED)
+        self.assertEqual(judged(files, earlier, "[1:out] spawned\n[2:out] spawned\n")[0], UNDECIDED)
+        # A run 3 that was never seen.
+        self.assertEqual(judged(files, earlier + "[3:err] x\n", "[1:out] spawned\n")[0], UNDECIDED)
+
+    def test_the_output_of_a_run_of_an_earlier_adapter(self):
+        # GDB: a Restart starts adapter 2, which is stopped while its run 2 starts.
+        adapters = ((1, 1), (2, 2))
+        notices = [entry(at(6), at(8), {"start": 1, "event": "restartRequested", "restarts": 0}),
+                   entry(at(20), at(22), stop(2))]
+        files = session((1, 1, entry(at(4), content=go())), (2, 2, entry(at(24), content=go(False))),
+                        notices=notices, adapters=adapters)
+        self.assertEqual(judged(files, "atc: run 1 started (process 4)\n", "[1:out] spawned\n")[0], STOP_FIRST)
+        self.assertEqual(judged(files, "atc: run 1 started (process 4)\natc: run 2 started (process 5)\n")[0], UNDECIDED)
+
+    def test_a_violation_is_not_hidden_by_atcs_output(self):
+        files = session((1, 1, entry(at(12), content=go())), notices=[entry(at(5), at(8), stop())])
+        self.assertEqual(judged(files, STARTED + "atc: run 3 started (process 7)\n", "[3:out] x\n")[0], VIOLATION)
+        self.assertEqual(judged(files, NOT_STARTED)[0], VIOLATION)
+        self.assertEqual(judge_stop(files)["result"], VIOLATION)
 
 
 class Directory:
@@ -482,6 +541,442 @@ class Tally(unittest.TestCase):
         self.assertEqual(code, 1, out.getvalue())
         self.assertIn("INCONCLUSIVE (判定不能): 1 of 1 rounds are 判定不能", out.getvalue())
         self.assertIn("0 of 1 checks passed, 1 inconclusive", out.getvalue())
+
+
+class StopRightAfterTheLaunch(unittest.TestCase):
+    """R-3 of DBG3_C_WINDOWS_TOOLS_REVIEW_R1.md and R2-M1 of DBG3_C_WINDOWS_TOOLS_REVIEW_R2.md: S-R's
+    own flow (`stop_right_after_the_launch`, `stop_round`, `judge_round`, and `main` with `--report`)
+    on real places (`Place.close`), with stand-ins for VS Code, atc, and the observer (as
+    `keep_check.py` does). Each round is given as what the observer judged, what atc said, and what
+    fails or ends the run; nothing is observed or run."""
+
+    NAME = "gdb_stop_right_after_the_launch" if common.WINDOWS else "stop_right_after_the_launch"
+    NORMAL = [STOP_FIRST, GO_FIRST, STOP_FIRST, GO_FIRST]
+
+    def setUp(self):
+        self.temporary = tempfile.mkdtemp(prefix="asr-")
+        # Of the last run, and of all runs (to remove them at the end).
+        self.places, self.created = [], []
+        self.rounds_file_fails = False
+
+    def tearDown(self):
+        for place in self.created:
+            shutil.rmtree(place.root, ignore_errors=True)
+        shutil.rmtree(self.temporary, ignore_errors=True)
+
+    def run_check(self, rounds, report_fails=False):
+        """Runs S-R through `vscode.main` with 2 delays of 2 rounds. `rounds`: a result of the
+        observer, or a dict of it ("stop") with what else happens in that round. Returns (exit code or
+        "Ctrl+C", console, report or None when it could not be written, rounds whose atc was started)."""
+        import vscode
+        test, specs, started = self, [round if isinstance(round, dict) else {"stop": round} for round in rounds], []
+        report = os.path.join(self.temporary, "report.json")
+        if report_fails:
+            os.makedirs(report)  # Where the report should go: it cannot be written.
+
+        def coming():
+            """What happens in the round whose atc starts next."""
+            return specs[len(started)] if len(started) < len(specs) else {}
+
+        class Cli:
+            def __init__(self, spec):
+                self.spec = spec
+                told = spec.get("told", "unconfirmed" if spec.get("unconfirmed") else "reclaimed")
+                lines = ["atc: building the program for debugging"]
+                if spec.get("published", True):
+                    lines.append("atc: waiting for VS Code (Ctrl+C ends the debug session)")
+                if spec["stop"] in (GO_FIRST, VIOLATION):
+                    lines.append("atc: run 1 started (process 42)")
+                lines.append("atc: the debug session ended in the editor" if spec.get("code", 0) == 0
+                             else "atc: the program could not be started: it failed")
+                lines += {"reclaimed": ["atc: every process of the session has ended and its files were removed"],
+                          "with a warning": ["atc: nothing of the session runs any more", "atc: warning: its files "
+                                             "could not be removed; a later session removes them: denied"],
+                          "unconfirmed": ["atc: could not confirm that every process of the session ended: "
+                                          "still running"],
+                          "nothing": []}[told]
+                self.text = "\n".join(lines) + "\n"
+                self.process = types.SimpleNamespace(returncode=spec.get("code", 0))
+
+            def finish(self, limit=None):
+                if self.spec.get("fail") == "atc does not end":
+                    raise common.CheckError("atc did not end")
+                if self.spec.get("fail") == "Ctrl+C while atc runs":
+                    # On Windows it comes only once atc has ended, after all that atc said (R2-M1).
+                    raise KeyboardInterrupt
+                if self.spec.get("fail") == "the output cannot be read":
+                    raise OSError("the output of atc could not be read")
+                return self.process.returncode
+
+            def stderr(self):
+                return self.text
+
+            def stdout(self):
+                return ""
+
+        class Place(common.Place):
+            def __init__(self, *arguments, **named):
+                super().__init__(*arguments, **named)
+                test.places.append(self)
+                test.created.append(self)
+
+            def start(self, problem="A", *arguments, **named):
+                self.spec = coming()
+                started.append(problem)
+                fail = self.spec.get("fail")
+                if fail == "atc cannot be started":
+                    raise FileNotFoundError(2, "No such file or directory", self.atc)
+                if fail == "atc fails once it was made":
+                    # `Cli` gives the process to the watcher first of all (a number that no process has).
+                    with self.watcher.lock:
+                        self.watcher.roots.add(-1)
+                    raise OSError("the output of atc could not be read")
+                if fail == "Ctrl+C at the start":
+                    raise KeyboardInterrupt
+                if self.spec.get("session left"):
+                    os.makedirs(os.path.join(self.state, "sessions", "s"))
+                return Cli(self.spec)
+
+            def write(self, path, text):
+                if test.rounds_file_fails and os.path.basename(path) == "S-R rounds.json":
+                    raise PermissionError(13, "Permission denied", path)
+                super().write(path, text)
+
+            def expect_nothing_left(self, files=True, pattern="", zombies=0):
+                if self.spec.get("left"):
+                    raise common.CheckError("every process of the run to end (left: ['main.exe'])")
+
+        class Editor:
+            def __init__(self, place, options):
+                self.place = place
+
+            def step(self, name, **details):
+                spec = getattr(self.place, "spec", {})
+                if name == "stopAfter" and coming().get("fail") == "the window fails before atc starts":
+                    raise common.CheckError("the window did not answer")
+                if name == "log" and spec.get("observed") and spec.get("fail") == "Ctrl+C after the observation":
+                    raise KeyboardInterrupt
+                if name == "state":
+                    return {"session": None}
+                return [{"at": 0, "kind": "tracker", "atcSession": "s"}] if name == "log" else None
+
+        class Observer:
+            def __init__(self, state):
+                pass
+
+            def mark(self):
+                return frozenset()
+
+            def close(self):
+                pass
+
+        def observation(observer, place, cli, began, pattern="", since=None):
+            spec = place.spec
+            if spec.get("fail") == "Ctrl+C after atc ended":
+                raise KeyboardInterrupt
+            if spec.get("fail") == "the observation fails":
+                raise OSError("the state directory could not be listed")
+            spec["observed"] = True
+            return {"code": cli.process.returncode, "seconds": 1.0, "stdout": cli.stdout(), "stderr": cli.stderr(),
+                    "session": "s", "sessions": ["s"], "files": {"gen/1.launched.json": []},
+                    "stop": (spec["stop"], "as given"),
+                    "stop basis": {"runs": {1: {"proceed": spec["stop"] in (GO_FIRST, VIOLATION)}}},
+                    "running": [], "zombies": [], "programs": []}
+
+        stand_ins = {"Place": Place, "Editor": Editor, "SessionObserver": Observer, "observation": observation,
+                     "developer_mode": lambda: True, "REPORT": {}}
+        saved = {name: getattr(vscode, name) for name in stand_ins}
+        join, argv, out = common.WINDOWS and vscode.winproc.join_job, sys.argv, io.StringIO()
+        try:
+            for name, value in stand_ins.items():
+                setattr(vscode, name, value)
+            if common.WINDOWS:
+                vscode.winproc.join_job = lambda: None  # The test process joins no job.
+            sys.argv = ["vscode.py", "--atc", os.path.join(self.temporary, "atc"), "--report", report,
+                        "--delays", "0,25", "--rounds", "2", self.NAME]
+            with contextlib.redirect_stdout(out):
+                try:
+                    code = vscode.main()
+                except KeyboardInterrupt:
+                    code = "Ctrl+C"
+        finally:
+            for name, value in saved.items():
+                setattr(vscode, name, value)
+            sys.argv = argv
+            if common.WINDOWS:
+                vscode.winproc.join_job = join
+        if report_fails:
+            return code, out.getvalue(), None, started
+        with open(report, encoding="utf-8") as file:
+            return code, out.getvalue(), json.load(file), started
+
+    def place(self):
+        self.assertEqual(len(self.places), 1)
+        return self.places[0]
+
+    def expect_kept(self, text, until_the_restart=True, investigation=False, rounds=None):
+        """The place stays, told as it is kept, with the records of `rounds` rounds in it."""
+        root = self.place().root
+        self.assertTrue(os.path.isdir(root), text)
+        self.assertEqual("kept until the system restarts: " + root in text, until_the_restart, text)
+        line = "for the investigation of a violation: " + root
+        self.assertEqual(line in text, investigation, text)
+        if investigation:
+            # An end that is not confirmed comes first (N-4 of DBG3_C_WINDOWS_TOOLS_REVIEW_R2.md).
+            self.assertEqual("also kept " + line in text, until_the_restart, text)
+        if rounds is not None:
+            with open(os.path.join(root, "S-R rounds.json"), encoding="utf-8") as file:
+                self.assertEqual(len(json.load(file)), rounds)
+
+    def expect_consistent(self, code, text, report, outcome):
+        """The exit code, the lines, and the report tell the same."""
+        rounds, [summary] = report["S-R"][0], report["S-R summary"]
+        counts = {result: [round["stop"][0] for round in rounds].count(result)
+                  for result in (STOP_FIRST, GO_FIRST, VIOLATION, UNDECIDED)}
+        self.assertEqual(summary["results"], counts)
+        self.assertEqual(summary["rounds"], len(rounds))
+        self.assertIn("  S-R: %d rounds: %s" % (len(rounds), ", ".join("%s %d" % item for item in counts.items())), text)
+        self.assertEqual(len(re.findall(r"^  S-R d=", text, re.M)), len(rounds))
+        line = {"passed": "  ok", "inconclusive": "  INCONCLUSIVE (判定不能)", "failed": "  FAILED: "}[outcome]
+        self.assertIn(line, text)
+        self.assertEqual(code, 0 if outcome == "passed" else 1)
+        self.assertIn({"passed": "1 of 1 checks passed\n", "inconclusive": "0 of 1 checks passed, 1 inconclusive",
+                       "failed": "0 of 1 checks passed\n"}[outcome], text)
+
+    def expect_gone(self, text=None):
+        self.assertFalse(os.path.exists(self.place().root))
+        if text is not None:
+            self.assertNotRegex(text, r"(kept until the system restarts|kept for [^\n]*): ")
+
+    def test_rounds_that_all_end_as_expected_pass(self):
+        import vscode
+        code, text, report, started = self.run_check(self.NORMAL)
+        self.assertEqual(len(started), 4)
+        self.expect_consistent(code, text, report, "passed")
+        self.assertEqual({(round["reclaim"], round["unconfirmed"]) for round in report["S-R"][0]},
+                         {(vscode.CONFIRMED, False)})
+        # Kept while each round ran, let go once its end was confirmed: nothing is left.
+        self.expect_gone(text)
+
+    def test_a_round_that_is_undecided_is_inconclusive(self):
+        code, text, report, started = self.run_check([STOP_FIRST, UNDECIDED, GO_FIRST, STOP_FIRST])
+        self.expect_consistent(code, text, report, "inconclusive")
+        self.assertEqual(len(started), 4)
+        self.expect_gone(text)
+
+    def test_a_violation_fails_at_once_and_keeps_the_place_and_the_rounds(self):
+        code, text, report, started = self.run_check([STOP_FIRST, VIOLATION, GO_FIRST, STOP_FIRST])
+        self.assertEqual((code, len(started)), (1, 2))
+        self.assertIn("  FAILED: ", text)
+        self.assertNotIn("S-R summary", report)
+        rounds = report["S-R"][0]
+        self.assertEqual([round["stop"][0] for round in rounds], [STOP_FIRST, VIOLATION])
+        self.assertEqual(rounds[1]["stopped the run"], ["a go with proceed: true after the Stop was read: as given"])
+        # atc confirmed the end, and nothing was left: kept for the violation alone, not until a restart.
+        self.expect_kept(text, until_the_restart=False, investigation=True, rounds=2)
+
+    def test_an_end_that_atc_could_not_confirm_fails_and_keeps_the_place(self):
+        import vscode
+        code, text, report, started = self.run_check([STOP_FIRST, {"stop": STOP_FIRST, "unconfirmed": True}, GO_FIRST])
+        self.assertEqual((code, len(started)), (1, 2))
+        self.assertIn("atc could not confirm the end of the session", text)
+        round = report["S-R"][0][1]
+        self.assertEqual((round["reclaim"], round["unconfirmed"]), (vscode.COULD_NOT_CONFIRM, True))
+        self.expect_kept(text, rounds=2)
+
+    def test_a_violation_and_an_unconfirmed_end_together(self):
+        import vscode
+        code, text, report, started = self.run_check([{"stop": VIOLATION, "unconfirmed": True}, STOP_FIRST])
+        self.assertEqual((code, len(started)), (1, 1))
+        [round] = report["S-R"][0]
+        self.assertEqual(round["stop"][0], VIOLATION)
+        self.assertTrue(round["unconfirmed"])
+        self.assertEqual(round["stopped the run"], [vscode.COULD_NOT_CONFIRM,
+                                                    "a go with proceed: true after the Stop was read: as given"])
+        self.assertIn("atc could not confirm the end of the session; a go with proceed: true after the Stop", text)
+        # Until the system restarts first, and for the investigation as well (N-4).
+        self.expect_kept(text, until_the_restart=True, investigation=True, rounds=1)
+
+    def test_a_failure_is_not_hidden_by_a_round_that_is_undecided(self):
+        code, text, report, started = self.run_check([{"stop": STOP_FIRST, "code": 1}, UNDECIDED, GO_FIRST, STOP_FIRST])
+        self.assertEqual(len(started), 4)
+        self.expect_consistent(code, text, report, "failed")
+        self.assertEqual(report["S-R summary"][0]["with problems"], 1)
+        self.expect_gone(text)
+
+    def test_something_left_stops_at_once(self):
+        code, text, report, started = self.run_check([STOP_FIRST, {"stop": GO_FIRST, "left": True}, STOP_FIRST])
+        self.assertEqual((code, len(started)), (1, 2))
+        self.assertIn("every process of the run to end", text)
+        self.assertIn("every process of the run to end", report["S-R"][0][1]["stopped the run"][0])
+        # atc said that nothing runs, but the run saw something: not confirmed, kept until a restart.
+        self.expect_kept(text, rounds=2)
+
+    def expect_interrupted(self, round):
+        """A round that something ended before atc's end was seen: nothing is made up for it."""
+        import vscode
+        self.assertEqual((round["reclaim"], round["unconfirmed"]), (vscode.NOT_KNOWN, True))
+        for made_up in ("stop", "code", "problems", "stopped the run"):
+            self.assertNotIn(made_up, round)
+
+    def test_the_rounds_before_a_failure_or_ctrl_c_stay_in_the_report(self):
+        # A timeout of `finish` or Ctrl+C in the third of four rounds (R2-M1 of the review R2): the
+        # place stays until the system restarts, with all three rounds, and no fourth round starts.
+        for fail, expected in (("atc does not end", 1), ("Ctrl+C while atc runs", "Ctrl+C")):
+            with self.subTest(fail=fail):
+                self.places.clear()
+                code, text, report, started = self.run_check([STOP_FIRST, GO_FIRST, {"stop": STOP_FIRST, "fail": fail},
+                                                              GO_FIRST])
+                self.assertEqual((code, len(started)), (expected, 3))
+                rounds = report["S-R"][0]
+                self.assertEqual([round.get("stop", ("none",))[0] for round in rounds], [STOP_FIRST, GO_FIRST, "none"])
+                self.expect_interrupted(rounds[2])
+                self.assertNotIn("S-R summary", report)
+                self.assertEqual("checks passed" in text, expected == 1)
+                if expected == 1:
+                    self.assertIn("FAILED: ", text)
+                    self.assertIn("atc did not end", text)
+                self.expect_kept(text, rounds=3)
+
+    def test_ctrl_c_after_an_unconfirmed_end_or_a_violation_was_seen(self):
+        import vscode
+        for spec, reclaim, investigation in (
+                ({"stop": STOP_FIRST, "unconfirmed": True, "fail": "Ctrl+C after atc ended"}, vscode.COULD_NOT_CONFIRM,
+                 False),
+                # atc confirmed the end, but the run had not yet seen that nothing was left.
+                ({"stop": VIOLATION, "fail": "Ctrl+C after the observation"}, vscode.CONFIRMED, True)):
+            with self.subTest(spec=spec):
+                self.places.clear()
+                code, text, report, started = self.run_check([spec, STOP_FIRST])
+                self.assertEqual((code, len(started)), ("Ctrl+C", 1))
+                self.expect_kept(text, until_the_restart=True, investigation=investigation, rounds=1)
+                [round] = report["S-R"][0]
+                self.assertEqual((round["reclaim"], round["unconfirmed"], round.get("stop", (STOP_FIRST,))[0]),
+                                 (reclaim, bool(spec.get("unconfirmed")), spec["stop"]))
+
+    def test_ctrl_c_from_finish_keeps_the_place_whatever_atc_said(self):
+        # R2-M1: on Windows, Ctrl+C during a round comes out of `finish` once atc has ended, before
+        # the run has read what atc said: could not confirm, nothing yet, or even that all ended.
+        for told in ("unconfirmed", "nothing", "reclaimed"):
+            with self.subTest(told=told):
+                self.places.clear()
+                code, text, report, started = self.run_check(
+                    [STOP_FIRST, {"stop": STOP_FIRST, "told": told, "fail": "Ctrl+C while atc runs"}, GO_FIRST])
+                self.assertEqual((code, len(started)), ("Ctrl+C", 2))
+                self.assertNotIn("checks passed", text)
+                rounds = report["S-R"][0]
+                self.assertEqual(len(rounds), 2)
+                self.expect_interrupted(rounds[1])
+                # What atc had said is kept as it was, apart from what the round knows.
+                self.assertEqual("could not confirm" in rounds[1]["output so far"]["stderr"], told == "unconfirmed")
+                self.expect_kept(text, rounds=2)
+
+    def test_failures_at_and_right_after_the_start(self):
+        import vscode
+        for fail, expected, atc_started, kept in (
+                # Nothing of the round was started: the place goes as usual.
+                ("the window fails before atc starts", 1, 1, False),
+                ("atc cannot be started", 1, 2, False),
+                # atc may run: kept until the system restarts.
+                ("atc fails once it was made", 1, 2, True),
+                ("Ctrl+C at the start", "Ctrl+C", 2, True),
+                ("the output cannot be read", 1, 2, True)):
+            with self.subTest(fail=fail):
+                self.places.clear()
+                code, text, report, started = self.run_check([STOP_FIRST, {"stop": STOP_FIRST, "fail": fail}, GO_FIRST])
+                self.assertEqual((code, len(started)), (expected, atc_started))
+                rounds = report["S-R"][0]
+                self.assertEqual(len(rounds), 2)
+                if kept:
+                    self.expect_interrupted(rounds[1])
+                    self.expect_kept(text, rounds=2)
+                else:
+                    self.assertEqual((rounds[1]["reclaim"], rounds[1]["unconfirmed"]), (vscode.ATC_NOT_STARTED, False))
+                    self.expect_gone(text)
+                self.assertEqual("FAILED: " in text, expected == 1)
+
+    def test_an_exception_before_the_end_is_confirmed(self):
+        import vscode
+        # atc said that every process ended, but the run had not yet seen that nothing was left.
+        for fail, expected in (("the observation fails", 1), ("Ctrl+C after atc ended", "Ctrl+C")):
+            with self.subTest(fail=fail):
+                self.places.clear()
+                code, text, report, started = self.run_check([STOP_FIRST, {"stop": GO_FIRST, "fail": fail}, STOP_FIRST])
+                self.assertEqual((code, len(started)), (expected, 2))
+                round = report["S-R"][0][1]
+                self.assertEqual((round["reclaim"], round["unconfirmed"], "stop" in round), (vscode.CONFIRMED, False, False))
+                self.expect_kept(text, rounds=2)
+
+    def test_what_atc_said_at_its_end(self):
+        import vscode
+        for spec, reclaim, stops in (
+                # Nothing of the session runs any more, but not all was reclaimed: the place goes, the
+                # round fails, and the rounds go on.
+                ({"stop": STOP_FIRST, "told": "with a warning"}, vscode.CONFIRMED, False),
+                # No word of the end: no "could not confirm" is no proof.
+                ({"stop": STOP_FIRST, "told": "nothing"}, vscode.NOT_TOLD, True),
+                # Ended before it published the session, and nothing of one is left: nothing to keep.
+                ({"stop": STOP_FIRST, "told": "nothing", "published": False, "code": 1}, vscode.NOTHING_STARTED, False),
+                # But a session is left: kept.
+                ({"stop": STOP_FIRST, "told": "nothing", "published": False, "code": 1, "session left": True},
+                 vscode.NOT_TOLD, True)):
+            with self.subTest(spec=spec):
+                self.places.clear()
+                code, text, report, started = self.run_check([spec, GO_FIRST, STOP_FIRST, GO_FIRST])
+                self.assertEqual((code, len(started)), (1, 1 if stops else 4))
+                round = report["S-R"][0][0]
+                self.assertEqual((round["reclaim"], round["unconfirmed"]), (reclaim, stops))
+                if stops:
+                    self.assertEqual(round["stopped the run"], [reclaim])
+                    self.expect_kept(text, rounds=1)
+                else:
+                    self.expect_consistent(code, text, report, "failed")
+                    self.assertIn("atc did not say that everything was reclaimed", round["problems"])
+                    self.expect_gone(text)
+
+    def test_the_report_cannot_be_written(self):
+        for rounds, expected in (([STOP_FIRST, {"stop": STOP_FIRST, "unconfirmed": True}, GO_FIRST], 1),
+                                 ([STOP_FIRST, {"stop": STOP_FIRST, "fail": "Ctrl+C while atc runs"}, GO_FIRST], "Ctrl+C"),
+                                 (self.NORMAL, 1)):
+            with self.subTest(rounds=rounds):
+                self.places.clear()
+                shutil.rmtree(os.path.join(self.temporary, "report.json"), ignore_errors=True)
+                code, text, _, started = self.run_check(rounds, report_fails=True)
+                # Told, and neither the failure, Ctrl+C, nor the place is lost for it.
+                self.assertIn("warning: the report could not be written to " + os.path.join(self.temporary, "report.json"),
+                              text)
+                self.assertEqual(code, expected)
+                if rounds is self.NORMAL:
+                    self.assertIn("  ok (the report could not be written)", text)
+                    self.assertIn("1 of 1 checks passed", text)
+                    self.assertIn("the report could not be written: ", text)
+                    self.expect_gone(text)
+                    continue
+                self.assertEqual(len(started), 2)
+                if expected == 1:
+                    self.assertIn("FAILED: ", text)
+                    self.assertIn("atc could not confirm the end of the session", text)
+                self.expect_kept(text, rounds=2)
+
+    def test_the_rounds_file_cannot_be_written(self):
+        self.rounds_file_fails = True
+        for rounds, expected in (([STOP_FIRST, {"stop": STOP_FIRST, "unconfirmed": True}, GO_FIRST], 1),
+                                 ([STOP_FIRST, {"stop": STOP_FIRST, "fail": "Ctrl+C while atc runs"}, GO_FIRST], "Ctrl+C")):
+            with self.subTest(expected=expected):
+                self.places.clear()
+                code, text, report, started = self.run_check(rounds)
+                root = self.place().root
+                # Told with its reason, and nothing else is lost for it.
+                self.assertIn("warning: the rounds could not be written to %s: " % os.path.join(root, "S-R rounds.json"),
+                              text)
+                self.assertIn("Permission denied", text)
+                self.assertEqual((code, len(started)), (expected, 2))
+                if expected == 1:
+                    self.assertIn("atc could not confirm the end of the session", text)
+                self.assertTrue(os.path.isdir(root))
+                self.assertIn("kept until the system restarts: " + root, text)
+                self.assertFalse(os.path.exists(os.path.join(root, "S-R rounds.json")))
+                self.assertEqual(len(report["S-R"][0]), 2)
 
 
 @unittest.skipUnless(common.WINDOWS, "Windows only")
