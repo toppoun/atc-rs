@@ -1,3 +1,4 @@
+use crate::child_process;
 use crate::config::Config;
 use serde::Deserialize;
 use std::ffi::{OsStr, OsString};
@@ -422,11 +423,14 @@ pub(crate) fn launch(editor: &ResolvedEditor, target: &Path) -> Result<(), Edito
 }
 
 fn launch_terminal(editor: &ResolvedEditor, command: &mut Command) -> Result<(), EditorError> {
-    let status = command.status().map_err(|error| EditorError::Spawn {
-        source: editor.source,
-        program: editor.program.clone(),
-        error,
-    })?;
+    // Started and waited for apart: other children can be started while this one runs.
+    let status = child_process::spawn(command)
+        .and_then(|mut child| child.wait())
+        .map_err(|error| EditorError::Spawn {
+            source: editor.source,
+            program: editor.program.clone(),
+            error,
+        })?;
     if status.success() {
         Ok(())
     } else {
@@ -483,7 +487,7 @@ fn launch_external_with_reap_observer(
             error,
         })?;
 
-    let child = command.spawn().map_err(|error| EditorError::Spawn {
+    let child = child_process::spawn(command).map_err(|error| EditorError::Spawn {
         source: editor.source,
         program: editor.program.clone(),
         error,

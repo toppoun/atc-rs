@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use wait_timeout::ChildExt;
 
 use crate::attempt::{clean_cancellation_io_error, io_error_is_clean_cancellation};
+use crate::child_process;
 
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(20);
 pub(crate) const MAX_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
@@ -261,7 +262,7 @@ fn execute_with_cancel_observer_in(
         .stderr(Stdio::piped());
 
     let process_tree = PreparedProcessTree::prepare(&mut command)?;
-    let mut spawned_child = command.spawn()?;
+    let mut spawned_child = child_process::spawn(&mut command)?;
     let process_tree = match process_tree.attach(&spawned_child) {
         Ok(process_tree) => process_tree,
         Err(error) => {

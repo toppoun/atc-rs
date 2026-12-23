@@ -5,9 +5,10 @@
 //! the owner for a new generation and starts the program with the streams of it.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use crate::child_process;
 use crate::debugger::types::DebuggerError;
 use crate::runner::{self, ExecutionOutcome};
 
@@ -42,9 +43,15 @@ pub(super) fn locate() -> Result<PathBuf, DebuggerError> {
 
 /// Debugging needs Developer Mode or an authorization, which macOS asks for in a dialog.
 pub(super) fn permission_warning() -> Option<String> {
-    let output = Command::new("/usr/sbin/DevToolsSecurity")
+    let mut command = Command::new("/usr/sbin/DevToolsSecurity");
+    command
         .arg("-status")
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // Started and waited for apart: other children can be started while this one runs.
+    let output = child_process::spawn(&mut command)
+        .and_then(|child| child.wait_with_output())
         .ok()?;
     String::from_utf8_lossy(&output.stdout)
         .contains("disabled")

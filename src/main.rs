@@ -8,6 +8,7 @@ mod atcoder;
 mod attempt;
 mod auth;
 mod branding;
+mod child_process;
 mod cli;
 mod commands;
 mod comparator;

@@ -17,6 +17,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use super::check;
+use crate::child_process;
 use crate::debugger::bridge::{FileReference, stream_name};
 use crate::debugger::output::{GenerationOutput, OutputBuffer, StreamState};
 use crate::debugger::store::PrivateDir;
@@ -174,7 +175,9 @@ fn create_fifo(path: &Path) -> io::Result<(File, FileReference)> {
     }
 }
 
+/// Closing the second end ends what waits for the first. No child of this process inherits either.
 fn cancel_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let _alone = child_process::starting_nothing();
     let mut ends = [0; 2];
     // SAFETY: `ends` has room for both descriptors, which nothing else owns afterwards.
     let (receiver, sender) = unsafe {
@@ -467,6 +470,94 @@ mod tests {
         sinks.finish();
         assert!(started.elapsed() < Duration::from_secs(5));
         writer.join().unwrap();
+    }
+
+    /// A child that runs on and had inherited the sending end would keep the pipe open.
+    ///
+    /// It runs in a process of its own: the other tests here start children that run on without
+    /// [`child_process::spawn`], and those could inherit a pipe of this one.
+    #[test]
+    fn a_child_that_starts_meanwhile_inherits_no_cancel_pipe() {
+        use std::process::{Child, Command, Stdio};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// Ended by the test that started it.
+        struct Running(Child);
+        impl Drop for Running {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        const ALONE: &str = "ATC_TEST_ALONE";
+        const NAME: &str = "a_child_that_starts_meanwhile_inherits_no_cancel_pipe";
+        if std::env::var_os(ALONE).is_none() {
+            let module = module_path!().split_once("::").unwrap().1;
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([&format!("{module}::{NAME}"), "--exact", "--nocapture"])
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            let told = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && told.contains("1 passed"),
+                "{output:?}"
+            );
+            return;
+        }
+
+        const STARTERS: usize = 4;
+        const CHILDREN: usize = 25;
+        let limit = Duration::from_secs(5);
+        let done = AtomicUsize::new(0);
+        let fixture = Fixture::new();
+        std::thread::scope(|scope| {
+            let starters = (0..STARTERS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let children = (0..CHILDREN)
+                            .map(|_| {
+                                let mut command = Command::new("/bin/sleep");
+                                command
+                                    .arg("60")
+                                    .stdin(Stdio::null())
+                                    .stdout(Stdio::null())
+                                    .stderr(Stdio::null());
+                                child_process::spawn(&mut command).map(Running)
+                            })
+                            .collect::<Vec<_>>();
+                        done.fetch_add(1, Ordering::SeqCst);
+                        children
+                    })
+                })
+                .collect::<Vec<_>>();
+            let mut pipes = 0;
+            let mut late = None;
+            while late.is_none() && done.load(Ordering::SeqCst) < STARTERS {
+                let (receiver, sender) = cancel_pipe().unwrap();
+                drop(sender);
+                pipes += 1;
+                // A child that is just being started closes its copy when its program starts.
+                if !wait_readable(None, receiver.as_raw_fd(), Some(limit)).unwrap() {
+                    late = Some(format!("pipe {pipes} stayed open"));
+                }
+                let started = Instant::now();
+                fixture.sinks().finish();
+                if started.elapsed() >= limit {
+                    late = Some(format!("the readers after pipe {pipes} did not end"));
+                }
+            }
+            // Every child runs until here.
+            let children = starters
+                .into_iter()
+                .flat_map(|starter| starter.join().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(late, None);
+            assert!(pipes > 0);
+            assert_eq!(children.len(), STARTERS * CHILDREN);
+            assert!(children.iter().all(Result::is_ok), "a child did not start");
+        });
     }
 
     #[test]

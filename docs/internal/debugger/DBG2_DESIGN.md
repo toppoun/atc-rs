@@ -125,10 +125,10 @@
 | `store.lock` | セッションを作る・消す atc | 掃除と作成、削除、`lost.json` の記録の間だけ（待ちは最大 5 s） | 状態ディレクトリの相互排他 |
 | `owner.lock` | 所有者のプロセス（`Locks.owner`） | 作成から `ReleaseOwnership` まで | 放すと、ホストとガードがすべてのプロセスを終わらせる |
 | `files.lock` | 所有者のプロセス（`Locks._files`） | 作成から、削除の直前（store lock の下）または回収未確認の確定まで | 他の atc は待たず、持たれているかだけを見る |
-| `build.lock` | 準備中の atc（macOS はコンパイラも継承） | ビルドの間 | 所有者が消えても、コンパイラが動く間は残す |
+| `build.lock` | 準備中の atc（macOS はコンパイラと、ビルド中に同じ atc が起動したほかの子も継承し得る） | ビルドの間 | 所有者が消えても、コンパイラが動く間は残す |
 | `adapters/<a>.lock` | アダプタホスト（VS Code の子） | ホストの起動から結果の記録まで | |
 | 所有者のスレッド（`debugger-session`） | `SessionHandle` が `join` する | `Owner::spawn` から `Completed` の送信まで | |
-| 出力の読み手（`debugger-output`） | 世代の `Sinks` | 準備から世代の失効まで | macOS は失効で `join`。Windows は最大 1 s 待ち、止まらなければ切り離す（`FINISH_LIMIT`） |
+| 出力の読み手（`debugger-output`） | 世代の `Sinks` | 準備から世代の失効まで | macOS は失効で `join`。止めるためのパイプは、ほかの子に引き継がれない（`child_process.rs`、DBG4-B2）。Windows は最大 1 s 待ち、止まらなければ切り離す（`FINISH_LIMIT`） |
 | CLI の割り込みのスレッド | CLI | セッションの間 | |
 | コンパイラ | 準備のスレッド（`runner` の取消付き） | ビルドの間 | 取消の競合は R3-4（範囲外） |
 | アダプタホスト | VS Code が起動 | アダプタの間 | |

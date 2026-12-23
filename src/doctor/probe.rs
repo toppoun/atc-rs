@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 use wait_timeout::ChildExt as _;
 
+use crate::child_process;
+
 const CAPTURE_BYTES_PER_STREAM: usize = 4 * 1024;
 const DRAIN_BUFFER_BYTES: usize = 16 * 1024;
 const DRAIN_BYTES_PER_STREAM_PER_PASS: usize = 64 * 1024;
@@ -93,7 +95,7 @@ fn probe_version_with_spawn_observer(
         }
         Err(error) => return Err(error),
     };
-    let spawned_child = command.spawn()?;
+    let spawned_child = child_process::spawn(&mut command)?;
     on_spawn(spawned_child.id());
     let process_tree = match prepared_tree.attach(&spawned_child, deadline) {
         Ok(process_tree) => process_tree,
