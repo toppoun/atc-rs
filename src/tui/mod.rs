@@ -1,5 +1,10 @@
 pub mod app;
 mod authentication_modal;
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) mod debug_hub;
+#[cfg(not(any(target_os = "macos", windows)))]
+#[path = "debug_hub/unavailable.rs"]
+pub(crate) mod debug_hub;
 #[cfg(debug_assertions)]
 pub(crate) mod demo;
 mod detail;

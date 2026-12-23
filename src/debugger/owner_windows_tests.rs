@@ -16,13 +16,13 @@ use crate::debugger::bridge::{
 };
 use crate::debugger::output::Outputs;
 use crate::debugger::owner::{
-    Action, Comparison, Launch, Prepared, Publisher, SessionHandle, Shared, spawn, tests_support,
+    Action, Launch, Prepared, Publisher, SessionHandle, Shared, read_with, spawn, tests_support,
 };
 use crate::debugger::platform::host::{HostProof, HostResult};
 use crate::debugger::platform::test_support::{Helper, Member, hiding, idle_program, quiet};
 use crate::debugger::platform::{Debugged, Observed, job_name, observe, pipe_name, restrict};
 use crate::debugger::session::Limits;
-use crate::debugger::types::{EndKind, EndReason, SourceState};
+use crate::debugger::types::{EndKind, EndReason, SourceContent};
 use serde::Serialize;
 use serde_json::json;
 use std::collections::VecDeque;
@@ -942,23 +942,23 @@ fn a_failed_start_is_told_from_a_stop_only_if_the_order_is_known() {
     }
 }
 
-/// The case is there from the publication on, also after the end, and a comparison that never ends
-/// holds up neither the end nor the drop of the handle.
+/// The case is there from the publication on, also after the end, and a read of the source that never
+/// ends holds up neither the end nor the drop of the handle.
 #[test]
-fn a_published_session_has_its_case_and_compares_one_at_a_time() {
+fn a_published_session_has_its_case_and_waits_for_no_read_of_its_source() {
     let fixture = Fixture::new(limits());
     assert_eq!(tests_support::published(&fixture.handle), Ok(Vec::new()));
-    tests_support::compares_one_at_a_time(&fixture.handle);
+    tests_support::has_its_case_and_reads_its_source(&fixture.handle);
     let (keep, blocked) = mpsc::channel::<()>();
-    let comparison = fixture.handle.compare_with(move |_| {
+    let read = read_with(move || {
         let _ = blocked.recv();
-        SourceState::Same
+        SourceContent::Missing
     });
-    assert!(matches!(comparison, Comparison::Started(_)));
     fixture.handle.end_handle().end();
     assert_eq!(fixture.completion().reason, EndReason::Requested);
     assert!(fixture.handle.case().is_some());
     drop(fixture);
+    assert_eq!(read.try_recv(), Err(mpsc::TryRecvError::Empty));
     drop(keep);
 }
 

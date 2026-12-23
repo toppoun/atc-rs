@@ -12,7 +12,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use super::store::SessionDir;
-use super::types::{DebugCase, DebugTarget, DebuggerError, SourceState, StartRequest};
+use super::types::{DebugCase, DebugTarget, DebuggerError, SourceContent, StartRequest};
 use crate::language::Language;
 use crate::source_name::parse_source_name;
 use crate::workspace::{self, ContestTaskSnapshot, SourceFileCheck};
@@ -206,13 +206,12 @@ pub(super) fn check_unchanged(source: &Path, expected: &str) -> Result<(), Strin
     }
 }
 
-/// The same comparison as [`check_unchanged`], for a front end that asks at any time.
-pub(super) fn compare_source(source: &Path, expected: &str) -> SourceState {
+/// What [`check_unchanged`] looks at, for a front end that asks at any time.
+pub(super) fn content(source: &Path) -> SourceContent {
     match sha256(source) {
-        Ok(found) if found == expected => SourceState::Same,
-        Ok(_) => SourceState::Changed,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => SourceState::Missing,
-        Err(error) => SourceState::Unreadable(error.to_string()),
+        Ok(found) => SourceContent::Sha256(found),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => SourceContent::Missing,
+        Err(error) => SourceContent::Unreadable(error.to_string()),
     }
 }
 
@@ -455,18 +454,19 @@ pub(super) mod tests {
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("A.cpp");
         fs::write(&source, "abc").unwrap();
-        let built = sha256(&source).unwrap();
-        assert_eq!(compare_source(&source, &built), SourceState::Same);
+        let built = SourceContent::Sha256(sha256(&source).unwrap());
+        assert_eq!(content(&source), built);
         fs::write(&source, "abd").unwrap();
-        assert_eq!(compare_source(&source, &built), SourceState::Changed);
+        let changed = content(&source);
+        assert!(matches!(changed, SourceContent::Sha256(_)) && changed != built);
         fs::write(&source, "abc").unwrap();
-        assert_eq!(compare_source(&source, &built), SourceState::Same);
+        assert_eq!(content(&source), built);
         fs::remove_file(&source).unwrap();
-        assert_eq!(compare_source(&source, &built), SourceState::Missing);
+        assert_eq!(content(&source), SourceContent::Missing);
         fs::create_dir(&source).unwrap();
         assert_eq!(
-            compare_source(&source, &built),
-            SourceState::Unreadable("not a regular file".into())
+            content(&source),
+            SourceContent::Unreadable("not a regular file".into())
         );
     }
 

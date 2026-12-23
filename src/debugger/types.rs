@@ -209,12 +209,11 @@ impl fmt::Debug for DebugCase {
     }
 }
 
-/// How the source is now, compared with the one that the program was built from. Only its content
-/// counts, and only that of this one file: changed headers are not noticed.
+/// What a source is now. Only its content counts, and only that of this one file: changed headers
+/// are not noticed. Compare it with [`DebugCase::source_sha256`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum SourceState {
-    Same,
-    Changed,
+pub(crate) enum SourceContent {
+    Sha256(String),
     Missing,
     /// It cannot be told, with the reason.
     Unreadable(String),

@@ -36,7 +36,7 @@ use super::store::{PrivateDir, SessionDir, Store};
 use super::types::{
     AdapterInstanceId, Completion, DebugCase, DebuggerError, EditorInstanceId, EditorStart,
     EndKind, EndReason, Event, ExecutionGeneration, Nonce, PrepareStep, Reclaim, RequestNumber,
-    SessionId, SessionSnapshot, SourceState, StartRequest, Stream,
+    SessionId, SessionSnapshot, SourceContent, StartRequest, Stream,
 };
 #[cfg(target_os = "macos")]
 use super::wording::SYSTEM;
@@ -100,6 +100,31 @@ fn start_with(
         Limits::default(),
         move |request, preparation| prepare_at(request, kind, &base, components, preparation),
     )
+}
+
+/// Reads `source` as it is now, on a thread of its own: returns at once, and nothing ever waits for
+/// that thread. It needs no session.
+///
+/// The answer comes once; a disconnected channel without one means that it cannot be told. What is
+/// saved while the source is read may or may not be seen: read it again then. A source that cannot
+/// be read to its end (a network drive that hangs) keeps its thread, so the caller has at most one
+/// read of a source at a time.
+pub(crate) fn read_source(source: std::path::PathBuf) -> Receiver<SourceContent> {
+    read_with(move || prepare::content(&source))
+}
+
+fn read_with(read: impl FnOnce() -> SourceContent + Send + 'static) -> Receiver<SourceContent> {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let answer = sender.clone();
+    let started = std::thread::Builder::new()
+        .name("debugger-source".into())
+        .spawn(move || {
+            let _ = answer.send(read());
+        });
+    if let Err(error) = started {
+        let _ = sender.send(SourceContent::Unreadable(error.to_string()));
+    }
+    receiver
 }
 
 /// Called after events were added. See [`start`].
@@ -950,21 +975,6 @@ pub(crate) struct SessionHandle {
     shared: Arc<Shared>,
     outputs: Arc<Outputs>,
     thread: Option<JoinHandle<()>>,
-    /// Whether a thread of [`SessionHandle::compare_source`] still reads the source.
-    comparing: Arc<AtomicBool>,
-}
-
-/// What [`SessionHandle::compare_source`] did.
-#[derive(Debug)]
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) enum Comparison {
-    /// The source is being read. The result comes once; a disconnected channel without one means
-    /// that it cannot be told.
-    Started(Receiver<SourceState>),
-    /// The comparison before still reads the source, so none was started.
-    Running,
-    /// There is nothing to compare with: see [`SessionHandle::case`].
-    NoCase,
 }
 
 /// Ends a session from another thread. While the session is prepared, both ways cancel it.
@@ -1009,53 +1019,6 @@ impl SessionHandle {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn case(&self) -> Option<Arc<DebugCase>> {
         self.shared.case.get().cloned()
-    }
-
-    /// Compares the source as it is now with the one that the program was built from, on a thread
-    /// of its own: returns at once, and nothing ever waits for that thread, also when the handle is
-    /// dropped. Only one comparison runs at a time, so a source that cannot be read to its end
-    /// (a network drive that hangs) keeps one thread and no more.
-    ///
-    /// What is saved while it runs may or may not be seen: compare again then.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn compare_source(&self) -> Comparison {
-        self.compare_with(|case| prepare::compare_source(&case.source, &case.source_sha256))
-    }
-
-    fn compare_with(
-        &self,
-        compare: impl FnOnce(&DebugCase) -> SourceState + Send + 'static,
-    ) -> Comparison {
-        /// Ends the comparison, also when it panics.
-        struct Done(Arc<AtomicBool>);
-
-        impl Drop for Done {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::SeqCst);
-            }
-        }
-
-        let Some(case) = self.case() else {
-            return Comparison::NoCase;
-        };
-        if self.comparing.swap(true, Ordering::SeqCst) {
-            return Comparison::Running;
-        }
-        let done = Done(Arc::clone(&self.comparing));
-        let (sender, receiver) = mpsc::sync_channel(1);
-        let result = sender.clone();
-        let started = std::thread::Builder::new()
-            .name("debugger-compare".into())
-            .spawn(move || {
-                let state = compare(&case);
-                // Whoever has the result can start the next one.
-                drop(done);
-                let _ = result.send(state);
-            });
-        if let Err(error) = started {
-            let _ = sender.send(SourceState::Unreadable(error.to_string()));
-        }
-        Comparison::Started(receiver)
     }
 
     /// The state of the session. It includes every event that [`Self::next_event`] has returned,
@@ -1338,7 +1301,6 @@ fn spawn(
         shared,
         outputs,
         thread: Some(thread),
-        comparing: Arc::new(AtomicBool::new(false)),
     })
 }
 
@@ -2217,11 +2179,12 @@ pub(crate) fn group_guard(
 mod tests_support {
     use std::num::NonZeroUsize;
     use std::sync::Arc;
+    use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
     use std::time::{Duration, Instant};
 
-    use super::{Comparison, SessionHandle};
+    use super::{SessionHandle, read_source, read_with};
     use crate::debugger::types::{
-        Completion, DebugCase, DebugTarget, DebuggerError, EndReason, Event, SourceState,
+        Completion, DebugCase, DebugTarget, DebuggerError, EndReason, Event, SourceContent,
         StartRequest,
     };
     use crate::model::Problem;
@@ -2249,51 +2212,43 @@ mod tests_support {
         panic!("the session was neither published nor ended");
     }
 
-    /// A published session has its case and compares its source, one comparison at a time. The
-    /// source of [`case`] does not exist.
-    pub(super) fn compares_one_at_a_time(handle: &SessionHandle) {
+    /// A published session has its case, and its source is read without waiting for anything: not
+    /// for a read that does not end, nor after one that panicked. The source of [`case`] does not
+    /// exist.
+    pub(super) fn has_its_case_and_reads_its_source(handle: &SessionHandle) {
         const WAIT: Duration = Duration::from_secs(20);
 
         assert_eq!(handle.case(), Some(case()));
+        let missing = || {
+            let source = handle.case().unwrap().source.clone();
+            assert_eq!(
+                read_source(source).recv_timeout(WAIT),
+                Ok(SourceContent::Missing)
+            );
+        };
         let (go_on, blocked) = std::sync::mpsc::channel::<()>();
-        let Comparison::Started(first) = handle.compare_with(move |_| {
+        let content = SourceContent::Sha256("1".repeat(64));
+        let answer = content.clone();
+        let first = read_with(move || {
             let _ = blocked.recv();
-            SourceState::Changed
-        }) else {
-            panic!("the first comparison was not started");
-        };
-        for _ in 0..3 {
-            assert!(matches!(handle.compare_source(), Comparison::Running));
-        }
-        assert!(first.try_recv().is_err());
+            answer
+        });
+        missing();
+        assert_eq!(first.try_recv(), Err(TryRecvError::Empty));
         go_on.send(()).unwrap();
-        assert_eq!(first.recv_timeout(WAIT), Ok(SourceState::Changed));
-        // Whoever has the result can start the next one at once.
-        let Comparison::Started(next) = handle.compare_source() else {
-            panic!("the next comparison was not started");
-        };
-        assert_eq!(next.recv_timeout(WAIT), Ok(SourceState::Missing));
-        // One that panics tells nothing, and does not stay in the way.
-        let Comparison::Started(panicked) = handle.compare_with(|_| panic!("expected by a test"))
-        else {
-            panic!("the comparison was not started");
-        };
-        assert!(panicked.recv_timeout(WAIT).is_err());
-        let deadline = Instant::now() + WAIT;
-        let last = loop {
-            match handle.compare_source() {
-                Comparison::Started(last) => break last,
-                _ => assert!(Instant::now() < deadline, "the comparison stays"),
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        };
-        assert_eq!(last.recv_timeout(WAIT), Ok(SourceState::Missing));
+        assert_eq!(first.recv_timeout(WAIT), Ok(content));
+        // One that panics tells nothing.
+        let panicked = read_with(|| panic!("expected by a test"));
+        assert_eq!(
+            panicked.recv_timeout(WAIT),
+            Err(RecvTimeoutError::Disconnected)
+        );
+        missing();
     }
 
-    /// A session that was not prepared has no case, and nothing to compare.
+    /// A session that was not prepared has no case.
     pub(super) fn has_no_case(handle: &SessionHandle) {
         assert_eq!(handle.case(), None);
-        assert!(matches!(handle.compare_source(), Comparison::NoCase));
     }
 
     /// A request that nothing reads: these tests make and publish the session themselves.

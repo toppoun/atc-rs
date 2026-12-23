@@ -4,10 +4,12 @@
 //! [`SessionHandle`], which never makes it wait except when it is dropped:
 //!
 //! - commands: `EndHandle::end` and `EndHandle::force`, which also cancel the preparation;
-//! - queries: `SessionHandle::snapshot`, `SessionHandle::request`, `SessionHandle::case`,
-//!   `SessionHandle::output`, and `SessionHandle::compare_source`, whose result comes later;
+//! - queries: `SessionHandle::snapshot`, `SessionHandle::request`, `SessionHandle::case`, and
+//!   `SessionHandle::output`;
 //! - [`Event`]s, in order, from `SessionHandle::next_event`, with a `Wake` that asks the front
 //!   end to look.
+//!
+//! [`read_source`] tells what a source is now, also without a session. Its answer comes later.
 //!
 //! This module does not know the front end, the debug protocol, or the scheduler of ordinary
 //! runs. Its contracts are in DBG2_DESIGN.md 5 to 7.
@@ -56,6 +58,6 @@ pub(crate) use wording::UNAVAILABLE;
 #[allow(unused_imports)]
 pub(crate) use {
     output::{OutputChunk, StreamState},
-    owner::{Comparison, EndHandle, Wake},
-    types::{DebugCase, EndKind, Phase, RunEnd, RunStatus, SessionSnapshot, SourceState},
+    owner::{EndHandle, Wake, read_source},
+    types::{DebugCase, EndKind, Phase, RunEnd, RunStatus, SessionSnapshot, SourceContent},
 };

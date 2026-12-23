@@ -296,8 +296,10 @@ impl SessionHandle {
     pub(crate) fn output(&self, generation: ExecutionGeneration, stream: Stream,
                          offset: usize, max: usize) -> Option<OutputChunk>; // 既存
     pub(crate) fn case(&self) -> Option<Arc<DebugCase>>;  // `Published` から。不変
-    pub(crate) fn compare_source(&self) -> Comparison;    // すぐに戻り、結果は後で届く
 }
+
+/// 今のソースの内容。セッションがなくても使える。すぐに戻り、答えは後で 1 回だけ届く（DBG4-B3）。
+pub(crate) fn read_source(source: PathBuf) -> Receiver<SourceContent>;
 
 /// それまでに出した Event（`revision` 個）だけから作る。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -363,19 +365,13 @@ pub(crate) enum RunEnd {
 /// 準備で固定した内容。`Debug` は入力と期待出力の長さだけを示す。
 pub(crate) struct DebugCase { input: String, expected: String, source: PathBuf, source_sha256: String }
 
-pub(crate) enum Comparison {
-    Started(Receiver<SourceState>), // 結果は 1 回。来ないまま切断されたら「分からない」
-    Running,                        // 前の照合がまだ読んでいる
-    NoCase,                         // 比べる相手がない（`case()` が `None`）
-}
-
-pub(crate) enum SourceState { Same, Changed, Missing, Unreadable(String) }
+pub(crate) enum SourceContent { Sha256(String), Missing, Unreadable(String) }
 ```
 
 - 期待出力は、入力と同じ 1 回の読み取り（`prepare::resolve`）の値です。後から読み直しません。
 - `case()` は `Published` を加える直前に置くので、`Published` を見た人は必ず受け取れます。終了の後も残り、`NotPrepared` のセッションでは常に `None` です。Event と Snapshot には本文を入れません。
-- `compare_source()` は専用のスレッドで今のソースを読み、ビルドしたソースのハッシュと比べます。同時に 1 つだけで、そのスレッドは誰も待ちません（`Drop` も）。読み終わらないソースがあっても、残るのはスレッド 1 本です。判定の基準は `check_unchanged` と同じで、ヘッダーの変更は見ません。
-- 使う側（DBG4-B3）の約束: 準備中に保存されたソースは `Published` の後に照合する。照合の間に保存されたら、もう一度照合する。`Changed` と決める前に 1 回だけ読み直す（エディタの保存の途中を読むことがあるため）。
+- `read_source(source)` は専用のスレッドで今のソースを読み、内容の SHA-256・ない・読めないのどれかを答えます。使う側が `DebugCase::source_sha256` や、自分が持つ基準と比べます。答えずに切断されたら「読めない」です。そのスレッドは誰も待ちません（セッションの終了と `Drop` も）。読み終わらないソースはスレッドを 1 本占めたままにするので、使う側が 1 つのソースにつき同時に 1 件までに抑えます。判定の基準は `check_unchanged` と同じで、ヘッダーの変更は見ません。
+- 使う側は TUI の `DebugHub`（DBG4-B3）です。基準の決め方、保存の途中を読まないための読み直し、照合の結果の扱いは [INVARIANTS.md](../INVARIANTS.md#5-watch--tui-consistency) の「デバッグの状態とソースの照合」にあります。DBG4-B2 の `SessionHandle::compare_source`（答えは同じ・違う・ない・読めないだけで、読んだ内容を返さず、セッションがないと使えない）は、これに置き換えました。
 
 ### 5.3 Event
 

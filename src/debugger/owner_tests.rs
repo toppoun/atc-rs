@@ -2680,23 +2680,23 @@ fn an_old_end_handle_never_reaches_the_next_session() {
     assert_eq!(second.handle.snapshot().phase, Phase::StartingDebugger);
 }
 
-/// The case is there from the publication on, also after the end, and a comparison that never ends
-/// holds up neither the end nor the drop of the handle.
+/// The case is there from the publication on, also after the end, and a read of the source that never
+/// ends holds up neither the end nor the drop of the handle.
 #[test]
-fn a_published_session_has_its_case_and_compares_one_at_a_time() {
+fn a_published_session_has_its_case_and_waits_for_no_read_of_its_source() {
     let fixture = Fixture::new(limits());
     assert_eq!(tests_support::published(&fixture.handle), Ok(Vec::new()));
-    tests_support::compares_one_at_a_time(&fixture.handle);
+    tests_support::has_its_case_and_reads_its_source(&fixture.handle);
     let (keep, blocked) = mpsc::channel::<()>();
-    let comparison = fixture.handle.compare_with(move |_| {
+    let read = read_with(move || {
         let _ = blocked.recv();
-        SourceState::Same
+        SourceContent::Missing
     });
-    assert!(matches!(comparison, Comparison::Started(_)));
     fixture.handle.end_handle().end();
     assert_eq!(fixture.completion().reason, EndReason::Requested);
     assert!(fixture.handle.case().is_some());
     drop(fixture);
+    assert_eq!(read.try_recv(), Err(mpsc::TryRecvError::Empty));
     drop(keep);
 }
 
