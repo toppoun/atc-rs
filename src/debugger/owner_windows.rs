@@ -59,10 +59,10 @@ use crate::debugger::platform::{
     end_generation, examine, is_locked, remove_earlier, remove_owned, replace,
 };
 use crate::debugger::prepare::PROGRAM;
-use crate::debugger::session::Settled;
+use crate::debugger::session::{End, Settled};
 use crate::debugger::store::{SessionDir, Store};
 use crate::debugger::types::{
-    AdapterInstanceId, Completion, DebuggerError, EditorInstanceId, EditorStart, EndReason, Event,
+    AdapterInstanceId, Completion, DebuggerError, EditorInstanceId, EditorStart, Event,
     ExecutionGeneration, Nonce, Reclaim, RequestNumber, SessionId, Stream,
 };
 
@@ -884,7 +884,8 @@ impl Owner {
     }
 
     /// Ends the session (C-3): see the module.
-    pub(super) fn finish(mut self, reason: EndReason) {
+    pub(super) fn finish(mut self, end: End) {
+        let End { reason, kind } = end;
         // The session already asked for this. Hosts start nothing and register nowhere afterwards,
         // and the locks of the adapters are looked at only from here on (N-3).
         self.locks.owner = None;
@@ -988,7 +989,11 @@ impl Owner {
                 },
             },
         };
-        events.send(Event::Completed(Completion { reason, reclaim }));
+        events.send(Event::Completed(Completion {
+            reason,
+            kind,
+            reclaim,
+        }));
     }
 }
 

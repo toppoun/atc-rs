@@ -734,7 +734,13 @@ mod tests {
                     detail: "still running: process 5".into(),
                 };
                 let reason = debugger::EndReason::Finished;
-                report(&Completion { reason, reclaim }, console);
+                let kind = debugger::EndKind::Unidentified;
+                let completion = Completion {
+                    reason,
+                    kind,
+                    reclaim,
+                };
+                report(&completion, console);
             })
         };
         let text = told(Some("/state/sessions/a".into()));

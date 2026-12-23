@@ -89,6 +89,7 @@ impl Fixture {
         self.notices += 1;
         let notice = EditorNotice {
             start: EditorStart(start),
+            certain: false,
             event,
         };
         self.files
@@ -104,6 +105,7 @@ impl Fixture {
         self.notices += 1;
         let notice = EditorNotice {
             start: EditorStart(1),
+            certain: false,
             event,
         };
         match self
@@ -503,6 +505,7 @@ fn restart_gets_the_same_input_but_new_streams_and_the_session_is_removed_at_the
     );
     let completion = Completion {
         reason: EndReason::Finished,
+        kind: EndKind::Unidentified,
         reclaim: Reclaim::Reclaimed,
     };
     assert_eq!(fixture.event(), Event::Completed(completion.clone()));
@@ -805,6 +808,7 @@ fn replaced_adapters_get_the_runs_of_their_own_requests() {
         completion,
         Completion {
             reason: EndReason::Finished,
+            kind: EndKind::Unidentified,
             reclaim: Reclaim::Reclaimed
         }
     );
@@ -860,6 +864,7 @@ fn an_editor_that_ignores_the_request_to_stop_is_not_needed() {
         fixture.completion(),
         Completion {
             reason: EndReason::Requested,
+            kind: EndKind::EndedByCaller,
             reclaim: Reclaim::Reclaimed
         }
     );
@@ -916,6 +921,7 @@ fn the_owner_waits_for_a_host_whose_program_is_still_created() {
         fixture.completion(),
         Completion {
             reason: EndReason::Requested,
+            kind: EndKind::EndedByCaller,
             reclaim: Reclaim::Reclaimed
         }
     );
@@ -1229,6 +1235,48 @@ fn files_are_kept_while_a_process_runs_and_removed_once_it_is_gone() {
     fixture.assert_everything_is_removed();
 }
 
+/// The extension marks a notice that can mean nothing else, and only that tells what the end was.
+/// How it ended changes nothing about what is reclaimed.
+#[test]
+fn the_kind_of_an_end_comes_from_the_notices_that_are_certain() {
+    let code = |exit_code| EditorEvent::Exited {
+        restarts: 0,
+        exit_code,
+    };
+    let stop = EditorEvent::Disconnecting;
+    for (event, certain, kind) in [
+        (code(0), true, EndKind::Finished),
+        (code(3), true, EndKind::RuntimeError { exit_code: 3 }),
+        (stop.clone(), true, EndKind::StoppedInEditor),
+        (code(0), false, EndKind::Unidentified),
+        (code(3), false, EndKind::Unidentified),
+        (stop, false, EndKind::Unidentified),
+    ] {
+        let mut fixture = Fixture::new(limits());
+        fixture.claim();
+        let host = fixture.host(1);
+        let _streams = fixture.run(&host, 1, GONE);
+        fixture.notices += 1;
+        let notice = EditorNotice {
+            start: EditorStart(1),
+            certain,
+            event: event.clone(),
+        };
+        let name = format!("{}.json", fixture.notices);
+        fixture.files.status.publish(&name, &notice).unwrap();
+        until("the notice to be read", || {
+            (!fixture.files.status.contains(&name).unwrap()).then_some(())
+        });
+        fixture.report(host, nothing());
+        let expected = Completion {
+            reason: EndReason::Finished,
+            kind,
+            reclaim: Reclaim::Reclaimed,
+        };
+        assert_eq!(fixture.completion(), expected, "{event:?} {certain}");
+    }
+}
+
 #[test]
 fn a_host_that_disappears_is_checked_against_its_records() {
     let fixture = Fixture::new(limits());
@@ -1258,6 +1306,7 @@ fn a_host_that_disappears_is_checked_against_its_records() {
         fixture.completion(),
         Completion {
             reason: EndReason::HostLost,
+            kind: EndKind::Unidentified,
             reclaim: Reclaim::Reclaimed
         }
     );
@@ -1908,6 +1957,7 @@ fn an_end_that_another_session_waits_for_is_not_disturbed() {
             fixture.completion(),
             Completion {
                 reason: EndReason::Requested,
+                kind: EndKind::EndedByCaller,
                 reclaim: Reclaim::Reclaimed
             }
         );
@@ -2167,6 +2217,7 @@ fn a_late_notice_of_the_editor_does_not_disturb_the_end() {
             completion,
             Completion {
                 reason: EndReason::Finished,
+                kind: EndKind::Unidentified,
                 reclaim: Reclaim::Reclaimed
             }
         );
@@ -2323,6 +2374,7 @@ fn start_returns_at_once_and_an_end_cancels_the_preparation() {
                 Event::Preparing(PrepareStep::Checking),
                 Event::Completed(Completion {
                     reason: EndReason::NotPrepared(DebuggerError::Cancelled),
+                    kind: EndKind::EndedByCaller,
                     reclaim: Reclaim::NotStarted { files: None },
                 }),
             ],
@@ -2403,10 +2455,12 @@ fn an_end_on_either_side_of_the_publication_is_not_lost() {
         let expected = match before {
             true => Completion {
                 reason: EndReason::NotPrepared(DebuggerError::Cancelled),
+                kind: EndKind::EndedByCaller,
                 reclaim: Reclaim::NotStarted { files: None },
             },
             false => Completion {
                 reason: EndReason::Requested,
+                kind: EndKind::EndedByCaller,
                 reclaim: Reclaim::Reclaimed,
             },
         };
@@ -2517,6 +2571,7 @@ fn a_request_that_cannot_be_resolved_is_not_prepared() {
             completed(&events),
             Completion {
                 reason: EndReason::NotPrepared(DebuggerError::Target(_) | DebuggerError::Io { .. }),
+                kind: EndKind::StartFailed,
                 reclaim: Reclaim::NotStarted { files: None },
             }
         ),
@@ -2595,6 +2650,7 @@ fn starts_at_the_same_time_through_the_handle_make_one_session() {
         completed(&events),
         &Completion {
             reason: EndReason::Requested,
+            kind: EndKind::EndedByCaller,
             reclaim: Reclaim::Reclaimed
         }
     );
@@ -3159,6 +3215,7 @@ impl Driven {
     fn notice(&mut self, number: u32, event: EditorEvent) {
         let notice = EditorNotice {
             start: EditorStart(1),
+            certain: false,
             event,
         };
         self.files
@@ -3379,6 +3436,7 @@ fn a_stop_in_the_editor_while_the_program_is_created_is_no_failure() {
         completed(&events),
         &Completion {
             reason: EndReason::Finished,
+            kind: EndKind::Unidentified,
             reclaim: Reclaim::Reclaimed
         }
     );

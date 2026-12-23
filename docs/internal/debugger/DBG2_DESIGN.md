@@ -423,6 +423,30 @@ pub(crate) enum EndReason {
 - `Event`・`Completion`・`EndReason` は `PartialEq`・`Eq` を持つので、`DebuggerError` に `Clone`・`PartialEq`・`Eq` を持たせます。妨げは `Io(io::Error)` だけなので、`Io { kind: io::ErrorKind, message: String }` に変えます（`From<io::Error>` と取消の判定はそのまま。`source()` はなくなるが、使っている場所はない [コード]）。別の案は 14 章 D-2。
 - CLI は `NotPrepared(error)` を `AppError::Debugger(error)` に戻すので、表示と終了コードは今と同じです。
 
+**終わり方の分類（DBG4-B2）**
+
+`Completion` は、`reason`（理由の文）・`kind`（何で終わったか）・`reclaim`（何が残ったか）の 3 つを別々に持ちます。どれもほかの値から導きません。`atc debugger start` は `kind` を使わず、表示と終了コードは変わりません。
+
+```rust
+pub(crate) enum EndKind {
+    Finished,                        // 終了コード 0 で自分で終わった
+    RuntimeError { exit_code: i64 }, // 0 以外で自分で終わった
+    StoppedInEditor,                 // 利用者がエディタで止めた
+    StartFailed,                     // 起動できなかった証拠がある
+    EndedByCaller,                   // atc が終了を求めた（準備の取消を含む）
+    Unidentified,                    // それ以外。根拠が足りないものはすべてここ
+}
+```
+
+- 根拠にする通知は、拡張機能が `certain` を付けたものだけです（条件は [DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) 4.5）。印のない通知しか書かない古い拡張機能では `Unidentified` になります。
+- 判定は `session.rs` が `reason` と同じ場所で行い、`Action::Finish(End { reason, kind })` で渡します。終了コードは世代に、利用者の Stop はアダプタに記録するので、どちらも Restart の後に残りません。同じアダプタの中の Restart（lldb-dap）では、予告を読んだ時点で前の終了コードを捨てます。
+- `reason` が `Finished`・`Requested`・`EditorGone` のとき、atc の終了の求めより前に届いた確実な終了コードを最優先にし、次に `Requested`、最後に確実な Stop を見ます。落ちたプログラムを Stop で閉じても `RuntimeError` です。
+- 起動の失敗の証拠は、`disconnecting` より前に届いたものだけです。Stop の後の `startFailed`・フックの失敗・ホストの `NotStarted` は、Stop の結果でも起きるので証拠にしません。確実な Stop なら `StoppedInEditor`、そうでなければ `Unidentified` です。`reason` と表示は変えません。期限切れ・受付の拒否は証拠になります。証拠なしに動く前に終わっただけなら `StartFailed` にしません。
+- `AdapterFailed`・`HostLost`・`Failed`・`RestartNotConfirmed` は `Unidentified` です。
+- `StartFailed` は、すべて回収できたことを意味しません。残ったものは `reclaim` だけが示します。
+
+分かっている限界: GDB は、終了コードのない終わり方（Debug Console の `kill` など）も 0 と報告するので、`Finished` になります。macOS では、所有者が遅れると、届いていた通知より先にアダプタの終わりを処理することがあり、`Unidentified` になります。VS Code のウィンドウを閉じた場合は、macOS では `Unidentified`、Windows では Stop と同じになることがあります（受け入れ済み）。
+
 ### 5.5 Event の順序の契約
 
 | 番号 | 契約 |

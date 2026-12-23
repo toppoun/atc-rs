@@ -40,8 +40,8 @@ use super::bridge::{
     StopCause,
 };
 use super::types::{
-    AdapterInstanceId, EditorStart, EndReason, Event, ExecutionGeneration, Nonce, RequestNumber,
-    SessionId,
+    AdapterInstanceId, EditorStart, EndKind, EndReason, Event, ExecutionGeneration, Nonce,
+    RequestNumber, SessionId,
 };
 
 /// How many requests for a run one session decides. Bounds its files.
@@ -243,7 +243,26 @@ pub(super) enum Action {
     ReleaseOwnership,
     Notify(Event),
     /// The session is over. Nothing follows.
-    Finish(EndReason),
+    Finish(End),
+}
+
+/// How a session ended. Both parts are decided at the same place: the reason alone does not tell
+/// a Stop from the end of the program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct End {
+    pub(super) reason: EndReason,
+    pub(super) kind: EndKind,
+}
+
+impl End {
+    fn new(reason: EndReason, kind: EndKind) -> Self {
+        Self { reason, kind }
+    }
+
+    /// The reason says all that is known.
+    fn unidentified(reason: EndReason) -> Self {
+        Self::new(reason, EndKind::Unidentified)
+    }
 }
 
 #[derive(Debug)]
@@ -283,6 +302,12 @@ struct Adapter {
     /// Known only once the notice was handled in its place, so that a failure that came before it
     /// still counts.
     withheld: bool,
+    /// The first thing that the editor told it to end for was certainly a Stop of the user
+    /// ([`EditorNotice::certain`]).
+    stopped_by_user: bool,
+    /// The editor said that it could not start its debug session before it told this adapter to
+    /// end. Said later, it can be what a Stop during the start looks like.
+    failed_to_start: bool,
     /// When to end it without the editor, which told it to end. Another adapter has nothing
     /// to do with this deadline.
     disconnect_by: Option<Instant>,
@@ -295,6 +320,9 @@ struct Generation {
     stage: GenerationStage,
     /// Why the hook gave up on it. It can do that even after it was allowed to run.
     failure: Option<String>,
+    /// The program certainly ended by itself with this code ([`EditorNotice::certain`]), before the
+    /// editor, atc, or a Restart ended it.
+    exit_code: Option<i64>,
     /// Nothing is accepted for it any more. It stays here until the next one is requested: that
     /// a run expired and none followed it tells how the session ended.
     is_expired: bool,
@@ -354,6 +382,8 @@ enum Verdict {
 struct Early {
     start: EditorStart,
     kind: Dismissal,
+    /// [`EditorNotice::certain`].
+    certain: bool,
     at: Instant,
 }
 
@@ -370,7 +400,7 @@ enum Dismissal {
 struct Ending {
     /// [`EndReason::Finished`] is only assumed here: the editor disconnected, but the adapter
     /// has not ended. [`Session::ended`] decides.
-    reason: EndReason,
+    end: End,
     /// When to end without the editor. `None` once that happened: this session has then given
     /// up its owner lock on purpose.
     force_at: Option<Instant>,
@@ -553,6 +583,8 @@ impl Session {
                     is_disconnected: false,
                     is_stopped: false,
                     withheld: false,
+                    stopped_by_user: false,
+                    failed_to_start: false,
                     disconnect_by: None,
                 };
                 self.adapter_started(adapter, &mut actions);
@@ -587,7 +619,7 @@ impl Session {
                 message,
             } => {
                 if self.is_current(generation) {
-                    self.end(EndReason::LaunchFailed(message), now, &mut actions);
+                    self.launch_failed(message, now, &mut actions);
                 }
             }
             Input::Launched {
@@ -611,7 +643,7 @@ impl Session {
                     && current.failure.is_none()
                 {
                     current.failure = Some(message.clone());
-                    self.end(EndReason::LaunchFailed(message), now, &mut actions);
+                    self.launch_failed(message, now, &mut actions);
                 }
             }
             Input::StreamsConnected { generation } => {
@@ -638,22 +670,29 @@ impl Session {
                     .is_some_and(|generation| self.is_current(generation));
                 if is_current && !self.is_adapter_ending() {
                     let reason = "it lost the connection to the program";
-                    self.end(EndReason::AdapterFailed(reason.into()), now, &mut actions);
+                    let end = End::unidentified(EndReason::AdapterFailed(reason.into()));
+                    self.end(end, now, &mut actions);
                 }
             }
             Input::Unguarded { generation, nonce } => {
                 if self.current_with(generation, &nonce).is_some() {
                     let reason = "the guard of the program disappeared, so the program was ended";
-                    self.end(EndReason::Failed(reason.into()), now, &mut actions);
+                    let end = End::unidentified(EndReason::Failed(reason.into()));
+                    self.end(end, now, &mut actions);
                 }
             }
             Input::End { force } => {
-                self.end(EndReason::Requested, now, &mut actions);
+                // A program that had ended by itself before this did not end because of it.
+                let kind = self.exited().unwrap_or(EndKind::EndedByCaller);
+                self.end(End::new(EndReason::Requested, kind), now, &mut actions);
                 if force {
                     self.force(now, &mut actions);
                 }
             }
-            Input::Failed(message) => self.end(EndReason::Failed(message), now, &mut actions),
+            Input::Failed(message) => {
+                let end = End::unidentified(EndReason::Failed(message));
+                self.end(end, now, &mut actions);
+            }
             Input::Tick => self.tick(now, &mut actions),
         }
         // Whatever came can be what a request waits for, or the time that was left for it.
@@ -830,7 +869,7 @@ impl Session {
         self.early = later;
         for early in now {
             match early.kind {
-                Dismissal::Stop => self.disconnected(true, early.at, actions),
+                Dismissal::Stop => self.disconnected(true, early.certain, early.at, actions),
                 Dismissal::Restart => self.restart_announced(early.at, actions),
             }
         }
@@ -838,13 +877,18 @@ impl Session {
 
     /// Keeps what the editor said about an adapter after the current one until its host is seen.
     /// A repeated notice does not move the time of the first one.
-    fn keep(&mut self, start: EditorStart, kind: Dismissal, at: Instant) {
+    fn keep(&mut self, start: EditorStart, kind: Dismissal, certain: bool, at: Instant) {
         let known = self
             .early
             .iter()
             .any(|early| early.start == start && early.kind == kind);
         if self.ending.is_none() && !known {
-            self.early.push(Early { start, kind, at });
+            self.early.push(Early {
+                start,
+                kind,
+                certain,
+                at,
+            });
         }
     }
 
@@ -871,13 +915,23 @@ impl Session {
     /// of `at`. The deadline is that of the first of these.
     ///
     /// A Stop is known here in its place among what was read. A run that is on its way then is
-    /// withheld: whatever comes of it from now on is that Stop.
-    fn disconnected(&mut self, is_stop: bool, at: Instant, actions: &mut Vec<Action>) {
+    /// withheld: whatever comes of it from now on is that Stop. `certain` tells that the user
+    /// stopped it; only the first notice does.
+    fn disconnected(
+        &mut self,
+        is_stop: bool,
+        certain: bool,
+        at: Instant,
+        actions: &mut Vec<Action>,
+    ) {
         let disconnect_by = at + self.limits.disconnect;
         let on_its_way = self
             .current()
             .is_some_and(|current| current.stage != GenerationStage::Active);
         if let Stage::Attached(adapter) = &mut self.stage {
+            if is_stop && !adapter.is_disconnected && !adapter.is_replaced {
+                adapter.stopped_by_user = certain;
+            }
             adapter.is_disconnected |= is_stop;
             if !adapter.is_replaced {
                 adapter.disconnect_by.get_or_insert(disconnect_by);
@@ -950,20 +1004,24 @@ impl Session {
             }
             Settled::Never(detail) => {
                 let message = format!("the run before it is not confirmed to have ended: {detail}");
-                self.end(EndReason::LaunchFailed(message), now, actions);
+                self.launch_failed(message, now, actions);
             }
         }
     }
 
     fn notice(&mut self, notice: EditorNotice, now: Instant, actions: &mut Vec<Action>) {
-        let EditorNotice { start, event } = notice;
+        let EditorNotice {
+            start,
+            certain,
+            event,
+        } = notice;
         let restarts_itself = self.restarts == Restarts::WithinAdapter;
         let disconnect = now + self.limits.disconnect;
         let adapter = match &mut self.stage {
             Stage::Attached(adapter) if adapter.start == start => adapter,
             // Nothing was started yet: there is no adapter to wait for.
             Stage::Requested { .. } | Stage::Claimed { .. } => {
-                return self.adapter_never_came(event, now, actions);
+                return self.adapter_never_came(start, certain, event, now, actions);
             }
             // The next adapter of a Restart, before its host was seen, or one after an adapter whose
             // Restart the editor announced before its host was seen. The editor can already end it
@@ -974,14 +1032,16 @@ impl Session {
                 if last.is_replaced && is_announced(last.start, &self.early, start) =>
             {
                 match event {
-                    EditorEvent::Disconnecting => self.keep(start, Dismissal::Stop, now),
+                    EditorEvent::Disconnecting => {
+                        self.keep(start, Dismissal::Stop, certain, now);
+                    }
                     EditorEvent::RestartRequested { .. } => {
-                        self.keep(start, Dismissal::Restart, now);
+                        self.keep(start, Dismissal::Restart, certain, now);
                     }
                     // No program of it can have run before its host is seen.
                     EditorEvent::Exited { .. } => {}
                     EditorEvent::Ended | EditorEvent::StartFailed { .. } => {
-                        self.adapter_never_came(event, now, actions);
+                        self.adapter_never_came(start, certain, event, now, actions);
                     }
                 }
                 return;
@@ -994,6 +1054,7 @@ impl Session {
             EditorEvent::StartFailed { message } => {
                 // The end of the adapter tells more. It has to end now.
                 adapter.disconnect_by.get_or_insert(disconnect);
+                adapter.failed_to_start |= !adapter.is_disconnected;
                 self.start_failure = Some(message).filter(|message| !message.is_empty());
             }
             EditorEvent::RestartRequested { .. } if !restarts_itself => {
@@ -1007,6 +1068,10 @@ impl Session {
                 });
                 if !arrived && self.ending.is_none() {
                     self.restart_by = Some(now + self.limits.restart);
+                    // The user went on after the end of that run, so it is not how the session ends.
+                    if let Some(current) = &mut self.generation {
+                        current.exit_code = None;
+                    }
                 }
             }
             EditorEvent::Exited {
@@ -1024,6 +1089,12 @@ impl Session {
                         current.id == generation && current.stage == GenerationStage::Active
                     })
                 {
+                    if certain
+                        && !stopped
+                        && let Some(current) = &mut self.generation
+                    {
+                        current.exit_code = Some(exit_code);
+                    }
                     actions.push(Action::Notify(if stopped {
                         Event::Stopped { generation }
                     } else {
@@ -1038,20 +1109,76 @@ impl Session {
                 // This can follow a Stop, the end of the program, and the failure of the
                 // adapter. What it was is decided when the adapter has ended. For a Restart,
                 // the deadline of the Restart applies.
-                self.disconnected(event == EditorEvent::Disconnecting, now, actions);
+                let is_stop = event == EditorEvent::Disconnecting;
+                self.disconnected(is_stop, certain, now, actions);
             }
         }
     }
 
     /// The editor says that its debug session is over or that it ends an adapter, but the host
     /// of that adapter never came.
-    fn adapter_never_came(&mut self, event: EditorEvent, now: Instant, actions: &mut Vec<Action>) {
-        let message = match event {
-            EditorEvent::StartFailed { message } => Some(message).filter(|m| !m.is_empty()),
-            EditorEvent::Disconnecting | EditorEvent::Ended => None,
+    fn adapter_never_came(
+        &mut self,
+        start: EditorStart,
+        certain: bool,
+        event: EditorEvent,
+        now: Instant,
+        actions: &mut Vec<Action>,
+    ) {
+        // Whether the editor told that adapter to end before this, and whether that was certainly
+        // a Stop.
+        let told = self
+            .early
+            .iter()
+            .find(|early| early.start == start && early.kind == Dismissal::Stop)
+            .map(|early| early.certain);
+        let (message, stopped) = match event {
+            EditorEvent::StartFailed { message } => {
+                (Some(message).filter(|text| !text.is_empty()), told)
+            }
+            EditorEvent::Disconnecting => (None, Some(told.unwrap_or(certain))),
+            EditorEvent::Ended => (None, Some(told.unwrap_or(false))),
             EditorEvent::RestartRequested { .. } | EditorEvent::Exited { .. } => return,
         };
-        self.end(EndReason::AdapterNotStarted(message), now, actions);
+        let kind = match stopped {
+            None => EndKind::StartFailed,
+            Some(true) => EndKind::StoppedInEditor,
+            Some(false) => EndKind::Unidentified,
+        };
+        let end = End::new(EndReason::AdapterNotStarted(message), kind);
+        self.end(end, now, actions);
+    }
+
+    /// How the program of the current run certainly ended by itself, if it did.
+    fn exited(&self) -> Option<EndKind> {
+        match self.current()?.exit_code? {
+            0 => Some(EndKind::Finished),
+            exit_code => Some(EndKind::RuntimeError { exit_code }),
+        }
+    }
+
+    /// The end of the current adapter was a Stop of the user, if that is certain.
+    fn stopped_by_user(&self) -> EndKind {
+        match &self.stage {
+            Stage::Attached(adapter) if adapter.stopped_by_user => EndKind::StoppedInEditor,
+            _ => EndKind::Unidentified,
+        }
+    }
+
+    /// A program could not be started. What fails after the editor told the adapter to end can be
+    /// a consequence of that, so then it is no evidence of a failure.
+    fn not_started(&self) -> EndKind {
+        match &self.stage {
+            Stage::Attached(adapter) if adapter.is_disconnected && !adapter.failed_to_start => {
+                self.stopped_by_user()
+            }
+            _ => EndKind::StartFailed,
+        }
+    }
+
+    fn launch_failed(&mut self, message: String, now: Instant, actions: &mut Vec<Action>) {
+        let end = End::new(EndReason::LaunchFailed(message), self.not_started());
+        self.end(end, now, actions);
     }
 
     fn request_read(
@@ -1200,6 +1327,7 @@ impl Session {
             nonce: request.nonce,
             stage,
             failure: None,
+            exit_code: None,
             is_expired: false,
             is_denied: false,
         });
@@ -1220,12 +1348,12 @@ impl Session {
         actions: &mut Vec<Action>,
     ) {
         self.decided = number;
-        let reason = if number.0 > MAX_REQUESTS {
-            EndReason::LaunchFailed(message.clone())
+        let end = if number.0 > MAX_REQUESTS {
+            End::new(EndReason::LaunchFailed(message.clone()), self.not_started())
         } else {
-            EndReason::Failed(format!(
+            End::unidentified(EndReason::Failed(format!(
                 "request {number} for a run of the program was refused: {message}"
-            ))
+            )))
         };
         if let Some(request) = request {
             actions.push(Action::Refuse {
@@ -1235,7 +1363,7 @@ impl Session {
             });
         }
         if number.0 > MAX_REQUESTS || self.restarts == Restarts::WithinAdapter {
-            self.end(reason, now, actions);
+            self.end(end, now, actions);
         }
     }
 
@@ -1315,19 +1443,19 @@ impl Session {
             }
             return;
         }
-        let reason = self.ended(end);
-        self.finish(reason, actions);
+        let end = self.ended(end);
+        self.finish(end, actions);
     }
 
     /// Why the session ended, now that its adapter did or that nobody waits for it any more.
     /// What ended it first stays the reason.
-    fn ended(&self, end: Option<AdapterEnd>) -> EndReason {
+    fn ended(&self, end: Option<AdapterEnd>) -> End {
         const OWNER_GONE: Option<AdapterEnd> = Some(AdapterEnd::Stopped {
             cause: StopCause::OwnerGone,
         });
 
         match &self.ending {
-            Some(ending) if ending.reason != EndReason::Finished => ending.reason.clone(),
+            Some(ending) if ending.end.reason != EndReason::Finished => ending.end.clone(),
             // The host tells that the owner lock was released, not why. This session did that
             // to end the adapter, so nothing was lost. Whatever else went wrong still counts.
             Some(ending) if ending.force_at.is_none() && end == OWNER_GONE => {
@@ -1342,33 +1470,34 @@ impl Session {
     /// That the editor disconnected proves nothing: it does so after a Stop, after the end of
     /// the program, and after every failure. The program must have run, and the adapter must
     /// have ended in order.
-    fn outcome(&self, end: Option<AdapterEnd>) -> EndReason {
+    fn outcome(&self, end: Option<AdapterEnd>) -> End {
         let generation = self.current();
         if let Some(message) = generation.and_then(|current| current.failure.clone()) {
-            return EndReason::LaunchFailed(message);
+            return End::new(EndReason::LaunchFailed(message), self.not_started());
         }
+        let adapter_failed = |detail: String| End::unidentified(EndReason::AdapterFailed(detail));
         let mut editor_gone = false;
         match end {
-            None => return EndReason::HostLost,
+            None => return End::unidentified(EndReason::HostLost),
             Some(AdapterEnd::NotStarted { message }) => {
-                return EndReason::AdapterNotStarted(Some(message));
+                let reason = EndReason::AdapterNotStarted(Some(message));
+                return End::new(reason, self.not_started());
             }
             Some(AdapterEnd::Signalled { signal }) => {
-                return EndReason::AdapterFailed(format!(
-                    "it ended unexpectedly (signal {signal})"
-                ));
+                return adapter_failed(format!("it ended unexpectedly (signal {signal})"));
             }
             Some(AdapterEnd::Exited { code }) if code != 0 => {
-                return EndReason::AdapterFailed(format!(
-                    "it ended unexpectedly (exit code {code})"
-                ));
+                return adapter_failed(format!("it ended unexpectedly (exit code {code})"));
             }
             Some(AdapterEnd::Unwatched { message }) => {
-                return EndReason::AdapterFailed(format!("it could not be watched: {message}"));
+                return adapter_failed(format!("it could not be watched: {message}"));
             }
             Some(AdapterEnd::Stopped {
                 cause: StopCause::OwnerGone,
-            }) => return EndReason::Failed("the session lost its lock".into()),
+            }) => {
+                let reason = EndReason::Failed("the session lost its lock".into());
+                return End::unidentified(reason);
+            }
             Some(AdapterEnd::Stopped {
                 cause: StopCause::EditorGone,
             }) => editor_gone = true,
@@ -1379,33 +1508,44 @@ impl Session {
         }
         let runs = generation.is_some_and(|current| current.stage == GenerationStage::Active);
         if !runs {
+            // An earlier run was to be followed by one that nobody asked for.
+            let not_asked_for = generation.is_none() && self.generation.is_some();
+            let failed = matches!(&self.stage, Stage::Attached(adapter) if adapter.failed_to_start);
+            let kind = if failed {
+                EndKind::StartFailed
+            } else {
+                self.stopped_by_user()
+            };
             // The user stopped it in the editor while the run was on its way, and nothing failed
             // before that (I-3 of DBG2_1_REVIEW_R1.md). A Stop before any run was asked for cannot
-            // be told from a debug adapter that failed before it asked, so that stays a failure.
+            // be told from a debug adapter that failed before it asked, so the reason stays a
+            // failure there. The kind needs the editor to be certain.
             if self.stopped_on_its_way() && self.start_failure.is_none() {
-                return EndReason::Finished;
+                return End::new(EndReason::Finished, kind);
             }
-            // An earlier run was to be followed by one that nobody asked for.
-            if generation.is_none() && self.generation.is_some() {
-                return EndReason::RestartNotConfirmed;
+            if not_asked_for {
+                return End::unidentified(EndReason::RestartNotConfirmed);
             }
-            return EndReason::LaunchFailed(
-                self.start_failure
-                    .clone()
-                    .unwrap_or_else(|| "the debug session ended before the program ran".into()),
-            );
+            let message = self
+                .start_failure
+                .clone()
+                .unwrap_or_else(|| "the debug session ended before the program ran".into());
+            return End::new(EndReason::LaunchFailed(message), kind);
         }
         if self.restart_by.is_some() {
-            return EndReason::RestartNotConfirmed;
+            return End::unidentified(EndReason::RestartNotConfirmed);
         }
-        if editor_gone && !self.is_adapter_ending() {
-            return EndReason::EditorGone;
-        }
-        EndReason::Finished
+        let reason = if editor_gone && !self.is_adapter_ending() {
+            EndReason::EditorGone
+        } else {
+            EndReason::Finished
+        };
+        let kind = self.exited().unwrap_or_else(|| self.stopped_by_user());
+        End::new(reason, kind)
     }
 
     /// Starts to end the session. The first reason is kept.
-    fn end(&mut self, reason: EndReason, now: Instant, actions: &mut Vec<Action>) {
+    fn end(&mut self, end: End, now: Instant, actions: &mut Vec<Action>) {
         // No later adapter becomes the current one, so nothing kept for it matters.
         self.early.clear();
         if self.ending.is_some() {
@@ -1413,11 +1553,11 @@ impl Session {
         }
         self.restart_by = None;
         actions.push(Action::AskEditorToStop);
-        self.deny(&reason.to_string(), actions);
-        self.refuse_undecided(&reason, actions);
+        self.deny(&end.reason.to_string(), actions);
+        self.refuse_undecided(&end.reason, actions);
         if matches!(self.stage, Stage::Attached(_)) {
             self.ending = Some(Ending {
-                reason,
+                end,
                 force_at: Some(now + self.limits.stop),
                 report_by: None,
             });
@@ -1425,7 +1565,7 @@ impl Session {
         } else {
             // No adapter exists, also while one is being replaced. A host that starts later
             // finds the owner lock released.
-            self.finish(reason, actions);
+            self.finish(end, actions);
         }
     }
 
@@ -1440,13 +1580,13 @@ impl Session {
         }
     }
 
-    fn finish(&mut self, reason: EndReason, actions: &mut Vec<Action>) {
+    fn finish(&mut self, end: End, actions: &mut Vec<Action>) {
         self.early.clear();
-        self.refuse_undecided(&reason, actions);
+        self.refuse_undecided(&end.reason, actions);
         self.expire(actions);
         self.stage = Stage::Finished;
         actions.push(Action::ReleaseOwnership);
-        actions.push(Action::Finish(reason));
+        actions.push(Action::Finish(end));
     }
 
     fn expire(&mut self, actions: &mut Vec<Action>) {
@@ -1464,8 +1604,8 @@ impl Session {
         let passed = |deadline: Option<Instant>| deadline.is_some_and(|deadline| now >= deadline);
         if let Some(ending) = &self.ending {
             if passed(ending.report_by) {
-                let reason = self.ended(STOPPED_ON_REQUEST);
-                self.finish(reason, actions);
+                let end = self.ended(STOPPED_ON_REQUEST);
+                self.finish(end, actions);
             } else if passed(ending.force_at) {
                 self.force(now, actions);
             }
@@ -1477,10 +1617,12 @@ impl Session {
                     Some(message) => EndReason::Rejected(message),
                     None => EndReason::NotClaimed,
                 };
-                return self.end(reason, now, actions);
+                return self.end(End::new(reason, EndKind::StartFailed), now, actions);
             }
             Stage::Claimed { until } if passed(Some(*until)) => {
-                return self.end(EndReason::AdapterNotStarted(None), now, actions);
+                // Nothing is known to have ended it, but it did not start in time.
+                let end = End::new(EndReason::AdapterNotStarted(None), EndKind::StartFailed);
+                return self.end(end, now, actions);
             }
             _ => {}
         }
@@ -1490,12 +1632,13 @@ impl Session {
         };
         if passed(disconnect_by) {
             // The editor gave up on the adapter; only the host can still end it.
-            let reason = self.outcome(STOPPED_ON_REQUEST);
-            self.end(reason, now, actions);
+            let end = self.outcome(STOPPED_ON_REQUEST);
+            self.end(end, now, actions);
             return self.force(now, actions);
         }
         if passed(self.restart_by) {
-            return self.end(EndReason::RestartNotConfirmed, now, actions);
+            let end = End::unidentified(EndReason::RestartNotConfirmed);
+            return self.end(end, now, actions);
         }
         // Its run gets no permission any more, and the deadline of the disconnection applies.
         if self.is_stopped() {
@@ -1518,7 +1661,7 @@ impl Session {
             }
             _ => return,
         };
-        self.end(EndReason::LaunchFailed(reason.into()), now, actions);
+        self.launch_failed(reason.into(), now, actions);
     }
 }
 
@@ -1559,6 +1702,7 @@ mod tests {
     fn about(start: u32, event: EditorEvent) -> Input {
         Input::Notice(EditorNotice {
             start: EditorStart(start),
+            certain: false,
             event,
         })
     }
@@ -1679,7 +1823,7 @@ mod tests {
 
     fn reason(actions: &[Action]) -> Option<&EndReason> {
         actions.iter().find_map(|action| match action {
-            Action::Finish(reason) => Some(reason),
+            Action::Finish(end) => Some(&end.reason),
             _ => None,
         })
     }
@@ -2798,7 +2942,7 @@ mod tests {
             [
                 Action::AskEditorToStop,
                 Action::ReleaseOwnership,
-                Action::Finish(EndReason::RestartNotConfirmed)
+                Action::Finish(End::unidentified(EndReason::RestartNotConfirmed))
             ]
         );
 
@@ -2923,7 +3067,7 @@ mod tests {
                 [
                     Action::AskEditorToStop,
                     Action::ReleaseOwnership,
-                    Action::Finish(EndReason::Requested)
+                    Action::Finish(End::new(EndReason::Requested, EndKind::EndedByCaller))
                 ]
             );
             assert!(driver.next_adapter().is_empty());
@@ -4149,5 +4293,518 @@ mod tests {
             reason(&driver.finish(IN_ORDER)),
             Some(&EndReason::LaunchFailed("no program".into()))
         );
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // What the end was (`EndKind`): only what the editor is certain of counts.
+
+    /// The same as [`about`], from an extension that saw nothing that could make it mean something
+    /// else.
+    fn sure(start: u32, event: EditorEvent) -> Input {
+        Input::Notice(EditorNotice {
+            start: EditorStart(start),
+            certain: true,
+            event,
+        })
+    }
+
+    fn exit(restarts: u32, exit_code: i64) -> EditorEvent {
+        EditorEvent::Exited {
+            restarts,
+            exit_code,
+        }
+    }
+
+    fn start_failed(message: &str) -> EditorEvent {
+        EditorEvent::StartFailed {
+            message: message.into(),
+        }
+    }
+
+    fn end_of(actions: &[Action]) -> (EndReason, EndKind) {
+        let end = actions.iter().find_map(|action| match action {
+            Action::Finish(end) => Some((end.reason.clone(), end.kind)),
+            _ => None,
+        });
+        end.unwrap_or_else(|| panic!("it did not end: {actions:?}"))
+    }
+
+    const EITHER: [Restarts; 2] = [Restarts::WithinAdapter, Restarts::NewAdapter];
+
+    impl Driver {
+        fn attached(restarts: Restarts) -> Self {
+            let mut driver = Self::with(restarts);
+            driver.attach();
+            driver
+        }
+
+        fn running(restarts: Restarts) -> Self {
+            let mut driver = Self::attached(restarts);
+            driver.run(1);
+            driver
+        }
+
+        /// The current adapter ends.
+        fn over(&mut self, end: Option<AdapterEnd>) -> (EndReason, EndKind) {
+            end_of(&self.finish_adapter(self.id.0, end))
+        }
+
+        /// One Restart until the program of `generation` runs, in the way of `restarts`. Returns
+        /// how many times the current adapter has restarted then.
+        fn again(&mut self, restarts: Restarts, generation: u32) -> u32 {
+            match restarts {
+                Restarts::WithinAdapter => {
+                    let restarts = generation - 1;
+                    self.send(notice(EditorEvent::RestartRequested { restarts }));
+                    self.run(generation);
+                    restarts
+                }
+                Restarts::NewAdapter => {
+                    self.restart(generation);
+                    0
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_certain_exit_code_tells_how_the_program_ended_whatever_ends_the_session() {
+        let codes = [
+            (0, EndKind::Finished),
+            (3, EndKind::RuntimeError { exit_code: 3 }),
+            (
+                -1_073_741_819,
+                EndKind::RuntimeError {
+                    exit_code: -1_073_741_819,
+                },
+            ),
+        ];
+        for restarts in EITHER {
+            for (code, kind) in codes {
+                let exited = || {
+                    let mut driver = Driver::running(restarts);
+                    driver.send(sure(1, exit(0, code)));
+                    driver
+                };
+                // The editor ends its debug session after that, or the user stops it after a crash.
+                for stop in [about, sure] {
+                    let mut driver = exited();
+                    driver.send(stop(1, EditorEvent::Disconnecting));
+                    assert_eq!(driver.over(IN_ORDER), (EndReason::Finished, kind));
+                }
+                // atc asked for the end only after it.
+                for force in [false, true] {
+                    let mut driver = exited();
+                    driver.send(Input::End { force });
+                    assert_eq!(driver.over(IN_ORDER), (EndReason::Requested, kind));
+                }
+                let mut driver = exited();
+                let gone = driver.over(stopped(StopCause::EditorGone));
+                assert_eq!(gone, (EndReason::EditorGone, kind));
+                // The adapter does not end by itself, and its host does not report.
+                let mut driver = exited();
+                driver.send(about(1, EditorEvent::Disconnecting));
+                driver.wait(Duration::from_secs(10));
+                let ended = end_of(&driver.wait(Duration::from_secs(15)));
+                assert_eq!(ended, (EndReason::Finished, kind));
+            }
+        }
+    }
+
+    #[test]
+    fn a_certain_stop_is_a_stop_and_nothing_else_is_taken_for_one() {
+        for restarts in EITHER {
+            // Whatever the debugger reports about a program that it ends, also if marked.
+            for code in [None, Some(about(1, exit(0, 0))), Some(sure(1, exit(0, 0)))] {
+                let mut driver = Driver::running(restarts);
+                driver.send(sure(1, EditorEvent::Disconnecting));
+                if let Some(code) = code {
+                    driver.send(code);
+                }
+                let ended = driver.over(IN_ORDER);
+                assert_eq!(ended, (EndReason::Finished, EndKind::StoppedInEditor));
+            }
+            // Without the editor's certainty, nothing tells a Stop from the end of the program.
+            for notices in [
+                vec![EditorEvent::Disconnecting],
+                vec![exit(0, 0), EditorEvent::Disconnecting],
+                vec![exit(0, 3), EditorEvent::Disconnecting],
+                vec![EditorEvent::Ended],
+                vec![],
+            ] {
+                let mut driver = Driver::running(restarts);
+                for event in &notices {
+                    driver.send(about(1, event.clone()));
+                }
+                let ended = driver.over(IN_ORDER);
+                let expected = (EndReason::Finished, EndKind::Unidentified);
+                assert_eq!(ended, expected, "{notices:?}");
+            }
+            // Only the first notice tells why the editor ends the adapter.
+            let mut driver = Driver::running(restarts);
+            driver.send(about(1, EditorEvent::Disconnecting));
+            driver.send(sure(1, EditorEvent::Disconnecting));
+            assert_eq!(driver.over(IN_ORDER).1, EndKind::Unidentified);
+            // About another adapter.
+            let mut driver = Driver::running(restarts);
+            driver.send(sure(7, EditorEvent::Disconnecting));
+            driver.send(sure(7, exit(0, 0)));
+            assert_eq!(driver.over(IN_ORDER).1, EndKind::Unidentified);
+            // The editor disappeared: nobody stopped anything there.
+            let mut driver = Driver::running(restarts);
+            let gone = driver.over(stopped(StopCause::EditorGone));
+            assert_eq!(gone, (EndReason::EditorGone, EndKind::Unidentified));
+        }
+    }
+
+    #[test]
+    fn an_end_that_atc_asked_for_is_its_own_unless_the_program_had_ended() {
+        let expected = (EndReason::Requested, EndKind::EndedByCaller);
+        for restarts in EITHER {
+            for force in [false, true] {
+                // What the editor does then, it does for atc.
+                let mut driver = Driver::running(restarts);
+                driver.send(Input::End { force });
+                driver.send(sure(1, EditorEvent::Disconnecting));
+                driver.send(sure(1, exit(0, 0)));
+                assert_eq!(driver.over(IN_ORDER), expected);
+                // Also after a Stop that is still being carried out.
+                let mut driver = Driver::running(restarts);
+                driver.send(sure(1, EditorEvent::Disconnecting));
+                driver.send(Input::End { force });
+                assert_eq!(driver.over(IN_ORDER), expected);
+                // Before any adapter.
+                let mut driver = Driver::with(restarts);
+                assert_eq!(end_of(&driver.send(Input::End { force })), expected);
+            }
+        }
+    }
+
+    /// A Restart goes on with the session, in the same adapter or in a new one: every later end is
+    /// told as well as the first one, and nothing of an earlier run is left for it.
+    #[test]
+    fn after_restarts_the_last_run_alone_tells_how_the_session_ended() {
+        for restarts in EITHER {
+            for count in [1, 3] {
+                for before in [None, Some(0), Some(7)] {
+                    let after_restarts = || {
+                        let mut driver = Driver::running(restarts);
+                        let mut own = 0;
+                        for generation in 2..=count + 1 {
+                            if let Some(code) = before {
+                                driver.send(sure(driver.id.0, exit(own, code)));
+                            }
+                            own = driver.again(restarts, generation);
+                        }
+                        (driver, own)
+                    };
+                    for (code, kind) in [
+                        (0, EndKind::Finished),
+                        (5, EndKind::RuntimeError { exit_code: 5 }),
+                    ] {
+                        let (mut driver, own) = after_restarts();
+                        driver.send(sure(driver.id.0, exit(own, code)));
+                        driver.send(about(driver.id.0, EditorEvent::Disconnecting));
+                        assert_eq!(driver.over(IN_ORDER), (EndReason::Finished, kind));
+                    }
+                    let (mut driver, _) = after_restarts();
+                    driver.send(sure(driver.id.0, EditorEvent::Disconnecting));
+                    let stop = (EndReason::Finished, EndKind::StoppedInEditor);
+                    assert_eq!(driver.over(IN_ORDER), stop);
+                    // The code of the first run comes late, and nothing is known of the last one.
+                    let (mut driver, _) = after_restarts();
+                    driver.send(sure(1, exit(0, 9)));
+                    driver.send(about(driver.id.0, EditorEvent::Disconnecting));
+                    let unknown = (EndReason::Finished, EndKind::Unidentified);
+                    assert_eq!(driver.over(IN_ORDER), unknown);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_end_of_a_run_that_is_restarted_is_not_the_end_of_the_session() {
+        for restarts in EITHER {
+            let own = u32::from(restarts == Restarts::WithinAdapter);
+            let restarted = || {
+                let mut driver = Driver::running(restarts);
+                driver.send(sure(1, exit(0, 0)));
+                driver.send(about(1, EditorEvent::RestartRequested { restarts: own }));
+                driver
+            };
+            let mut driver = restarted();
+            driver.send(Input::End { force: false });
+            let asked = (EndReason::Requested, EndKind::EndedByCaller);
+            assert_eq!(driver.over(IN_ORDER), asked);
+            // The next run is not confirmed: what it was is not known, also after a Stop.
+            let mut driver = restarted();
+            driver.wait(Duration::from_secs(20));
+            let unconfirmed = (EndReason::RestartNotConfirmed, EndKind::Unidentified);
+            assert_eq!(driver.over(IN_ORDER), unconfirmed);
+        }
+        // An exit code that the editor already counts to the next run, which does not run yet.
+        let mut driver = Driver::running(Restarts::WithinAdapter);
+        driver.send(notice(EditorEvent::RestartRequested { restarts: 1 }));
+        driver.send(sure(1, exit(1, 0)));
+        driver.run(2);
+        driver.send(notice(EditorEvent::Disconnecting));
+        assert_eq!(driver.over(IN_ORDER).1, EndKind::Unidentified);
+    }
+
+    /// A failure is one only if it was told before the editor ended the adapter: VS Code also says
+    /// that its debug session did not start when the user stopped it during the start.
+    #[test]
+    fn a_failure_after_a_stop_is_no_evidence_that_the_start_failed() {
+        let stop = EditorEvent::Disconnecting;
+        for restarts in EITHER {
+            for on_its_way in [false, true] {
+                for message in ["cancelled", ""] {
+                    let starting = || {
+                        let mut driver = Driver::attached(restarts);
+                        if on_its_way {
+                            driver.send(asks(driver.request(1)));
+                        }
+                        driver
+                    };
+                    for (notices, kind) in [
+                        (
+                            [about(1, start_failed(message)), sure(1, stop.clone())],
+                            EndKind::StartFailed,
+                        ),
+                        (
+                            [sure(1, stop.clone()), about(1, start_failed(message))],
+                            EndKind::StoppedInEditor,
+                        ),
+                        (
+                            [about(1, stop.clone()), about(1, start_failed(message))],
+                            EndKind::Unidentified,
+                        ),
+                    ] {
+                        let mut driver = starting();
+                        for notice in notices {
+                            driver.send(notice);
+                        }
+                        let (reason, found) = driver.over(IN_ORDER);
+                        assert_eq!(found, kind, "{on_its_way} {message:?} {reason:?}");
+                        // What is shown is as before.
+                        if !message.is_empty() {
+                            assert_eq!(reason, EndReason::LaunchFailed(message.into()));
+                        }
+                    }
+                }
+            }
+
+            // The launch hook, before and after a Stop.
+            for (marked, after_stop) in [
+                (sure as fn(_, _) -> _, EndKind::StoppedInEditor),
+                (about, EndKind::Unidentified),
+            ] {
+                let mut driver = Driver::attached(restarts);
+                let request = driver.request(1);
+                driver.send(asks(request.clone()));
+                driver.fail(&request, "no such file");
+                driver.send(marked(1, stop.clone()));
+                let failed = EndReason::LaunchFailed("no such file".into());
+                assert_eq!(
+                    driver.over(IN_ORDER),
+                    (failed.clone(), EndKind::StartFailed)
+                );
+
+                let mut driver = Driver::attached(restarts);
+                let request = driver.request(1);
+                driver.send(asks(request.clone()));
+                driver.send(marked(1, stop.clone()));
+                driver.fail(&request, "ended");
+                assert_eq!(driver.over(IN_ORDER), (EndReason::Finished, after_stop));
+
+                // It was allowed to run: the hook had not seen that yet.
+                let mut driver = Driver::attached(restarts);
+                let request = driver.run(1);
+                driver.send(marked(1, stop.clone()));
+                driver.fail(&request, "no such file");
+                assert_eq!(driver.over(IN_ORDER), (failed, after_stop));
+
+                // The editor had said before the Stop that it failed. The hook only follows.
+                let mut driver = Driver::attached(restarts);
+                let request = driver.run(1);
+                driver.send(about(1, start_failed("")));
+                driver.send(marked(1, stop.clone()));
+                driver.fail(&request, "no such file");
+                assert_eq!(driver.over(IN_ORDER).1, EndKind::StartFailed);
+
+                // The host started no adapter.
+                let nothing = || {
+                    Some(AdapterEnd::NotStarted {
+                        message: "no debugger".into(),
+                    })
+                };
+                let reason = EndReason::AdapterNotStarted(Some("no debugger".into()));
+                let mut driver = Driver::attached(restarts);
+                let failed = (reason.clone(), EndKind::StartFailed);
+                assert_eq!(driver.over(nothing()), failed);
+                let mut driver = Driver::attached(restarts);
+                driver.send(marked(1, stop.clone()));
+                assert_eq!(driver.over(nothing()), (reason, after_stop));
+            }
+        }
+    }
+
+    /// Nothing ran, and nothing tells why: that is no failure of the start by itself.
+    #[test]
+    fn an_end_before_the_program_ran_is_a_failure_only_with_evidence() {
+        for restarts in EITHER {
+            for (notice, kind) in [
+                (
+                    Some(sure(1, EditorEvent::Disconnecting)),
+                    EndKind::StoppedInEditor,
+                ),
+                (
+                    Some(about(1, EditorEvent::Disconnecting)),
+                    EndKind::Unidentified,
+                ),
+                (Some(about(1, EditorEvent::Ended)), EndKind::Unidentified),
+                (None, EndKind::Unidentified),
+            ] {
+                let mut driver = Driver::attached(restarts);
+                if let Some(notice) = notice.clone() {
+                    driver.send(notice);
+                }
+                let text = "the debug session ended before the program ran";
+                let ended = (EndReason::LaunchFailed(text.into()), kind);
+                assert_eq!(driver.over(IN_ORDER), ended);
+
+                // Before the host registered, claimed or not.
+                for claimed in [false, true] {
+                    let mut driver = Driver::with(restarts);
+                    if claimed {
+                        driver.send(Input::Claimed);
+                    }
+                    let Some(notice) = notice.clone() else {
+                        continue;
+                    };
+                    let ended = end_of(&driver.send(notice));
+                    assert_eq!(ended, (EndReason::AdapterNotStarted(None), kind));
+                }
+            }
+            for message in ["no window", ""] {
+                let mut driver = Driver::with(restarts);
+                driver.send(Input::Claimed);
+                let (_, kind) = end_of(&driver.send(about(0, start_failed(message))));
+                assert_eq!(kind, EndKind::StartFailed);
+            }
+        }
+
+        // The next adapter of a Restart, whose host never came.
+        for (notices, kind) in [
+            (vec![about(2, EditorEvent::Ended)], EndKind::Unidentified),
+            (
+                vec![about(2, start_failed("no host"))],
+                EndKind::StartFailed,
+            ),
+            (
+                vec![
+                    sure(2, EditorEvent::Disconnecting),
+                    about(2, EditorEvent::Ended),
+                ],
+                EndKind::StoppedInEditor,
+            ),
+            (
+                vec![
+                    sure(2, EditorEvent::Disconnecting),
+                    about(2, start_failed("no host")),
+                ],
+                EndKind::StoppedInEditor,
+            ),
+            (
+                vec![
+                    about(2, EditorEvent::Disconnecting),
+                    about(2, start_failed("no host")),
+                ],
+                EndKind::Unidentified,
+            ),
+        ] {
+            let mut driver = Driver::replacing();
+            driver.announce();
+            driver.finish_adapter(1, IN_ORDER);
+            let mut actions = Vec::new();
+            for notice in notices {
+                actions = driver.send(notice);
+            }
+            assert_eq!(end_of(&actions).1, kind);
+        }
+        // Its host came after the Stop.
+        for (marked, kind) in [
+            (sure as fn(_, _) -> _, EndKind::StoppedInEditor),
+            (about, EndKind::Unidentified),
+        ] {
+            let mut driver = Driver::replacing();
+            driver.announce();
+            driver.finish_adapter(1, IN_ORDER);
+            driver.send(marked(2, EditorEvent::Disconnecting));
+            driver.next_adapter();
+            driver.send(asks(driver.request(2)));
+            assert_eq!(driver.over(IN_ORDER), (EndReason::Finished, kind));
+        }
+    }
+
+    #[test]
+    fn what_did_not_start_in_time_or_was_refused_failed_to_start() {
+        for restarts in EITHER {
+            let ends = |driver: &mut Driver, seconds| {
+                let actions = driver.wait(Duration::from_secs(seconds));
+                end_of(&actions)
+            };
+            let mut driver = Driver::with(restarts);
+            let ended = (EndReason::NotClaimed, EndKind::StartFailed);
+            assert_eq!(ends(&mut driver, 15), ended);
+            let mut driver = Driver::with(restarts);
+            driver.send(Input::Refused("unsaved".into()));
+            let ended = (EndReason::Rejected("unsaved".into()), EndKind::StartFailed);
+            assert_eq!(ends(&mut driver, 2), ended);
+            let mut driver = Driver::with(restarts);
+            driver.send(Input::Claimed);
+            let ended = (EndReason::AdapterNotStarted(None), EndKind::StartFailed);
+            assert_eq!(ends(&mut driver, 30), ended);
+
+            let mut driver = Driver::attached(restarts);
+            driver.send(asks(driver.request(1)));
+            driver.wait(Duration::from_secs(60));
+            driver.send(sure(1, EditorEvent::Disconnecting));
+            assert_eq!(driver.over(IN_ORDER).1, EndKind::StartFailed);
+            let mut driver = Driver::attached(restarts);
+            driver.send(asks(driver.request(1)));
+            driver.send(Input::PreparationFailed {
+                generation: ExecutionGeneration::FIRST,
+                message: "no pipe".into(),
+            });
+            assert_eq!(driver.over(IN_ORDER).1, EndKind::StartFailed);
+
+            // The Stop is carried out without the editor when that takes too long.
+            let mut driver = Driver::running(restarts);
+            driver.send(sure(1, EditorEvent::Disconnecting));
+            driver.wait(Duration::from_secs(10));
+            let ended = (EndReason::Finished, EndKind::StoppedInEditor);
+            assert_eq!(ends(&mut driver, 15), ended);
+        }
+    }
+
+    #[test]
+    fn a_debugger_that_failed_tells_nothing_about_the_program() {
+        for restarts in EITHER {
+            for before in [None, Some(exit(0, 0)), Some(EditorEvent::Disconnecting)] {
+                for end in [CRASHED, None, stopped(StopCause::OwnerGone)] {
+                    let mut driver = Driver::running(restarts);
+                    if let Some(event) = before.clone() {
+                        driver.send(sure(1, event));
+                    }
+                    let (reason, kind) = driver.over(end);
+                    assert!(reason.is_failure(), "{reason:?}");
+                    assert_eq!(kind, EndKind::Unidentified, "{reason:?}");
+                }
+            }
+            let mut driver = Driver::running(restarts);
+            driver.send(Input::Failed("the files are gone".into()));
+            assert_eq!(driver.over(IN_ORDER).1, EndKind::Unidentified);
+        }
     }
 }

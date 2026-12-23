@@ -57,5 +57,5 @@ pub(crate) use wording::UNAVAILABLE;
 pub(crate) use {
     output::{OutputChunk, StreamState},
     owner::{Comparison, EndHandle, Wake},
-    types::{DebugCase, Phase, RunEnd, RunStatus, SessionSnapshot, SourceState},
+    types::{DebugCase, EndKind, Phase, RunEnd, RunStatus, SessionSnapshot, SourceState},
 };

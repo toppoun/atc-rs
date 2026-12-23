@@ -331,11 +331,51 @@ pub(crate) enum Reclaim {
     },
 }
 
-/// How a session ended. Sent once, as the last event. Neither part follows from the other.
+/// What the end of a session was, for a front end that treats a Stop, the end of the program, and
+/// a failure differently. Only evidence counts: what can also have been something else is
+/// [`EndKind::Unidentified`], and [`EndReason`] says what is known about it.
+///
+/// It tells nothing about what is left: that is [`Reclaim`] alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EndKind {
+    /// The program ended by itself with exit code 0, before the editor or atc ended anything.
+    Finished,
+    /// The same with another exit code.
+    RuntimeError {
+        exit_code: i64,
+    },
+    /// The user stopped it in the editor.
+    StoppedInEditor,
+    /// Something is known to have kept the program from being started.
+    StartFailed,
+    /// The caller ended the session, or cancelled its preparation.
+    EndedByCaller,
+    Unidentified,
+}
+
+/// How a session ended. Sent once, as the last event. What is left does not follow from how it
+/// ended, nor the other way round.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Completion {
     pub(crate) reason: EndReason,
+    /// Decided together with `reason`, which does not tell all of it.
+    pub(crate) kind: EndKind,
     pub(crate) reclaim: Reclaim,
+}
+
+impl Completion {
+    /// The end of a session that was not prepared.
+    pub(super) fn not_prepared(error: DebuggerError, reclaim: Reclaim) -> Self {
+        let kind = match error {
+            DebuggerError::Cancelled => EndKind::EndedByCaller,
+            _ => EndKind::StartFailed,
+        };
+        Self {
+            reason: EndReason::NotPrepared(error),
+            kind,
+            reclaim,
+        }
+    }
 }
 
 /// What happened in a session, in order. The state of the debugged program itself (running,
@@ -682,7 +722,60 @@ mod tests {
     fn completion() -> Completion {
         Completion {
             reason: EndReason::Finished,
+            kind: EndKind::Finished,
             reclaim: Reclaim::Reclaimed,
+        }
+    }
+
+    /// Every kind goes with everything that can be left, and a front end gets both as they are.
+    #[test]
+    fn how_a_session_ended_and_what_is_left_are_separate() {
+        let kinds = [
+            EndKind::Finished,
+            EndKind::RuntimeError { exit_code: 3 },
+            EndKind::StoppedInEditor,
+            EndKind::StartFailed,
+            EndKind::EndedByCaller,
+            EndKind::Unidentified,
+        ];
+        let left = [
+            Reclaim::Reclaimed,
+            Reclaim::ReclaimedWithWarning {
+                zombies: 1,
+                files: Some("busy".into()),
+            },
+            Reclaim::NotStarted { files: None },
+            Reclaim::NotStarted {
+                files: Some("busy".into()),
+            },
+            Reclaim::Unconfirmed {
+                directory: None,
+                detail: "unknown".into(),
+            },
+        ];
+        for kind in kinds {
+            for reclaim in &left {
+                let ended = Completion {
+                    reason: EndReason::Finished,
+                    kind,
+                    reclaim: reclaim.clone(),
+                };
+                let snapshot = folded(&[Event::Completed(ended.clone())]);
+                let told = snapshot.completion.unwrap();
+                assert_eq!((told.kind, &told.reclaim), (kind, reclaim));
+                assert_eq!(told, ended);
+            }
+        }
+        // A preparation that failed says nothing about what is left beyond what it was told.
+        for reclaim in left {
+            for (error, kind) in [
+                (DebuggerError::Cancelled, EndKind::EndedByCaller),
+                (DebuggerError::Busy("busy".into()), EndKind::StartFailed),
+            ] {
+                let ended = Completion::not_prepared(error.clone(), reclaim.clone());
+                assert_eq!(ended.reason, EndReason::NotPrepared(error));
+                assert_eq!((ended.kind, &ended.reclaim), (kind, &reclaim));
+            }
         }
     }
 

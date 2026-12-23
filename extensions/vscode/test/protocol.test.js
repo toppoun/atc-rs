@@ -293,6 +293,8 @@ test("names and versions agree with atc", () => {
   assert.equal(adapters.pipe(ID, "out"), `\\\\.\\pipe\\atc-debugger-${ID}-out`);
   // The field of every notice, and the argument that tells the host which adapter it runs.
   assert.ok(bridge.includes("pub(super) start: EditorStart,"));
+  // The mark of a notice that can mean nothing else.
+  assert.ok(bridge.includes("pub(super) certain: bool,"));
   const cli = text(path.join(__dirname, "../../../src/cli.rs"));
   assert.ok(cli.includes("start: std::num::NonZeroU32,"));
   // The command that names the state directory on Windows, and its answer.

@@ -304,6 +304,9 @@ a の要求を受け付けるかどうかは、[DBG1_SPEC.md](DBG1_SPEC.md) 4.1 
 - 登録を消すのは、Restart 中でない終了、次のアダプタが 20 s 以内に始まらないとき、セッションのディレクトリが消えたとき。
 - `stop.json` がある、またはディレクトリがなければ、`createDebugAdapterDescriptor` は例外にする。隙間の Stop は VS Code に無視されるため（4.1）。所有者も終了処理中の世代の要求を拒否する。
 - （WF の F-4 で追加。18.9）Restart で始まったアダプタ（Restart でアダプタを作り直す種類。GDB）に、`terminate` も `terminated` イベントもないまま、`restart` のない `disconnect` が最初に来たら、`disconnecting` をすぐには送らず、最大 1 s 保留する。重なった Restart で、VS Code が 1 つ目の Restart の始めたアダプタをこの形で閉じるため。その間に同じデバッグセッションの次のアダプタが求められ（`createDebugAdapterDescriptor`）、atc が終了を求めていなければ、保留した `disconnect` はそのアダプタの Restart（`restartRequested`）として送る。次のアダプタが来ずにそのアダプタが終わった（`onExit`・`onError`）、デバッグセッションの終わりが報告された、1 s が過ぎた、atc が終了を求めていた場合は、`disconnecting`（Stop）として送る。利用者の Stop と atc からの中断は `terminate` から始まるので、この保留に入らない。次のアダプタが来たことだけでは何も許可されない（所有者は従来どおり、予告・番号・nonce・古い Job の回収の証明・期限を確かめる）。所有者・`session.rs` は変えていない。保留した通知は、要求がアダプタへ渡った後に書かれる（2.5 の「通知は要求より先」の例外。先に終わりが判定されれば予告のない終わりになり、安全側。WF のレビュー R1 で確認）
+- （DBG4-B2 で追加）ほかの意味になり得ない通知には、任意の欄 `certain: true` を付ける。通知の種類と版は変えない。欄がなければ確実ではなく、atc は終わり方の分類（[DBG2_DESIGN.md](DBG2_DESIGN.md) 5.4）の根拠に使わないだけで、ほかの扱いは同じ。
+  - `exited`: そのアダプタへの `disconnect`・`terminate`（`restart: true` のもの、保留したものを含む）より前に届き、`exitCode` が数で届いたとき。lldb-dap への `restart` 要求では印を失わない（同じアダプタが続くため。前の実行の終了コードは、`restarts` と世代の照合で除かれる）。
+  - `disconnecting`: 利用者の Stop で VS Code が最初に送る要求（GDB は `terminate`、lldb-dap は `disconnect`。`adapters.js` の `stopsWith`）で、それまでに `exited`・`terminated`・失敗した `launch` の応答・アダプタの失敗のどれもなく、保留を経ていないとき。`exited`・`terminated` があったかどうかは、`restart` 要求のたびに最初からにする。
 
 ## 5. 入出力の接続と main 先頭での確認
 

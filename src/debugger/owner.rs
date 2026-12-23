@@ -33,12 +33,12 @@ use super::prepare::{self, Resolved, ToolPaths};
 use super::requests::{self, Requests};
 #[cfg(target_os = "macos")]
 use super::session::Settled;
-use super::session::{Action, Input, Limits, Session};
+use super::session::{Action, End, Input, Limits, Session};
 use super::store::{PrivateDir, SessionDir, Store};
 use super::types::{
     AdapterInstanceId, Completion, DebugCase, DebuggerError, EditorInstanceId, EditorStart,
-    EndReason, Event, ExecutionGeneration, Nonce, PrepareStep, Reclaim, RequestNumber, SessionId,
-    SessionSnapshot, SourceState, StartRequest, Stream,
+    EndKind, EndReason, Event, ExecutionGeneration, Nonce, PrepareStep, Reclaim, RequestNumber,
+    SessionId, SessionSnapshot, SourceState, StartRequest, Stream,
 };
 #[cfg(target_os = "macos")]
 use super::wording::SYSTEM;
@@ -1191,6 +1191,7 @@ impl Shared {
     fn abandon(&self) -> bool {
         self.add(Event::Completed(Completion {
             reason: EndReason::Failed("the debug session stopped unexpectedly".into()),
+            kind: EndKind::Unidentified,
             reclaim: Reclaim::Unconfirmed {
                 directory: None,
                 detail: "the owner of the session ended without a result".into(),
@@ -1289,10 +1290,7 @@ fn spawn(
                         Owner::new(prepared, publisher, received, outputs, limits).run();
                     }
                     Err(Unprepared { error, reclaim }) => {
-                        publisher.send(Event::Completed(Completion {
-                            reason: EndReason::NotPrepared(error),
-                            reclaim,
-                        }));
+                        publisher.send(Event::Completed(Completion::not_prepared(error, reclaim)));
                     }
                 }
             })?
@@ -1438,14 +1436,14 @@ impl Owner {
 
     fn run(mut self) {
         loop {
-            if let Some(reason) = self.look() {
-                return self.finish(reason);
+            if let Some(end) = self.look() {
+                return self.finish(end);
             }
             // A command ends the pause early.
             if let Ok(Command::End { force }) = self.commands.recv_timeout(POLL) {
                 for action in self.state.handle(Input::End { force }, Instant::now()) {
-                    if let Action::Finish(reason) = action {
-                        return self.finish(reason);
+                    if let Action::Finish(end) = action {
+                        return self.finish(end);
                     }
                     let _ = self.perform(action);
                 }
@@ -1453,9 +1451,9 @@ impl Owner {
         }
     }
 
-    /// Looks once at what happened and carries out what the session decides. Returns why the
+    /// Looks once at what happened and carries out what the session decides. Returns how the
     /// session ended, once it has: nothing is carried out after that.
-    fn look(&mut self) -> Option<EndReason> {
+    fn look(&mut self) -> Option<End> {
         let mut inputs = VecDeque::new();
         while let Ok(Command::End { force }) = self.commands.try_recv() {
             inputs.push_back(Input::End { force });
@@ -1466,8 +1464,8 @@ impl Owner {
         inputs.push_back(Input::Tick);
         while let Some(input) = inputs.pop_front() {
             for action in self.state.handle(input, Instant::now()) {
-                if let Action::Finish(reason) = action {
-                    return Some(reason);
+                if let Action::Finish(end) = action {
+                    return Some(end);
                 }
                 if let Err(failed) = self.perform(action) {
                     inputs.push_front(failed);
@@ -1982,7 +1980,8 @@ impl Owner {
     }
 
     #[cfg(target_os = "macos")]
-    fn finish(mut self, reason: EndReason) {
+    fn finish(mut self, end: End) {
+        let End { reason, kind } = end;
         // The session already asked for both; a host must never find a live owner here.
         self.sinks = None;
         self.locks.owner = None;
@@ -2037,7 +2036,11 @@ impl Owner {
                 }
             }
         };
-        events.send(Event::Completed(Completion { reason, reclaim }));
+        events.send(Event::Completed(Completion {
+            reason,
+            kind,
+            reclaim,
+        }));
     }
 }
 

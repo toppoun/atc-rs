@@ -140,6 +140,12 @@ pub(super) struct EditorNotice {
     /// The adapter that this is about. What the editor sends to or gets from an earlier
     /// adapter keeps the number of that one, however late it is written.
     pub(super) start: EditorStart,
+    /// The extension saw nothing that could make this mean something else: an exit code is that of
+    /// a program that ended by itself, and [`EditorEvent::Disconnecting`] is a Stop of the user
+    /// (DBG1_WINDOWS_SPEC.md 4.5). Without it, the notice counts as before, but it is no evidence
+    /// for [`EndKind`](super::types::EndKind).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) certain: bool,
     #[serde(flatten)]
     pub(super) event: EditorEvent,
 }
@@ -680,6 +686,7 @@ mod tests {
         put(5, json!({"event": "ended"}));
         let notice = |start, event| EditorNotice {
             start: EditorStart(start),
+            certain: false,
             event,
         };
         assert_eq!(
@@ -700,6 +707,34 @@ mod tests {
         // A number that was already read is not read again.
         put(1, json!({"start": 1, "event": "ended"}));
         assert!(reader.read(&directory, Instant::now()).unwrap().is_empty());
+    }
+
+    /// The mark of a notice that is certain is one more field of it, which an older extension does
+    /// not write: without it, nothing is certain.
+    #[test]
+    fn a_notice_is_certain_only_if_it_says_so() {
+        for (value, certain) in [
+            (json!({"start": 1, "event": "disconnecting"}), false),
+            (
+                json!({"start": 1, "event": "disconnecting", "certain": true}),
+                true,
+            ),
+            (
+                json!({"start": 2, "event": "exited", "restarts": 1, "exitCode": 0}),
+                false,
+            ),
+            (
+                json!({"start": 2, "event": "exited", "restarts": 1, "exitCode": 0, "certain": true}),
+                true,
+            ),
+        ] {
+            let notice: EditorNotice = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(notice.certain, certain, "{value}");
+            assert_eq!(serde_json::to_value(&notice).unwrap(), value);
+        }
+        // What is no answer to that question makes it no notice at all.
+        let value = json!({"start": 1, "event": "ended", "certain": "yes"});
+        assert!(serde_json::from_value::<EditorNotice>(value).is_err());
     }
 
     /// A notice that cannot be read for a moment is neither removed nor passed over, and nothing
@@ -727,6 +762,7 @@ mod tests {
         }
         let notice = |event| EditorNotice {
             start: EditorStart(1),
+            certain: false,
             event,
         };
         assert_eq!(
@@ -803,6 +839,7 @@ mod tests {
 
         let ended = EditorNotice {
             start: EditorStart(1),
+            certain: false,
             event: EditorEvent::Ended,
         };
         let expected = if cfg!(unix) {
@@ -828,6 +865,7 @@ mod tests {
             reader.read(&directory, Instant::now()).unwrap(),
             [EditorNotice {
                 start: EditorStart(1),
+                certain: false,
                 event: EditorEvent::Disconnecting
             }]
         );

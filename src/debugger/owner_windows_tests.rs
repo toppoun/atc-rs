@@ -19,7 +19,7 @@ use crate::debugger::platform::host::{HostProof, HostResult};
 use crate::debugger::platform::test_support::{Helper, Member, hiding, idle_program, quiet};
 use crate::debugger::platform::{Debugged, Observed, job_name, observe, pipe_name, restrict};
 use crate::debugger::session::Limits;
-use crate::debugger::types::SourceState;
+use crate::debugger::types::{EndKind, EndReason, SourceState};
 use serde::Serialize;
 use serde_json::json;
 use std::ffi::OsString;
@@ -205,12 +205,26 @@ impl Fixture {
     fn numbered_notice(&self, number: u32, start: u32, event: EditorEvent) {
         let notice = EditorNotice {
             start: EditorStart(start),
+            certain: false,
             event,
         };
         self.files()
             .status
             .publish(&format!("{number}.json"), &notice)
             .unwrap();
+    }
+
+    /// One that can mean nothing else. Returns once the owner has read it.
+    fn certain_notice(&mut self, start: u32, event: EditorEvent) {
+        self.notices += 1;
+        let notice = EditorNotice {
+            start: EditorStart(start),
+            certain: true,
+            event,
+        };
+        let name = format!("{}.json", self.notices);
+        self.files().status.publish(&name, &notice).unwrap();
+        self.until_removed(self.notices);
     }
 
     /// A host that holds its number and registered, with the account of the session.
@@ -687,6 +701,7 @@ fn a_session_runs_and_is_removed_once_its_job_is_proved_to_be_empty() {
         fixture.completion(),
         Completion {
             reason: EndReason::Finished,
+            kind: EndKind::Unidentified,
             reclaim: Reclaim::Reclaimed
         }
     );
@@ -734,6 +749,44 @@ fn restarts_get_jobs_and_streams_of_their_own_and_every_job_is_proved() {
     assert_eq!(completion.reclaim, Reclaim::Reclaimed);
     assert!(program.has_ended());
     fixture.assert_everything_is_removed();
+}
+
+/// The extension marks a notice that can mean nothing else, and only that tells what the end was.
+/// How it ended changes nothing about what is reclaimed.
+#[test]
+fn the_kind_of_an_end_comes_from_the_notices_that_are_certain() {
+    let code = |exit_code| EditorEvent::Exited {
+        restarts: 0,
+        exit_code,
+    };
+    let stop = EditorEvent::Disconnecting;
+    for (event, certain, kind) in [
+        (code(0), true, EndKind::Finished),
+        (code(3), true, EndKind::RuntimeError { exit_code: 3 }),
+        (stop.clone(), true, EndKind::StoppedInEditor),
+        (code(0), false, EndKind::Unidentified),
+        (code(3), false, EndKind::Unidentified),
+        (stop, false, EndKind::Unidentified),
+    ] {
+        let _quiet = quiet();
+        let mut fixture = Fixture::new(limits());
+        fixture.claim();
+        let mut host = fixture.host(1);
+        let _program = fixture.run(&mut host, 1);
+        if certain {
+            fixture.certain_notice(1, event.clone());
+        } else {
+            fixture.notice(1, event.clone());
+            fixture.until_removed(fixture.notices);
+        }
+        host.end(&fixture, AdapterEnd::Exited { code: 0 });
+        let expected = Completion {
+            reason: EndReason::Finished,
+            kind,
+            reclaim: Reclaim::Reclaimed,
+        };
+        assert_eq!(fixture.completion(), expected, "{event:?} {certain}");
+    }
 }
 
 /// The case is there from the publication on, also after the end, and a comparison that never ends

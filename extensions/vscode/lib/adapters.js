@@ -52,6 +52,8 @@ function systemDirectory(environment = process.env) {
  * @property {boolean} [replacedByRestart] A Restart ends the adapter and starts another one
  *   (`Restarts::NewAdapter` in `src/debugger/adapter.rs`), rather than the adapter restarting the
  *   program itself.
+ * @property {"disconnect" | "terminate"} stopsWith What VS Code asks of it first when the user stops
+ *   the session. Another first request is not known to be a Stop.
  */
 
 /** @type {Record<string, Adapter>} */
@@ -65,6 +67,7 @@ const ADAPTERS = {
       ...(shownDirectory === contestDirectory ? {} : { sourceMap: [[contestDirectory, shownDirectory]] }),
     }),
     hostDirectory: ({ sessionDirectory }) => sessionDirectory,
+    stopsWith: "disconnect",
   },
   // GDB's own debug adapter, on Windows (`src/debugger/adapter/gdb.rs`, DBG1_WINDOWS_SPEC.md 5.2).
   gdb: {
@@ -79,6 +82,8 @@ const ADAPTERS = {
     }),
     hostDirectory: () => systemDirectory(),
     replacedByRestart: true,
+    // VS Code also closes it with a bare `disconnect` (DBG1_WINDOWS_SPEC.md 18.9).
+    stopsWith: "terminate",
     problem: ({ contestDirectory, shownDirectory }) =>
       // Letter case does not make another path on Windows.
       path.win32.relative(shownDirectory, contestDirectory) === ""
@@ -97,6 +102,14 @@ function isKnown(adapter) {
 /** Whether a Restart replaces the adapter (`replacedByRestart`). @param {string} adapter */
 function isReplacedByRestart(adapter) {
   return ADAPTERS[adapter]?.replacedByRestart === true;
+}
+
+/**
+ * Whether `command`, as the first request that ends the adapter, is what a Stop of the user sends.
+ * @param {string} adapter @param {string} command
+ */
+function isStop(adapter, command) {
+  return ADAPTERS[adapter]?.stopsWith === command;
 }
 
 /**
@@ -133,4 +146,4 @@ function hostDirectory(adapter, place) {
   return ADAPTERS[adapter].hostDirectory(place);
 }
 
-module.exports = { configuration, hostDirectory, isKnown, isReplacedByRestart, pipe, problemOf, systemDirectory };
+module.exports = { configuration, hostDirectory, isKnown, isReplacedByRestart, isStop, pipe, problemOf, systemDirectory };

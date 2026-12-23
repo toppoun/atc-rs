@@ -131,7 +131,7 @@ CLI の進捗と Test・Stress の実行結果は `ui::Event` / `Reporter` で�
 
 - `atc debugger start` → `commands/debugger.rs` が Contest・問題・ソース・Sample を解決 → `debugger::start` はすぐに `SessionHandle` を返し、セッションのスレッドが環境とエディタを確認し、入力を固定し、デバッグ用バイナリを状態ディレクトリに作り、要求を公開する。以後は同じスレッドが所有者として、ファイルを約 20 ms ごとに見て `session.rs` に渡し、返された処理を実行する。`SessionHandle` が UI に依存しない境界で、Command は `start`・`EndHandle::end`/`force`（準備中は取消）、Query は `snapshot()`・`request()`・`output()`、Event は `next_event()` と通知用のスレッドから呼ぶ `wake`。準備の進み・失敗・取消も Event で伝える（[DBG2_DESIGN.md](debugger/DBG2_DESIGN.md) 5・17 章）。
 - 拡張機能が要求を受け付けて `startDebugging` を呼ぶ → VS Code が `atc debugger adapter-host` をアダプタとして起動する → ホストが `lldb-dap` を起動する（DAP は読まない）→ `lldb-dap` の中の起動フック（`adapter/lldb_launch.py`）が所有者から実行世代の許可と出力の FIFO を受け取り、プログラムを起動する。Restart ではフックだけがもう一度動く。Windows では、ホストが所有者の記録した GDB（`gdb.json`。確かめたファイルの同一性を含み、違えば起動しない）を `gdb -nh -q -x <フック> -i=dap` で所有者の Job の中に起動し、Restart のたびにアダプタごと作り直す。フック（`adapter/gdb_launch.py`）はプログラムができた時点で記録し、`main` で所有者の `go` を待つ。拡張機能は GDB に `main.exe`・文字列の `args`（入力と出力のパイプ）・Contest の cwd を渡し、ホストをシステムのディレクトリで起動する（2026-12-17 から `atc debugger start` で開始する。テストは `start_with` を直接使う。実際の VS Code での確認は `tools/debugger-check/vscode.py`）。
-- 終了はエディタ経由の依頼と、所有者のロックの解放（エディタに依存しない）の 2 段階。ホストとグループガード（`atc debugger group-guard`。互いを見張る 2 プロセス）がプロセスを終わらせ、ホストの結果を所有者が確かめてからセッションのディレクトリを消す。終了理由（`EndReason`）と回収の結果（`Reclaim`）は別の値として返す。
+- 終了はエディタ経由の依頼と、所有者のロックの解放（エディタに依存しない）の 2 段階。ホストとグループガード（`atc debugger group-guard`。互いを見張る 2 プロセス）がプロセスを終わらせ、ホストの結果を所有者が確かめてからセッションのディレクトリを消す。終了理由（`EndReason`）、終わり方の分類（`EndKind`）、回収の結果（`Reclaim`）は別の値として返す。
 - 開始時は `owner.rs` の `begin` が状態ディレクトリを掃除し、以前のセッションを `classify` で分類する。実行が止まったと確認できないものがあれば始めない。分類は通常の Test・Watch・TUI からは参照しない。
 
 ### AtCoder への提出と結果追跡

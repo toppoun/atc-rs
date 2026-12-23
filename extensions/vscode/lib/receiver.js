@@ -429,7 +429,9 @@ class Receiver {
 
   /**
    * Reports what the editor asks of one adapter, and what it tells about the program. The program
-   * itself is not judged by it.
+   * itself is not judged by it. A notice is marked `certain` only if nothing seen here can make it
+   * mean something else: an exit code is that of a program that ended by itself, and a
+   * `disconnecting` is a Stop of the user (DBG1_WINDOWS_SPEC.md 4.5).
    * @param {import("vscode").DebugSession} debugSession
    * @returns {import("vscode").DebugAdapterTracker | undefined}
    */
@@ -448,12 +450,18 @@ class Receiver {
     // is how VS Code cleans up, not a Stop or a Restart, and atc must not take it for one: an end
     // that was a failure would look like a Stop (DBG1_WINDOWS_SPEC.md 2.5).
     let failed = false;
+    // The program that runs now ended. `restart` starts it again in the same adapter.
+    let exited = false;
+    // The adapter could not launch the program.
+    let refused = false;
     return {
       onWillReceiveMessage: (message) => {
         if (message.type !== "request" || replaced || failed) return;
         if (message.command === "restart") {
           // The adapter starts the program again itself.
           restarts += 1;
+          exited = false;
+          terminated = false;
           session.notices.send(start, "restartRequested", { restarts });
         } else if (["disconnect", "terminate"].includes(message.command) && message.arguments?.restart === true) {
           // VS Code ends this adapter and starts another one. What it asks of this one afterwards is
@@ -470,15 +478,22 @@ class Receiver {
             // shows within a moment (`explain`).
             this.hold(session, start, restarts);
           } else {
-            session.notices.send(start, "disconnecting");
+            const certain = !exited && !terminated && !refused && adapters.isStop(session.adapter, message.command);
+            session.notices.send(start, "disconnecting", certain ? { certain } : {});
           }
         }
       },
       onDidSendMessage: (message) => {
         if (message.type === "event" && message.event === "exited") {
-          session.notices.send(start, "exited", { restarts, exitCode: message.body?.exitCode ?? 0 });
+          exited = true;
+          const exitCode = message.body?.exitCode;
+          // Once the editor ends the adapter, the code can be that of a program that was ended. A
+          // `restart` is no such end: the adapter goes on, and atc matches `restarts` to its run.
+          const certain = typeof exitCode === "number" && !disconnecting && !replaced;
+          session.notices.send(start, "exited", { restarts, exitCode: exitCode ?? 0, ...(certain ? { certain } : {}) });
         }
         if (message.type === "event" && message.event === "terminated") terminated = true;
+        if (message.type === "response" && message.command === "launch" && message.success === false) refused = true;
       },
       onError: () => {
         if (session.dismissal?.start === start) this.explain(session, false);

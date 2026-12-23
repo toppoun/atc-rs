@@ -9,6 +9,9 @@ const adapters = require("../lib/adapters");
 const protocol = require("../lib/protocol");
 const { ADAPTER, ID, WINDOWS, setUp, unreadable, until } = require("../test-support/editor");
 
+/** The mark of a notice that can mean nothing else, if `condition`. */
+const certainIf = (condition) => (condition ? { certain: true } : {});
+
 /** Where the host of an adapter runs: on Windows outside the session, which the host requires. */
 function expectHostDirectory(place, options) {
   if (WINDOWS) {
@@ -65,7 +68,8 @@ test("a request is claimed, started, reported, and stopped", async (t) => {
   editor.terminated(session);
   assert.deepEqual(place.notices(), [
     { start: 1, event: "restartRequested", restarts: 1 },
-    { start: 1, event: "exited", restarts: 1, exitCode: 3 },
+    // The adapter goes on after `restart`, so what it says about the next run is certain.
+    { start: 1, event: "exited", restarts: 1, exitCode: 3, certain: true },
     { start: 1, event: "disconnecting" },
     { start: 1, event: "ended" },
   ]);
@@ -387,11 +391,11 @@ test("a restart that replaces the adapter keeps the session and tells adapters a
   second.onWillReceiveMessage(request("disconnect", { restart: false }));
   editor.terminated(session);
   assert.deepEqual(place.notices(), [
-    { start: 1, event: "exited", restarts: 0, exitCode: 7 },
+    { start: 1, event: "exited", restarts: 0, exitCode: 7, certain: true },
     { start: 1, event: "restartRequested", restarts: 0 },
     { start: 1, event: "exited", restarts: 0, exitCode: 0 },
     { start: 1, event: "exited", restarts: 0, exitCode: 9 },
-    { start: 2, event: "exited", restarts: 0, exitCode: 3 },
+    { start: 2, event: "exited", restarts: 0, exitCode: 3, certain: true },
     { start: 2, event: "disconnecting" },
     { start: 2, event: "ended" },
   ]);
@@ -431,7 +435,7 @@ test("a Restart that overlaps another one is a Restart of the adapter that VS Co
   assert.deepEqual(place.notices(), [
     { start: 1, event: "restartRequested", restarts: 0 },
     { start: 2, event: "restartRequested", restarts: 0 },
-    { start: 3, event: "disconnecting" },
+    { start: 3, event: "disconnecting", certain: true },
     { start: 3, event: "ended" },
   ]);
 });
@@ -475,19 +479,19 @@ test("only a bare disconnect of an adapter that a Restart started waits to be ex
   let editor = await place.open();
   const first = await running(place, editor);
   first.tracker.onWillReceiveMessage(request("disconnect", { restart: false }));
-  assert.deepEqual(place.notices(), [{ start: 1, event: "disconnecting" }]);
+  assert.deepEqual(place.notices(), [{ start: 1, event: "disconnecting", ...certainIf(ADAPTER === "lldb-dap") }]);
   if (ADAPTER !== "gdb") return;
   // After the program ended (`terminated`), or after `terminate`: a Stop at once.
-  for (const before of [
-    (tracker) => tracker.onDidSendMessage({ type: "event", event: "terminated" }),
-    (tracker) => tracker.onWillReceiveMessage(request("terminate", { restart: false })),
+  for (const [before, certain] of [
+    [(tracker) => tracker.onDidSendMessage({ type: "event", event: "terminated" }), false],
+    [(tracker) => tracker.onWillReceiveMessage(request("terminate", { restart: false })), true],
   ]) {
     place = setUp(t);
     editor = await place.open();
     const { second } = await restarted(place, editor);
     before(second);
     second.onWillReceiveMessage(request("disconnect", { restart: false }));
-    assert.deepEqual(place.notices().slice(1), [{ start: 2, event: "disconnecting" }]);
+    assert.deepEqual(place.notices().slice(1), [{ start: 2, event: "disconnecting", ...certainIf(certain) }]);
   }
 });
 
@@ -495,6 +499,7 @@ test("only GDB has an adapter that a Restart replaces", () => {
   assert.equal(adapters.isReplacedByRestart("gdb"), true);
   assert.equal(adapters.isReplacedByRestart("lldb-dap"), false);
   assert.equal(adapters.isReplacedByRestart("unknown"), false);
+  assert.equal(adapters.isStop("unknown", "disconnect"), false);
 });
 
 test("a restart whose next adapter does not come ends the session", async (t) => {
@@ -547,7 +552,7 @@ test("a Stop stays a Stop when the adapter ends after it", async (t) => {
   tracker.onWillReceiveMessage(request("disconnect", { restart: false }));
   editor.terminated(session);
   assert.deepEqual(place.notices(), [
-    { start: 1, event: "disconnecting" },
+    { start: 1, event: "disconnecting", ...certainIf(ADAPTER === "gdb") },
     { start: 1, event: "exited", restarts: 0, exitCode: 0 },
     { start: 1, event: "ended" },
   ]);
@@ -571,10 +576,109 @@ test("a late failure of the replaced adapter changes nothing for the next one", 
   editor.terminated(session);
   assert.deepEqual(place.notices(), [
     { start: 1, event: "restartRequested", restarts: 0 },
-    { start: 2, event: "disconnecting" },
+    { start: 2, event: "disconnecting", ...certainIf(ADAPTER === "gdb") },
     { start: 2, event: "ended" },
   ]);
   assert.equal(editor.receiver.sessions.size, 0);
+});
+
+const exited = (body) => ({ type: "event", event: "exited", body });
+const TERMINATED = { type: "event", event: "terminated" };
+
+/**
+ * What atc is told after `steps`: messages of the adapter (events and responses) and of VS Code
+ * (requests), in their order. Every notice as its event, its exit code, and whether it is certain.
+ */
+async function told(t, adapter, steps) {
+  const place = setUp(t);
+  const editor = await place.open();
+  place.request({ adapter });
+  const { configuration } = await until("the debug session", () => editor.started[0]);
+  const session = { configuration };
+  editor.factory.createDebugAdapterDescriptor(session);
+  const tracker = editor.trackers.createDebugAdapterTracker(session);
+  for (const step of steps) {
+    if (step.type === "request") tracker.onWillReceiveMessage(step);
+    else tracker.onDidSendMessage(step);
+  }
+  return place.notices().map(({ event, restarts, exitCode, certain }) => {
+    assert.ok(certain === undefined || certain === true, String(certain));
+    return [event, ...(event === "disconnecting" ? [] : [restarts]), ...(event === "exited" ? [exitCode] : []), certain === true];
+  });
+}
+
+for (const [adapter, stop, other] of [
+  ["gdb", "terminate", "disconnect"],
+  ["lldb-dap", "disconnect", "terminate"],
+]) {
+  test(`${adapter}: an exit code is certain only before VS Code ends the adapter`, async (t) => {
+    for (const exitCode of [0, 3, -1073741819]) {
+      assert.deepEqual(await told(t, adapter, [exited({ exitCode })]), [["exited", 0, exitCode, true]]);
+    }
+    // No code: atc is told 0 as before, but that says nothing.
+    for (const body of [undefined, {}, { exitCode: null }]) {
+      assert.deepEqual(await told(t, adapter, [exited(body)]), [["exited", 0, 0, false]]);
+    }
+    for (const command of [stop, other]) {
+      const [, code] = await told(t, adapter, [request(command), exited({ exitCode: 0 })]);
+      assert.deepEqual(code, ["exited", 0, 0, false], command);
+      const [, replaced] = await told(t, adapter, [request(command, { restart: true }), exited({ exitCode: 0 })]);
+      assert.deepEqual(replaced, ["exited", 0, 0, false], command);
+    }
+  });
+
+  test(`${adapter}: a Stop is certain only if nothing else can have ended the session`, async (t) => {
+    const last = async (...steps) => (await told(t, adapter, steps)).at(-1);
+    assert.deepEqual(await last(request(stop)), ["disconnecting", true]);
+    assert.deepEqual(await last(request(stop, { restart: false })), ["disconnecting", true]);
+    // Only the first request counts, and only the one that a Stop sends.
+    assert.deepEqual(await told(t, adapter, [request(stop), request(other)]), [["disconnecting", true]]);
+    assert.deepEqual(await told(t, adapter, [request(other), request(stop)]), [["disconnecting", false]]);
+    // VS Code cleans up after the end of the program.
+    assert.deepEqual(await last(exited({ exitCode: 0 }), request(stop)), ["disconnecting", false]);
+    assert.deepEqual(await last(exited(undefined), request(stop)), ["disconnecting", false]);
+    assert.deepEqual(await last(TERMINATED, request(stop)), ["disconnecting", false]);
+    // And after a launch that failed. One that succeeded, or another failure, changes nothing.
+    const response = (command, success) => ({ type: "response", command, success });
+    assert.deepEqual(await last(response("launch", false), request(stop)), ["disconnecting", false]);
+    assert.deepEqual(await last(response("launch", true), request(stop)), ["disconnecting", true]);
+    assert.deepEqual(await last(response("evaluate", false), request(stop)), ["disconnecting", true]);
+  });
+
+  test(`${adapter}: a restart in the same adapter starts anew what is certain`, async (t) => {
+    const restart = request("restart");
+    for (const count of [1, 3]) {
+      const before = Array.from({ length: count }, () => [exited({ exitCode: 9 }), TERMINATED, restart]).flat();
+      for (const exitCode of [0, 7]) {
+        const notices = await told(t, adapter, [...before, exited({ exitCode }), request(stop)]);
+        assert.deepEqual(notices.slice(-2), [
+          ["exited", count, exitCode, true],
+          ["disconnecting", false],
+        ]);
+        assert.deepEqual(notices.slice(-3)[0], ["restartRequested", count, false]);
+      }
+      const notices = await told(t, adapter, [...before, request(stop)]);
+      assert.deepEqual(notices.at(-1), ["disconnecting", true]);
+    }
+    // A launch that failed is not undone by it.
+    const failed = [{ type: "response", command: "launch", success: false }, restart, request(stop)];
+    assert.deepEqual((await told(t, adapter, failed)).at(-1), ["disconnecting", false]);
+  });
+}
+
+test("what ends while a disconnect waits to be explained is not certain", { skip: ADAPTER !== "gdb" && OVERLAPPING }, async (t) => {
+  const place = setUp(t);
+  const editor = await place.open();
+  const { session, second } = await restarted(place, editor);
+  second.onWillReceiveMessage(request("disconnect", { restart: false }));
+  second.onDidSendMessage(exited({ exitCode: 0 }));
+  second.onExit(0, undefined);
+  editor.terminated(session);
+  assert.deepEqual(place.notices().slice(1), [
+    { start: 2, event: "exited", restarts: 0, exitCode: 0 },
+    { start: 2, event: "disconnecting" },
+    { start: 2, event: "ended" },
+  ]);
 });
 
 test("no adapter is started once atc asked to stop, also between two of them", async (t) => {

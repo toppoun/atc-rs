@@ -177,7 +177,7 @@ impl Desk {
                     Action::Notify(event) => self.events.push(event),
                     Action::AskEditorToStop => self.asked_to_stop = true,
                     Action::ReleaseOwnership => self.released = true,
-                    Action::Finish(reason) => self.ended = Some(reason),
+                    Action::Finish(end) => self.ended = Some(end.reason),
                     Action::Expire(_) | Action::Deny { .. } => {}
                 }
             }
@@ -272,6 +272,7 @@ impl Desk {
         self.written += 1;
         let notice = EditorNotice {
             start: EditorStart(start),
+            certain: false,
             event,
         };
         let name = format!("{}.json", self.written);

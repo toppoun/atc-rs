@@ -20,7 +20,7 @@ use crate::debugger::owner::tests_support::published;
 use crate::debugger::owner::{Comparison, SessionHandle, start_with};
 use crate::debugger::platform::pipe_name;
 use crate::debugger::platform::test_support::quiet;
-use crate::debugger::types::{Completion, Event, SourceState, StartRequest};
+use crate::debugger::types::{Completion, EndKind, EndReason, Event, SourceState, StartRequest};
 use crate::model::{Contest, Problem, Sample};
 use crate::source_name::SourceName;
 use crate::workspace;
@@ -367,9 +367,15 @@ impl Session<'_> {
     }
 
     fn notice(&mut self, start: u32, event: EditorEvent) {
+        self.told(start, event, false);
+    }
+
+    /// `certain` as the extension marks it (DBG1_WINDOWS_SPEC.md 4.5).
+    fn told(&mut self, start: u32, event: EditorEvent, certain: bool) {
         self.notices += 1;
         let notice = EditorNotice {
             start: EditorStart(start),
+            certain,
             event,
         };
         self.files()
@@ -415,21 +421,20 @@ impl Session<'_> {
         self.launch_with(adapter, &self.redirections(), lines)
     }
 
-    /// The program reported its end: the extension passes the exit code on.
-    fn exited(&mut self, adapter: &mut Adapter) -> i64 {
+    /// The program reported its end: the extension passes the exit code on. It is `certain` unless
+    /// the editor told the adapter to end before.
+    fn exited(&mut self, adapter: &mut Adapter, certain: bool) -> i64 {
         let event = adapter.dap.event("exited");
         let exit_code = event["body"]["exitCode"].as_i64().unwrap();
-        self.notice(
-            adapter.start,
-            EditorEvent::Exited {
-                restarts: 0,
-                exit_code,
-            },
-        );
+        let event = EditorEvent::Exited {
+            restarts: 0,
+            exit_code,
+        };
+        self.told(adapter.start, event, certain);
         exit_code
     }
 
-    /// VS Code ends the adapter after `terminated`, or for a Stop: the extension announces it first.
+    /// VS Code ends the adapter after `terminated`: the extension announces it first.
     fn disconnect(&mut self, adapter: &mut Adapter) {
         self.notice(adapter.start, EditorEvent::Disconnecting);
         adapter.dap.send("disconnect", json!({"restart": false}));
@@ -439,7 +444,7 @@ impl Session<'_> {
 
     /// The Stop button: `terminate`, then `disconnect` once the adapter says that it is over.
     fn stop(&mut self, adapter: &mut Adapter) {
-        self.notice(adapter.start, EditorEvent::Disconnecting);
+        self.told(adapter.start, EditorEvent::Disconnecting, true);
         adapter.dap.send("terminate", json!({}));
         adapter.dap.event("terminated");
         adapter.dap.send("disconnect", json!({"restart": false}));
@@ -452,7 +457,7 @@ impl Session<'_> {
         self.notice(adapter.start, EditorEvent::RestartRequested { restarts: 0 });
         adapter.dap.send("terminate", json!({"restart": true}));
         // The extension passes on the exit code of the run that ends; atc does not show it.
-        self.exited(adapter);
+        self.exited(adapter, false);
         adapter.dap.event("terminated");
         adapter.dap.send("disconnect", json!({"restart": false}));
         adapter.wait_end();
@@ -460,7 +465,7 @@ impl Session<'_> {
 
     /// The program ran to its end, and the editor ended its debug session.
     fn run_to_end(&mut self, adapter: &mut Adapter) -> i64 {
-        let code = self.exited(adapter);
+        let code = self.exited(adapter, true);
         adapter.dap.event("terminated");
         self.disconnect(adapter);
         code
@@ -938,6 +943,7 @@ fn gdb_a_run_stops_steps_shows_values_and_ends() {
     assert_eq!(session.run_to_end(&mut adapter), 0);
 
     let completion = session.completion();
+    assert_eq!(completion.kind, EndKind::Finished);
     assert_eq!(completion.reason, EndReason::Finished, "{completion:?}");
     assert_eq!(completion.reclaim, Reclaim::Reclaimed);
     assert_eq!(session.output(1, Stream::Stdout), "out plain 6\n");
@@ -1038,6 +1044,7 @@ fn gdb_a_restart_runs_the_same_input_and_program_and_keeps_the_output_apart() {
     assert_eq!(session.run_to_end(&mut second), 7);
     let completion = session.completion();
     assert_eq!(completion.reason, EndReason::Finished, "{completion:?}");
+    assert_eq!(completion.kind, EndKind::RuntimeError { exit_code: 7 });
     assert_eq!(completion.reclaim, Reclaim::Reclaimed);
     assert_eq!(session.output(2, Stream::Stdout), "out exit7 6\n");
     assert_eq!(
@@ -1160,6 +1167,7 @@ fn gdb_atc_ends_a_session_whose_program_runs() {
     session.stop(&mut adapter);
     let completion = session.completion();
     assert_eq!(completion.reason, EndReason::Requested, "{completion:?}");
+    assert_eq!(completion.kind, EndKind::EndedByCaller);
     assert_eq!(completion.reclaim, Reclaim::Reclaimed);
     session.assert_removed();
 }
@@ -1183,6 +1191,7 @@ fn gdb_an_abort_and_an_access_violation_stop_and_end() {
     assert_eq!(code, i64::from(0xC000_0409_u32 as i32), "{code:#x}");
     let completion = session.completion();
     assert_eq!(completion.reason, EndReason::Finished, "{completion:?}");
+    assert_eq!(completion.kind, EndKind::RuntimeError { exit_code: code });
     assert_eq!(completion.reclaim, Reclaim::Reclaimed);
     drop(session);
 
@@ -1195,6 +1204,7 @@ fn gdb_an_abort_and_an_access_violation_stop_and_end() {
     session.stop(&mut adapter);
     let completion = session.completion();
     assert_eq!(completion.reason, EndReason::Finished, "{completion:?}");
+    assert_eq!(completion.kind, EndKind::StoppedInEditor);
     assert_eq!(completion.reclaim, Reclaim::Reclaimed);
     session.assert_removed();
 }
@@ -2070,7 +2080,7 @@ fn gdb_measure_how_often_the_end_of_a_session_is_proved() {
                 session.stop_when_asked(&mut adapter);
                 ended
             } else {
-                session.exited(&mut adapter);
+                session.exited(&mut adapter, true);
                 let ended = Instant::now();
                 adapter.dap.event("terminated");
                 session.notice(adapter.start, EditorEvent::Disconnecting);
