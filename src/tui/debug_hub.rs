@@ -17,9 +17,14 @@
 //!                   └───────────────────────┴──▶ waits for a comparison of its source, if any
 //! ```
 //!
-//! A session can also end by itself or in the editor. While what is left of it is looked at then, it
-//! still counts as running, because atc did not ask for the end and its result may stay; only a
-//! request for the same target is one for the next session already.
+//! What the user certainly stopped in the editor is ending as well, though nobody asked for the end:
+//! it leaves no result, and the view need not wait for what is left of it. Whatever needs the end
+//! then (a next target, a view that is left, the end of atc) asks for it, because the user can still
+//! restart the program in the editor. If they do that before anything asked, it is running again.
+//!
+//! A session can also end by itself. While what is left of it is looked at then, it still counts as
+//! running, because its result may stay; only a request for the same target is one for the next
+//! session already.
 //!
 //! Whether to go on after a save is decided by the content of the source alone, never by the time
 //! or the order of the notices: a notice of a save from before the start can come after it.
@@ -28,7 +33,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
@@ -247,7 +252,7 @@ struct Active {
     followed: Followed,
     /// What the events that were taken tell.
     snapshot: SessionSnapshot,
-    /// Once atc asked for the end.
+    /// Once atc wants the end, or the user stopped it in the editor.
     ending: Option<Ending>,
     /// Its end is decided, whoever asked for it ([`Event::Reclaiming`]). [`Event::Completed`]
     /// follows, which can take a while.
@@ -259,6 +264,8 @@ struct Ending {
     /// What to show when the session is over and nothing follows it: why a generation of runs that
     /// ended took a debug session with it. Any other end by atc leaves nothing.
     leaves: Option<DebugResult>,
+    /// The session was asked to end. Not yet for what was only stopped in the editor.
+    asked: bool,
     forced: bool,
 }
 
@@ -412,8 +419,8 @@ impl DebugHub {
         self.session.is_some()
     }
 
-    /// The present target: the next one, the one of the session while atc has not asked for its end,
-    /// or the one of the result.
+    /// The present target: the next one, the one of the session while that is not ending, or the one
+    /// of the result.
     pub(crate) fn target(&self) -> Option<&Target> {
         self.current().map(|current| current.target)
     }
@@ -445,7 +452,7 @@ impl DebugHub {
         })
     }
 
-    /// What atc is ending now.
+    /// What is ending now, because of atc or of a Stop in the editor.
     pub(crate) fn ending(&self) -> Option<&Target> {
         self.session
             .as_ref()
@@ -456,6 +463,12 @@ impl DebugHub {
     /// Whether something of an earlier session may still run.
     pub(crate) fn has_warnings(&self) -> bool {
         !self.warnings.is_empty()
+    }
+
+    /// The directory with the files of each such session, if they were kept, and what is not
+    /// confirmed about it.
+    pub(crate) fn warnings(&self) -> impl Iterator<Item = (Option<&Path>, &str)> {
+        (self.warnings.iter()).map(|it| (it.directory.as_deref(), it.detail.as_str()))
     }
 
     /// Debugs `target`, after the end of what is debugged now. While that is `target` itself, only a
@@ -527,7 +540,7 @@ impl DebugHub {
             self.next = None;
             self.drop_check();
         }
-        if self.running().is_some_and(|active| ends(&active.subject)) {
+        if (self.session.as_ref()).is_some_and(|active| ends(&active.subject)) {
             self.end(None);
         }
         if let Some(ending) = self.session.as_mut().and_then(|it| it.ending.as_mut()) {
@@ -543,17 +556,16 @@ impl DebugHub {
         if self.next.take().is_some() {
             self.drop_check();
         }
-        if self.running().is_some() {
-            self.end(None);
-        }
+        self.end(None);
     }
 
-    /// Ends the session, whose end was asked for already, without the editor. Asks once.
+    /// Ends the session, which is ending already, without the editor. Asks once.
     pub(crate) fn force_end(&mut self) {
         if let Some(active) = &mut self.session
             && let Some(ending) = &mut active.ending
             && !ending.forced
         {
+            ending.asked = true;
             ending.forced = true;
             active.followed.session.force();
         }
@@ -581,7 +593,7 @@ impl DebugHub {
         }
     }
 
-    /// The session while atc has not asked for its end.
+    /// The session while it is not ending.
     fn running(&self) -> Option<&Active> {
         self.session
             .as_ref()
@@ -613,9 +625,7 @@ impl DebugHub {
 
     /// Makes `subject` the next one to start, in the place of everything before it.
     fn start_anew(&mut self, subject: Subject, now: Instant) {
-        if self.running().is_some() {
-            self.end(None);
-        }
+        self.end(None);
         self.drop_check();
         self.result = None;
         let known = subject.baseline.is_some();
@@ -625,15 +635,20 @@ impl DebugHub {
         }
     }
 
-    /// Asks the running session to end. `leaves` is its result.
+    /// Asks the session to end, if there is one, once. `leaves` is its result, unless it is ending
+    /// already: then only the request may be missing, and what it leaves stays decided.
     fn end(&mut self, leaves: Option<DebugResult>) {
-        self.drop_check();
+        if self.running().is_some() {
+            self.drop_check();
+        }
         if let Some(active) = &mut self.session {
-            active.ending = Some(Ending {
+            let ending = active.ending.get_or_insert_with(|| Ending {
                 leaves,
-                forced: false,
+                ..Ending::default()
             });
-            active.followed.session.end();
+            if !std::mem::replace(&mut ending.asked, true) {
+                active.followed.session.end();
+            }
         }
     }
 
@@ -709,6 +724,13 @@ impl DebugHub {
             self.drop_check();
             self.result = Some(left(result.subject));
         }
+        // Stopped in the editor: the user could still restart it there. For any other end this asks
+        // for nothing.
+        if self.session.as_ref().is_some_and(|active| {
+            active.ending.is_some() && !self.holds.is_registered(&active.subject.target.run.scope)
+        }) {
+            self.end(None);
+        }
     }
 
     fn apply(&mut self, event: Event, now: Instant) {
@@ -727,6 +749,8 @@ impl DebugHub {
                 self.warnings.retain(|warning| warning.directory.is_none());
             }
             Event::Published => self.compare_built(now),
+            Event::StoppedInEditor => self.stopped_in_editor(now),
+            Event::Launching { .. } => self.restarted_in_editor(),
             Event::Reclaiming { .. } => self.reclaiming(now),
             Event::Completed(completion) => self.completed(completion),
             _ => {}
@@ -742,6 +766,30 @@ impl DebugHub {
         }
         if let Some(target) = again {
             self.start_anew(Subject::new(target, None), now);
+        }
+    }
+
+    /// The user stopped it in the editor. What is left of it goes on in the background: the end is
+    /// not asked for, and [`Event::Completed`] decides as ever when the hold can be released.
+    fn stopped_in_editor(&mut self, now: Instant) {
+        let again = self.asked_again();
+        if self.running().is_none() {
+            return;
+        }
+        self.drop_check();
+        if let Some(active) = &mut self.session {
+            active.ending = Some(Ending::default());
+        }
+        if let Some(target) = again {
+            self.start_anew(Subject::new(target, None), now);
+        }
+    }
+
+    /// Another run was let start. The user restarted what they had stopped, unless atc wants its end
+    /// by now.
+    fn restarted_in_editor(&mut self) {
+        if let Some(active) = &mut self.session {
+            active.ending.take_if(|ending| !ending.asked);
         }
     }
 

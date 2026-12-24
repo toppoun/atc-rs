@@ -59,6 +59,10 @@ impl DebugHub {
         None
     }
 
+    pub(crate) fn ending(&self) -> Option<&Target> {
+        None
+    }
+
     pub(crate) fn start(&mut self, target: Target, _now: Instant) -> Result<(), GenerationEnded> {
         match target {}
     }

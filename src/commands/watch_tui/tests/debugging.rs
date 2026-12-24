@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::commands::controlled_runs::ControlledRuns;
-use crate::debugger::{EndKind, Event};
+use crate::debugger::{EndKind, Event, Reclaim};
 use crate::source_name::SourceName;
 use crate::tui::debug_hub::stand_in::{self, StandIn, StandInSession};
 use crate::tui::message::RunScope;
@@ -426,8 +426,9 @@ fn workspace_home_does_not_wait_for_the_end_and_takes_it_later() {
     }
 }
 
+/// Which `q` forces the end is up to `tui::debug_exit`, whose tests move the time.
 #[test]
-fn the_end_of_atc_waits_for_the_session_and_another_quit_forces_it_once() {
+fn the_end_of_atc_waits_for_the_session_and_starts_no_test() {
     for cross_contest in [false, true] {
         let mut bench = Bench::new(cross_contest);
         let session = bench.open(OTHER);
@@ -435,37 +436,107 @@ fn the_end_of_atc_waits_for_the_session_and_another_quit_forces_it_once() {
         bench.request_test(&session);
         let mut terminal = Terminal::new(&bench, Ok(SessionExit::Quit));
         let probe = terminal.probe.clone();
-        let quit = || Ok(Some(test_key_press('q')));
-        let asked = |forces| {
-            let debugged = Rc::clone(&debugged);
-            move || assert_eq!((debugged.ends.get(), debugged.forces.get()), (1, forces))
-        };
-        let (none, still_none, once, still_once) = (asked(0), asked(0), asked(1), asked(1));
-        let last = Rc::clone(&debugged);
+        let (first, last) = (Rc::clone(&debugged), Rc::clone(&debugged));
         terminal = terminal
             .then(move || {
-                none();
+                assert_eq!((first.ends.get(), first.forces.get()), (1, 0));
                 assert_eq!(probe.submission_stops.get(), 1);
                 Ok(Some(test_key_press('j')))
             })
             .then(move || {
-                still_none();
-                quit()
-            })
-            .then(move || {
-                once();
-                quit()
-            })
-            .then(move || {
-                still_once();
+                assert_eq!((last.ends.get(), last.forces.get()), (1, 0));
                 last.complete(EndKind::EndedByCaller);
                 Ok(None)
             });
         bench.run_atc(session, &mut terminal).unwrap();
         bench.assert_state("nothing");
+        assert_eq!((debugged.ends.get(), debugged.forces.get()), (1, 0));
         assert!(debugged.dropped.get());
         // The test that was held never starts.
         bench.finish();
+    }
+}
+
+/// Fails if something is written while the screen of atc is still there.
+struct AfterTheScreen {
+    restores: Rc<Cell<usize>>,
+    text: Vec<u8>,
+}
+
+impl Write for AfterTheScreen {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        assert_eq!(self.restores.get(), 1);
+        self.text.write(bytes)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Whether atc was started in a Workspace or shows Global Home first.
+#[test]
+fn what_may_still_run_is_explained_in_the_terminal_after_the_end() {
+    let root = tempfile::tempdir().unwrap();
+    write_empty_workspace(root.path());
+    for (from_global_home, is_left) in [(false, true), (false, false), (true, true), (true, false)]
+    {
+        let (world, mut hub) = StandIn::new();
+        let generation = RunGeneration::new(OTHER);
+        hub.holds().registered(&generation);
+        let target = stand_in::target(generation.scope(), "A", "A.cpp", 1);
+        hub.start(target, Instant::now()).unwrap();
+        hub.poll(Instant::now());
+        let reclaim = if is_left {
+            Reclaim::Unconfirmed {
+                directory: Some("kept-files".into()),
+                detail: "still running: process 5".into(),
+            }
+        } else {
+            Reclaim::Reclaimed
+        };
+        world.last().complete_with(EndKind::Finished, reclaim);
+
+        let probe = BareApplicationProbe::default();
+        let terminal = BareTerminalSpy::new([vec![test_key_press('q')]], probe.clone());
+        let mut runtime = WorkspaceRuntime::from_location(
+            AppContext::from_launch_root(root.path()).unwrap(),
+            RootLocation::WorkspaceHome,
+        );
+        runtime.runs.debug = Rc::new(RefCell::new(hub));
+        let mut preferences = crate::tui::FrontendPreferences::default();
+        let mut stderr = AfterTheScreen {
+            restores: Rc::clone(&probe.terminal_restores),
+            text: Vec::new(),
+        };
+        let start = || Ok(terminal);
+        if from_global_home {
+            run_bare_application_with(
+                &mut AppLocation::Workspace(runtime),
+                &mut preferences,
+                Err("Registry unavailable in this test"),
+                start,
+                |_| panic!("a Workspace is open"),
+                |_| panic!("a Workspace is open"),
+                &mut stderr,
+            )
+        } else {
+            run_root_application(&mut runtime, &mut preferences, start, &mut stderr)
+        }
+        .unwrap();
+        world.finish();
+        let text = String::from_utf8(stderr.text).unwrap();
+        if is_left {
+            for part in [
+                "atc: could not confirm that every process of the session ended: still running: \
+                 process 5\n",
+                "atc: Its files were kept in kept-files\n",
+                "atc: No new debug session starts while its program may still run.",
+            ] {
+                assert_eq!(text.matches(part).count(), 1, "{text}");
+            }
+        } else {
+            assert_eq!(text, "");
+        }
     }
 }
 

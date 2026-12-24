@@ -5,11 +5,11 @@ use crate::commands::controlled_runs::ControlledRuns;
 use crate::model::{Contest, Problem};
 use crate::tui::message::{RunRequest, RunWorkerCommand};
 
-struct Runs {
-    world: Rc<StandIn>,
+pub(super) struct Runs {
+    pub(super) world: Rc<StandIn>,
     hub: DebugHub,
     now: Instant,
-    runs: ControlledRuns,
+    pub(super) runs: ControlledRuns,
     contest: Contest,
     generation: RunGeneration,
 }
@@ -46,7 +46,7 @@ impl Runs {
     }
 
     /// A is debugged. Its baseline is `1`.
-    fn running() -> Self {
+    pub(super) fn running() -> Self {
         let mut bench = Self::new();
         bench.start("A1");
         bench.settle();
@@ -72,7 +72,7 @@ impl Runs {
     }
 
     /// The Watch noticed a save: it asks for the normal test, and tells the hub.
-    fn noticed(&mut self, problem: &str) -> RunRequest {
+    pub(super) fn noticed(&mut self, problem: &str) -> RunRequest {
         let source = SourceName::fixture(&[problem], &format!("{problem}.cpp"));
         let task = task_id(CONTEST, problem);
         let request =
@@ -90,18 +90,18 @@ impl Runs {
         self.noticed(problem)
     }
 
-    fn poll(&mut self) {
+    pub(super) fn poll(&mut self) {
         self.hub.poll(self.now);
     }
 
-    fn settle(&mut self) {
+    pub(super) fn settle(&mut self) {
         for _ in 0..3 {
             self.now += SETTLE_GAP;
             self.poll();
         }
     }
 
-    fn complete(&mut self, kind: EndKind) {
+    pub(super) fn complete(&mut self, kind: EndKind) {
         self.world.last().complete(kind);
         self.poll();
     }
@@ -118,13 +118,13 @@ impl Runs {
     }
 
     #[track_caller]
-    fn assert_state(&self, state: &str) {
+    pub(super) fn assert_state(&self, state: &str) {
         assert_eq!(self.hub.describe().replace("abc123/", ""), state);
     }
 
     /// The next normal test is `request`, and nothing follows it.
     #[track_caller]
-    fn runs_only(&self, request: &RunRequest) {
+    pub(super) fn runs_only(&self, request: &RunRequest) {
         let run = self.runs.next();
         assert_eq!(run.request, *request);
         run.finish();
@@ -132,7 +132,7 @@ impl Runs {
     }
 
     #[track_caller]
-    fn stop(self) {
+    pub(super) fn stop(self) {
         self.runs.assert_none_started();
         self.world.finish();
         self.runs.stop();

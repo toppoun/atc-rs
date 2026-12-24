@@ -1280,6 +1280,31 @@ fn the_kind_of_an_end_comes_from_the_notices_that_are_certain() {
     }
 }
 
+/// The debugger is still there then, which can take long to end.
+#[test]
+fn a_stop_in_the_editor_is_told_before_the_debugger_ends() {
+    let mut fixture = Fixture::new(limits());
+    fixture.claim();
+    let host = fixture.host(1);
+    let _streams = fixture.run(&host, 1, GONE);
+    fixture.notices += 1;
+    let notice = EditorNotice {
+        start: EditorStart(1),
+        certain: true,
+        launch_failed: false,
+        event: EditorEvent::Disconnecting,
+    };
+    let name = format!("{}.json", fixture.notices);
+    fixture.files.status.publish(&name, &notice).unwrap();
+    until("the Stop", || {
+        let event = fixture.handle.next_event(Duration::from_millis(10))?;
+        assert!(!matches!(event, Event::Completed(_)), "{event:?}");
+        (event == Event::StoppedInEditor).then_some(())
+    });
+    fixture.report(host, nothing());
+    assert_eq!(fixture.completion().kind, EndKind::StoppedInEditor);
+}
+
 #[test]
 fn a_host_that_disappears_is_checked_against_its_records() {
     let fixture = Fixture::new(limits());

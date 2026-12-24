@@ -8,6 +8,7 @@ use crate::tui::message::RunGeneration;
 use std::rc::Rc;
 
 mod runs;
+mod stops;
 
 const CONTEST: &str = "abc123";
 const OTHER: &str = "abc124";
@@ -176,7 +177,11 @@ impl Bench {
         self.hub.poll(self.now);
         let hub = &self.hub;
         if hub.next.is_some() {
-            assert!(hub.session.as_ref().is_none_or(|it| it.ending.is_some()));
+            // Otherwise the next one could wait forever.
+            assert!(
+                (hub.session.as_ref())
+                    .is_none_or(|it| it.ending.as_ref().is_some_and(|ending| ending.asked))
+            );
         }
         let held = match (&hub.session, &hub.next, &hub.result) {
             (Some(active), _, _) => Some(&active.subject),

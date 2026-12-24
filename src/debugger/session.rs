@@ -940,9 +940,16 @@ impl Session {
         let on_its_way = self
             .current()
             .is_some_and(|current| current.stage != GenerationStage::Active);
+        // What was known before the Stop decides how the session ends (`outcome`).
+        let is_over = self.ending.is_some()
+            || self.exited().is_some()
+            || (self.current()).is_some_and(|current| current.failure.is_some());
         if let Stage::Attached(adapter) = &mut self.stage {
             if is_stop && !adapter.is_disconnected && !adapter.is_replaced {
                 adapter.stopped_by_user = certain;
+                if certain && !is_over && !adapter.failed_to_start {
+                    actions.push(Action::Notify(Event::StoppedInEditor));
+                }
             }
             adapter.is_disconnected |= is_stop;
             if !adapter.is_replaced {
@@ -1158,6 +1165,9 @@ impl Session {
             Some(true) => EndKind::StoppedInEditor,
             Some(false) => EndKind::Unidentified,
         };
+        if kind == EndKind::StoppedInEditor && self.ending.is_none() {
+            actions.push(Action::Notify(Event::StoppedInEditor));
+        }
         let end = End::new(EndReason::AdapterNotStarted(message), kind);
         self.end(end, now, actions);
     }
@@ -4842,6 +4852,184 @@ mod tests {
             driver.next_adapter();
             driver.send(asks(driver.request(2)));
             assert_eq!(driver.over(IN_ORDER), (EndReason::Finished, kind));
+        }
+    }
+
+    /// How often `actions` tell that the user stopped it in the editor.
+    fn stops(actions: &[Action]) -> usize {
+        (actions.iter())
+            .filter(|action| matches!(action, Action::Notify(Event::StoppedInEditor)))
+            .count()
+    }
+
+    /// The caller hears of a Stop at once, and only of one that nothing came before. How the session
+    /// ends does not depend on that.
+    #[test]
+    fn a_certain_stop_is_told_when_it_is_read() {
+        let stop = EditorEvent::Disconnecting;
+        for restarts in EITHER {
+            type Start = fn(Restarts) -> Driver;
+            let starts: [Start; 4] = [
+                // It asked for no run yet, its program is prepared, it is created, and it runs.
+                Driver::attached,
+                |restarts| {
+                    let mut driver = Driver::attached(restarts);
+                    driver.send(asks(driver.request(1)));
+                    driver
+                },
+                |restarts| {
+                    let mut driver = Driver::attached(restarts);
+                    let request = driver.request(1);
+                    driver.send(asks(request.clone()));
+                    driver.launch(&request);
+                    driver
+                },
+                Driver::running,
+            ];
+            for (step, start) in starts.into_iter().enumerate() {
+                // The owner passes the Stop on before the notice of it. That tells nothing yet.
+                for read_first in [false, true] {
+                    let mut driver = start(restarts);
+                    if read_first {
+                        assert_eq!(stops(&driver.send(stop_read())), 0);
+                    }
+                    assert_eq!(stops(&driver.send(sure(1, stop.clone()))), 1, "step {step}");
+                    // Neither again, nor for what the debugger reports about it, nor at the end.
+                    for later in [
+                        sure(1, stop.clone()),
+                        sure(1, exit(0, 0)),
+                        about(1, start_failed("cancelled")),
+                        about(1, EditorEvent::Ended),
+                        Input::Tick,
+                    ] {
+                        assert_eq!(stops(&driver.send(later)), 0, "step {step}");
+                    }
+                    let actions = driver.finish_adapter(1, IN_ORDER);
+                    assert_eq!(stops(&actions), 0);
+                    assert_eq!(end_of(&actions).1, EndKind::StoppedInEditor);
+                }
+
+                // Nobody knows that it was the user, or it is not the end of this adapter.
+                for unknown in [
+                    vec![about(1, stop.clone())],
+                    vec![about(1, stop.clone()), sure(1, stop.clone())],
+                    vec![sure(1, EditorEvent::Ended)],
+                    vec![sure(7, stop.clone())],
+                    // It failed to start before that.
+                    vec![about(1, start_failed("no gdb")), sure(1, stop.clone())],
+                    // atc ends it, or did.
+                    vec![Input::End { force: false }, sure(1, stop.clone())],
+                    vec![Input::End { force: true }, sure(1, stop.clone())],
+                ] {
+                    let mut driver = start(restarts);
+                    for input in unknown.clone() {
+                        assert_eq!(stops(&driver.send(input)), 0, "step {step}: {unknown:?}");
+                    }
+                }
+            }
+
+            // The program had ended by itself. An exit code that is not certain does not tell that.
+            for (exited, count) in [
+                (sure(1, exit(0, 0)), 0),
+                (sure(1, exit(0, 3)), 0),
+                (about(1, exit(0, 0)), 1),
+            ] {
+                let mut driver = Driver::running(restarts);
+                assert_eq!(stops(&driver.send(exited)), 0);
+                assert_eq!(stops(&driver.send(sure(1, stop.clone()))), count);
+                let is_stop = driver.over(IN_ORDER).1 == EndKind::StoppedInEditor;
+                assert_eq!(is_stop, count == 1);
+            }
+
+            // The run had failed.
+            let mut driver = Driver::attached(restarts);
+            let request = driver.request(1);
+            driver.send(asks(request.clone()));
+            driver.fail(&request, "no such file");
+            assert_eq!(stops(&driver.send(sure(1, stop.clone()))), 0);
+
+            // After a Restart it is told for the last run, whatever the ones before it did.
+            for before in [None, Some(0), Some(7)] {
+                let mut driver = Driver::running(restarts);
+                if let Some(code) = before {
+                    driver.send(sure(1, exit(0, code)));
+                }
+                driver.again(restarts, 2);
+                let last = driver.id.0;
+                assert_eq!(stops(&driver.send(sure(last, stop.clone()))), 1);
+                assert_eq!(driver.over(IN_ORDER).1, EndKind::StoppedInEditor);
+            }
+        }
+    }
+
+    /// With a new adapter for each Restart, the user can still restart what they stopped, and stop it
+    /// again.
+    #[test]
+    fn a_stop_is_told_once_for_each_adapter() {
+        let stop = |start| sure(start, EditorEvent::Disconnecting);
+        // The editor ends the old adapter for the Restart: that is no Stop.
+        let mut driver = Driver::replacing();
+        driver.announce();
+        assert_eq!(stops(&driver.send(stop(1))), 0);
+
+        let mut driver = Driver::replacing();
+        assert_eq!(stops(&driver.send(stop(1))), 1);
+        driver.restart(2);
+        assert_eq!(stops(&driver.send(stop(1))), 0, "it is not the current one");
+        assert_eq!(stops(&driver.send(stop(2))), 1);
+        assert_eq!(stops(&driver.send(stop(2))), 0);
+        assert_eq!(driver.over(IN_ORDER).1, EndKind::StoppedInEditor);
+
+        // The next adapter is stopped before its host is seen: told when that is, or when the editor
+        // says that it never will be.
+        let between = || {
+            let mut driver = Driver::replacing();
+            driver.announce();
+            driver.finish_adapter(1, IN_ORDER);
+            driver
+        };
+        for (marked, count) in [(sure as fn(_, _) -> _, 1), (about, 0)] {
+            let mut driver = between();
+            let kept = driver.send(marked(2, EditorEvent::Disconnecting));
+            assert_eq!(stops(&kept), 0);
+            assert_eq!(stops(&driver.next_adapter()), count);
+            assert_eq!(stops(&driver.send(stop(2))), 0);
+
+            for last in [EditorEvent::Ended, start_failed("cancelled")] {
+                let mut driver = between();
+                driver.send(marked(2, EditorEvent::Disconnecting));
+                let actions = driver.send(about(2, last));
+                assert_eq!(stops(&actions), count);
+                let is_stop = end_of(&actions).1 == EndKind::StoppedInEditor;
+                assert_eq!(is_stop, count == 1);
+            }
+        }
+    }
+
+    /// The editor ends its debug session before the host of its first adapter is seen.
+    #[test]
+    fn a_stop_before_any_adapter_is_told_with_the_end() {
+        for restarts in EITHER {
+            for claimed in [false, true] {
+                for (notice, count) in [
+                    (sure(1, EditorEvent::Disconnecting), 1),
+                    (about(1, EditorEvent::Disconnecting), 0),
+                    (sure(1, EditorEvent::Ended), 0),
+                    (sure(1, start_failed("no gdb")), 0),
+                ] {
+                    let mut driver = Driver::with(restarts);
+                    if claimed {
+                        driver.send(Input::Claimed);
+                    }
+                    let actions = driver.send(notice);
+                    assert_eq!(stops(&actions), count);
+                    let kind = end_of(&actions).1;
+                    assert_eq!(kind == EndKind::StoppedInEditor, count == 1);
+                    if count == 1 {
+                        assert_eq!(actions[0], Action::Notify(Event::StoppedInEditor));
+                    }
+                }
+            }
         }
     }
 

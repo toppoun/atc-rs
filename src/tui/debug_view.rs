@@ -377,7 +377,7 @@ fn editor_unavailable(error: &EditorUnavailable) -> String {
 
 /// `D #2`, with the file name if that is not the main source of its problem, and with the contest
 /// if that is not `contest_id`.
-#[cfg(any(target_os = "macos", windows))]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))] // Nothing has one there.
 fn name(target: &Target, contest_id: &str) -> String {
     let source = target.source();
     let source = if source.is_primary() {
@@ -391,6 +391,11 @@ fn name(target: &Target, contest_id: &str) -> String {
     } else {
         format!("{} {source} #{number}", target.contest_id())
     }
+}
+
+/// The name without the contest.
+pub(super) fn short_name(target: &Target) -> String {
+    name(target, target.contest_id())
 }
 
 /// The word for a state, and whether only the result is left.

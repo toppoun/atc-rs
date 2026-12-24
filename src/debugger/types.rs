@@ -425,6 +425,12 @@ pub(crate) enum Event {
     Stopped {
         generation: ExecutionGeneration,
     },
+    /// The user certainly stopped it in the editor, and nothing had ended or failed before. What is
+    /// left of it is still there, and how the session ends is told by [`Event::Completed`] as ever:
+    /// this only comes much earlier. At most once for each adapter that the editor starts, never
+    /// after atc asked for the end. If the user restarts it after all, a [`Event::Launching`]
+    /// follows. For display only.
+    StoppedInEditor,
     /// The editor was asked to stop.
     Stopping,
     /// The adapter is being ended without the editor.
@@ -540,7 +546,7 @@ impl SessionSnapshot {
             .filter(|run| Some(run.generation) == generation);
         let phase = match event {
             Event::Preparing(step) => Phase::Preparing(*step),
-            Event::Note(_) | Event::Output { .. } => return,
+            Event::Note(_) | Event::Output { .. } | Event::StoppedInEditor => return,
             Event::Published => Phase::WaitingForEditor,
             Event::Claimed => Phase::StartingDebugger,
             Event::Launching { generation } => Phase::Launching(*generation),
@@ -818,6 +824,7 @@ mod tests {
                 },
                 Phase::Running(TWO),
             ),
+            (Event::StoppedInEditor, Phase::Running(TWO)),
             (Event::Stopping, Phase::Ending { forced: false }),
             (Event::Forcing, Phase::Ending { forced: true }),
             (

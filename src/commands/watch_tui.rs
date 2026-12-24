@@ -14,7 +14,7 @@ use crate::workspace_registry::{
 };
 use std::cell::{Cell, OnceCell, RefCell};
 use std::fmt;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 #[cfg(test)]
@@ -40,7 +40,6 @@ use crate::watcher;
 use super::watch_source::ContestSources;
 
 const WATCHER_POLL_INTERVAL: Duration = Duration::from_millis(20);
-const DEBUG_END_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 #[derive(Debug)]
 struct WatchCleanupError {
@@ -994,6 +993,7 @@ fn run_root_tui(
         &mut runtime,
         &mut preferences,
         crate::tui::TerminaSession::start,
+        &mut io::stderr(),
     )
 }
 
@@ -1013,9 +1013,11 @@ where
         start_terminal,
         WorkspaceRuntime::open,
         workspace::initialize_workspace,
+        &mut io::stderr(),
     )
 }
 
+/// `stderr` gets what has to be told after the screen of atc is gone.
 fn run_bare_application_with<T>(
     location: &mut AppLocation,
     preferences: &mut crate::tui::FrontendPreferences,
@@ -1023,6 +1025,7 @@ fn run_bare_application_with<T>(
     start_terminal: impl FnOnce() -> io::Result<T>,
     open_workspace: impl FnMut(&Path) -> Result<WorkspaceOpenOutcome, AppError>,
     initialize_workspace: impl FnMut(&Path) -> io::Result<workspace::WorkspaceInitialization>,
+    stderr: &mut dyn Write,
 ) -> Result<(), AppError>
 where
     T: ApplicationTerminal,
@@ -1091,6 +1094,10 @@ where
         if let Some(trace) = mouse_trace_line {
             eprintln!("{trace}");
         }
+    }
+
+    if let AppLocation::Workspace(runtime) = location {
+        report_debug_warnings(&runtime.runs.debug, stderr);
     }
 
     cleanup_result.map_err(AppError::from)
@@ -1368,10 +1375,12 @@ enum WorkspaceExit {
     Quit,
 }
 
+/// `stderr` gets what has to be told after the screen of atc is gone.
 fn run_root_application<S, T>(
     runtime: &mut WorkspaceRuntime<S>,
     preferences: &mut crate::tui::FrontendPreferences,
     start_terminal: impl FnOnce() -> io::Result<T>,
+    stderr: &mut dyn Write,
 ) -> Result<(), AppError>
 where
     S: WorkspaceSubmissionLifetime,
@@ -1421,6 +1430,8 @@ where
         }
     }
 
+    report_debug_warnings(&runs.debug, stderr);
+
     combine_primary_and_cleanup_results(
         result,
         [
@@ -1462,23 +1473,16 @@ where
         runtime.request_stop_active_contest();
     }
     debug.borrow_mut().request_exit();
-    let mut readable = true;
-    while debug.borrow().is_active() {
-        let force = if readable {
-            // Without the terminal nobody can ask for it any more.
-            crate::tui::wait_for_quit(terminal).unwrap_or_else(|_| {
-                readable = false;
-                true
-            })
-        } else {
-            thread::sleep(DEBUG_END_POLL_INTERVAL);
-            false
-        };
-        if force {
-            debug.borrow_mut().force_end();
-        }
-        debug.borrow_mut().poll(Instant::now());
-    }
+    crate::tui::debug_exit::wait_for_the_end(&debug, terminal, Instant::now);
+}
+
+/// Tells in the terminal what is left of the debugging, after the screen of atc is gone.
+fn report_debug_warnings(debug: &RefCell<DebugHub>, stderr: &mut dyn Write) {
+    #[cfg(any(target_os = "macos", windows))]
+    super::debugger::report_warnings(&debug.borrow(), stderr);
+    // Nothing is debugged there.
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let _ = (debug, stderr);
 }
 
 fn run_workspace_locations<S, T>(
@@ -4379,6 +4383,7 @@ mod tests {
                 },
                 |path| open_workspace_runtime_with(path, crate::tui::SubmissionHub::new),
                 workspace::initialize_workspace,
+                &mut io::sink(),
             )?;
             Ok(location)
         })
@@ -4438,6 +4443,7 @@ mod tests {
                     std::fs::remove_dir(path)?;
                     workspace::initialize_workspace(path)
                 },
+                &mut io::sink(),
             )?;
             Ok(location)
         })
@@ -4491,6 +4497,7 @@ mod tests {
                 },
                 |path| open_workspace_runtime_with(path, crate::tui::SubmissionHub::new),
                 workspace::initialize_workspace,
+                &mut io::sink(),
             )?;
             Ok(location)
         })
@@ -4549,6 +4556,7 @@ mod tests {
                     ));
                     Ok(result)
                 },
+                &mut io::sink(),
             )?;
             Ok(location)
         })
@@ -4610,6 +4618,7 @@ mod tests {
                     std::fs::write(path.join(".atc-workspace.toml"), invalid_marker).unwrap();
                     workspace::initialize_workspace(path)
                 },
+                &mut io::sink(),
             )?;
             Ok(location)
         })
@@ -4682,6 +4691,7 @@ mod tests {
                     marker_removed.set(!marker.exists());
                     Ok(outcome)
                 },
+                &mut io::sink(),
             )?;
             Ok(location)
         })
@@ -4822,15 +4832,20 @@ mod tests {
             };
             let mut preferences = crate::tui::FrontendPreferences::default();
 
-            run_root_application(&mut runtime, &mut preferences, || {
-                probe.events.borrow_mut().push("terminal start");
-                probe.terminal_starts.set(probe.terminal_starts.get() + 1);
-                Ok(RootTerminalSpy {
-                    home_quit_available: true,
-                    expect_standalone_contest: false,
-                    probe: probe.clone(),
-                })
-            })
+            run_root_application(
+                &mut runtime,
+                &mut preferences,
+                || {
+                    probe.events.borrow_mut().push("terminal start");
+                    probe.terminal_starts.set(probe.terminal_starts.get() + 1);
+                    Ok(RootTerminalSpy {
+                        home_quit_available: true,
+                        expect_standalone_contest: false,
+                        probe: probe.clone(),
+                    })
+                },
+                &mut io::sink(),
+            )
         })
         .unwrap();
 
@@ -4898,15 +4913,20 @@ mod tests {
 
         assert_eq!(runtime.app_context, context);
         assert!(matches!(runtime.location, RootLocation::Contest(_)));
-        run_root_application(&mut runtime, &mut preferences, || {
-            probe.events.borrow_mut().push("terminal start");
-            probe.terminal_starts.set(probe.terminal_starts.get() + 1);
-            Ok(RootTerminalSpy {
-                home_quit_available: true,
-                expect_standalone_contest: true,
-                probe: probe.clone(),
-            })
-        })
+        run_root_application(
+            &mut runtime,
+            &mut preferences,
+            || {
+                probe.events.borrow_mut().push("terminal start");
+                probe.terminal_starts.set(probe.terminal_starts.get() + 1);
+                Ok(RootTerminalSpy {
+                    home_quit_available: true,
+                    expect_standalone_contest: true,
+                    probe: probe.clone(),
+                })
+            },
+            &mut io::sink(),
+        )
         .unwrap();
 
         assert!(matches!(runtime.location, RootLocation::WorkspaceHome));

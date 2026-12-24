@@ -5,6 +5,7 @@
 //! launch hook on macOS.
 
 use std::io::{self, Write};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -23,6 +24,7 @@ use crate::debugger::{
 use crate::error::AppError;
 use crate::language::Language;
 use crate::source_name::{parse_source_name, primary_source_name};
+use crate::tui::debug_hub::DebugHub;
 use crate::workspace;
 
 /// How often output and interrupts are looked at.
@@ -160,7 +162,8 @@ fn follow(
         let is_last = matches!(event, Some(Event::Expired { .. } | Event::Completed(_)));
         shown.pump(session, console, is_last);
         match event {
-            None | Some(Event::Output { .. } | Event::Launching { .. }) => {}
+            None
+            | Some(Event::Output { .. } | Event::Launching { .. } | Event::StoppedInEditor) => {}
             Some(Event::Preparing(step)) => match step {
                 PrepareStep::Checking => {}
                 PrepareStep::WaitingForEarlier => {
@@ -252,29 +255,47 @@ fn report_reclaim(reclaim: &Reclaim, console: &mut Console<impl Write, impl Writ
             true
         }
         Reclaim::Unconfirmed { directory, detail } => {
-            console.message(&format!(
-                "could not confirm that every process of the session ended: {detail}"
-            ));
-            console.message(&match directory {
-                #[cfg(target_os = "macos")]
-                Some(directory) => format!(
-                    "Its files were kept in {}\n\
-                     No new debug session starts while its program may still run. {}",
-                    directory.display(),
-                    SYSTEM.how_to_recover()
-                ),
-                // A restart is not advised: atc does not remove such a session after one yet
-                // (C-8 of DBG1_WC3_DESIGN.md 20.9).
-                #[cfg(windows)]
-                Some(directory) => format!(
-                    "Its files were kept in {}\n\
-                     No new debug session starts while its program may still run.",
-                    directory.display(),
-                ),
-                None => SYSTEM.how_to_be_safe(),
-            });
+            report_unconfirmed(directory.as_deref(), detail, console);
             false
         }
+    }
+}
+
+/// Explains that something of a session may still run, and what that means for the next one.
+fn report_unconfirmed(
+    directory: Option<&Path>,
+    detail: &str,
+    console: &mut Console<impl Write, impl Write>,
+) {
+    console.message(&format!(
+        "could not confirm that every process of the session ended: {detail}"
+    ));
+    console.message(&match directory {
+        #[cfg(target_os = "macos")]
+        Some(directory) => format!(
+            "Its files were kept in {}\n\
+             No new debug session starts while its program may still run. {}",
+            directory.display(),
+            SYSTEM.how_to_recover()
+        ),
+        // A restart is not advised: atc does not remove such a session after one yet
+        // (C-8 of DBG1_WC3_DESIGN.md 20.9).
+        #[cfg(windows)]
+        Some(directory) => format!(
+            "Its files were kept in {}\n\
+             No new debug session starts while its program may still run.",
+            directory.display(),
+        ),
+        None => SYSTEM.how_to_be_safe(),
+    });
+}
+
+/// Explains the same for the sessions of the Watch. The Watch itself has only one line for it, so
+/// this is for the terminal after its end.
+pub(super) fn report_warnings(hub: &DebugHub, stderr: &mut dyn Write) {
+    let mut console = Console::new(io::sink(), stderr);
+    for (directory, detail) in hub.warnings() {
+        report_unconfirmed(directory, detail, &mut console);
     }
 }
 

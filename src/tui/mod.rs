@@ -1,5 +1,6 @@
 pub mod app;
 mod authentication_modal;
+pub(crate) mod debug_exit;
 #[cfg(any(target_os = "macos", windows))]
 pub(crate) mod debug_hub;
 #[cfg(not(any(target_os = "macos", windows)))]
@@ -3565,11 +3566,6 @@ pub(crate) fn poll_debug(
     if terminal_events.is_empty() {
         debug.borrow_mut().poll(Instant::now());
     }
-}
-
-/// Waits a moment for one input, and tells whether it asks to quit.
-pub(crate) fn wait_for_quit(terminal: &mut impl HomeTerminal) -> io::Result<bool> {
-    Ok(terminal.poll_home(TERMINAL_POLL_INTERVAL)? && is_quit_event(&terminal.read_home()?))
 }
 
 pub(crate) fn run<R>(

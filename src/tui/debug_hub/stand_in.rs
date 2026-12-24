@@ -368,9 +368,14 @@ impl DebugHub {
                 };
                 format!("{state} {}", name(&active.subject))
             }
-            (Some(active), None, None) => format!("ending {}", name(&active.subject)),
+            (Some(active), None, None) => {
+                // Without a request to end it, it was only stopped in the editor.
+                let asked = active.ending.as_ref().is_some_and(|ending| ending.asked);
+                let state = if asked { "ending" } else { "stopped" };
+                format!("{state} {}", name(&active.subject))
+            }
             (Some(active), Some(next), None) => {
-                assert!(active.ending.is_some());
+                assert!(active.ending.as_ref().is_some_and(|ending| ending.asked));
                 format!("ending {} then {}", name(&active.subject), name(next))
             }
             (None, Some(next), None) => format!("waiting {}", name(next)),

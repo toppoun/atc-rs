@@ -607,3 +607,117 @@ fn coming_back_to_the_target_keeps_what_waits_and_what_was_there() {
     assert!(!watch.is_on_target());
     assert!(watch.app.current_problem().unwrap().source.is_none());
 }
+
+/// The user stopped `D #2` in the editor.
+fn stopped_in_editor() -> Watch {
+    let mut watch = Watch::debugging();
+    with_tests(&mut watch);
+    watch.last().write(Stream::Stdout, "7\n");
+    watch.later();
+    assert_eq!(watch.stdout(), "7\n");
+    watch.last().add(Event::StoppedInEditor);
+    watch.turn();
+    watch.assert_state("stopped abc400/D.cpp#2");
+    watch
+}
+
+/// The view does not wait for what is left, and a result never comes back later.
+#[test]
+fn after_a_stop_in_the_editor_the_normal_view_is_back_at_once() {
+    let plain = {
+        let mut watch = Watch::new();
+        with_tests(&mut watch);
+        watch.details()
+    };
+    let is_plain = |watch: &mut Watch| {
+        assert_eq!(watch.details(), plain);
+        assert_eq!(watch.samples()[1], ">  2  WA");
+        assert!(!watch.is_on_target());
+    };
+    for (kind, reloads) in [
+        (EndKind::StoppedInEditor, false),
+        (EndKind::RuntimeError { exit_code: 3 }, false),
+        (EndKind::StoppedInEditor, true),
+    ] {
+        let mut watch = stopped_in_editor();
+        is_plain(&mut watch);
+        assert!(title(&mut watch, 110).ends_with("│ 2/3 AC │ Stopping D #2"));
+        // It is not the target any more, so Esc is what it always was.
+        watch.press(KeyCode::Escape);
+        watch.assert_after_turn("stopped abc400/D.cpp#2");
+        if reloads {
+            let retired = watch.generation.scope().clone();
+            watch.hub.borrow().holds().retired(&retired);
+        }
+        watch.last().reclaim();
+        watch.turn();
+        is_plain(&mut watch);
+        assert_eq!(watch.last().ends.get(), usize::from(reloads));
+        watch.last().complete(kind);
+        watch.assert_after_turn("nothing");
+        is_plain(&mut watch);
+        assert!(title(&mut watch, 110).ends_with("│ 2/3 AC"));
+    }
+}
+
+#[test]
+fn keys_after_a_stop_in_the_editor_are_for_what_comes_next() {
+    // `r` asks for the normal test, which waits. It does not end anything.
+    let mut watch = stopped_in_editor();
+    watch.press(char('r'));
+    watch.turn();
+    assert_eq!(watch.tests(), ["D.cpp"]);
+    watch.assert_state("stopped abc400/D.cpp#2");
+    assert_eq!(watch.last().ends.get(), 0);
+    let line = title(&mut watch, 110);
+    assert!(
+        line.ends_with("│ Queued (debugging) │ Stopping D #2"),
+        "{line}"
+    );
+
+    // `D` starts the next one afterwards, once. Only that needs the end.
+    for (problem, name) in [(D, "D"), (E, "E")] {
+        let mut watch = stopped_in_editor();
+        let first = watch.last();
+        if problem == E {
+            watch.select(E, "E.cpp", 2);
+        }
+        for _ in 0..2 {
+            watch.press(char('D'));
+            watch.turn();
+            watch.assert_state(&format!("ending abc400/D.cpp#2 then abc400/{name}.cpp#2"));
+        }
+        assert_eq!((first.ends.get(), watch.world.started()), (1, 1));
+        let line = title(&mut watch, 110);
+        assert!(
+            line.ends_with(&format!("│ Stopping D #2 │ ▶ Next {name} #2")),
+            "{line}"
+        );
+        first.complete(EndKind::StoppedInEditor);
+        watch.assert_after_turn(&format!("running abc400/{name}.cpp#2"));
+        assert_eq!(watch.world.started(), 2);
+        assert!(watch.tests().is_empty());
+    }
+}
+
+/// The user stopped it and restarted it in the editor: it is shown again, with the new run.
+#[test]
+fn a_restart_in_the_editor_after_a_stop_is_shown_again() {
+    let mut watch = stopped_in_editor();
+    watch.last().add(Event::Launching { generation: SECOND });
+    watch.turn();
+    watch.assert_state("running abc400/D.cpp#2");
+    assert!(watch.is_on_target());
+    assert_eq!(watch.samples()[1], ">▶ 2  WA");
+    watch.later();
+    assert_eq!(watch.stdout(), "(empty)");
+    watch.last().write(Stream::Stdout, "8\n");
+    watch.later();
+    assert_eq!(watch.stdout(), "8\n");
+
+    // atc wants the end already.
+    let mut watch = stopped_in_editor();
+    watch.press(char('D'));
+    watch.last().add(Event::Launching { generation: SECOND });
+    watch.assert_after_turn("ending abc400/D.cpp#2 then abc400/D.cpp#2");
+}

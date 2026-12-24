@@ -796,6 +796,24 @@ fn the_kind_of_an_end_comes_from_the_notices_that_are_certain() {
     }
 }
 
+/// The debugger is still there then, which can take long to end.
+#[test]
+fn a_stop_in_the_editor_is_told_before_the_debugger_ends() {
+    let _quiet = quiet();
+    let mut fixture = Fixture::new(limits());
+    fixture.claim();
+    let mut host = fixture.host(1);
+    let _program = fixture.run(&mut host, 1);
+    fixture.certain_notice(1, EditorEvent::Disconnecting);
+    until("the Stop", || {
+        let event = fixture.handle.next_event(Duration::from_millis(10))?;
+        assert!(!matches!(event, Event::Completed(_)), "{event:?}");
+        (event == Event::StoppedInEditor).then_some(())
+    });
+    host.end(&fixture, AdapterEnd::Exited { code: 0 });
+    assert_eq!(fixture.completion().kind, EndKind::StoppedInEditor);
+}
+
 /// The hook fails and the user stops the session at about the same moment. The real files are read in
 /// one look, which cannot tell the order: only what the extension says of it does, or that no Stop
 /// was there yet when the failure had been read.

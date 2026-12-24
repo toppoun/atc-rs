@@ -387,6 +387,7 @@ pub(crate) enum Event {
     Exited { generation, exit_code },             // 既存
     Stopped { generation },                       // 既存
     Expired { generation },                       // 既存
+    StoppedInEditor,                              // DBG4-C1 で追加
     Stopping,                                     // 既存
     Forcing,                                      // 既存
     Reclaiming { reason: EndReason, awaits_launch: bool }, // 新規
@@ -401,6 +402,12 @@ pub(crate) enum Event {
 | `Launching{n}` | 所有者が `Action::Prepare` を実行し、許可を公開した直後 | 実行の許可から開始まで最大 60 s（`Limits::launch`）あり、macOS では認証のダイアログで長引く。R3-1 の終了もこの段階で起きる |
 | `Output{n}` | 所有者のループ（20 ms ごと）。`Started{n}` の後、保持量・破棄数・状態が前回から変わったときだけ。`Expired{n}` の直前にも 1 回確かめる | 取りに行く間隔を UI が決めなくてよい。高頻度にならない |
 | `Reclaiming{reason, awaits_launch}` | 所有者の `finish` の初め（macOS は所有者のロックを放した後、ホストを待つ前。Windows も所有者のロックを放した後）。`awaits_launch` は、ホストを待つ時間を起動中の世代のために延ばしたとき（`Owner::late_host_limit`）だけ真 | 終わりの決定から回収の完了まで、ホストが消えた場合などに 10 s 以上、起動の途中の終了では最長で約 73 s かかる（8.1 の「期限」）。その間を「終了処理中」と、「起動の処理の終わりを待っている」に分けて表示できる。認証ダイアログが出ているとは断定しない |
+
+**`StoppedInEditor`（DBG4-C1 で追加）** は、利用者がエディタで止めたことを、後片付けを待たずに伝えます。`session.rs` が作ります。
+
+- 送るのは、`certain` の付いた `disconnecting` を読んだ時点です。アダプタごとに最初の 1 回だけで、次のどれかなら送りません: プログラムの確実な終了コードがある、起動に失敗している、Restart で置き換えられる途中、atc が終わりを決めている。
+- まだ見えないアダプタの Stop は取っておき、そのアダプタが見えた時に送ります。見えないまま終わったときは、`EndKind` を `StoppedInEditor` と決めた場合だけ、終わりの処理の前に送ります。
+- 通知を足しただけで、`EndKind`・`Phase`・終了・回収の決め方は変わりません。`EndKind` が `StoppedInEditor` でも、この通知が来なかったことはあり得ます（逆も同じ）。`atc debugger start` は何も表示しません。
 
 `Launching` と `Reclaiming` は所有者が作るので、`session.rs` の `Action` の列は変わりません（`session.rs` の変更は 5.7 の必須事項 6 の Stop だけ。17.3）。
 
@@ -458,6 +465,7 @@ pub(crate) enum EndKind {
 | E5 | `Stopping`・`Forcing` は各 1 回まで。`Forcing` の前に必ず `Stopping` がある |
 | E6 | 公開したセッションでは、`Reclaiming{reason: r, ..}` がちょうど 1 回あり、その後は `Completed` だけが来て、`Completed.reason == r`。例外はセッションのスレッドの panic で、失敗の `Completed`（回収未確認）を、巻き戻しの中の見張り（`Departure`）か、スレッドの終了を見たハンドルが 1 回だけ作る（`Reclaiming` はない。5.7 の 4） |
 | E7 | 公開しなかったセッションには `Published`・`Reclaiming` は来ず、`Completed(NotPrepared(..))` で終わる |
+| E8 | `StoppedInEditor` は `Published` の後、`Stopping`・`Reclaiming` の前にだけ、アダプタごとに 1 回まで来る。プログラムの終わりではないので、その後に `Stopped{n}`・`Expired{n}` が来る。Restart されれば `Launching{n+1}` も来る（DBG4-C1） |
 
 E3〜E5 は `session.rs` の動作で成り立っています [コード: `accept` は新しい世代の `Prepare` の前に `expire` する。`current()` は失効した世代を返さないので、失効の後に `Exited`・`Stopped` は出ない。`force` は `ending` があるときだけ動く]。E4 の「`go` の公開の後」は、DBG2-1 の時点の所有者が `go` の公開に失敗しても `Started` を送っていたので、DBG2-2 で直しました（`Owner::permit`。17.4）。
 
@@ -476,6 +484,7 @@ E3〜E5 は `session.rs` の動作で成り立っています [コード: `accep
 | `Output{n}` | 変えない（`revision` も） | | |
 | `Exited{n, c}`・`Stopped{n}` | 変えない | `run.generation == n` なら `end` | |
 | `Expired{n}` | `Launching(n)`・`Running(n)` なら `BetweenRuns` | `run.generation == n` なら `expired` | |
+| `StoppedInEditor` | 変えない（`revision` は増やす） | | |
 | `Stopping`・`Forcing` | `Ending{forced}` | | |
 | `Reclaiming{awaits_launch}` | `Reclaiming{awaits_launch}` | | |
 | `Completed(c)` | `Completed` | | `Some(c)` |
