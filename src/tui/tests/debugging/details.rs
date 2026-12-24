@@ -132,7 +132,7 @@ fn the_details_tell_every_state() {
     // The contest was closed: nothing of the session is left.
     let mut watch = Watch::debugging();
     let scope = watch.generation.scope().clone();
-    watch.hub.borrow().holds().retired(&scope);
+    watch.hub.borrow().generations().retired(&scope);
     watch.turn();
     watch.last().complete(EndKind::EndedByCaller);
     watch.turn();
@@ -638,7 +638,7 @@ fn after_a_stop_in_the_editor_the_normal_view_is_back_at_once() {
         watch.assert_after_turn("stopped abc400/D.cpp#2");
         if reloads {
             let retired = watch.generation.scope().clone();
-            watch.hub.borrow().holds().retired(&retired);
+            watch.hub.borrow().generations().retired(&retired);
         }
         watch.last().reclaim();
         watch.turn();

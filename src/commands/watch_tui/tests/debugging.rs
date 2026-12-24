@@ -28,7 +28,7 @@ impl Bench {
         let root = tempfile::tempdir().unwrap();
         write_empty_workspace(root.path());
         let attempts = ControlledRuns::start();
-        let (world, hub) = StandIn::with_holds(attempts.debug_holds());
+        let (world, hub) = StandIn::with_generations(attempts.generations());
         for id in [RELOADED, OTHER] {
             let contest = root.path().join(id);
             save_healthy_contest(&contest, id);
@@ -558,7 +558,7 @@ fn what_may_still_run_is_explained_in_the_terminal_after_the_end() {
     {
         let (world, mut hub) = StandIn::new();
         let generation = RunGeneration::new(OTHER);
-        hub.holds().registered(&generation);
+        hub.generations().registered(generation.scope());
         let target = stand_in::target(generation.scope(), "A", "A.cpp", 1);
         hub.start(target).unwrap();
         hub.poll(Instant::now());

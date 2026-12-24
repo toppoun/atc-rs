@@ -48,8 +48,8 @@ impl Bench {
     fn new() -> Self {
         let (world, hub) = StandIn::new();
         let [contest, other] = [CONTEST, OTHER].map(RunGeneration::new);
-        hub.holds.registered(&contest);
-        hub.holds.registered(&other);
+        hub.generations.registered(contest.scope());
+        hub.generations.registered(other.scope());
         for contest in [CONTEST, OTHER] {
             for source in ["A", "B", "C"] {
                 world.write(path(contest, &format!("{source}.cpp")), "1");
@@ -187,7 +187,6 @@ impl Bench {
         if let Some(subject) = hub.current().filter(|it| it.source != SourceState::Current) {
             assert!(!matches!(subject.state, CurrentState::Next));
         }
-        assert_eq!(hub.holds.held(), None, "no normal test ever waits");
     }
 
     #[track_caller]
@@ -321,7 +320,7 @@ fn a_target_of_an_ended_generation_is_refused_and_changes_nothing() {
     for (name, column) in COLUMNS {
         let mut bench = column();
         let state = bench.state();
-        bench.hub.holds.retired(bench.other.scope());
+        bench.hub.generations.retired(bench.other.scope());
         for source in ["A1", "B1", "C1"] {
             let target = Bench::target_in(&bench.other, source);
             assert_eq!(bench.hub.start(target), Err(GenerationEnded), "{name}");
@@ -330,7 +329,7 @@ fn a_target_of_an_ended_generation_is_refused_and_changes_nothing() {
         assert_eq!(bench.state(), state);
 
         // The refusal comes before the hub notices the end by itself.
-        bench.hub.holds.retired(bench.contest.scope());
+        bench.hub.generations.retired(bench.contest.scope());
         let refused = bench.hub.start(bench.target("A1"));
         assert_eq!(refused, Err(GenerationEnded), "{name}");
         assert_eq!(bench.state(), state);
@@ -456,7 +455,7 @@ fn a_generation_that_ends_takes_its_debugging_with_it_and_leaves_the_reason() {
                 bench.finds("A", found);
                 bench.saved("A");
                 bench.settle();
-                bench.hub.holds.retired(bench.contest.scope());
+                bench.hub.generations.retired(bench.contest.scope());
                 bench.poll();
             },
             [
@@ -490,7 +489,7 @@ fn a_generation_that_ends_takes_its_debugging_with_it_and_leaves_the_reason() {
     let mut bench = Bench::running();
     let target = Bench::target_in(&bench.other, "A1");
     bench.hub.start(target).unwrap();
-    bench.hub.holds.retired(bench.other.scope());
+    bench.hub.generations.retired(bench.other.scope());
     bench.poll();
     assert_eq!(bench.state(), "ending A.cpp#1");
     bench.completed(0);
@@ -500,17 +499,17 @@ fn a_generation_that_ends_takes_its_debugging_with_it_and_leaves_the_reason() {
     let mut bench = Bench::running();
     let target = Bench::target_in(&bench.other, "A1");
     bench.hub.start(target).unwrap();
-    bench.hub.holds.retired(bench.contest.scope());
+    bench.hub.generations.retired(bench.contest.scope());
     bench.poll();
     bench.completed(0);
     assert_eq!(bench.state(), "running abc124/A.cpp#1");
 
     // A reason goes away like any result, and does not stay for the next generation.
     let mut bench = Bench::result();
-    bench.hub.holds.retired(bench.contest.scope());
+    bench.hub.generations.retired(bench.contest.scope());
     bench.poll();
     let next = RunGeneration::new(CONTEST);
-    bench.hub.holds.registered(&next);
+    bench.hub.generations.registered(next.scope());
     bench.poll();
     let ended = bench.hub.target().unwrap().clone();
     assert_eq!(bench.hub.start(ended), Err(GenerationEnded));
@@ -554,7 +553,7 @@ fn an_end_leaves_a_result_only_if_atc_did_not_want_it() {
         (
             "generation",
             |it| {
-                it.hub.holds.retired(it.contest.scope());
+                it.hub.generations.retired(it.contest.scope());
                 it.poll();
             },
             Some("result A.cpp#1: generation ended"),
@@ -701,7 +700,7 @@ fn leaving_ends_what_belongs_to_the_ended_generations() {
             } else {
                 bench.hub.leave_contest(CONTEST);
             }
-            bench.hub.holds.retired(bench.contest.scope());
+            bench.hub.generations.retired(bench.contest.scope());
             bench.poll();
         };
         let ending = "ending A.cpp#1";
@@ -729,7 +728,7 @@ fn leaving_ends_what_belongs_to_the_ended_generations() {
 
         // The reason for an end that came before.
         let mut bench = Bench::running();
-        bench.hub.holds.retired(bench.contest.scope());
+        bench.hub.generations.retired(bench.contest.scope());
         bench.poll();
         leave(&mut bench);
         bench.completed(0);
@@ -743,7 +742,7 @@ fn leaving_or_reloading_another_contest_changes_nothing() {
         let mut bench = column();
         let state = bench.state();
         bench.hub.leave_contest(OTHER);
-        bench.hub.holds.retired(bench.other.scope());
+        bench.hub.generations.retired(bench.other.scope());
         bench.poll();
         assert_eq!(bench.state(), state, "{name}");
     }
@@ -1340,7 +1339,7 @@ fn a_save_during_the_reclaim_is_told_beside_the_result() {
 fn without_a_debugger_nothing_is_ever_debugged() {
     let mut hub = super::unavailable::DebugHub::default();
     let generation = RunGeneration::new(CONTEST);
-    hub.holds().registered(&generation);
+    hub.generations().registered(generation.scope());
     let source = SourceName::fixture(&["A"], "A.cpp");
     hub.debugged_source().changed(CONTEST, &source);
     hub.leave_contest(CONTEST);
@@ -1351,6 +1350,5 @@ fn without_a_debugger_nothing_is_ever_debugged() {
     hub.poll(Instant::now());
     assert!(!hub.is_active());
     assert!(hub.target().is_none());
-    assert_eq!(hub.holds().held(), None);
-    assert!(hub.holds().is_registered(generation.scope()));
+    assert!(hub.generations().is_registered(generation.scope()));
 }

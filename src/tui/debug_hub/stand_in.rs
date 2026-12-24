@@ -18,7 +18,7 @@ use crate::debugger::{
 };
 use crate::model::Problem;
 use crate::source_name::SourceName;
-use crate::tui::message::{DebugHolds, RunScope};
+use crate::tui::message::{RegisteredGenerations, RunScope};
 
 /// Where the contests of [`target`] are. Nothing reads it.
 const ROOT: &str = "/contests";
@@ -95,14 +95,14 @@ struct Written {
 
 impl StandIn {
     pub(crate) fn new() -> (Rc<Self>, DebugHub) {
-        Self::with_holds(DebugHolds::default())
+        Self::with_generations(RegisteredGenerations::default())
     }
 
-    /// `holds` are those of a run worker that exists already.
-    pub(crate) fn with_holds(holds: DebugHolds) -> (Rc<Self>, DebugHub) {
+    /// `generations` are those of a run worker that exists already.
+    pub(crate) fn with_generations(generations: RegisteredGenerations) -> (Rc<Self>, DebugHub) {
         let stand_in = Rc::new(Self::default());
         let mut hub = DebugHub::with_service(Box::new(Service(stand_in.clone())));
-        hub.holds = holds;
+        hub.generations = generations;
         (stand_in, hub)
     }
 

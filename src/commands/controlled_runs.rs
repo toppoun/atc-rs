@@ -14,7 +14,7 @@ use crate::language::Language;
 use crate::model::Contest;
 use crate::source_name::SourceName;
 use crate::tui::message::{
-    DebugHolds, Message, RunGeneration, RunKind, RunRequest, RunResults, RunScope,
+    Message, RegisteredGenerations, RunGeneration, RunKind, RunRequest, RunResults, RunScope,
     RunWorkerCommand, UserInputRunSnapshot, UserInputRunTarget,
 };
 
@@ -208,8 +208,8 @@ impl ControlledRuns {
         self.worker.clone()
     }
 
-    pub(crate) fn debug_holds(&self) -> DebugHolds {
-        self.worker.debug_holds()
+    pub(crate) fn generations(&self) -> RegisteredGenerations {
+        self.worker.generations()
     }
 
     #[track_caller]

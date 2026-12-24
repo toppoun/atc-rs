@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use crate::source_name::SourceName;
 use crate::tui::debugged_source::DebuggedSource;
-use crate::tui::message::DebugHolds;
+use crate::tui::message::RegisteredGenerations;
 
 /// What to debug: nothing.
 #[derive(Debug, Clone)]
@@ -43,13 +43,13 @@ impl fmt::Display for GenerationEnded {
 
 #[derive(Default)]
 pub(crate) struct DebugHub {
-    holds: DebugHolds,
+    generations: RegisteredGenerations,
 }
 
 #[allow(dead_code)]
 impl DebugHub {
-    pub(crate) fn holds(&self) -> DebugHolds {
-        self.holds.clone()
+    pub(crate) fn generations(&self) -> RegisteredGenerations {
+        self.generations.clone()
     }
 
     pub(crate) fn debugged_source(&self) -> DebuggedSource {

@@ -127,7 +127,7 @@ fn what_needs_the_end_of_a_stopped_session_asks_for_it_once() {
         ),
         (
             "an ended generation",
-            |bench| bench.hub.holds.retired(bench.contest.scope()),
+            |bench| bench.hub.generations.retired(bench.contest.scope()),
             "ending A.cpp#1",
             "nothing",
         ),
@@ -135,7 +135,7 @@ fn what_needs_the_end_of_a_stopped_session_asks_for_it_once() {
             "nothing of it",
             |bench| {
                 bench.hub.leave_contest(OTHER);
-                bench.hub.holds.retired(bench.other.scope());
+                bench.hub.generations.retired(bench.other.scope());
             },
             "stopped A.cpp#1",
             "nothing",
@@ -225,7 +225,7 @@ fn a_restart_in_the_editor_after_a_stop_is_debugged_again() {
 fn a_stop_in_the_editor_after_atc_wanted_the_end_changes_nothing() {
     for column in [Bench::ending as fn() -> Bench, || {
         let mut bench = Bench::started();
-        bench.hub.holds.retired(bench.contest.scope());
+        bench.hub.generations.retired(bench.contest.scope());
         bench.poll();
         bench
     }] {

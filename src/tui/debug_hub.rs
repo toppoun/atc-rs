@@ -44,7 +44,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use super::debugged_source::DebuggedSource;
-use super::message::{DebugHolds, RunScope, RunTarget};
+use super::message::{RegisteredGenerations, RunScope, RunTarget};
 use crate::debugger::{
     self, Completion, DebugCase, DebuggerError, EndKind, EndReason, Event, ExecutionGeneration,
     OutputChunk, PrepareStep, Reclaim, SessionHandle, SessionSnapshot, SourceContent, StartRequest,
@@ -352,8 +352,8 @@ impl fmt::Display for GenerationEnded {
 
 pub(crate) struct DebugHub {
     service: Box<dyn DebugService>,
-    /// Only asked which generations of runs have not ended. Nothing is held.
-    holds: DebugHolds,
+    /// Told by the run workers which generations of runs have not ended.
+    generations: RegisteredGenerations,
     /// Shared with the watcher.
     saves: DebuggedSource,
     session: Option<Active>,
@@ -379,7 +379,7 @@ impl DebugHub {
     pub(crate) fn with_service(service: Box<dyn DebugService>) -> Self {
         Self {
             service,
-            holds: DebugHolds::default(),
+            generations: RegisteredGenerations::default(),
             saves: DebuggedSource::default(),
             session: None,
             next: None,
@@ -392,8 +392,8 @@ impl DebugHub {
     }
 
     /// For the run workers of the same runtime.
-    pub(crate) fn holds(&self) -> DebugHolds {
-        self.holds.clone()
+    pub(crate) fn generations(&self) -> RegisteredGenerations {
+        self.generations.clone()
     }
 
     /// For the watcher of the same runtime. A mark there has its effect with the next `poll`.
@@ -461,7 +461,7 @@ impl DebugHub {
     /// Debugs `target` from the build on, after the end of what is debugged now, also if that is the
     /// same. It takes the place of everything before it, so of several requests the last one counts.
     pub(crate) fn start(&mut self, target: Target) -> Result<(), GenerationEnded> {
-        if !self.holds.is_registered(&target.run.scope) {
+        if !self.generations.is_registered(&target.run.scope) {
             return Err(GenerationEnded);
         }
         self.end(None);
@@ -594,7 +594,7 @@ impl DebugHub {
         let Some(subject) = self.next.take() else {
             return;
         };
-        if !self.holds.is_registered(&subject.target.run.scope) {
+        if !self.generations.is_registered(&subject.target.run.scope) {
             self.result = Some(DebugResult::generation_ended(subject.target));
             return;
         }
@@ -625,7 +625,7 @@ impl DebugHub {
     /// A generation can end without the view: the watcher found that its contest is no longer what
     /// it was, or its worker ended.
     fn notice_ended_generations(&mut self) {
-        let ended = |subject: &Subject| !self.holds.is_registered(&subject.target.run.scope);
+        let ended = |subject: &Subject| !self.generations.is_registered(&subject.target.run.scope);
         let left = DebugResult::generation_ended;
         if let Some(next) = self.next.take_if(|next| ended(next)) {
             match self.session.as_mut().and_then(|it| it.ending.as_mut()) {
@@ -644,7 +644,8 @@ impl DebugHub {
         // Stopped in the editor: the user could still restart it there. For any other end this asks
         // for nothing.
         if self.session.as_ref().is_some_and(|active| {
-            active.ending.is_some() && !self.holds.is_registered(&active.subject.target.run.scope)
+            let scope = &active.subject.target.run.scope;
+            active.ending.is_some() && !self.generations.is_registered(scope)
         }) {
             self.end(None);
         }

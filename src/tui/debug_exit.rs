@@ -245,7 +245,7 @@ mod tests {
     fn wait(inputs: impl IntoIterator<Item = (u64, Input)>, cannot_draw: bool) -> Script {
         let (world, mut hub) = StandIn::new();
         let generation = RunGeneration::new("abc400");
-        hub.holds().registered(&generation);
+        hub.generations().registered(generation.scope());
         let start = Instant::now();
         let target = stand_in::target(generation.scope(), "D", "D.cpp", 2);
         hub.start(target).unwrap();

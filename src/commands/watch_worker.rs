@@ -13,8 +13,8 @@ use std::time::Duration;
 use crate::attempt::AttemptOutcome;
 use crate::tui::message::WorkspaceSavePermit;
 use crate::tui::message::{
-    DebugHolds, Message, RunGeneration, RunId, RunKind, RunRequest, RunResults, RunScope,
-    RunTarget, RunWorkerCommand,
+    Message, RegisteredGenerations, RunGeneration, RunId, RunKind, RunRequest, RunResults,
+    RunScope, RunTarget, RunWorkerCommand,
 };
 use crate::tui::run_results::{RunResultRetention, RunResultStore};
 #[cfg(test)]
@@ -52,7 +52,7 @@ struct WorkerControl {
     stopping: AtomicBool,
     lifecycle_gate: Mutex<RunContexts>,
     /// Told under `lifecycle_gate` which generations accept runs.
-    debug_holds: DebugHolds,
+    generations: RegisteredGenerations,
 }
 
 impl WorkerControl {
@@ -60,7 +60,7 @@ impl WorkerControl {
         Self {
             stopping: AtomicBool::new(false),
             lifecycle_gate: Mutex::new(contexts),
-            debug_holds: DebugHolds::default(),
+            generations: RegisteredGenerations::default(),
         }
     }
 
@@ -71,7 +71,7 @@ impl WorkerControl {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.stopping.store(true, Ordering::Release);
         for (scope, entry) in &*contexts {
-            self.debug_holds.retired(scope);
+            self.generations.retired(scope);
             entry.results.invalidate();
         }
     }
@@ -100,10 +100,10 @@ enum RequestDrain {
 }
 
 impl RunWorker {
-    /// `debug_holds` outlives this worker and is given to the next one of the runtime.
-    pub(super) fn start_workspace_with(debug_holds: DebugHolds) -> io::Result<Self> {
+    /// `generations` outlives this worker and is given to the next one of the runtime.
+    pub(super) fn start_workspace_with(generations: RegisteredGenerations) -> io::Result<Self> {
         let control = WorkerControl {
-            debug_holds,
+            generations,
             ..WorkerControl::new(RunContexts::new())
         };
         Self::launch_with(control, |entry, request, completion| {
@@ -118,7 +118,7 @@ impl RunWorker {
 
     #[cfg(test)]
     pub(super) fn start_workspace() -> io::Result<Self> {
-        Self::start_workspace_with(DebugHolds::default())
+        Self::start_workspace_with(RegisteredGenerations::default())
     }
 
     #[cfg(test)]
@@ -301,7 +301,7 @@ impl RunWorker {
                     ));
                 }
                 let results = make_results(scope);
-                self.control.debug_holds.registered(&generation);
+                self.control.generations.registered(scope);
                 contexts.insert(
                     scope.clone(),
                     RegisteredRun {
@@ -327,7 +327,7 @@ impl RunWorker {
             .while_running(|contexts| {
                 for scope in &scopes {
                     if let Some(entry) = contexts.remove(scope) {
-                        self.control.debug_holds.retired(scope);
+                        self.control.generations.retired(scope);
                         entry.results.invalidate();
                     }
                 }
@@ -351,8 +351,8 @@ impl RunWorker {
     }
 
     #[cfg(test)]
-    pub(super) fn debug_holds(&self) -> DebugHolds {
-        self.control.debug_holds.clone()
+    pub(super) fn generations(&self) -> RegisteredGenerations {
+        self.control.generations.clone()
     }
 
     fn join(&mut self) -> io::Result<()> {
@@ -464,15 +464,6 @@ fn scheduler_loop_inner(
 
         if control.is_stopping() {
             return Ok(());
-        }
-
-        let abandoned = scheduler.take_abandoned();
-        if !abandoned.is_empty() {
-            control.while_running(|contexts| {
-                for request in &abandoned {
-                    cancel_result(contexts, request);
-                }
-            });
         }
 
         if active.is_none() {
@@ -597,6 +588,13 @@ fn process_command(
             let Some(sample_count) = entry.context.sample_count(&request.target.task_id) else {
                 return entry.results.rejected(&request, None);
             };
+            let previous_foreground = scheduler
+                .foreground_request()
+                .filter(|request| !request.kind.preserve_on_preemption())
+                .cloned();
+            let previous_active = scheduler
+                .active_request()
+                .filter(|request| !request.kind.preserve_on_preemption());
             if let Some(active) = active {
                 ensure_identity(scheduler, active)?;
             } else if scheduler.active_request().is_some() {
@@ -604,29 +602,33 @@ fn process_command(
                     "logical active request has no physical attempt",
                 ));
             }
-            let order = RunScheduler::arrival_order(&request);
-            let displaced = scheduler.displaced_by(&request, order);
+            let displaced = [previous_foreground.as_ref(), previous_active.as_ref()];
             let mut rejection = None;
-            let accepted = entry.results.admit(&request, sample_count, &displaced, || {
-                if entry.context.is_stale() {
-                    rejection = Some(
-                        "contest data or Workspace route changed; reopen the contest and retry"
-                            .into(),
-                    );
-                    return false;
-                }
-                let RequestArrival::Accepted { cancel_active } =
-                    scheduler.request_arrived_in(request.clone(), order)
-                else {
-                    return false;
-                };
-                if cancel_active {
-                    active
-                        .expect("active attempt identity was verified")
-                        .request_cancel();
-                }
-                true
-            });
+            let accepted = entry.results.admit(
+                &request,
+                sample_count,
+                displaced.into_iter().flatten(),
+                || {
+                    if entry.context.is_stale() {
+                        rejection = Some(
+                            "contest data or Workspace route changed; reopen the contest and retry"
+                                .into(),
+                        );
+                        return false;
+                    }
+                    let RequestArrival::Accepted { cancel_active } =
+                        scheduler.request_arrived(request.clone())
+                    else {
+                        return false;
+                    };
+                    if cancel_active {
+                        active
+                            .expect("active attempt identity was verified")
+                            .request_cancel();
+                    }
+                    true
+                },
+            );
             if !accepted {
                 entry.results.rejected(&request, rejection)?;
             }
@@ -897,7 +899,7 @@ fn report_worker_failure(control: &WorkerControl, error: &io::Error) {
     control.while_running(|contexts| {
         control.stopping.store(true, Ordering::Release);
         for (scope, entry) in &*contexts {
-            control.debug_holds.retired(scope);
+            control.generations.retired(scope);
             let _ = entry.results.send(Message::WorkerFailed(io::Error::new(
                 error.kind(),
                 error.to_string(),
@@ -909,7 +911,7 @@ fn report_worker_failure(control: &WorkerControl, error: &io::Error) {
 
 #[cfg(test)]
 mod tests {
-    mod run_hold;
+    mod generations;
 
     use super::*;
     use crate::attempt::{AttemptCancellation, clean_cancellation_io_error, run_attempt};
@@ -1052,7 +1054,6 @@ mod tests {
         RunRequest {
             source_lifetime: Default::default(),
             issued_at: std::time::Instant::now(),
-            hold: None,
             run_id,
             target: RunTarget::fixture(problem),
             source: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),
@@ -3266,7 +3267,6 @@ mod tests {
             let request = RunRequest {
                 source_lifetime: Default::default(),
                 issued_at: std::time::Instant::now(),
-                hold: None,
                 run_id,
                 target: scopes[((run_id as usize) / 3) % scopes.len()]
                     .target(&format!("task_{problem}")),
@@ -3287,7 +3287,6 @@ mod tests {
         let sentinel = RunRequest {
             source_lifetime: Default::default(),
             issued_at: std::time::Instant::now(),
-            hold: None,
             run_id: 1_002,
             target: RunTarget::fixture(3),
             source: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),

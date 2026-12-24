@@ -3,7 +3,7 @@
 use super::*;
 use crate::commands::controlled_runs::{ControlledRun, ControlledRuns, Operation};
 use crate::source_name::SourceName;
-use crate::tui::message::{RunGeneration, RunHoldGuard, UserInputRunStatus};
+use crate::tui::message::UserInputRunStatus;
 
 const D: usize = 0;
 const E: usize = 1;
@@ -11,7 +11,6 @@ const E: usize = 1;
 /// The Watch as one contest session has it, with a worker that runs no program.
 struct Watch {
     runs: ControlledRuns,
-    generation: RunGeneration,
     app: WatchApp,
     messages: Sender<Message>,
     inbox: Receiver<Message>,
@@ -31,7 +30,7 @@ impl Watch {
         };
         let mut app = WatchApp::new_with_run_generation(
             &contest,
-            generation.clone(),
+            generation,
             vec![1, 1],
             vec![None, None],
             vec![input(), input()],
@@ -45,7 +44,6 @@ impl Watch {
         }
         Self {
             runs,
-            generation,
             app,
             messages,
             inbox,
@@ -56,27 +54,17 @@ impl Watch {
         SourceName::primary_fixture(["A", "B"][problem], Language::Cpp)
     }
 
-    #[track_caller]
-    fn hold(&self, problem: usize) -> RunHoldGuard {
-        self.generation
-            .hold_samples(&self.app.run_target(problem), &Self::source(problem))
-            .expect("a hold is in progress")
-    }
-
-    fn detect(&self, problem: usize, name: SourceName, detected_at: Instant) {
+    /// The save of the problem has arrived, and is not handled yet.
+    fn arrive(&self, problem: usize) {
+        let name = Self::source(problem);
         self.messages
             .send(Message::SourceChanged {
                 problem,
                 path: PathBuf::from(name.file_name()),
                 name,
-                detected_at,
+                detected_at: Instant::now(),
             })
             .unwrap();
-    }
-
-    /// The save of the problem has arrived, and is not handled yet.
-    fn arrive(&self, problem: usize) {
-        self.detect(problem, Self::source(problem), Instant::now());
     }
 
     fn handle(&mut self) {
@@ -317,184 +305,4 @@ fn a_save_counts_from_its_detection_and_other_operations_from_their_issue() {
     assert!(queue_problem_run(&mut app, 0, &run_tx).unwrap());
     assert!(received_run(&run_rx).issued_at >= handled_at);
     assert!(app.queue_stress(0, 1).unwrap().issued_at >= handled_at);
-}
-
-#[test]
-fn held_saves_and_reruns_run_once_after_the_operation_that_started_meanwhile() {
-    for operation in Operation::ALL {
-        for rerun in [false, true] {
-            let mut watch = Watch::new();
-            let hold = watch.hold(D);
-            watch.save(D);
-            if rerun {
-                watch.rerun(D);
-            } else {
-                watch.save(D);
-            }
-            watch.runs.assert_none_started();
-            assert_eq!(watch.app.problems()[D].run.phase, app::RunPhase::Queued);
-            watch.operate(operation, E);
-            let run = watch.runs.next();
-            hold.release();
-            watch.handle();
-            assert!(!run.is_cancelled());
-            assert!(!watch.shows_cancelled(operation, E));
-            watch.runs.assert_none_started();
-            run.finish();
-            watch.run_latest_test(D);
-            watch.stop();
-        }
-    }
-}
-
-#[test]
-fn a_save_detected_before_an_operation_and_handled_after_it_does_not_cancel_it() {
-    for operation in Operation::ALL {
-        for released_first in [false, true] {
-            let mut watch = Watch::new();
-            let mut hold = Some(watch.hold(D));
-            watch.detect(D, Watch::source(D), Instant::now());
-            watch.operate(operation, E);
-            let run = watch.runs.next();
-            if released_first {
-                hold.take().unwrap().release();
-            }
-            watch.handle();
-            assert!(!run.is_cancelled());
-            assert!(!watch.shows_cancelled(operation, E));
-            run.finish();
-            if let Some(hold) = hold {
-                watch.runs.assert_none_started();
-                hold.release();
-            }
-            watch.run_latest_test(D);
-            watch.stop();
-        }
-    }
-}
-
-#[test]
-fn a_newer_save_or_rerun_of_the_held_source_cancels_the_operation() {
-    for operation in Operation::ALL {
-        for rerun in [false, true] {
-            let mut watch = Watch::new();
-            let hold = watch.hold(D);
-            watch.save(D);
-            watch.operate(operation, E);
-            let run = watch.runs.next();
-            if rerun {
-                watch.rerun(D);
-            } else {
-                watch.save(D);
-            }
-            assert!(run.is_cancelled());
-            assert!(watch.shows_cancelled(operation, E));
-            watch.runs.assert_none_started();
-            hold.release();
-            watch.run_latest_test(D);
-            watch.stop();
-        }
-    }
-}
-
-#[test]
-fn an_operation_on_the_held_problem_starts_at_once_and_an_unhandled_save_cancels_it() {
-    for operation in Operation::ALL {
-        let mut watch = Watch::new();
-        let hold = watch.hold(D);
-        watch.save(D);
-        watch.operate(operation, D);
-        let run = watch.runs.next();
-        assert_ne!(run.request.kind, message::RunKind::Samples);
-        hold.release();
-        watch.handle();
-        assert!(!run.is_cancelled());
-        run.finish();
-        watch.runs.assert_none_started();
-
-        // Detected before the operation, but on the same problem.
-        let hold = watch.hold(D);
-        watch.detect(D, Watch::source(D), Instant::now());
-        watch.operate(operation, D);
-        let run = watch.runs.next();
-        watch.handle();
-        assert!(run.is_cancelled());
-        watch.runs.assert_none_started();
-        hold.release();
-        watch.run_latest_test(D);
-        watch.stop();
-    }
-}
-
-#[test]
-fn another_source_of_the_held_problem_runs_without_waiting() {
-    let mut watch = Watch::new();
-    let hold = watch.hold(D);
-    watch.save(D);
-    watch.runs.assert_none_started();
-    let other = SourceName::fixture(&["A", "B"], "A.2.cpp");
-    watch.detect(D, other.clone(), Instant::now());
-    watch.handle();
-    let run = watch.runs.next();
-    assert_eq!(run.request.source, other);
-    run.finish();
-    // It replaced the waiting test of the same problem, as without a hold.
-    hold.release();
-    watch.stop();
-}
-
-#[test]
-fn a_removed_source_runs_nothing_and_a_new_one_of_its_name_waits() {
-    let mut watch = Watch::new();
-    let hold = watch.hold(D);
-    watch.save(D);
-    watch.remove(D);
-    watch.runs.assert_none_started();
-    watch.save(D);
-    watch.runs.assert_none_started();
-    hold.release();
-    watch.run_latest_test(D);
-
-    let hold = watch.hold(D);
-    watch.save(D);
-    watch.remove(D);
-    hold.release();
-    watch.stop();
-}
-
-#[test]
-fn saves_detected_before_a_hold_or_in_an_earlier_one_wait_for_the_current_one() {
-    let mut watch = Watch::new();
-    watch.detect(D, Watch::source(D), Instant::now());
-    let hold = watch.hold(D);
-    watch.handle();
-    watch.runs.assert_none_started();
-    hold.release();
-    watch.run_latest_test(D);
-
-    let first = watch.hold(D);
-    watch.detect(D, Watch::source(D), Instant::now());
-    first.release();
-    let second = watch.hold(D);
-    watch.handle();
-    watch.runs.assert_none_started();
-    second.release();
-    watch.run_latest_test(D);
-    watch.stop();
-}
-
-#[test]
-fn an_ended_session_starts_nothing_when_the_hold_ends_later() {
-    for released in [true, false] {
-        let mut watch = Watch::new();
-        let hold = watch.hold(D);
-        watch.save(D);
-        watch.runs.invalidate(watch.generation.scope());
-        if released {
-            hold.release();
-        } else {
-            drop(hold);
-        }
-        watch.stop();
-    }
 }

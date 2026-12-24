@@ -549,7 +549,6 @@ mod tests {
         RunRequest {
             source_lifetime: Default::default(),
             issued_at: std::time::Instant::now(),
-            hold: None,
             run_id: 7,
             target: RunScope::fixture().target("abc123_a"),
             source: crate::source_name::SourceName::primary_fixture("A", Language::Python),

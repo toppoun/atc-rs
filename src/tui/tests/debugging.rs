@@ -185,7 +185,7 @@ impl Watch {
 
     fn generation(hub: &RefCell<DebugHub>, id: &str) -> RunGeneration {
         let generation = RunGeneration::new(id);
-        hub.borrow().holds().registered(&generation);
+        hub.borrow().generations().registered(generation.scope());
         generation
     }
 
@@ -733,8 +733,8 @@ fn what_cannot_be_debugged_is_refused_with_the_reason() {
         ),
         (
             |watch| {
-                let holds = watch.hub.borrow().holds();
-                holds.retired(watch.generation.scope());
+                let generations = watch.hub.borrow().generations();
+                generations.retired(watch.generation.scope());
             },
             "the contest was closed or reloaded",
         ),
@@ -1209,7 +1209,8 @@ fn the_top_line_tells_every_state_apart() {
 
     // The contest is loaded again.
     let mut watch = Watch::debugging();
-    watch.hub.borrow().holds().retired(watch.generation.scope());
+    let scope = watch.generation.scope();
+    watch.hub.borrow().generations().retired(scope);
     watch.turn();
     watch.ended();
     check(&mut watch, "▶ Debug ended D #2");

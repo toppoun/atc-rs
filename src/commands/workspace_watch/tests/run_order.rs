@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::commands::controlled_runs::{ControlledRun, ControlledRuns, Operation};
-use crate::tui::message::{RunHoldGuard, RunRequest};
+use crate::tui::message::RunRequest;
 
 fn controlled_index(root: &Path, gate: &Arc<CheckGate>) -> (WatchIndex, ControlledRuns) {
     let runs = ControlledRuns::start();
@@ -138,61 +138,6 @@ fn an_unreadable_save_keeps_its_detection_time_until_a_newer_notification() {
     assert_eq!(unconsumed_since(&index, &source), None);
 }
 
-/// The file is readable, but the Workspace that owns the contest cannot be confirmed.
-#[test]
-fn a_save_whose_route_does_not_check_out_is_recovered_with_its_detection_time() {
-    for operation in Operation::ALL {
-        for notified_again in [false, true] {
-            let mut watch = Watch::new();
-            // The passes below also read E, and a missing source would end its operation.
-            watch.save(E);
-            watch.run_test(E);
-            let hold = watch.hold();
-            let source = watch.path(D);
-            let epoch = watch.index.sources[&observed(&source)].epoch;
-            let manifest = watch.temp.path().join(".atc-workspace.toml");
-            let moved = watch.temp.path().join("moved.toml");
-            let first = Instant::now();
-            fs::rename(&manifest, &moved).unwrap();
-            watch.save_detected(D, first);
-            fs::rename(&moved, &manifest).unwrap();
-            assert_eq!(accepted(&watch.index), 1, "only the save of E");
-            assert_eq!(waiting(&watch.index), 0);
-            assert_eq!(unconsumed_since(&watch.index, &source), Some(first));
-            // What the next turn does after the failure. The contest stays the same one.
-            assert!(watch.index.topology_dirty);
-            watch.index.reconcile(None).unwrap();
-            assert_eq!(watch.index.sources[&observed(&source)].epoch, epoch);
-            assert_eq!(unconsumed_since(&watch.index, &source), Some(first));
-
-            let run = watch.operate(operation, E);
-            let detected_at = if notified_again {
-                // A newer save counts from its own notification, so it is the later one.
-                let newer = Instant::now();
-                watch.save_detected(D, newer);
-                watch.index.settle_admissions();
-                newer
-            } else {
-                periodic_pass(&mut watch.index);
-                first
-            };
-            watch.runs.settle();
-            assert_eq!(accepted(&watch.index), 2);
-            assert_eq!(unconsumed_since(&watch.index, &source), None);
-            assert_eq!(run.is_cancelled(), notified_again);
-            if !notified_again {
-                run.finish();
-            }
-            watch.runs.assert_none_started();
-            hold.release();
-            assert_eq!(watch.run_test(D).issued_at, detected_at);
-            // Recovered only once.
-            periodic_pass(&mut watch.index);
-            watch.runs.assert_none_started();
-        }
-    }
-}
-
 #[test]
 fn a_notification_does_not_use_the_time_of_an_older_unconsumed_save() {
     let temp = tempfile::tempdir().unwrap();
@@ -232,7 +177,7 @@ fn a_notification_does_not_use_the_time_of_an_older_unconsumed_save() {
     reopen(&mut index, root, &contest);
 }
 
-/// Two registered contests. `D` is the source whose normal tests are held.
+/// Two registered contests without a source.
 struct Watch {
     // Dropped before the worker, which it uses.
     index: WatchIndex,
@@ -282,25 +227,12 @@ impl Watch {
         attached.registration.0
     }
 
-    /// Without opening the contest, which would check its samples.
-    fn hold(&self) -> RunHoldGuard {
-        let generation = &self.index.contests[D].context.generation;
-        generation
-            .hold_samples(&generation.scope().target("abc480_a"), &Self::source())
-            .expect("a hold is in progress")
-    }
-
-    /// The first notification of a save, handled now.
-    fn save_detected(&mut self, id: &str, detected_at: Instant) {
+    /// A save whose notification is handled now. It may still wait for the sample check.
+    fn notice(&mut self, id: &str) {
         let path = self.path(id);
         self.saves += 1;
         fs::write(&path, format!("print({})\n", "1".repeat(self.saves))).unwrap();
-        notify_at(&mut self.index, &path, detected_at);
-    }
-
-    /// A save whose notification is handled now. It may still wait for the sample check.
-    fn notice(&mut self, id: &str) {
-        self.save_detected(id, Instant::now());
+        notify_unsettled(&mut self.index, &path);
     }
 
     fn save(&mut self, id: &str) {
@@ -452,164 +384,6 @@ fn a_save_whose_route_does_not_check_out_runs_once_when_it_does() {
         // Recovered only once.
         periodic_pass(&mut watch.index);
         assert_eq!(accepted(&watch.index), 1);
-        watch.runs.assert_none_started();
-    }
-}
-
-#[test]
-fn held_saves_run_once_after_the_operation_that_started_meanwhile() {
-    for operation in Operation::ALL {
-        let mut watch = Watch::new();
-        // Detected before the hold, and handled in it.
-        let detected_at = Instant::now();
-        let hold = watch.hold();
-        watch.save_detected(D, detected_at);
-        watch.index.settle_admissions();
-        watch.runs.assert_none_started();
-        watch.save(D);
-        let latest = Instant::now();
-        watch.save_detected(D, latest);
-        watch.runs.assert_none_started();
-        let run = watch.operate(operation, E);
-        hold.release();
-        watch.runs.assert_none_started();
-        assert!(!run.is_cancelled());
-        run.finish();
-        assert_eq!(watch.run_test(D).issued_at, latest);
-        watch.runs.assert_none_started();
-    }
-}
-
-#[test]
-fn a_save_that_waits_for_the_sample_check_does_not_cancel_a_later_operation() {
-    for operation in Operation::ALL {
-        for released_first in [false, true] {
-            let mut watch = Watch::new();
-            let mut hold = Some(watch.hold());
-            watch.gate.hold(D);
-            watch.save_detected(D, Instant::now());
-            assert_eq!(waiting(&watch.index), 1);
-            let run = watch.operate(operation, E);
-            if released_first {
-                hold.take().unwrap().release();
-            }
-            watch.gate.release(D);
-            watch.index.settle_admissions();
-            watch.runs.settle();
-            assert_eq!(accepted(&watch.index), 1);
-            assert!(!run.is_cancelled());
-            run.finish();
-            if let Some(hold) = hold {
-                watch.runs.assert_none_started();
-                hold.release();
-            }
-            watch.run_test(D);
-            watch.runs.assert_none_started();
-        }
-    }
-}
-
-#[test]
-fn a_save_admitted_in_the_next_hold_waits_for_it() {
-    let mut watch = Watch::new();
-    let first = watch.hold();
-    watch.gate.hold(D);
-    watch.save_detected(D, Instant::now());
-    first.release();
-    let second = watch.hold();
-    watch.gate.release(D);
-    watch.index.settle_admissions();
-    assert_eq!(accepted(&watch.index), 1);
-    watch.runs.assert_none_started();
-    second.release();
-    watch.run_test(D);
-    watch.runs.assert_none_started();
-}
-
-#[test]
-fn an_operation_is_cancelled_by_a_later_save_of_the_held_source() {
-    for operation in Operation::ALL {
-        let mut watch = Watch::new();
-        let hold = watch.hold();
-        watch.save(D);
-        let run = watch.operate(operation, E);
-        watch.save(D);
-        assert!(run.is_cancelled());
-        watch.runs.assert_none_started();
-        hold.release();
-        watch.run_test(D);
-
-        // One on the held problem itself starts at once, and is cancelled by any save.
-        let hold = watch.hold();
-        let detected_at = Instant::now();
-        let run = watch.operate(operation, D);
-        watch.save_detected(D, detected_at);
-        watch.runs.settle();
-        assert!(run.is_cancelled());
-        watch.runs.assert_none_started();
-        hold.release();
-        watch.run_test(D);
-        watch.runs.assert_none_started();
-    }
-}
-
-#[test]
-fn a_hold_lasts_through_contest_switches_and_lets_the_other_contest_run() {
-    let mut watch = Watch::new();
-    let hold = watch.hold();
-    let generation = watch.open(D);
-    watch.save(D);
-    let other = watch.open(E);
-    watch.save(E);
-    watch.run_test(E);
-    let rerun = other.request("abc481_a", Watch::source(), false, RunKind::Samples);
-    watch.send(&rerun);
-    assert_eq!(watch.run_test(E), rerun);
-    watch.runs.assert_none_started();
-
-    // Back in the first contest: the same generation, still held.
-    let returned = watch.open(D);
-    assert_eq!(returned.scope(), generation.scope());
-    let target = returned.scope().target("abc480_a");
-    assert!(returned.hold_samples(&target, &Watch::source()).is_none());
-    let rerun = returned.request("abc480_a", Watch::source(), false, RunKind::Samples);
-    watch.send(&rerun);
-    watch.runs.assert_none_started();
-    hold.release();
-    assert_eq!(watch.run_test(D), rerun);
-    watch.runs.assert_none_started();
-}
-
-#[test]
-fn a_removed_source_and_an_ended_session_start_nothing_after_the_hold() {
-    let mut watch = Watch::new();
-    let hold = watch.hold();
-    let path = watch.path(D);
-    watch.save(D);
-    fs::remove_file(&path).unwrap();
-    notify(&mut watch.index, &path);
-    watch.runs.assert_none_started();
-    // Created again under the same name: only the new save waits.
-    watch.save(D);
-    watch.runs.assert_none_started();
-    hold.release();
-    watch.run_test(D);
-    watch.runs.assert_none_started();
-
-    for released in [true, false] {
-        let hold = watch.hold();
-        watch.save(D);
-        suspend(&mut watch.index);
-        if released {
-            hold.release();
-        } else {
-            drop(hold);
-        }
-        watch.runs.assert_none_started();
-        // The next execution session has a new generation without the hold.
-        watch.open(D);
-        watch.save(D);
-        watch.run_test(D);
         watch.runs.assert_none_started();
     }
 }
