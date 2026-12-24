@@ -16,9 +16,9 @@ const EXTENSION: &str = "toppoun.atc-debugger";
 /// Installs the extension together with the atc of the same checkout, in the root of a copy of the
 /// atc-rs repository (`tools/debugger-check/install.py`).
 #[cfg(windows)]
-const INSTALL: &str = r"python -B tools\debugger-check\install.py";
+pub(crate) const INSTALL: &str = r"python -B tools\debugger-check\install.py";
 #[cfg(not(windows))]
-const INSTALL: &str = "python3 -B tools/debugger-check/install.py";
+pub(crate) const INSTALL: &str = "python3 -B tools/debugger-check/install.py";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum EditorUnavailable {

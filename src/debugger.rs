@@ -57,7 +57,10 @@ pub(crate) use wording::UNAVAILABLE;
 #[cfg(any(target_os = "macos", windows))]
 #[allow(unused_imports)]
 pub(crate) use {
+    editor::{EditorUnavailable, INSTALL as INSTALL_EDITOR_EXTENSION},
     output::{OutputChunk, StreamState},
     owner::{EndHandle, Wake, read_source},
-    types::{DebugCase, EndKind, Phase, RunEnd, RunStatus, SessionSnapshot, SourceContent},
+    types::{
+        DebugCase, EndKind, NOT_COMPILED, Phase, RunEnd, RunStatus, SessionSnapshot, SourceContent,
+    },
 };

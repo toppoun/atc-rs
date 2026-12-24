@@ -7,7 +7,7 @@ use std::time::Duration;
 use super::ToolPaths;
 use crate::config::RunnerConfig;
 use crate::debugger::store::SessionDir;
-use crate::debugger::types::DebuggerError;
+use crate::debugger::types::{DebuggerError, NOT_COMPILED};
 use crate::runner::{self, ExecutionOutcome};
 
 /// The program in the session's `program` directory. The launch configurations of the editor
@@ -103,7 +103,7 @@ pub(super) fn build(
     match result.outcome {
         ExecutionOutcome::Exited(status) if status.success() => {}
         ExecutionOutcome::Exited(_) => {
-            return failed("the source could not be compiled".into(), result.stderr);
+            return failed(NOT_COMPILED.into(), result.stderr);
         }
         ExecutionOutcome::TimedOut => {
             return failed(

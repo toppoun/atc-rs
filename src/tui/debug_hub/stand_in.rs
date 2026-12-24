@@ -12,8 +12,8 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use super::{DebugHub, DebugService, DebugSession, Outcome, Target};
 use crate::config::RunnerConfig;
 use crate::debugger::{
-    Completion, DebugCase, DebugTarget, EndKind, EndReason, Event, Reclaim, SourceContent,
-    StartRequest,
+    Completion, DebugCase, DebugTarget, DebuggerError, EndKind, EndReason, Event,
+    ExecutionGeneration, OutputChunk, Reclaim, SourceContent, StartRequest, Stream, StreamState,
 };
 use crate::model::Problem;
 use crate::source_name::SourceName;
@@ -72,6 +72,10 @@ pub(crate) struct StandInSession {
     pub(crate) request: StartRequest,
     events: RefCell<VecDeque<Event>>,
     case: RefCell<Option<Arc<DebugCase>>>,
+    /// What each run wrote. Only a run that was let start has an entry.
+    written: RefCell<Vec<(ExecutionGeneration, [Written; 2])>>,
+    /// How often some of it was copied.
+    pub(crate) copies: Cell<usize>,
     reclaims: Cell<bool>,
     pub(crate) ends: Cell<usize>,
     pub(crate) forces: Cell<usize>,
@@ -79,6 +83,13 @@ pub(crate) struct StandInSession {
     completed: Cell<bool>,
     pub(crate) dropped: Cell<bool>,
     over: Rc<Cell<bool>>,
+}
+
+#[derive(Default)]
+struct Written {
+    bytes: Vec<u8>,
+    dropped: u64,
+    ended: bool,
 }
 
 impl StandIn {
@@ -157,6 +168,8 @@ impl DebugService for Service {
             request,
             events: RefCell::default(),
             case: RefCell::default(),
+            written: RefCell::default(),
+            copies: Cell::default(),
             reclaims: Cell::default(),
             ends: Cell::default(),
             forces: Cell::default(),
@@ -200,6 +213,33 @@ impl DebugSession for Handle {
         self.0.case.borrow().clone()
     }
 
+    fn output(
+        &self,
+        generation: ExecutionGeneration,
+        stream: Stream,
+        offset: usize,
+        max: usize,
+    ) -> Option<OutputChunk> {
+        let written = self.0.written.borrow();
+        let (_, streams) = written.iter().find(|(it, _)| *it == generation)?;
+        let written = &streams[stream as usize];
+        let start = offset.min(written.bytes.len());
+        let end = start.saturating_add(max).min(written.bytes.len());
+        if end > start {
+            self.0.copies.update(|count| count + 1);
+        }
+        Some(OutputChunk {
+            bytes: written.bytes[start..end].to_vec(),
+            next: end,
+            state: if written.ended {
+                StreamState::Ended
+            } else {
+                StreamState::Connected
+            },
+            dropped: written.dropped,
+        })
+    }
+
     fn end(&self) {
         self.0.ends.update(|count| count + 1);
     }
@@ -221,7 +261,37 @@ impl Drop for Handle {
 
 impl StandInSession {
     pub(crate) fn add(&self, event: Event) {
+        if let Event::Launching { generation } = event {
+            let mut written = self.written.borrow_mut();
+            written.push((generation, Default::default()));
+        }
         self.events.borrow_mut().push_back(event);
+    }
+
+    /// The last run writes `bytes`.
+    #[track_caller]
+    pub(crate) fn write(&self, stream: Stream, bytes: impl AsRef<[u8]>) {
+        self.with_last(stream, |it| it.bytes.extend_from_slice(bytes.as_ref()));
+    }
+
+    /// `count` more bytes of it were not kept.
+    #[track_caller]
+    pub(crate) fn drop_output(&self, stream: Stream, count: u64) {
+        self.with_last(stream, |it| it.dropped += count);
+    }
+
+    /// The last run closes both streams.
+    #[track_caller]
+    pub(crate) fn close_output(&self) {
+        for stream in [Stream::Stdout, Stream::Stderr] {
+            self.with_last(stream, |it| it.ended = true);
+        }
+    }
+
+    #[track_caller]
+    fn with_last(&self, stream: Stream, change: impl FnOnce(&mut Written)) {
+        let mut written = self.written.borrow_mut();
+        change(&mut written.last_mut().expect("a run").1[stream as usize]);
     }
 
     pub(crate) fn pending(&self) -> usize {
@@ -232,7 +302,7 @@ impl StandInSession {
     pub(crate) fn publish(&self, content: &str) {
         *self.case.borrow_mut() = Some(Arc::new(DebugCase {
             input: format!("input {}", self.request.sample),
-            expected: String::new(),
+            expected: format!("expected {}", self.request.sample),
             source: PathBuf::new(),
             source_sha256: content.into(),
         }));
@@ -255,11 +325,21 @@ impl StandInSession {
     /// Like the real one, a session that was published tells [`Event::Reclaiming`] before, and one
     /// that was not does not (E6 and E7 of DBG2_DESIGN.md).
     pub(crate) fn complete_with(&self, kind: EndKind, reclaim: Reclaim) {
+        self.complete_for(EndReason::Finished, kind, reclaim);
+    }
+
+    /// Nothing of it was started, for this reason.
+    pub(crate) fn fail(&self, reason: DebuggerError) {
+        let reason = EndReason::NotPrepared(reason);
+        self.complete_for(reason, EndKind::StartFailed, Reclaim::Reclaimed);
+    }
+
+    pub(crate) fn complete_for(&self, reason: EndReason, kind: EndKind, reclaim: Reclaim) {
         if self.case.borrow().is_some() && !self.reclaims.get() {
             self.reclaim();
         }
         self.add(Event::Completed(Completion {
-            reason: EndReason::Finished,
+            reason,
             kind,
             reclaim,
         }));
@@ -297,7 +377,7 @@ impl DebugHub {
             (None, None, Some(result)) => {
                 let outcome = match &result.outcome {
                     Outcome::Ended { completion, .. } => format!("{:?}", completion.kind),
-                    Outcome::NotStarted(reason) => reason.clone(),
+                    Outcome::NotStarted(reason) => reason.to_string(),
                     Outcome::GenerationEnded => "generation ended".into(),
                 };
                 format!("result {}: {outcome}", name(&result.subject))

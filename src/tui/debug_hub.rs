@@ -35,8 +35,8 @@ use std::time::{Duration, Instant};
 
 use super::message::{DebugHolds, RunScope, RunTarget};
 use crate::debugger::{
-    self, Completion, DebugCase, EndKind, Event, PrepareStep, Reclaim, SessionHandle,
-    SessionSnapshot, SourceContent, StartRequest,
+    self, Completion, DebugCase, EndKind, Event, ExecutionGeneration, OutputChunk, PrepareStep,
+    Reclaim, SessionHandle, SessionSnapshot, SourceContent, StartRequest, Stream,
 };
 use crate::source_name::SourceName;
 
@@ -76,6 +76,14 @@ pub(crate) trait DebugSession {
     /// The next event, without waiting.
     fn next_event(&self) -> Option<Event>;
     fn case(&self) -> Option<Arc<DebugCase>>;
+    /// A copy of at most `max` bytes of what a run wrote, from `offset`. `None` if it is not kept.
+    fn output(
+        &self,
+        generation: ExecutionGeneration,
+        stream: Stream,
+        offset: usize,
+        max: usize,
+    ) -> Option<OutputChunk>;
     fn end(&self);
     fn force(&self);
 }
@@ -100,6 +108,16 @@ impl DebugSession for SessionHandle {
 
     fn case(&self) -> Option<Arc<DebugCase>> {
         SessionHandle::case(self)
+    }
+
+    fn output(
+        &self,
+        generation: ExecutionGeneration,
+        stream: Stream,
+        offset: usize,
+        max: usize,
+    ) -> Option<OutputChunk> {
+        SessionHandle::output(self, generation, stream, offset, max)
     }
 
     fn end(&self) {
@@ -183,9 +201,50 @@ impl Subject {
     }
 }
 
+/// One run of a debugged program. No other run of any session has the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RunKey {
+    session: u64,
+    generation: ExecutionGeneration,
+}
+
+/// A session with what its events told that it does not keep itself. A result keeps it.
+pub(crate) struct Followed {
+    /// Counts the sessions of the hub.
+    number: u64,
+    session: Box<dyn DebugSession>,
+    notes: Vec<Arc<str>>,
+    /// The last run that was let start, which may still wait for the debugger.
+    launched: Option<ExecutionGeneration>,
+}
+
+impl Followed {
+    /// The input and the expected output, once they are fixed.
+    pub(crate) fn case(&self) -> Option<Arc<DebugCase>> {
+        self.session.case()
+    }
+
+    /// What the preparation noticed.
+    pub(crate) fn notes(&self) -> &[Arc<str>] {
+        &self.notes
+    }
+
+    pub(crate) fn run(&self) -> Option<RunKey> {
+        self.launched.map(|generation| RunKey {
+            session: self.number,
+            generation,
+        })
+    }
+
+    /// See [`DebugSession::output`]: that of [`Self::run`].
+    pub(crate) fn output(&self, stream: Stream, offset: usize, max: usize) -> Option<OutputChunk> {
+        self.session.output(self.launched?, stream, offset, max)
+    }
+}
+
 struct Active {
     subject: Subject,
-    session: Box<dyn DebugSession>,
+    followed: Followed,
     /// What the events that were taken tell.
     snapshot: SessionSnapshot,
     /// Once atc asked for the end.
@@ -212,13 +271,11 @@ struct DebugResult {
 enum Outcome {
     /// The session keeps the input, the expected output, and the output of its runs.
     Ended {
-        // C1 shows what it keeps.
-        #[allow(dead_code)]
-        session: Box<dyn DebugSession>,
-        completion: Completion,
+        followed: Followed,
+        completion: Arc<Completion>,
     },
     /// The session could not even be started, with the reason.
-    NotStarted(String),
+    NotStarted(Arc<str>),
     GenerationEnded,
 }
 
@@ -228,16 +285,17 @@ pub(crate) struct Current<'a> {
     /// The last look at its source after a save did not tell what is in it.
     pub(crate) unverified: bool,
     pub(crate) state: CurrentState<'a>,
+    /// Its session, if there is or was one. That of an earlier target never comes with this one.
+    pub(crate) followed: Option<&'a Followed>,
 }
 
 pub(crate) enum CurrentState<'a> {
     /// It starts when what is before it is over.
     Next,
     Running(&'a SessionSnapshot),
-    Ended(&'a Completion),
+    Ended(&'a Arc<Completion>),
     /// Not even a session was started, for this reason.
-    #[allow(dead_code)] // The details do not show it yet.
-    NotStarted(&'a str),
+    NotStarted(&'a Arc<str>),
     GenerationEnded,
 }
 
@@ -319,6 +377,8 @@ pub(crate) struct DebugHub {
     check: Option<Check>,
     /// At most one for each source, also when a check is over: one that hangs keeps its thread.
     reads: HashMap<PathBuf, Read>,
+    /// How many sessions were started.
+    sessions: u64,
 }
 
 impl Default for DebugHub {
@@ -338,6 +398,7 @@ impl DebugHub {
             warnings: Vec::new(),
             check: None,
             reads: HashMap::new(),
+            sessions: 0,
         }
     }
 
@@ -359,23 +420,28 @@ impl DebugHub {
 
     /// [`Self::target`] with what is known about it.
     pub(crate) fn current(&self) -> Option<Current<'_>> {
-        let (subject, state) = if let Some(next) = &self.next {
-            (next, CurrentState::Next)
+        let (subject, state, followed) = if let Some(next) = &self.next {
+            (next, CurrentState::Next, None)
         } else if let Some(active) = self.running() {
-            (&active.subject, CurrentState::Running(&active.snapshot))
+            let state = CurrentState::Running(&active.snapshot);
+            (&active.subject, state, Some(&active.followed))
         } else {
             let result = self.result.as_ref()?;
-            let state = match &result.outcome {
-                Outcome::Ended { completion, .. } => CurrentState::Ended(completion),
-                Outcome::NotStarted(reason) => CurrentState::NotStarted(reason),
-                Outcome::GenerationEnded => CurrentState::GenerationEnded,
+            let (state, followed) = match &result.outcome {
+                Outcome::Ended {
+                    followed,
+                    completion,
+                } => (CurrentState::Ended(completion), Some(followed)),
+                Outcome::NotStarted(reason) => (CurrentState::NotStarted(reason), None),
+                Outcome::GenerationEnded => (CurrentState::GenerationEnded, None),
             };
-            (&result.subject, state)
+            (&result.subject, state, followed)
         };
         Some(Current {
             target: &subject.target,
             unverified: subject.unverified,
             state,
+            followed,
         })
     }
 
@@ -489,7 +555,7 @@ impl DebugHub {
             && !ending.forced
         {
             ending.forced = true;
-            active.session.force();
+            active.followed.session.force();
         }
     }
 
@@ -499,7 +565,9 @@ impl DebugHub {
         self.notice_ended_generations();
         // Before the comparison: what already happened to the session decides what a request means.
         for _ in 0..EVENTS_PER_POLL {
-            let Some(event) = (self.session.as_ref()).and_then(|it| it.session.next_event()) else {
+            let Some(event) =
+                (self.session.as_ref()).and_then(|it| it.followed.session.next_event())
+            else {
                 break;
             };
             self.apply(event, now);
@@ -565,7 +633,7 @@ impl DebugHub {
                 leaves,
                 forced: false,
             });
-            active.session.end();
+            active.followed.session.end();
         }
     }
 
@@ -595,9 +663,15 @@ impl DebugHub {
         }
         match self.service.start(subject.target.request.clone()) {
             Ok(session) => {
+                self.sessions += 1;
                 self.session = Some(Active {
                     subject,
-                    session,
+                    followed: Followed {
+                        number: self.sessions,
+                        session,
+                        notes: Vec::new(),
+                        launched: None,
+                    },
                     snapshot: SessionSnapshot::default(),
                     ending: None,
                     reclaiming: false,
@@ -606,7 +680,7 @@ impl DebugHub {
             Err(error) => {
                 self.result = Some(DebugResult {
                     subject,
-                    outcome: Outcome::NotStarted(error.to_string()),
+                    outcome: Outcome::NotStarted(error.to_string().into()),
                 });
             }
         }
@@ -640,6 +714,11 @@ impl DebugHub {
     fn apply(&mut self, event: Event, now: Instant) {
         if let Some(active) = &mut self.session {
             active.snapshot.apply(&event);
+            match &event {
+                Event::Note(note) => active.followed.notes.push(note.as_str().into()),
+                Event::Launching { generation } => active.followed.launched = Some(*generation),
+                _ => {}
+            }
         }
         match event {
             // What was left of earlier sessions was settled right before. One that no later session
@@ -676,7 +755,7 @@ impl DebugHub {
     fn completed(&mut self, completion: Completion) {
         let Some(Active {
             subject,
-            session,
+            followed,
             ending,
             ..
         }) = self.session.take()
@@ -694,8 +773,8 @@ impl DebugHub {
             None => is_result(completion.kind).then_some(DebugResult {
                 subject,
                 outcome: Outcome::Ended {
-                    session,
-                    completion,
+                    followed,
+                    completion: completion.into(),
                 },
             }),
         };
@@ -718,7 +797,7 @@ impl DebugHub {
         else {
             return;
         };
-        let Some(case) = active.session.case() else {
+        let Some(case) = active.followed.case() else {
             return;
         };
         match &active.subject.baseline {

@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::debug_view::{DebugView, SampleId};
+use super::debug_hub::DebugHub;
+#[cfg(any(target_os = "macos", windows))]
+use super::debug_output::DebugOutput;
+use super::debug_view::{DebugDetail, DebugView, SampleId};
 use super::detail::DetailSectionKind;
 use super::message::{
     RunGeneration, RunId, RunKind, RunRequest, RunTarget, StressEvent, TestEvent,
@@ -854,6 +857,12 @@ pub struct WatchApp {
 
     /// What was last seen of the debugging, for the screen only.
     debug_view: DebugView,
+    #[cfg(any(target_os = "macos", windows))]
+    debug_output: DebugOutput,
+    /// Whether the details were those of what is debugged when they were drawn last.
+    shows_debug_detail: bool,
+    /// See [`Self::take_entered`].
+    entered: bool,
     /// Why a request to debug was refused. The next key takes it away.
     pub(super) debug_notice: Option<String>,
 }
@@ -1443,6 +1452,10 @@ impl WatchApp {
             detail_folds: DetailFoldState::default(),
             pending_user_input_runs: VecDeque::new(),
             debug_view: DebugView::default(),
+            #[cfg(any(target_os = "macos", windows))]
+            debug_output: DebugOutput::default(),
+            shows_debug_detail: false,
+            entered: true,
             debug_notice: None,
         })
     }
@@ -1459,17 +1472,100 @@ impl WatchApp {
         &self.debug_view
     }
 
-    /// Returns whether the screen changes.
+    /// Call it right before each drawing, after the last change of the selection. Returns whether
+    /// the screen changes.
     pub(super) fn set_debug_view(&mut self, view: DebugView) -> bool {
-        if self.debug_view == view {
+        let changed = self.debug_view != view;
+        if changed {
+            let queued = self.selected_run_waits_for_debugging();
+            let same_target = self.debug_view.has_target_of(&view);
+            self.debug_view = view;
+            if self.selected_run_waits_for_debugging() != queued
+                || self.shows_debug_detail && !same_target
+            {
+                self.invalidate_detail();
+            }
+        }
+        let shows_debug_detail = self.is_on_debug_target();
+        if self.shows_debug_detail == shows_debug_detail {
+            return changed;
+        }
+        // Other details take the place of these, with the same sections.
+        self.shows_debug_detail = shows_debug_detail;
+        self.reset_detail_folds();
+        self.reset_detail_scroll();
+        self.invalidate_detail();
+        true
+    }
+
+    /// Call it after [`Self::set_debug_view`]. While `later`, the output that is shown stays as it
+    /// is. Returns whether the screen changes.
+    #[cfg(any(target_os = "macos", windows))]
+    pub(super) fn read_debug_output(&mut self, hub: &DebugHub, now: Instant, later: bool) -> bool {
+        if !self.shows_debug_detail {
             return false;
         }
-        let queued = self.selected_run_waits_for_debugging();
-        self.debug_view = view;
-        if self.selected_run_waits_for_debugging() != queued {
+        let followed = hub.current().and_then(|current| current.followed);
+        let changed = self.debug_output.update(followed, now, later);
+        if changed {
             self.invalidate_detail();
         }
+        changed
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    pub(super) fn read_debug_output(&mut self, _: &DebugHub, _: Instant, _: bool) -> bool {
+        false
+    }
+
+    /// What the details show in the place of the normal test, on the sample that is debugged.
+    pub(super) fn debug_detail(&self) -> Option<DebugDetail<'_>> {
+        self.is_on_debug_target()
+            .then(|| self.debug_view.detail())
+            .flatten()
+    }
+
+    /// What the run of [`Self::debug_detail`] wrote to stdout and stderr.
+    #[cfg(any(target_os = "macos", windows))]
+    pub(super) fn debug_output(&self) -> Option<(&str, &str)> {
+        self.debug_output.of(self.debug_view.run()?)
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    pub(super) fn debug_output(&self) -> Option<(&str, &str)> {
+        None
+    }
+
+    /// Selects the official sample `number` of the problem that is shown, unless its Stress is.
+    pub(super) fn select_sample(&mut self, number: usize) -> bool {
+        let Some(problem) = self.current_problem() else {
+            return false;
+        };
+        let selection = CaseSelection::Test(number.wrapping_sub(1));
+        if !(1..=problem.sample_cases).contains(&number)
+            || problem.detail_mode != DetailMode::Samples
+            || self.case_selection == Some(selection)
+        {
+            return false;
+        }
+        self.disarm_user_input_delete();
+        let previous = self.displayed_detail_case();
+        self.case_selection = Some(selection);
+        self.reset_folds_if_displayed_case_changed(previous);
+        self.reset_detail_scroll();
+        self.invalidate_detail();
         true
+    }
+
+    /// Whether a problem or a source was selected since the last call, other than by a save. At
+    /// first one was.
+    pub(super) fn take_entered(&mut self) -> bool {
+        std::mem::take(&mut self.entered)
+    }
+
+    /// The source of `problem` that was used last in this generation of its contest.
+    pub(super) fn last_source(&self, problem: usize) -> Option<SourceName> {
+        self.problems.get(problem)?.user_input_start_gate.source()
     }
 
     /// Whether the sample run of `problem` waits until the debugging of its source is over.
@@ -2440,6 +2536,7 @@ impl WatchApp {
         }
 
         self.disarm_user_input_delete();
+        self.entered = true;
         let previous_detail_case = self.displayed_detail_case();
         self.selected_problem = index;
         self.case_selection = self.problems[index].first_case_selection();
@@ -2542,6 +2639,7 @@ impl WatchApp {
 
     /// Opening `source` selects it without running it.
     pub fn source_opened(&mut self, problem: usize, source: SourceState) -> bool {
+        self.entered = true;
         self.set_source(problem, source, false)
     }
 

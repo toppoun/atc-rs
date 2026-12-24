@@ -652,6 +652,10 @@ pub(crate) enum DebuggerError {
     },
 }
 
+/// The message of a [`DebuggerError::Build`] whose output is what the compiler has against the
+/// source.
+pub(crate) const NOT_COMPILED: &str = "the source could not be compiled";
+
 impl fmt::Display for DebuggerError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

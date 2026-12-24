@@ -6,6 +6,8 @@ pub(crate) mod debug_hub;
 #[path = "debug_hub/unavailable.rs"]
 pub(crate) mod debug_hub;
 mod debug_keys;
+#[cfg(any(target_os = "macos", windows))]
+mod debug_output;
 pub(crate) mod debug_view;
 #[cfg(debug_assertions)]
 pub(crate) mod demo;
@@ -2757,6 +2759,7 @@ impl SavedViewFrontend {
         app.saved_view_enabled = true;
         if let Some(source) = self.initial_source.take() {
             app.select_saved_source(source, destination);
+            app.take_entered();
         }
     }
 }
@@ -2972,6 +2975,11 @@ struct DetailScrollbarDragState {
 impl DetailScrollbarDragState {
     fn cancel(&mut self) {
         self.active = None;
+    }
+
+    /// Whether the scrollbar is dragged, or a section folds or unfolds.
+    fn is_moving(&self) -> bool {
+        self.active.is_some() || self.fold_animation.is_some()
     }
 
     fn clear_hover(&mut self) {
@@ -3774,8 +3782,13 @@ where
         }
 
         if let Some(debug) = &debug {
-            let view = debug_view::DebugView::of(&debug.borrow(), app.contest_id());
-            dirty |= app.set_debug_view(view);
+            dirty |= show_debugging(
+                &mut app,
+                &debug.borrow(),
+                current_destination,
+                &detail_scrollbar_drag,
+                Instant::now(),
+            );
         }
 
         if dirty {
@@ -4855,6 +4868,22 @@ fn handle_key_event_after_delete_disarm(
     };
     sync_user_inputs_on_problem_entry(app, previous_problem, input.terminal.current_destination);
     Ok(changed)
+}
+
+/// What the screen shows of the debugging from now on. Right before each drawing, after everything
+/// that changes the selection. Returns whether the screen changes.
+fn show_debugging(
+    app: &mut WatchApp,
+    hub: &debug_hub::DebugHub,
+    destination: &Path,
+    moving: &DetailScrollbarDragState,
+    now: Instant,
+) -> bool {
+    let mut changed = app.take_entered() && debug_keys::select_target(hub, app, destination);
+    changed |= app.set_debug_view(debug_view::DebugView::of(hub, app.contest_id()));
+    // A section that folds and a scrollbar that is dragged are given up with every change of the
+    // details.
+    changed | app.read_debug_output(hub, now, moving.is_moving())
 }
 
 fn sync_user_inputs_on_problem_entry(

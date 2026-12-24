@@ -5,6 +5,7 @@ use super::app::{
     CaseVerdict, DetailFoldState, DetailMode, ProblemState, RunPhase, StressPhase,
     StressSetupState, UserInputEditTarget, UserInputSelection, WatchApp,
 };
+use super::debug_view::DebugDetail;
 
 // Byte position in the virtual concatenation of all detail segments. Segment
 // boundaries contribute no bytes and are not logical-line boundaries.
@@ -226,9 +227,55 @@ impl<'a> DetailDocument<'a> {
     }
 
     fn push_problem_detail(&mut self, app: &'a WatchApp, problem: &'a ProblemState) {
+        if let Some(detail) = app.debug_detail() {
+            self.push_debug_detail(app, problem, detail);
+            return;
+        }
         match problem.detail_mode {
             DetailMode::Samples => self.push_sample_run_detail(app, problem),
             DetailMode::Stress => self.push_stress_detail(app, problem),
+        }
+    }
+
+    /// The sample that is debugged, instead of its normal test.
+    fn push_debug_detail(
+        &mut self,
+        app: &'a WatchApp,
+        problem: &'a ProblemState,
+        detail: DebugDetail<'a>,
+    ) {
+        let number = app.selected_test_case().map_or(0, |index| index + 1);
+        self.push_owned(format!(
+            "debug sample {number} / {}   {}\nr Re-debug   Esc {}",
+            problem.sample_cases,
+            detail.state,
+            if detail.over { "Close" } else { "Stop" }
+        ));
+        if detail.unverified {
+            self.push_static("\n(source not checked)");
+        }
+        for note in detail.notes {
+            self.push_static("\n");
+            self.push_shared_slice(note);
+        }
+        if let Some(reason) = detail.reason {
+            self.push_owned(format!("\n\n{reason}"));
+        }
+        if let Some(output) = detail.compiler_output {
+            self.push_static("\n\ncompiler output\n");
+            self.push_shared_slice(output);
+        }
+        let mut sections = Vec::new();
+        if let Some((input, expected)) = detail.case {
+            sections.push((DetailSectionKind::Input, "Input", input));
+            sections.push((DetailSectionKind::Expected, "Expected", expected));
+        }
+        if let Some((stdout, stderr)) = app.debug_output() {
+            sections.push((DetailSectionKind::Actual, "Stdout", stdout));
+            sections.push((DetailSectionKind::Stderr, "Stderr", stderr));
+        }
+        for (kind, label, content) in sections {
+            self.push_semantic_slice_section(kind, label, content, app.detail_fold_state());
         }
     }
 

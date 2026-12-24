@@ -8,8 +8,9 @@ use crate::tui::app::CaseSelection;
 use crate::tui::debug_hub::DebugHub;
 use crate::tui::debug_hub::stand_in::{StandIn, StandInSession, task_id};
 use crate::tui::debug_keys::{DebugInput, HeldKeys};
-use crate::tui::debug_view::DebugView;
 use crate::tui::message::TestEvent;
+
+mod details;
 
 /// Long enough between two presses of a key.
 const GAP: Duration = Duration::from_millis(700);
@@ -123,7 +124,8 @@ impl Watch {
         let (world, hub) = StandIn::new();
         let hub = RefCell::new(hub);
         let destination = tempfile::tempdir().unwrap();
-        let (contest, generation, app) = Self::open(&hub, CONTEST, false);
+        let generation = Self::generation(&hub, CONTEST);
+        let (contest, app) = Self::open(&generation, false);
         let (run_tx, run_rx) = mpsc::channel();
         let mut watch = Self {
             world,
@@ -159,11 +161,15 @@ impl Watch {
         watch
     }
 
-    /// With `more`, D has a saved Stress case and a User Input as well.
-    fn open(hub: &RefCell<DebugHub>, id: &str, more: bool) -> (Contest, RunGeneration, WatchApp) {
-        let contest = contest(id);
+    fn generation(hub: &RefCell<DebugHub>, id: &str) -> RunGeneration {
         let generation = RunGeneration::new(id);
         hub.borrow().holds().registered(&generation);
+        generation
+    }
+
+    /// With `more`, D has a saved Stress case and a User Input as well.
+    fn open(generation: &RunGeneration, more: bool) -> (Contest, WatchApp) {
+        let contest = contest(generation.scope().contest_id());
         let app = WatchApp::new_with_run_generation(
             &contest,
             generation.clone(),
@@ -191,12 +197,18 @@ impl Watch {
                 .collect(),
         )
         .unwrap();
-        (contest, generation, app)
+        (contest, app)
     }
 
     /// The view of `id` takes the place of this one, as after a switch or a Refresh.
     fn reopen(&mut self, id: &str) {
-        (self.contest, self.generation, self.app) = Self::open(&self.hub, id, false);
+        self.generation = Self::generation(&self.hub, id);
+        (self.contest, self.app) = Self::open(&self.generation, false);
+    }
+
+    /// As after a switch to another contest and back, which keeps the runs.
+    fn come_back(&mut self, more: bool) {
+        (self.contest, self.app) = Self::open(&self.generation, more);
     }
 
     fn select(&mut self, problem: usize, source: &str, sample: usize) {
@@ -205,9 +217,8 @@ impl Watch {
         let path = self.destination.path().join(source);
         let source = SourceState::new(path, name).unwrap();
         self.app.source_opened(problem, source);
-        for _ in 1..sample {
-            self.app.next_case();
-        }
+        self.look();
+        self.app.select_sample(sample);
     }
 
     /// `D #2` is debugged, and its program runs.
@@ -278,8 +289,13 @@ impl Watch {
     }
 
     fn look(&mut self) -> bool {
-        let view = DebugView::of(&self.hub.borrow(), self.app.contest_id());
-        self.app.set_debug_view(view)
+        super::super::show_debugging(
+            &mut self.app,
+            &self.hub.borrow(),
+            self.destination.path(),
+            &self.drag,
+            self.now,
+        )
     }
 
     /// A key, long after everything before it.
@@ -288,7 +304,8 @@ impl Watch {
         self.input([code])
     }
 
-    /// Keys that come together, without a drawing between them.
+    /// Keys that come together. As in the loop, only one that changes the details is followed by a
+    /// drawing.
     fn input(&mut self, codes: impl IntoIterator<Item = KeyCode>) -> bool {
         self.events(
             codes
@@ -353,6 +370,9 @@ impl Watch {
                 },
             )
             .unwrap();
+            if !events.is_empty() {
+                self.look();
+            }
         }
         changed
     }
@@ -676,7 +696,7 @@ fn what_cannot_be_debugged_is_refused_with_the_reason() {
     for (prepare, reason) in cases {
         for debugged in [false, true] {
             let mut watch = Watch::new();
-            (watch.contest, watch.generation, watch.app) = Watch::open(&watch.hub, CONTEST, true);
+            watch.come_back(true);
             if debugged {
                 watch.select(E, "E.cpp", 1);
                 watch.press(char('D'));
@@ -889,7 +909,7 @@ fn keys_for_something_else_do_nothing_to_the_debugging() {
 fn a_key_that_withdraws_a_deletion_does_nothing_else() {
     for code in [char('D'), char('r'), KeyCode::Escape] {
         let mut watch = Watch::new();
-        (watch.contest, watch.generation, watch.app) = Watch::open(&watch.hub, CONTEST, true);
+        watch.come_back(true);
         watch.select(D, "D.cpp", 2);
         watch.press(char('D'));
         watch.turn();

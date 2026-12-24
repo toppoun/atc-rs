@@ -4,12 +4,19 @@
 //! what they do is decided by the hub itself (`debug_keys`), because several of them can come before
 //! the next drawing.
 
+use std::borrow::Cow;
+
 use super::app::{CaseSelection, DetailMode, ProblemState, WatchApp};
 use super::debug_hub::{DebugHub, Target};
 #[cfg(any(target_os = "macos", windows))]
 use {
-    super::debug_hub::CurrentState,
-    crate::debugger::{Completion, EndKind, Phase, PrepareStep, SessionSnapshot},
+    super::debug_hub::{Current, CurrentState, Followed, RunKey},
+    crate::debugger::{
+        Completion, DebugCase, DebuggerError, EditorUnavailable, EndKind, EndReason, NOT_COMPILED,
+        Phase, PrepareStep, SessionSnapshot,
+    },
+    std::fmt::Write,
+    std::sync::Arc,
 };
 
 /// Shown while [`DebugView::warning`]. The terminal gets the whole explanation after the end of atc.
@@ -100,6 +107,41 @@ struct TargetView {
     /// Only its result is left.
     over: bool,
     unverified: bool,
+    #[cfg(any(target_os = "macos", windows))]
+    kept: Kept,
+}
+
+/// What the details are made from when they are drawn. It is shared with the hub, so comparing it
+/// with what was there before costs little.
+#[cfg(any(target_os = "macos", windows))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Kept {
+    notes: Vec<Arc<str>>,
+    case: Option<Arc<DebugCase>>,
+    run: Option<RunKey>,
+    outcome: Option<Outcome>,
+}
+
+#[cfg(any(target_os = "macos", windows))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Outcome {
+    Ended(Arc<Completion>),
+    NotStarted(Arc<str>),
+    GenerationEnded,
+}
+
+/// What the details of the target tell, in their order.
+pub(super) struct DebugDetail<'a> {
+    pub(super) state: Cow<'static, str>,
+    /// Only the result is left.
+    pub(super) over: bool,
+    pub(super) unverified: bool,
+    pub(super) notes: Vec<&'a str>,
+    /// Why it ended, if that is not clear from the state.
+    pub(super) reason: Option<String>,
+    pub(super) compiler_output: Option<&'a str>,
+    /// The input and the expected output that the program gets. Not before they are fixed.
+    pub(super) case: Option<(&'a str, &'a str)>,
 }
 
 impl DebugView {
@@ -115,6 +157,7 @@ impl DebugView {
                 tone,
                 over,
                 unverified: current.unverified,
+                kept: Kept::of(&current),
             }
         });
         let held = hub.holds().held_source();
@@ -150,6 +193,27 @@ impl DebugView {
             .map(|sample| sample.number)
     }
 
+    #[cfg(any(target_os = "macos", windows))]
+    pub(super) fn detail(&self) -> Option<DebugDetail<'_>> {
+        self.target.as_ref().map(TargetView::detail)
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    pub(super) fn detail(&self) -> Option<DebugDetail<'_>> {
+        None
+    }
+
+    /// The run whose output belongs to [`Self::detail`].
+    #[cfg(any(target_os = "macos", windows))]
+    pub(super) fn run(&self) -> Option<RunKey> {
+        self.target.as_ref()?.kept.run
+    }
+
+    /// Whether the details of the target are the same as in `other`.
+    pub(super) fn has_target_of(&self, other: &Self) -> bool {
+        self.target == other.target
+    }
+
     /// Whether the normal tests of `source` wait until its debugging is over.
     pub(super) fn holds_tests_of(&self, task_id: &str, source: &str) -> bool {
         self.held
@@ -182,6 +246,132 @@ impl DebugView {
             tone: target.tone,
         });
         stopping.into_iter().chain(target).collect()
+    }
+}
+
+#[cfg(any(target_os = "macos", windows))]
+impl Kept {
+    fn of(current: &Current<'_>) -> Self {
+        let followed = current.followed;
+        Self {
+            notes: followed.map(|it| it.notes().to_vec()).unwrap_or_default(),
+            case: followed.and_then(Followed::case),
+            run: followed.and_then(Followed::run),
+            outcome: match &current.state {
+                CurrentState::Next | CurrentState::Running(_) => None,
+                CurrentState::Ended(completion) => Some(Outcome::Ended((*completion).clone())),
+                CurrentState::NotStarted(reason) => Some(Outcome::NotStarted((*reason).clone())),
+                CurrentState::GenerationEnded => Some(Outcome::GenerationEnded),
+            },
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", windows))]
+impl TargetView {
+    fn detail(&self) -> DebugDetail<'_> {
+        let (state, reason, compiler_output) = match &self.kept.outcome {
+            None => (self.state.into(), None, None),
+            Some(Outcome::Ended(completion)) => self.ended_detail(completion),
+            Some(Outcome::NotStarted(reason)) => {
+                (self.state.into(), Some(reason.to_string()), None)
+            }
+            Some(Outcome::GenerationEnded) => (
+                self.state.into(),
+                Some(super::debug_hub::GenerationEnded.to_string()),
+                None,
+            ),
+        };
+        DebugDetail {
+            state,
+            over: self.over,
+            unverified: self.unverified,
+            notes: self.kept.notes.iter().map(|note| &**note).collect(),
+            reason,
+            compiler_output,
+            case: (self.kept.case.as_ref())
+                .map(|case| (case.input.as_str(), case.expected.as_str())),
+        }
+    }
+
+    fn ended_detail<'a>(
+        &self,
+        completion: &'a Completion,
+    ) -> (Cow<'static, str>, Option<String>, Option<&'a str>) {
+        if let EndReason::NotPrepared(DebuggerError::Build { message, output }) = &completion.reason
+        {
+            let output = Some(output.trim_end()).filter(|output| !output.is_empty());
+            return match message.as_str() {
+                NOT_COMPILED if output.is_some() => ("Compile Error".into(), None, output),
+                NOT_COMPILED => ("Compile Error".into(), Some(message.clone()), None),
+                _ => (self.state.into(), Some(for_the_watch(message)), output),
+            };
+        }
+        let reason = Some(reason(&completion.reason));
+        match completion.kind {
+            EndKind::Finished => ("Exited (exit code 0)".into(), None, None),
+            EndKind::RuntimeError { exit_code } => {
+                let state = format!("Runtime Error (exit code {exit_code})");
+                (state.into(), None, None)
+            }
+            EndKind::StartFailed => (self.state.into(), reason, None),
+            EndKind::StoppedInEditor | EndKind::EndedByCaller | EndKind::Unidentified => {
+                ("Ended, but atc could not confirm why".into(), reason, None)
+            }
+        }
+    }
+}
+
+/// Why a session ended, for someone who pressed a key in the Watch. The words of the debugger are
+/// those of a command in a terminal.
+#[cfg(any(target_os = "macos", windows))]
+fn reason(reason: &EndReason) -> String {
+    match reason {
+        EndReason::NotPrepared(DebuggerError::Editor(error)) => editor_unavailable(error),
+        _ => for_the_watch(&reason.to_string()),
+    }
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn for_the_watch(reason: &str) -> String {
+    reason.replace("run the command again", "press D again")
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn editor_unavailable(error: &EditorUnavailable) -> String {
+    let open = |contest: &std::path::Path| {
+        format!(
+            "No VS Code window has this contest open.\n\
+             Open {} (or a folder that contains it)\n\
+             in VS Code, then press D again.",
+            contest.display()
+        )
+    };
+    let install = crate::debugger::INSTALL_EDITOR_EXTENSION;
+    match error {
+        EditorUnavailable::NotInstalled => format!(
+            "The atc debugger extension for VS Code was not found.\n\
+             It is not published. Install it from a copy of the atc-rs repository:\n  \
+             {install}"
+        ),
+        EditorUnavailable::NotRunning { contest } => {
+            let mut text = open(contest);
+            // There the extension needs atc before it can tell that it runs.
+            if cfg!(windows) {
+                let _ = write!(
+                    text,
+                    "\n\nIf it is open there already, see the output \"atc Debugger\" in VS Code."
+                );
+            }
+            text
+        }
+        EditorUnavailable::OtherWorkspace { contest } => open(contest),
+        EditorUnavailable::Incompatible { extension, .. } => format!(
+            "The atc debugger extension {extension} does not match this atc.\n\
+             Install both again from one copy of the atc-rs repository:\n  \
+             {install}\n\
+             Then reload the VS Code windows and press D again."
+        ),
     }
 }
 

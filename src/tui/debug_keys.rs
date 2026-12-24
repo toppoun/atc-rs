@@ -8,14 +8,15 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use super::FrontendAction;
 use super::app::{CaseSelection, DetailMode, WatchApp};
 use super::debug_hub::{DebugHub, GenerationEnded, Target};
 use super::debug_view::SampleId;
 use super::terminal::{KeyCode, KeyEvent, KeyEventKind};
+use super::{FrontendAction, SavedSource};
 use crate::config::RunnerConfig;
 use crate::language::Language;
 use crate::model::Contest;
+use crate::workspace::{SourceFileCheck, check_source_file};
 
 /// The same key after less than this counts as held down. Both systems report a held key as one
 /// that is pressed again and again, and nothing but the time tells the two apart.
@@ -47,6 +48,54 @@ impl HeldKeys {
     pub(super) fn clicked(&mut self) {
         *self = Self::default();
     }
+}
+
+/// After a problem or a source was selected: selects the sample that is debugged, if it is one of
+/// that problem and that source. A problem without a selected source gets that of the target, unless
+/// another one was used there last. Nothing is run. Returns whether the selection changed.
+///
+/// The Stress view stays, as it does when a file is opened.
+pub(super) fn select_target(hub: &DebugHub, app: &mut WatchApp, destination: &Path) -> bool {
+    let (Some(target), Some(index)) = (hub.target(), app.selected_problem()) else {
+        return false;
+    };
+    let Some(problem) = app.current_problem() else {
+        return false;
+    };
+    if target.contest_id() != app.contest_id()
+        || target.task_id() != problem.task_id
+        || problem.detail_mode != DetailMode::Samples
+    {
+        return false;
+    }
+    let name = target.source();
+    let mut changed = false;
+    match &problem.source {
+        Some(source) if source.name() == name => {}
+        Some(_) => return false,
+        None => {
+            // As after a save: opening a source would retire the User Input runs that wait for it.
+            let labels = app.problems().iter().map(|problem| problem.index.as_str());
+            if app.last_source(index).is_some_and(|last| last != *name)
+                || !matches!(
+                    check_source_file(destination, labels, name),
+                    Ok(SourceFileCheck::Runnable)
+                )
+            {
+                return false;
+            }
+            let source = SavedSource {
+                target: app.run_target(index),
+                path: destination.join(name.file_name()),
+                name: name.clone(),
+            };
+            changed = app.select_saved_source(source, destination);
+            if !changed {
+                return false;
+            }
+        }
+    }
+    app.select_sample(target.sample().get()) || changed
 }
 
 /// What a key asks for.

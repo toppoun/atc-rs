@@ -692,6 +692,15 @@ impl UserInputRunStartGate {
         revisions.current
     }
 
+    /// The source that was used last, whether a view shows it or not.
+    pub(super) fn source(&self) -> Option<SourceName> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .source
+            .clone()
+    }
+
     pub(super) fn current(&self) -> u64 {
         self.0
             .lock()
