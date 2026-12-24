@@ -60,6 +60,12 @@ impl Runs {
         self.poll();
     }
 
+    #[track_caller]
+    fn restart(&mut self) {
+        let target = self.hub.target().unwrap().clone();
+        self.hub.restart(target, self.now).unwrap();
+    }
+
     fn write(&self, problem: &str, content: &str) {
         self.world
             .write(path(CONTEST, &format!("{problem}.cpp")), content);
@@ -204,7 +210,7 @@ fn a_change_after_a_request_is_never_debugged_as_the_requested_content() {
     // The same source, so that its test is held all the time.
     for noticed_before_the_end in [true, false] {
         let mut bench = Runs::running();
-        bench.hub.restart(bench.now).unwrap();
+        bench.restart();
         bench.settle();
         bench.write("A", "2");
         let mut test = noticed_before_the_end.then(|| bench.noticed("A"));
@@ -277,7 +283,7 @@ fn no_test_runs_between_two_sessions_of_one_source() {
         let mut bench = Runs::running();
         let latest = bench.save("A", "1");
         bench.settle();
-        bench.hub.restart(bench.now).unwrap();
+        bench.restart();
         bench.poll();
         match then {
             Then::Starts => {}

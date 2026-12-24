@@ -854,6 +854,7 @@ fn dispatch(
             submit: None,
             editor_targets: None,
             editor: None,
+            debug: None,
         },
     )
     .unwrap();

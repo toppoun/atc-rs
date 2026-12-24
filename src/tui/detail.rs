@@ -264,6 +264,10 @@ impl<'a> DetailDocument<'a> {
                 self.push_static("Waiting for a source change...");
             }
 
+            RunPhase::Queued if app.run_waits_for_debugging(problem) => {
+                self.push_static("Queued until debugging ends...");
+            }
+
             RunPhase::Queued => {
                 self.push_static("Queued...");
             }

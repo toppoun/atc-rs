@@ -1,0 +1,209 @@
+//! What the keys of the Watch do to the debugging: `D`, and `r` and Esc on the sample that is
+//! debugged.
+//!
+//! They get here only after everything else that takes keys. What they do depends on
+//! [`DebugHub::target`] at that moment, not on what was drawn last.
+
+use std::cell::RefCell;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use super::FrontendAction;
+use super::app::{CaseSelection, DetailMode, WatchApp};
+use super::debug_hub::{DebugHub, GenerationEnded, Target};
+use super::debug_view::SampleId;
+use super::terminal::{KeyCode, KeyEvent, KeyEventKind};
+use crate::config::RunnerConfig;
+use crate::language::Language;
+use crate::model::Contest;
+
+/// The same key after less than this counts as held down. Both systems report a held key as one
+/// that is pressed again and again, and nothing but the time tells the two apart.
+///
+/// It is shorter than the longest delays before a key repeats that can be set (known limit in
+/// section 5 of INVARIANTS.md).
+const HELD_KEY_GAP: Duration = Duration::from_millis(700);
+
+/// Tells a key that is held down from one that is pressed again. It has to see every key, also those
+/// that go to a dialog, and the time is that of handling them.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct HeldKeys {
+    last: Option<(KeyCode, Instant)>,
+    held: bool,
+}
+
+impl HeldKeys {
+    /// Returns whether `key` is held down.
+    pub(super) fn pressed(&mut self, key: KeyEvent, now: Instant) -> bool {
+        let again = self.last.is_some_and(|(code, last)| {
+            code == key.code && now.saturating_duration_since(last) < HELD_KEY_GAP
+        });
+        self.last = Some((key.code, now));
+        self.held = again || key.kind == KeyEventKind::Repeat;
+        self.held
+    }
+
+    /// Between two presses of a key there was a click.
+    pub(super) fn clicked(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// What a key asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Request {
+    Start,
+    Restart,
+    Stop,
+}
+
+pub(super) struct DebugInput<'a> {
+    pub(super) hub: &'a RefCell<DebugHub>,
+    pub(super) keys: &'a mut HeldKeys,
+    pub(super) contest: &'a Contest,
+    pub(super) destination: &'a Path,
+    pub(super) runner: &'a RunnerConfig,
+    pub(super) now: Instant,
+}
+
+impl DebugInput<'_> {
+    /// Takes `key` if it is one for the debugging. `used` tells that it already withdrew the
+    /// deletion of a User Input: then, and while it is held down, it does nothing else.
+    ///
+    /// Returns whether the screen changes, or `None` for any other key.
+    pub(super) fn handle(&mut self, app: &mut WatchApp, key: KeyEvent, used: bool) -> Option<bool> {
+        let request = self.request(app, key)?;
+        if used || self.keys.held {
+            return Some(false);
+        }
+        match request {
+            Request::Start => self.start(app),
+            Request::Restart => self.ask(app, DebugHub::restart),
+            Request::Stop => self.stop(),
+        }
+        Some(true)
+    }
+
+    fn request(&self, app: &WatchApp, key: KeyEvent) -> Option<Request> {
+        if key.kind != KeyEventKind::Press {
+            return None;
+        }
+        match FrontendAction::from_shortcut(key) {
+            Some(FrontendAction::DebugSample) => Some(Request::Start),
+            Some(FrontendAction::RunTests) if self.is_on_target(app) => Some(Request::Restart),
+            None if key.code == KeyCode::Escape && self.is_on_target(app) => Some(Request::Stop),
+            _ => None,
+        }
+    }
+
+    fn is_on_target(&self, app: &WatchApp) -> bool {
+        let hub = self.hub.borrow();
+        hub.target()
+            .is_some_and(|target| SampleId::selected(app) == Some(SampleId::of(target)))
+    }
+
+    /// Debugs the selected sample, or tells why not.
+    pub(super) fn start(&mut self, app: &mut WatchApp) {
+        self.ask(app, DebugHub::start);
+    }
+
+    /// Ends what is debugged, or forgets what comes next or what is left, whatever is selected.
+    pub(super) fn stop(&mut self) {
+        self.hub.borrow_mut().dismiss();
+    }
+
+    fn ask(
+        &mut self,
+        app: &mut WatchApp,
+        ask: fn(&mut DebugHub, Target, Instant) -> Result<(), GenerationEnded>,
+    ) {
+        let refused = match self.selected(app) {
+            Ok(target) => ask(&mut self.hub.borrow_mut(), target, self.now)
+                .err()
+                .map(|ended| ended.to_string()),
+            Err(reason) => Some(reason.to_owned()),
+        };
+        app.debug_notice = refused.map(|reason| format!("Cannot debug: {reason}"));
+    }
+
+    /// The selected sample with the selected source, as they are now. Nothing takes their place.
+    #[cfg(any(target_os = "macos", windows))]
+    fn selected(&self, app: &WatchApp) -> Result<Target, &'static str> {
+        use crate::debugger::{DebugTarget, StartRequest};
+        use std::num::NonZeroUsize;
+
+        let sample = selected_sample(app)?;
+        let (Some(index), Some(state)) = (app.selected_problem(), app.current_problem()) else {
+            return Err(NO_PROBLEM);
+        };
+        let problem = (self.contest.problems.iter()).find(|it| it.task_id == state.task_id);
+        let (Some(problem), Some(source)) = (problem, state.source.as_ref()) else {
+            return Err(NO_SOURCE);
+        };
+        let request = StartRequest {
+            target: DebugTarget {
+                contest_directory: self.destination.to_path_buf(),
+                contest_id: self.contest.contest_id.clone(),
+                labels: (self.contest.problems.iter())
+                    .map(|problem| problem.index.clone())
+                    .collect(),
+                problem: problem.clone(),
+                source: source.name().clone(),
+            },
+            sample: NonZeroUsize::MIN.saturating_add(sample),
+            runner: self.runner.clone(),
+        };
+        Ok(Target::new(app.run_target(index), request))
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    fn selected(&self, app: &WatchApp) -> Result<Target, &'static str> {
+        let _ = (self.contest, self.destination, self.runner);
+        Err(selected_sample(app).err().unwrap_or(NO_SOURCE))
+    }
+}
+
+const NO_PROBLEM: &str = "no selected problem";
+const NO_SOURCE: &str = "no source file is selected yet";
+
+/// Why this system debugs nothing at all.
+#[cfg(any(target_os = "macos", windows))]
+const UNSUPPORTED: Option<&str> = None;
+#[cfg(not(any(target_os = "macos", windows)))]
+const UNSUPPORTED: Option<&str> = Some(crate::debugger::UNAVAILABLE);
+
+/// Why the selection of `app` cannot be debugged.
+pub(super) fn refusal(app: &WatchApp) -> Option<&'static str> {
+    selected_sample(app).err()
+}
+
+/// The index of the selected sample, or why it cannot be debugged.
+fn selected_sample(app: &WatchApp) -> Result<usize, &'static str> {
+    selected_sample_on(app, UNSUPPORTED)
+}
+
+pub(super) fn selected_sample_on(
+    app: &WatchApp,
+    unsupported: Option<&'static str>,
+) -> Result<usize, &'static str> {
+    if let Some(reason) = unsupported {
+        return Err(reason);
+    }
+    let problem = app.current_problem().ok_or(NO_PROBLEM)?;
+    let source = problem.source.as_ref().ok_or(NO_SOURCE)?;
+    if source.language() != Language::Cpp {
+        return Err("only C++ is supported");
+    }
+    if app.saved_view_enabled && !source.name().is_primary() {
+        return Err("Cross-Contest Watch debugs only the main source of a problem");
+    }
+    if problem.detail_mode != DetailMode::Samples {
+        return Err("select a sample first");
+    }
+    match app.case_selection() {
+        Some(CaseSelection::Test(index)) if index < problem.sample_cases => Ok(index),
+        Some(CaseSelection::Test(_)) => Err("a Stress case cannot be debugged"),
+        Some(CaseSelection::UserInput(_)) => Err("a User Input cannot be debugged"),
+        None => Err("no samples"),
+    }
+}

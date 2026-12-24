@@ -5,6 +5,8 @@ pub(crate) mod debug_hub;
 #[cfg(not(any(target_os = "macos", windows)))]
 #[path = "debug_hub/unavailable.rs"]
 pub(crate) mod debug_hub;
+mod debug_keys;
+pub(crate) mod debug_view;
 #[cfg(debug_assertions)]
 pub(crate) mod demo;
 mod detail;
@@ -86,6 +88,8 @@ const REFRESH_EDIT_NOTICE: &str = "Finish editing the User Input before refreshi
 pub(crate) struct FrontendPreferences {
     debug: bool,
     side_pane: app::SidePaneState,
+    /// The key that is held down when a view takes the place of another one goes on in that.
+    held_keys: debug_keys::HeldKeys,
 }
 
 impl FrontendPreferences {
@@ -114,13 +118,15 @@ pub(super) enum FrontendAction {
     StartStress,
     StopStress,
     InitializeStress,
+    DebugSample,
+    StopDebugging,
     RefreshContest,
     SwitchContest,
     ReturnToWorkspaceHome,
 }
 
 impl FrontendAction {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 15] = [
         Self::RunTests,
         Self::Submit,
         Self::OpenSource,
@@ -131,6 +137,9 @@ impl FrontendAction {
         Self::StartStress,
         Self::StopStress,
         Self::InitializeStress,
+        // Behind the older ones, so that a short query still finds those first.
+        Self::DebugSample,
+        Self::StopDebugging,
         Self::RefreshContest,
         Self::SwitchContest,
         Self::ReturnToWorkspaceHome,
@@ -142,6 +151,8 @@ impl FrontendAction {
             Self::Submit => "Submit",
             Self::OpenSource => "Open Source",
             Self::OpenTemplate => "Open Template",
+            Self::DebugSample => "Debug Sample",
+            Self::StopDebugging => "Stop Debugging",
             Self::ToggleDebug => "Toggle Debug",
             Self::ToggleSamples => "Toggle Side Pane",
             Self::ToggleSubmissions => "Change Side Pane Mode",
@@ -160,6 +171,9 @@ impl FrontendAction {
             Self::Submit => Some("t"),
             Self::OpenSource => None,
             Self::OpenTemplate => None,
+            Self::DebugSample => Some("D"),
+            // Only on the sample that is debugged: `debug_keys`.
+            Self::StopDebugging => Some("Esc"),
             Self::ToggleDebug => Some("d"),
             Self::ToggleSamples => Some("s"),
             Self::ToggleSubmissions => Some("v"),
@@ -211,6 +225,12 @@ impl FrontendAction {
             {
                 FrontendActionAvailability::Unavailable("stress initialization not required")
             }
+            Self::DebugSample if let Some(reason) = debug_keys::refusal(app) => {
+                FrontendActionAvailability::Unavailable(reason)
+            }
+            Self::StopDebugging if app.debug_view().target().is_none() => {
+                FrontendActionAvailability::Unavailable("nothing is debugged")
+            }
             Self::StopStress if app.active_stress_identity().is_none() => {
                 FrontendActionAvailability::Unavailable("stress is not running")
             }
@@ -221,6 +241,8 @@ impl FrontendAction {
             | Self::Submit
             | Self::OpenSource
             | Self::OpenTemplate
+            | Self::DebugSample
+            | Self::StopDebugging
             | Self::ToggleDebug
             | Self::ToggleSamples
             | Self::ToggleSubmissions
@@ -244,6 +266,11 @@ impl FrontendAction {
                 if !key.modifiers.control && !key.modifiers.alt && !key.modifiers.super_key =>
             {
                 Some(Self::Submit)
+            }
+            KeyCode::Char('D')
+                if !key.modifiers.control && !key.modifiers.alt && !key.modifiers.super_key =>
+            {
+                Some(Self::DebugSample)
             }
             KeyCode::Char('d') => Some(Self::ToggleDebug),
             KeyCode::Char('s') => Some(Self::ToggleSamples),
@@ -2832,6 +2859,7 @@ struct FrontendInputContext<'run, 'controller, 'resolver, 'palette, 'editor> {
     submit: Option<SubmitInputContext<'palette>>,
     editor_targets: Option<&'palette mut EditorTargetController>,
     editor: Option<EditorInputContext<'editor>>,
+    debug: Option<debug_keys::DebugInput<'controller>>,
 }
 
 struct OpenSourceInputContext<'a> {
@@ -3745,6 +3773,11 @@ where
             dirty = true;
         }
 
+        if let Some(debug) = &debug {
+            let view = debug_view::DebugView::of(&debug.borrow(), app.contest_id());
+            dirty |= app.set_debug_view(view);
+        }
+
         if dirty {
             let mut next_render_info = view::RenderInfo::default();
             let render_mouse_mode = terminal.mouse_mode();
@@ -3862,6 +3895,14 @@ where
                 editor: Some(EditorInputContext {
                     host: &mut editor_host,
                     discard_input_batch: false,
+                }),
+                debug: debug.as_ref().map(|hub| debug_keys::DebugInput {
+                    hub,
+                    keys: &mut preferences.held_keys,
+                    contest: stress_setup.contest,
+                    destination: current_destination,
+                    runner: &config.runner,
+                    now: Instant::now(),
                 }),
             },
         )? {
@@ -4022,6 +4063,8 @@ fn apply_frontend_action_to_global_quit_state(
             state.editor_target_modal_active = true;
         }
         FrontendAction::RunTests
+        | FrontendAction::DebugSample
+        | FrontendAction::StopDebugging
         | FrontendAction::ToggleDebug
         | FrontendAction::ToggleSamples
         | FrontendAction::ToggleSubmissions
@@ -4296,6 +4339,7 @@ fn handle_terminal_events(
             submit: None,
             editor_targets: None,
             editor: None,
+            debug: None,
         },
     )
 }
@@ -4422,11 +4466,12 @@ fn handle_terminal_event_with_mouse_mode(
     mouse_mode: MouseMode,
     input: &mut FrontendInputContext<'_, '_, '_, '_, '_>,
 ) -> io::Result<bool> {
+    let notice_cleared = note_debug_input(app, &terminal_event, input);
     let shortcut_help_changed = if let TerminalEvent::Key(key) = terminal_event {
         match handle_shortcut_help_key(app, key) {
             ShortcutHelpKeyResult::Continue => false,
             ShortcutHelpKeyResult::Dismissed => true,
-            ShortcutHelpKeyResult::Consumed { changed } => return Ok(changed),
+            ShortcutHelpKeyResult::Consumed { changed } => return Ok(changed | notice_cleared),
         }
     } else {
         false
@@ -4440,7 +4485,32 @@ fn handle_terminal_event_with_mouse_mode(
         render_info,
         mouse_mode,
         input,
-    )? | shortcut_help_changed)
+    )? | shortcut_help_changed
+        | notice_cleared)
+}
+
+/// Lets the debugging see every input, whoever handles it. Returns whether that took away the
+/// reason of a refusal, which a key that is held down does not.
+fn note_debug_input(
+    app: &mut WatchApp,
+    event: &TerminalEvent,
+    input: &mut FrontendInputContext<'_, '_, '_, '_, '_>,
+) -> bool {
+    let Some(debug) = &mut input.debug else {
+        return false;
+    };
+    match event {
+        TerminalEvent::Key(key)
+            if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+        {
+            !debug.keys.pressed(*key, debug.now) && app.debug_notice.take().is_some()
+        }
+        TerminalEvent::Pointer(pointer) if matches!(pointer.kind, PointerKind::Down(_)) => {
+            debug.keys.clicked();
+            false
+        }
+        _ => false,
+    }
 }
 
 fn handle_terminal_event_after_shortcut_help(
@@ -4542,6 +4612,11 @@ fn handle_terminal_event_after_shortcut_help(
                     .contest_switch
                     .as_ref()
                     .is_some_and(|controller| controller.workspace_available);
+                // Keys of the same batch can have changed it since the last drawing.
+                if let Some(debug) = &input.debug {
+                    let view = debug_view::DebugView::of(&debug.hub.borrow(), app.contest_id());
+                    app.set_debug_view(view);
+                }
                 if !action.availability(app, workspace_available).is_available() {
                     return Ok(false);
                 }
@@ -4565,6 +4640,7 @@ fn handle_terminal_event_after_shortcut_help(
                             .map(|source| &mut *source.controller),
                         submit: input.submit.as_mut(),
                         editor_targets: input.editor_targets.as_deref_mut(),
+                        debug: input.debug.as_mut(),
                     },
                 );
             }
@@ -4683,6 +4759,7 @@ fn handle_key_event_with_stress_context(
             submit: None,
             editor_targets: None,
             editor: None,
+            debug: None,
         },
     )
 }
@@ -4706,13 +4783,14 @@ fn handle_key_event_with_frontend_context(
     let disarmed = matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
         && !navigation
         && app.disarm_user_input_delete();
-    Ok(handle_key_event_after_delete_disarm(app, key, input)? | disarmed)
+    Ok(handle_key_event_after_delete_disarm(app, key, input, disarmed)? | disarmed)
 }
 
 fn handle_key_event_after_delete_disarm(
     app: &mut WatchApp,
     key: KeyEvent,
     input: &mut FrontendInputContext<'_, '_, '_, '_, '_>,
+    disarmed: bool,
 ) -> io::Result<bool> {
     if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
         return Ok(false);
@@ -4742,6 +4820,11 @@ fn handle_key_event_after_delete_disarm(
         return Ok(true);
     }
 
+    if let Some(changed) = (input.debug.as_mut()).and_then(|debug| debug.handle(app, key, disarmed))
+    {
+        return Ok(changed);
+    }
+
     if let Some(action) = FrontendAction::from_shortcut(key) {
         return execute_frontend_action(
             app,
@@ -4757,6 +4840,7 @@ fn handle_key_event_after_delete_disarm(
                     .map(|source| &mut *source.controller),
                 submit: input.submit.as_mut(),
                 editor_targets: input.editor_targets.as_deref_mut(),
+                debug: None,
             },
         );
     }
@@ -5162,20 +5246,21 @@ fn handle_user_input_editor_key(
 }
 
 #[derive(Default)]
-struct FrontendActionControllers<'controller, 'resolver, 'modal, 'submission> {
+struct FrontendActionControllers<'controller, 'resolver, 'modal, 'submission, 'debug> {
     contest_switch: Option<&'controller mut ContestSwitchController<'resolver>>,
     contest_refresh: Option<&'controller mut RefreshContestController>,
     return_home_requested: Option<&'controller mut bool>,
     open_source: Option<&'modal mut OpenSourceController>,
     submit: Option<&'modal mut SubmitInputContext<'submission>>,
     editor_targets: Option<&'modal mut EditorTargetController>,
+    debug: Option<&'modal mut debug_keys::DebugInput<'debug>>,
 }
 
 fn execute_frontend_action(
     app: &mut WatchApp,
     action: FrontendAction,
     input: TerminalInputContext<'_>,
-    controllers: FrontendActionControllers<'_, '_, '_, '_>,
+    controllers: FrontendActionControllers<'_, '_, '_, '_, '_>,
 ) -> io::Result<bool> {
     let FrontendActionControllers {
         contest_switch,
@@ -5184,6 +5269,7 @@ fn execute_frontend_action(
         open_source,
         submit,
         editor_targets,
+        debug,
     } = controllers;
     app.disarm_user_input_delete();
     match action {
@@ -5220,6 +5306,14 @@ fn execute_frontend_action(
             }
             Ok(editor_targets.is_some_and(|controller| controller.open_template(app)))
         }
+        FrontendAction::DebugSample => Ok(debug.is_some_and(|debug| {
+            debug.start(app);
+            true
+        })),
+        FrontendAction::StopDebugging => Ok(debug.is_some_and(|debug| {
+            debug.stop();
+            true
+        })),
         FrontendAction::ToggleDebug => {
             app.toggle_debug();
             if app.current_source_language() == Some(crate::language::Language::Cpp)
@@ -5637,6 +5731,8 @@ fn set_detail_scroll_from_user(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(target_os = "macos", windows))]
+    mod debugging;
     mod run_order;
     mod user_input_delete;
     mod user_input_lifecycle;
@@ -6059,6 +6155,7 @@ mod tests {
                 submit: None,
                 editor_targets: None,
                 editor: None,
+                debug: None,
             },
         )
     }
@@ -6255,6 +6352,7 @@ mod tests {
                     submit: None,
                     editor_targets: None,
                     editor: None,
+                    debug: None,
                 },
             )
             .unwrap()
@@ -6311,6 +6409,7 @@ mod tests {
                     submit: None,
                     editor_targets: None,
                     editor: None,
+                    debug: None,
                 },
             )
             .unwrap()
@@ -6373,6 +6472,7 @@ mod tests {
                     }),
                     editor_targets: None,
                     editor: None,
+                    debug: None,
                 },
             )
             .unwrap()
@@ -6608,6 +6708,7 @@ mod tests {
                     host: editor,
                     discard_input_batch: false,
                 }),
+                debug: None,
             },
         )
     }
@@ -6656,6 +6757,7 @@ mod tests {
                     host: editor,
                     discard_input_batch: false,
                 }),
+                debug: None,
             },
         )
     }
@@ -6765,6 +6867,7 @@ mod tests {
                 submit: None,
                 editor_targets: None,
                 editor: None,
+                debug: None,
             },
         )
     }
@@ -6837,9 +6940,12 @@ mod tests {
                 "str",
                 vec!["Start Stress", "Stop Stress", "Initialize Stress"],
             ),
-            ("stop", vec!["Stop Stress"]),
+            ("stop", vec!["Stop Stress", "Stop Debugging"]),
             ("ini", vec!["Initialize Stress"]),
-            ("deb", vec!["Toggle Debug"]),
+            (
+                "deb",
+                vec!["Toggle Debug", "Debug Sample", "Stop Debugging"],
+            ),
             ("pan", vec!["Toggle Side Pane", "Change Side Pane Mode"]),
             ("tes", vec!["Run Tests"]),
             ("open", vec!["Open Source", "Open Template"]),
@@ -6936,7 +7042,14 @@ mod tests {
     #[test]
     fn initial_shortcuts_and_palette_selection_resolve_to_the_same_frontend_actions() {
         for (index, action) in FrontendAction::ALL.into_iter().enumerate() {
-            if let Some(shortcut) = action.shortcut() {
+            if action == FrontendAction::StopDebugging {
+                // Esc has other uses as well: only `debug_keys` knows when it is this one.
+                assert_eq!(action.shortcut(), Some("Esc"));
+                assert_eq!(
+                    FrontendAction::from_shortcut(key(KeyCode::Escape, KeyEventKind::Press)),
+                    None
+                );
+            } else if let Some(shortcut) = action.shortcut() {
                 let shortcut = shortcut.chars().next().unwrap();
                 assert_eq!(
                     FrontendAction::from_shortcut(key(
@@ -7067,6 +7180,8 @@ mod tests {
                 FrontendAction::StartStress,
                 FrontendAction::StopStress,
                 FrontendAction::InitializeStress,
+                FrontendAction::DebugSample,
+                FrontendAction::StopDebugging,
                 FrontendAction::RefreshContest,
                 FrontendAction::SwitchContest,
                 FrontendAction::ReturnToWorkspaceHome,
@@ -8700,6 +8815,7 @@ mod tests {
                         host: &mut editor,
                         discard_input_batch: false,
                     }),
+                    debug: None,
                 },
             )
             .unwrap()
@@ -9435,6 +9551,7 @@ mod tests {
                     submit: None,
                     editor_targets: None,
                     editor: None,
+                    debug: None,
                 },
             )
             .unwrap()
@@ -13387,6 +13504,7 @@ mod tests {
                     submit: None,
                     editor_targets: None,
                     editor: None,
+                    debug: None,
                 },
             )
             .unwrap()
@@ -15158,6 +15276,7 @@ mod tests {
                     submit: None,
                     editor_targets: None,
                     editor: None,
+                    debug: None,
                 },
             )
         };
@@ -15212,6 +15331,7 @@ mod tests {
                     submit: None,
                     editor_targets: None,
                     editor: None,
+                    debug: None,
                 },
             )
         };
@@ -15443,6 +15563,7 @@ mod tests {
                     submit: None,
                     editor_targets: None,
                     editor: None,
+                    debug: None,
                 },
             )
             .unwrap()
@@ -15505,6 +15626,7 @@ mod tests {
                     submit: None,
                     editor_targets: None,
                     editor: None,
+                    debug: None,
                 },
             )
             .unwrap()
@@ -16398,6 +16520,7 @@ mod tests {
                     submit: None,
                     editor_targets: None,
                     editor: None,
+                    debug: None,
                 },
             )
             .unwrap()

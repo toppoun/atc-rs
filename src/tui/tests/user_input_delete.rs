@@ -756,6 +756,7 @@ fn ordered_delete_success_failure_and_other_editor_then_q_use_post_delete_state(
                         submit: None,
                         editor_targets: None,
                         editor: None,
+                        debug: None,
                     }
                 )
                 .unwrap()

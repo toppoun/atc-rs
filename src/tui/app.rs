@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::debug_view::{DebugView, SampleId};
 use super::detail::DetailSectionKind;
 use super::message::{
     RunGeneration, RunId, RunKind, RunRequest, RunTarget, StressEvent, TestEvent,
@@ -850,6 +851,11 @@ pub struct WatchApp {
     detail_folds: DetailFoldState,
 
     pending_user_input_runs: VecDeque<RunRequest>,
+
+    /// What was last seen of the debugging, for the screen only.
+    debug_view: DebugView,
+    /// Why a request to debug was refused. The next key takes it away.
+    pub(super) debug_notice: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1436,6 +1442,8 @@ impl WatchApp {
             detail_revision: 0,
             detail_folds: DetailFoldState::default(),
             pending_user_input_runs: VecDeque::new(),
+            debug_view: DebugView::default(),
+            debug_notice: None,
         })
     }
 
@@ -1445,6 +1453,43 @@ impl WatchApp {
 
     pub fn debug_enabled(&self) -> bool {
         self.debug
+    }
+
+    pub(super) fn debug_view(&self) -> &DebugView {
+        &self.debug_view
+    }
+
+    /// Returns whether the screen changes.
+    pub(super) fn set_debug_view(&mut self, view: DebugView) -> bool {
+        if self.debug_view == view {
+            return false;
+        }
+        let queued = self.selected_run_waits_for_debugging();
+        self.debug_view = view;
+        if self.selected_run_waits_for_debugging() != queued {
+            self.invalidate_detail();
+        }
+        true
+    }
+
+    /// Whether the sample run of `problem` waits until the debugging of its source is over.
+    pub(super) fn run_waits_for_debugging(&self, problem: &ProblemState) -> bool {
+        problem.run.phase == RunPhase::Queued
+            && problem.run.source.as_ref().is_some_and(|source| {
+                self.debug_view
+                    .holds_tests_of(&problem.task_id, source.file_name())
+            })
+    }
+
+    /// Whether the sample that is debugged, or whose result is shown, is selected.
+    pub(super) fn is_on_debug_target(&self) -> bool {
+        (self.debug_view.target())
+            .is_some_and(|target| SampleId::selected(self).as_ref() == Some(target))
+    }
+
+    fn selected_run_waits_for_debugging(&self) -> bool {
+        self.current_problem()
+            .is_some_and(|problem| self.run_waits_for_debugging(problem))
     }
 
     pub(super) fn shortcut_help_visible(&self) -> bool {

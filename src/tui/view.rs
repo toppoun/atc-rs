@@ -18,6 +18,7 @@ use super::app::{
     CaseSelection, CaseVerdict, DetailMode, ProblemState, RunPhase, SidePaneMode, StressPhase,
     StressSetupState, UserInputEditTarget, UserInputSelection, WatchApp,
 };
+use super::debug_view::{self, DebugView, Tone};
 use super::detail::{
     DetailDocument, DetailFoldAnimationFrame, DetailSectionClip, DetailSectionKind,
 };
@@ -47,6 +48,9 @@ const MIN_SIDE_PANE_LAYOUT_WIDTH: u16 = SIDE_PANE_WIDTH + MIN_DETAIL_WIDTH;
 const COMMANDS_HINT: &str = ": commands";
 const FOOTER_HINT_GAP: &str = "   ";
 const RECEIPT_SEPARATOR: &str = " │ ";
+const TITLE_SEPARATOR: &str = " │ ";
+/// With less than this, the top line shows only what is debugged: not even a contest ID fits.
+const MIN_TITLE_LEFT_WIDTH: usize = 8;
 const SUBMISSION_TIME_UNAVAILABLE: &str = "--:--:--";
 const COMMAND_PALETTE_WIDTH: u16 = 76;
 const COMMAND_PALETTE_BORDER_ROWS: u16 = 2;
@@ -534,6 +538,18 @@ fn footer_hints(app: &WatchApp, workspace_available: bool) -> Vec<FooterHint> {
     use FooterHintPriority::{Additional, Navigation, Primary, Secondary};
 
     let mut hints = vec![FooterHint::new(COMMANDS_HINT, Primary)];
+    let on_target = app.is_on_debug_target();
+    if on_target {
+        hints.push(FooterHint::new("r re-debug", Primary));
+        hints.push(FooterHint::new(
+            if app.debug_view().is_over() {
+                "Esc close"
+            } else {
+                "Esc stop"
+            },
+            Primary,
+        ));
+    }
     push_available_footer_hint(
         &mut hints,
         app,
@@ -561,14 +577,16 @@ fn footer_hints(app: &WatchApp, workspace_available: bool) -> Vec<FooterHint> {
         Secondary,
     );
 
-    push_available_footer_hint(
-        &mut hints,
-        app,
-        workspace_available,
-        FrontendAction::RunTests,
-        "r rerun",
-        Navigation,
-    );
+    if !on_target {
+        push_available_footer_hint(
+            &mut hints,
+            app,
+            workspace_available,
+            FrontendAction::RunTests,
+            "r rerun",
+            Navigation,
+        );
+    }
     if app.current_problem().is_some() {
         hints.extend([
             FooterHint::new("↑↓ case", Navigation),
@@ -598,6 +616,14 @@ fn footer_hints(app: &WatchApp, workspace_available: bool) -> Vec<FooterHint> {
         workspace_available,
         FrontendAction::ToggleDebug,
         "d debug",
+        Additional,
+    );
+    push_available_footer_hint(
+        &mut hints,
+        app,
+        workspace_available,
+        FrontendAction::DebugSample,
+        "D debugger",
         Additional,
     );
     if app.current_problem().is_some() {
@@ -1018,6 +1044,16 @@ fn render_footer(
             workspace_available,
             content_width,
         ))
+    } else if let Some(notice) = &app.debug_notice {
+        Line::styled(
+            fit_command_palette_row(notice, content_width),
+            Style::default().fg(Color::Yellow),
+        )
+    } else if app.debug_view().warning {
+        Line::styled(
+            fit_command_palette_row(debug_view::WARNING, content_width),
+            Style::default().fg(Color::Yellow),
+        )
     } else if let Some(status) = &app.saved_view_status {
         Line::raw(fit_command_palette_row(status, content_width))
     } else if let Some(warning) = app
@@ -1127,13 +1163,19 @@ pub(super) fn render_frontend_with_pointer(
     let debug = debug_status(app);
 
     let summary = current_problem
-        .map(run_summary)
+        .map(|problem| {
+            if app.run_waits_for_debugging(problem) {
+                format!("{} (debugging)", run_summary(problem))
+            } else {
+                run_summary(problem)
+            }
+        })
         .unwrap_or_else(|| "-".to_string());
 
     let title_spans = vec![
         Span::raw(" "),
         Span::styled(
-            app.contest_id(),
+            app.contest_id().to_string(),
             Style::default().add_modifier(Modifier::BOLD),
         ),
         Span::raw(" │ "),
@@ -1144,9 +1186,10 @@ pub(super) fn render_frontend_with_pointer(
         Span::raw(debug),
         Span::raw(" │ "),
         Span::styled(summary, summary_style(current_problem)),
-        Span::raw(" "),
     ];
-    let title = Line::from(title_spans);
+    // Between the corners.
+    let title_width = usize::from(area.width.saturating_sub(2));
+    let title = title_line(title_spans, app.debug_view(), title_width);
 
     let outer = Block::default().title(title).borders(Borders::ALL);
 
@@ -1431,6 +1474,54 @@ pub(super) fn render_frontend_with_pointer(
     }
 
     render_info
+}
+
+/// The top line: `spans`, and what is debugged. A narrow line loses the end of `spans` first and all
+/// of it at last, so that what is debugged always stays.
+fn title_line(mut spans: Vec<Span<'static>>, debug: &DebugView, width: usize) -> Line<'static> {
+    let debugging = |short| {
+        let mut spans = Vec::new();
+        for part in debug.title(short) {
+            if !spans.is_empty() {
+                spans.push(Span::raw(TITLE_SEPARATOR));
+            }
+            let style = match part.tone {
+                Tone::Active => Style::default().fg(Color::Yellow),
+                Tone::Failed => Style::default().fg(Color::Red),
+                Tone::Plain => Style::default(),
+                Tone::Faint => Style::default().fg(Color::DarkGray),
+            };
+            spans.push(Span::styled(part.text, style));
+        }
+        spans
+    };
+    let width_of = |spans: &[Span<'static>]| spans.iter().map(Span::width).sum::<usize>();
+    let full = debugging(false);
+    if full.is_empty() {
+        spans.push(Span::raw(" "));
+        return Line::from(spans);
+    }
+    let left = width.saturating_sub(width_of(&full) + TITLE_SEPARATOR.width() + 1);
+    let mut line = if left >= MIN_TITLE_LEFT_WIDTH {
+        if width_of(&spans) > left {
+            spans = fit_styled_row(spans, left).spans;
+        }
+        spans.push(Span::raw(TITLE_SEPARATOR));
+        spans.extend(full);
+        spans
+    } else {
+        let full_fits = width_of(&full) + 2 <= width;
+        let debugging = if full_fits { full } else { debugging(true) };
+        let mut line = vec![Span::raw(" ")];
+        line.extend(debugging);
+        line
+    };
+    if width_of(&line) >= width {
+        line = fit_styled_row(line, width).spans;
+    } else {
+        line.push(Span::raw(" "));
+    }
+    Line::from(line)
 }
 
 fn contains_rect(area: Rect, column: u16, row: u16) -> bool {
@@ -2787,6 +2878,7 @@ fn samples_content(app: &WatchApp, body: Rect) -> (Text<'static>, Vec<CasesRowTa
         .position(|row| row.selection() == selection && row.selection().is_some())
         .unwrap_or(0);
     let range = sample_window(rows.len(), selected_row, visible);
+    let debugged = app.debug_view().target_in(app.contest_id(), problem);
     let selected_test = selection.and_then(|selection| match selection {
         CaseSelection::Test(index) => Some(index),
         CaseSelection::UserInput(_) => None,
@@ -2796,7 +2888,11 @@ fn samples_content(app: &WatchApp, body: Rect) -> (Text<'static>, Vec<CasesRowTa
         let y = body.y.saturating_add(lines.len() as u16);
         match *row {
             SampleRow::Sample { flat_index, number } => {
-                lines.push(sample_line(problem, flat_index, number, selected_test));
+                let mut line = sample_line(problem, flat_index, number, selected_test);
+                if debugged == Some(number) {
+                    mark_debugged(&mut line);
+                }
+                lines.push(line);
             }
             SampleRow::Blank => lines.push(Line::from("")),
             SampleRow::StressHeader => lines.push(Line::styled(
@@ -2944,6 +3040,15 @@ fn sample_line(
     };
 
     Line::styled(text, style)
+}
+
+/// Puts `▶` behind the cursor of a sample line, where nothing else is.
+fn mark_debugged(line: &mut Line<'static>) {
+    if let Some(text) = line.spans.first_mut()
+        && let Some(rest) = text.content.get(2..)
+    {
+        text.content = format!("{}▶{rest}", &text.content[..1]).into();
+    }
 }
 
 fn compact_elapsed_label(elapsed: Duration) -> String {
@@ -4138,7 +4243,7 @@ mod tests {
                 .any(|label| label == "i initialize")
         );
 
-        assert_eq!(FrontendAction::ALL.len(), 13);
+        assert_eq!(FrontendAction::ALL.len(), 15);
     }
 
     #[test]
@@ -4173,7 +4278,7 @@ mod tests {
         assert!(navigation.ends_with("↑↓ case   ←→ problem"));
         assert!(!navigation.contains("S stress"));
         let wide = responsive_footer_hint_text(&app, false, 117);
-        for hint in ["S stress", "d debug", "wheel scroll"] {
+        for hint in ["S stress", "d debug", "D debugger"] {
             assert!(wide.contains(hint));
         }
     }
@@ -5938,7 +6043,7 @@ mod tests {
             (layout.list_width, reversed, buffer, start, row)
         };
 
-        let (available_width, available_reversed, _, _, _) = selected_width("deb");
+        let (available_width, available_reversed, _, _, _) = selected_width("toggle debug");
         let (disabled_width, disabled_reversed, disabled, start, row) = selected_width("tes");
         assert_eq!(available_width, disabled_width);
         assert_eq!(available_reversed, available_width);

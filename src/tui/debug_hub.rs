@@ -24,9 +24,6 @@
 //! Whether to go on after a save is decided by the content of the source alone, never by the time
 //! or the order of the notices: a notice of a save from before the start can come after it.
 
-// The keys (C1) and the notices of saves (C2) are not connected yet, so nothing starts a session.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
@@ -39,7 +36,7 @@ use std::time::{Duration, Instant};
 use super::message::{DebugHolds, RunScope, RunTarget};
 use crate::debugger::{
     self, Completion, DebugCase, EndKind, Event, PrepareStep, Reclaim, SessionHandle,
-    SourceContent, StartRequest,
+    SessionSnapshot, SourceContent, StartRequest,
 };
 use crate::source_name::SourceName;
 
@@ -129,11 +126,19 @@ impl Target {
         Self { run, request }
     }
 
-    fn source(&self) -> &SourceName {
+    pub(crate) fn contest_id(&self) -> &str {
+        self.run.scope.contest_id()
+    }
+
+    pub(crate) fn task_id(&self) -> &str {
+        &self.run.task_id
+    }
+
+    pub(crate) fn source(&self) -> &SourceName {
         &self.request.target.source
     }
 
-    fn sample(&self) -> NonZeroUsize {
+    pub(crate) fn sample(&self) -> NonZeroUsize {
         self.request.sample
     }
 
@@ -151,8 +156,8 @@ impl Target {
     }
 
     fn is_source(&self, contest_id: &str, task_id: &str, source: &SourceName) -> bool {
-        self.run.scope.contest_id() == contest_id
-            && *self.run.task_id == *task_id
+        self.contest_id() == contest_id
+            && self.task_id() == task_id
             && self.source().file_name() == source.file_name()
     }
 }
@@ -181,6 +186,8 @@ impl Subject {
 struct Active {
     subject: Subject,
     session: Box<dyn DebugSession>,
+    /// What the events that were taken tell.
+    snapshot: SessionSnapshot,
     /// Once atc asked for the end.
     ending: Option<Ending>,
     /// Its end is decided, whoever asked for it ([`Event::Reclaiming`]). [`Event::Completed`]
@@ -212,6 +219,25 @@ enum Outcome {
     },
     /// The session could not even be started, with the reason.
     NotStarted(String),
+    GenerationEnded,
+}
+
+/// What a request without another target is about, for whoever shows it.
+pub(crate) struct Current<'a> {
+    pub(crate) target: &'a Target,
+    /// The last look at its source after a save did not tell what is in it.
+    pub(crate) unverified: bool,
+    pub(crate) state: CurrentState<'a>,
+}
+
+pub(crate) enum CurrentState<'a> {
+    /// It starts when what is before it is over.
+    Next,
+    Running(&'a SessionSnapshot),
+    Ended(&'a Completion),
+    /// Not even a session was started, for this reason.
+    #[allow(dead_code)] // The details do not show it yet.
+    NotStarted(&'a str),
     GenerationEnded,
 }
 
@@ -325,6 +351,47 @@ impl DebugHub {
         self.session.is_some()
     }
 
+    /// The present target: the next one, the one of the session while atc has not asked for its end,
+    /// or the one of the result.
+    pub(crate) fn target(&self) -> Option<&Target> {
+        self.current().map(|current| current.target)
+    }
+
+    /// [`Self::target`] with what is known about it.
+    pub(crate) fn current(&self) -> Option<Current<'_>> {
+        let (subject, state) = if let Some(next) = &self.next {
+            (next, CurrentState::Next)
+        } else if let Some(active) = self.running() {
+            (&active.subject, CurrentState::Running(&active.snapshot))
+        } else {
+            let result = self.result.as_ref()?;
+            let state = match &result.outcome {
+                Outcome::Ended { completion, .. } => CurrentState::Ended(completion),
+                Outcome::NotStarted(reason) => CurrentState::NotStarted(reason),
+                Outcome::GenerationEnded => CurrentState::GenerationEnded,
+            };
+            (&result.subject, state)
+        };
+        Some(Current {
+            target: &subject.target,
+            unverified: subject.unverified,
+            state,
+        })
+    }
+
+    /// What atc is ending now.
+    pub(crate) fn ending(&self) -> Option<&Target> {
+        self.session
+            .as_ref()
+            .filter(|active| active.ending.is_some())
+            .map(|active| &active.subject.target)
+    }
+
+    /// Whether something of an earlier session may still run.
+    pub(crate) fn has_warnings(&self) -> bool {
+        !self.warnings.is_empty()
+    }
+
     /// Debugs `target`, after the end of what is debugged now. While that is `target` itself, only a
     /// changed source starts it anew, unless its end is decided already. Of several requests the
     /// last one counts.
@@ -343,15 +410,9 @@ impl DebugHub {
         Ok(())
     }
 
-    /// Debugs the present target anew, whatever is in its source: the next one, the one of the
-    /// session, or the one of the result. Without any of them it does nothing.
-    pub(crate) fn restart(&mut self, now: Instant) -> Result<(), GenerationEnded> {
-        let subject = (self.next.as_ref())
-            .or(self.session.as_ref().map(|active| &active.subject))
-            .or(self.result.as_ref().map(|result| &result.subject));
-        let Some(target) = subject.map(|subject| subject.target.clone()) else {
-            return Ok(());
-        };
+    /// Debugs `target` anew, whatever is in its source, also while it is debugged. It takes the place
+    /// of everything before it.
+    pub(crate) fn restart(&mut self, target: Target, now: Instant) -> Result<(), GenerationEnded> {
         if !self.holds.is_registered(&target.run.scope) {
             return Err(GenerationEnded);
         }
@@ -366,6 +427,8 @@ impl DebugHub {
 
     /// `source` of a problem may have been saved or removed. Call it after the notices of one save
     /// were taken together: what is written after the call is seen only with the next one.
+    // The Watch does not tell its saves yet (C2 of DBG4).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn source_changed(
         &mut self,
         contest_id: &str,
@@ -535,6 +598,7 @@ impl DebugHub {
                 self.session = Some(Active {
                     subject,
                     session,
+                    snapshot: SessionSnapshot::default(),
                     ending: None,
                     reclaiming: false,
                 });
@@ -574,6 +638,9 @@ impl DebugHub {
     }
 
     fn apply(&mut self, event: Event, now: Instant) {
+        if let Some(active) = &mut self.session {
+            active.snapshot.apply(&event);
+        }
         match event {
             // What was left of earlier sessions was settled right before. One that no later session
             // can find stays: nobody can tell that it is gone.

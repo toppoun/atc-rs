@@ -125,9 +125,12 @@ impl Bench {
         self.poll();
     }
 
+    /// Debugs the present target anew, if there is one.
     #[track_caller]
     fn restart(&mut self) {
-        assert_eq!(self.hub.restart(self.now), Ok(()));
+        if let Some(target) = self.hub.target().cloned() {
+            assert_eq!(self.hub.restart(target, self.now), Ok(()));
+        }
         self.poll();
     }
 
@@ -369,10 +372,13 @@ fn a_restart_debugs_the_present_target_whatever_its_content() {
         assert_eq!(bench.world.started(), 2);
     }
 
-    // Without a next target, that of the session which ends already.
+    // What is ending already is no present target any more, but can be asked for like any other.
     let mut bench = Bench::running();
     bench.hub.dismiss();
-    bench.restart();
+    assert!(bench.hub.target().is_none());
+    let target = bench.target("A1");
+    assert_eq!(bench.hub.restart(target, bench.now), Ok(()));
+    bench.poll();
     assert_eq!(bench.state(), "ending A.cpp#1 then A.cpp#1");
     assert_eq!(bench.world.session(0).ends.get(), 1);
 }
@@ -393,8 +399,8 @@ fn a_target_of_an_ended_generation_is_refused_and_changes_nothing() {
 
         // A restart starts as well. The refusal comes before the hub notices the end by itself.
         bench.hub.holds.retired(bench.contest.scope());
-        let refused = bench.hub.restart(bench.now);
-        assert_eq!(refused.is_err(), name != "nothing", "{name}");
+        let refused = bench.hub.restart(bench.target("A1"), bench.now);
+        assert_eq!(refused, Err(GenerationEnded), "{name}");
         assert_eq!(bench.state(), state);
     }
 }
@@ -570,9 +576,13 @@ fn a_generation_that_ends_takes_its_debugging_with_it_and_leaves_the_reason() {
     let next = RunGeneration::new(CONTEST);
     bench.hub.holds.registered(&next);
     bench.poll();
-    assert_eq!(bench.hub.restart(bench.now), Err(GenerationEnded));
+    let ended = bench.hub.target().unwrap().clone();
+    assert_eq!(bench.hub.restart(ended, bench.now), Err(GenerationEnded));
+    // The view makes the target anew, in its own generation.
     bench.contest = next;
-    bench.start("A1");
+    let target = bench.target("A1");
+    assert_eq!(bench.hub.restart(target, bench.now), Ok(()));
+    bench.poll();
     assert_eq!(bench.state(), "running A.cpp#1");
 }
 
@@ -1462,6 +1472,7 @@ fn without_a_debugger_nothing_is_ever_debugged_or_held() {
     hub.force_end();
     hub.poll(now);
     assert!(!hub.is_active());
+    assert!(hub.target().is_none());
     assert_eq!(hub.holds().held(), None);
     assert!(hub.holds().is_registered(generation.scope()));
 }

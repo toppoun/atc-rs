@@ -242,12 +242,21 @@ impl DebugHolds {
         }
     }
 
+    /// The contest ID, the task ID, and the source whose tests are held.
+    pub(crate) fn held_source(&self) -> Option<(Arc<str>, Arc<str>, SourceName)> {
+        (self.lock().held.as_ref()).map(|held| {
+            (
+                held.contest_id.clone(),
+                held.task_id.clone(),
+                held.source.clone(),
+            )
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn held(&self) -> Option<(String, String)> {
-        self.lock()
-            .held
-            .as_ref()
-            .map(|held| (held.contest_id.to_string(), held.source.file_name().into()))
+        self.held_source()
+            .map(|(contest_id, _, source)| (contest_id.to_string(), source.file_name().into()))
     }
 }
 

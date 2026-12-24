@@ -137,7 +137,7 @@ Contest 画面では、問題、テストケース、実行結果を確認でき
 
 画面には次の情報が表示されます。
 
-- header: Contest ID、選択中の source / language、C++ Debug、実行状態
+- header: Contest ID、選択中の source / language、C++ Debug、実行状態、[デバッグ中のサンプル](#サンプルを-vs-code-でデバッグする)
 - problem row: 問題ごとの sample test または submission status
 - side pane: `Samples` または `Submissions`
 - detail pane: Input / Expected / Actual / stderr、compile や Stress Test の詳細
@@ -153,7 +153,8 @@ terminal の幅が狭い場合は side pane を表示せず、detail pane を優
 | `l` / `→` | 次の問題 |
 | `j` / `↓` | 次のテストケース |
 | `k` / `↑` | 前のテストケース |
-| `r` | 選択中の問題をテスト |
+| `r` | 選択中の問題をテスト。デバッグの対象のサンプルでは、デバッグのやり直し |
+| `D` | 選択中のサンプルを VS Code でデバッグ（C++ のみ） |
 | `t` | Submit を開く |
 | `S` | Stress Test の準備状態を確認し、準備済みなら開始 |
 | `i` | 不足している Stress Helper を作成 |
@@ -176,7 +177,49 @@ Workspace の Contest TUI では、[Cross-Contest Watch](testing.md#cross-contes
 | `v` | side pane の `Samples` / `Submissions` を切り替える |
 | `d` | C++ の Debug mode を切り替える |
 
-Debug mode は C++ にだけ適用され、`LOCAL` macro と debug header を有効にします。
+Debug mode は C++ にだけ適用され、`LOCAL` macro と debug header を有効にします。VS Code でプログラムを止めながら調べる場合は、大文字の `D` を使います（[サンプルを VS Code でデバッグする](#サンプルを-vs-code-でデバッグする)）。
+
+### サンプルを VS Code でデバッグする
+
+C++ の公式サンプルを選んで `D`（`Shift` + `d`）を押すと、そのサンプルを入力にして VS Code でデバッグが始まります。Windows と macOS で使えます。
+
+VS Code と、atc-rs の VS Code 拡張機能が必要です。拡張機能はまだ公開していないため、通常のインストールだけでは使えません。
+
+1. Contest のフォルダか、それを含むフォルダを VS Code で開き、ソースにブレークポイントを置く
+2. Contest 画面でソースとサンプルを選び、`D` を押す
+3. header に `▶ Debugging D #2` のように表示されたら、VS Code で操作する
+
+`▶` の後ろが、今の状態とデバッグの対象（問題とサンプルの番号）です。`Samples` でも、対象の行に `▶` が付きます。ほかの問題や Contest を見ている間も header に残ります。
+
+| キー | 対象のサンプルを選んでいるとき | ほかを選んでいるとき |
+| --- | --- | --- |
+| `D` | ソースが変わっていれば始め直す。同じなら何もしない。結果が残っているだけなら、もう一度始める | 今のデバッグを終えてから、選んだサンプルで始める |
+| `r` | ソースと入力を読み直し、ビルドからやり直す | 通常のテスト |
+| `Esc` | デバッグの準備や実行を終える。結果だけなら消す | 何もしない |
+
+- 「対象」は、Contest・問題・ソース・サンプルがすべて同じものです。
+- `D`・`r`・`Esc` を押したままにしても、デバッグの操作は繰り返しません。続けて操作するときは、0.7 秒ほど空けて押します。キーの繰り返しが始まるまでの時間を OS の設定で長くしていると、1 度だけ繰り返すことがあります。
+- 対象と同じソースのテストは、デバッグが終わるまで待ちます。待っている間は `Queued (debugging)` と表示されます。
+- デバッグの結果で、テストの AC・WA や時間は変わりません。
+- Python のソース、User Input、Stress Test の反例はデバッグできません。Cross-Contest Watch では、`D.2.cpp` のような別解もデバッグできません。始められないときは、画面の一番下に理由が出ます。
+
+header の主な表示は次のとおりです。
+
+| 表示 | 意味 |
+| --- | --- |
+| `Checking` / `Building` | 準備中 |
+| `Waiting for an earlier session` | 前のデバッグの後片付けを待っている |
+| `Waiting for VS Code` / `Starting` | VS Code が受け取るのを待っている / 起動している |
+| `Debugging` | デバッグ中。ブレークポイントで止まっている間も同じ |
+| `Finishing` | プログラムが終わり、後片付けをしている |
+| `Stopping` | デバッグを止めて、後片付けをしている |
+| `Next` | 前のデバッグが終わったら始まる |
+| `Exited` / `Runtime Error` | 正常に終わった / 実行時エラーで終わった |
+| `Debug failed` | 始められなかった |
+| `Ended` | 終わったが、理由を確認できなかった |
+| `Debug ended` | Contest の読み直しなどで終わった |
+
+画面の一番下に `An earlier debugged program may still be running. Tests still work.` と出た場合は、前にデバッグしたプログラムが残っているかもしれません。通常のテストはそのまま使えます。
 
 ### Command Palette
 
@@ -186,7 +229,7 @@ Debug mode は C++ にだけ適用され、`LOCAL` macro と debug header を有
 
 | 操作 | 内容 |
 | --- | --- |
-| `Run Tests` | 選択中の問題をテスト |
+| `Run Tests` | 選択中の問題をテスト。デバッグの対象のサンプルでも、通常のテスト |
 | `Submit` | 提出画面を開く |
 | `Open Source` | ソースを選んでエディタで開く |
 | `Open Template` | テンプレートを開く |
@@ -196,6 +239,8 @@ Debug mode は C++ にだけ適用され、`LOCAL` macro と debug header を有
 | `Start Stress` | Stress Test を開始 |
 | `Stop Stress` | 実行中の Stress Test を停止 |
 | `Initialize Stress` | Stress Helper を作成 |
+| `Debug Sample` | 選択中のサンプルを VS Code でデバッグ |
+| `Stop Debugging` | デバッグを終えるか、その結果を消す。対象を選んでいなくても使える |
 | `Refresh Contest` | 問題情報と公式サンプルを更新 |
 | `Switch Contest` | workspace 内の別 Contest を開く |
 | `Back to Workspace Home` | Workspace Home へ戻る |
