@@ -998,10 +998,32 @@ class StopRightAfterTheLaunch(unittest.TestCase):
                 self.assertEqual(len(report["S-R"][0]), 2)
 
 
+class NotOfTheTest(BaseException):
+    """A stand-in was about to write outside of the place of its test. Like `no_processes.Reached`, it is
+    no Exception, so that nothing that a check expects hides it."""
+
+
+def home_to_write(environment, root):
+    """The home directory in `environment`, for a stand-in that writes there as VS Code does. It has to be a
+    directory inside `root`, the place of the test, also once links are followed. Anything else is refused
+    before anything is written: when vscode.py passes on the home directory of the user, the tests that
+    have to find that must not write there themselves."""
+    home = environment.get("USERPROFILE" if common.WINDOWS else "HOME") or ""
+    inside, root = (os.path.normcase(os.path.realpath(path)) for path in (home, root))
+    if not os.path.isabs(home) or not inside.startswith(root + os.sep) or not os.path.isdir(inside):
+        raise NotOfTheTest("not a home directory inside %s: %r" % (root, home))
+    return home
+
+
 class OwnHome(unittest.TestCase):
     """A-1 (DBG3_DESIGN.md 18.1): VS Code gets a home directory of its own, and a window that did not use
     it stops the run. The real `Editor` and `main` on real places, with a stand-in for the process of VS
-    Code, which writes to the home directory that it is given, and for its answers."""
+    Code, which writes to the home directory that it is given, and for its answers.
+
+    Outside of the temporary directories of the tests, nothing here writes to the home directory of the
+    user, also when vscode.py gives that one to VS Code. Two things see to that, each without the other:
+    while vscode.py runs, the home directory of the user is an empty one of the test (`self.user`), and the
+    stand-in refuses every home directory that is not inside its place (`home_to_write`)."""
 
     FIRST, NEXT = "a_window_for_a_test", "the_next_window_for_a_test"
     # What VS Code makes at its very start, and what it adds once a window is open.
@@ -1014,6 +1036,8 @@ class OwnHome(unittest.TestCase):
         self.addCleanup(no_processes.take_away())
         self.temporary = tempfile.mkdtemp(prefix="aoh-")
         self.addCleanup(shutil.rmtree, self.temporary, ignore_errors=True)
+        self.user = os.path.join(self.temporary, "user")
+        os.makedirs(self.user)
         self.places, self.started, self.installed = [], [], []
 
     def patch(self, *arguments, **named):
@@ -1034,18 +1058,19 @@ class OwnHome(unittest.TestCase):
                 self.assertEqual(self.vscode.with_home(given, home), {**kept, **after})
                 self.assertEqual(given, {**user, **before})
 
-    def run_checks(self, made=True, changed=0.0, shared=True, answers=True, windows=1, arguments=()):
+    def run_checks(self, made=True, changed=0.0, shared=True, answers=True, windows=1, arguments=(), given=None):
         """Runs two checks that open `windows` windows each through `vscode.main`. The stand-in for VS Code makes
         argv.json (`made`), changes it `changed` seconds later or never (None), makes .vscode-shared
-        (`shared`), and answers or not. Returns (exit code, console, report)."""
+        (`shared`), and answers or not. `given` is a home directory of the test that reaches it in the place
+        of the one from vscode.py. Returns (exit code, console, report)."""
         test, vscode = self, self.vscode
 
         class Code:
             """The process of VS Code, as `Popen` gives it."""
 
-            def __init__(self, arguments, env, **options):
+            def __init__(self, root, arguments, env, **options):
                 self.arguments, self.env, self.code = arguments, env, None
-                home = env["USERPROFILE" if common.WINDOWS else "HOME"]
+                home = home_to_write(env, root)
                 if made:
                     os.makedirs(os.path.join(home, ".vscode"))
                     self.write(home, test.MADE)
@@ -1076,8 +1101,10 @@ class OwnHome(unittest.TestCase):
                 test.places.append(self)
                 self.watcher.launch = self.launch
 
-            def launch(self, arguments, **options):
-                test.started.append(Code(arguments, **options))
+            def launch(self, arguments, env, **options):
+                if given is not None:
+                    env = {**env, "USERPROFILE" if common.WINDOWS else "HOME": given}
+                test.started.append(Code(self.root, arguments, env, **options))
                 return test.started[-1]
 
         def step(editor, path, name, limit, details):
@@ -1109,12 +1136,15 @@ class OwnHome(unittest.TestCase):
             self.patch(vscode.winproc, "join_job", lambda: None)  # The test process joins no job.
         checks = vscode.WINDOWS_CHECKS if common.WINDOWS else vscode.CHECKS
         report, out = os.path.join(self.temporary, "report.json"), io.StringIO()
+        drive, path = os.path.splitdrive(self.user)
+        user = {"USERPROFILE": self.user, "HOMEDRIVE": drive, "HOMEPATH": path, "HOME": self.user}
         with mock.patch.dict(checks, {name: window(name) for name in (self.FIRST, self.NEXT)}), \
-                mock.patch.dict(os.environ, {"VSCODE_PORTABLE": self.temporary, "KEPT_FOR_A_TEST": "kept"}), \
+                mock.patch.dict(os.environ, {**user, "VSCODE_PORTABLE": self.temporary, "KEPT_FOR_A_TEST": "kept"}), \
                 mock.patch.object(sys, "argv", ["vscode.py", "--atc", os.path.join(self.temporary, ATC), "--report",
                                                 report, *arguments, self.FIRST, self.NEXT]), \
                 contextlib.redirect_stdout(out):
             code = vscode.main()
+        self.assertEqual(os.listdir(self.user), [], "something was written to the home directory of the user")
         with open(report, encoding="utf-8") as file:
             return code, out.getvalue(), json.load(file)
 
@@ -1153,6 +1183,52 @@ class OwnHome(unittest.TestCase):
         code, text, _ = self.run_checks(changed=0.5)
         self.assertEqual(code, 0, text)
         self.assertIn("2 of 2 checks passed", text)
+
+    def test_a_file_that_cannot_be_read_for_a_moment_stops_nothing(self):
+        """Another program can keep argv.json from being read for a moment. Before both places were seen,
+        that is one more look, and afterwards nothing is read any more."""
+        read, looks = self.vscode.text_of, {}
+
+        def text_of(path):
+            text = read(path)
+            if '"enable-crash-reporter"' not in (text or ""):
+                return text
+            looks[path] = looks.get(path, 0) + 1
+            return text if looks[path] == 2 else None  # Only the second reading of the written file works.
+
+        self.patch(self.vscode, "text_of", text_of)
+        code, text, _ = self.run_checks()
+        self.assertEqual(code, 0, text)
+        self.assertIn("2 of 2 checks passed", text)
+        self.assertEqual(list(looks.values()), [2, 2])
+
+    def test_the_stand_in_writes_only_inside_its_place(self):
+        name, root = "USERPROFILE" if common.WINDOWS else "HOME", os.path.join(self.temporary, "place")
+        home, sibling = os.path.join(root, "e", "home"), root + "-of-another"
+        for directory in (home, sibling):
+            os.makedirs(directory)
+        self.assertEqual(home_to_write({name: home}, root), home)
+        link = os.path.join(root, "link")
+        if common.WINDOWS:
+            import _winapi
+            _winapi.CreateJunction(self.user, link)
+        else:
+            os.symlink(self.user, link)
+        for refused in (self.user, sibling, root, self.temporary, link, os.path.join(root, "..", "user"),
+                        os.path.join(root, "missing"), "", "e", os.path.splitdrive(root)[0] + os.sep):
+            with self.subTest(home=refused), self.assertRaises(NotOfTheTest):
+                home_to_write({name: refused}, root)
+        with self.assertRaises(NotOfTheTest):
+            home_to_write({}, root)
+
+    def test_the_home_directory_of_the_user_is_refused_before_anything_is_written(self):
+        """What the tests here do when vscode.py passes on the home directory of the user: they fail, and
+        write nothing there. vscode.py itself stays as it is, and `user` is a directory of the test."""
+        with self.assertRaises(NotOfTheTest):
+            self.run_checks(given=self.user)
+        self.assertEqual(os.listdir(self.user), [])
+        self.assertEqual((len(self.places), self.started), (1, []))
+        self.assertFalse(os.path.exists(self.places[0].root))
 
     def test_a_window_that_writes_elsewhere_stops_the_run(self):
         self.expect_stopped(*self.run_checks(made=False, changed=None, shared=False),

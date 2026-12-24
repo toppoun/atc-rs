@@ -960,7 +960,7 @@ Rust の製品のコードを変えていないので、`cargo` の全体の検�
 
 ### 18.1 A-1 の対応（2026-12-24）
 
-`vscode.py` は、ウィンドウごとの一時的なホームディレクトリを VS Code に渡します。`--user-data-dir` と `--extensions-dir` では分かれない `~/.vscode/argv.json` と `~/.vscode-shared`（全プロファイルで共通の保存領域）が、その中に作られます。ウィンドウがこの 2 つを自分のホームに書いたことを毎回確かめ、書いていなければ検証全体を止めます。atc 本体と拡張機能は変えていません。分かれるものと分けられないものは、[検証用の道具](../../../tools/debugger-check/README.md)の「What is kept apart from the user's VS Code」です。
+`vscode.py` は、ウィンドウごとの一時的なホームディレクトリを VS Code に渡します。`--user-data-dir` と `--extensions-dir` では分かれない `~/.vscode/argv.json` と `~/.vscode-shared`（全プロファイルで共通の保存領域）が、その中に作られます。ウィンドウがこの 2 つを自分のホームに書いたことを毎回確かめ、書いていなければ検証全体を止めます。atc 本体と拡張機能は変えていません。分かれるもの、分けられないもの、既知の制限（VS Code Insiders と、Windows の `HOME`）は、[検証用の道具](../../../tools/debugger-check/README.md)の「What is kept apart from the user's VS Code」です。
 
 **Windows の実機の確認** [実測]: VS Code 1.151.1、`72a7fb8` の debug 版の atc。検証の前の `enable-crash-reporter` は `true` で、検証用の VS Code が書く値（`false`）と違います。
 

@@ -208,9 +208,16 @@ class Editor:
                 ("enable-crash-reporter in .vscode/argv.json", re.search(r'^\s*"enable-crash-reporter"\s*:', text, re.M)),
                 (".vscode-shared", os.path.isdir(os.path.join(self.home, ".vscode-shared")))) if not there]
 
+        left = []
+
+        def written():
+            # What the last look saw decides. The files are not read again once both were there: another
+            # program can keep one from being read for a moment, and that would stop a good run.
+            left[:] = missing()
+            return not left
+
         with contextlib.suppress(CheckError):
-            until("VS Code to write to the home directory of its window", lambda: not missing(), self.HOME_LIMIT, 0.1)
-        left = missing()
+            until("VS Code to write to the home directory of its window", written, self.HOME_LIMIT, 0.1)
         if left:
             raise NotSeparate("VS Code does not use the home directory of its window (not there: %s)" % ", ".join(left))
 

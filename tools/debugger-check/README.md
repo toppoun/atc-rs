@@ -107,7 +107,10 @@ atc itself has nothing for the checks. What the files cannot prove is listed in 
 directory of each window (below) without atc, VS Code, or a debugger (about 5 s; on Windows also the
 reading that lets atc remove a file, and which processes `vscode.py` takes for atc). Only with
 `--processes` (Windows) does it start and end real processes, all of them its own; never give it to
-changed sources that were not reviewed.
+changed sources that were not reviewed. Outside of its temporary directories it writes nothing to the
+user's home directory, also when `vscode.py` passes the wrong one on: the windows are opened with an
+empty directory of the test as the user's home directory, and the stand-in for VS Code refuses every
+one outside of its place.
 
 **F-1 (DBG3_DESIGN.md 12.6).** If LLDB starts the program only after atc has ended (a third Ctrl+C
 during a slow start, as R-J does), LLDB's `posix_spawn` waits in the kernel for a reader of the
@@ -263,6 +266,16 @@ What is not kept apart:
 
 A portable VS Code cannot be given with `--code`: its own `data` directory comes before the home
 directory, so the run stops.
+
+Known limits. They come from reading the code of VS Code 1.151.1 and were not tried:
+
+- VS Code Insiders cannot be given with `--code` either. The name of the directory in the home directory
+  belongs to the build, and Insiders is known to use `.vscode-insiders` (its files were not looked at),
+  while the check of each window looks for `.vscode`. So the run most likely stops, although the window is
+  kept apart.
+- On Windows, a `HOME` that the user has set is passed on as it is. A few parts of VS Code look at it
+  before `USERPROFILE`, such as the one that chooses where a terminal of its agent host starts. No part was
+  found that writes there. `HOME` was not set on the computer on which the checks ran.
 
 What was compared on Windows is in [DBG3_DESIGN.md](../../docs/internal/debugger/DBG3_DESIGN.md) 18.1.
 On macOS none of this was run yet; what has to be looked at there is in the same section.
