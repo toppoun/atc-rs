@@ -298,8 +298,13 @@ impl Watch {
         notify_at(&mut self.index, &path, detected_at);
     }
 
-    fn save(&mut self, id: &str) {
+    /// A save whose notification is handled now. It may still wait for the sample check.
+    fn notice(&mut self, id: &str) {
         self.save_detected(id, Instant::now());
+    }
+
+    fn save(&mut self, id: &str) {
+        self.notice(id);
         self.index.settle_admissions();
         self.runs.settle();
     }
@@ -332,6 +337,122 @@ impl Watch {
         assert!(!run.is_cancelled());
         run.finish();
         run.request.clone()
+    }
+}
+
+#[test]
+fn a_save_cancels_an_operation_in_any_contest_and_then_runs_once() {
+    for operation in Operation::ALL {
+        for on in [D, E] {
+            let mut watch = Watch::new();
+            let run = watch.operate(operation, on);
+            watch.save(D);
+            assert!(run.is_cancelled(), "{operation:?} in {on}");
+            watch.run_test(D);
+            watch.runs.assert_none_started();
+        }
+    }
+}
+
+#[test]
+fn a_save_that_waits_for_the_sample_check_cancels_an_operation_started_meanwhile() {
+    for operation in Operation::ALL {
+        let mut watch = Watch::new();
+        watch.gate.hold(D);
+        watch.notice(D);
+        assert_eq!(waiting(&watch.index), 1);
+        let run = watch.operate(operation, E);
+        watch.runs.assert_none_started();
+        assert!(!run.is_cancelled());
+        watch.gate.release(D);
+        watch.index.settle_admissions();
+        watch.runs.settle();
+        assert_eq!(accepted(&watch.index), 1);
+        assert!(run.is_cancelled());
+        watch.run_test(D);
+        watch.runs.assert_none_started();
+    }
+}
+
+#[test]
+fn an_operation_interrupts_a_test_and_only_that_of_another_problem_runs_again() {
+    for operation in Operation::ALL {
+        for on in [D, E] {
+            let mut watch = Watch::new();
+            watch.save(D);
+            let test = watch.runs.next();
+            let run = watch.operate(operation, on);
+            assert!(test.is_cancelled());
+            watch.runs.assert_none_started();
+            assert!(!run.is_cancelled());
+            run.finish();
+            if on == E {
+                assert_eq!(watch.run_test(D), test.request);
+            }
+            watch.runs.assert_none_started();
+        }
+    }
+}
+
+/// Windows: another program that shares no access makes the source unreadable for a moment.
+#[cfg(windows)]
+#[test]
+fn unreadable_saves_run_once_when_a_later_pass_reads_the_last_one() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    let mut watch = Watch::new();
+    let source = watch.path(D);
+    for content in ["print(1)\n", "print(22)\n"] {
+        fs::write(&source, content).unwrap();
+        let unshared = fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&source)
+            .unwrap();
+        notify_unsettled(&mut watch.index, &source);
+        drop(unshared);
+        assert_eq!(accepted(&watch.index), 0);
+        assert_eq!(waiting(&watch.index), 0);
+    }
+    watch.runs.assert_none_started();
+    periodic_pass(&mut watch.index);
+    watch.run_test(D);
+    // Recovered only once.
+    periodic_pass(&mut watch.index);
+    assert_eq!(accepted(&watch.index), 1);
+    watch.runs.assert_none_started();
+}
+
+/// The file is readable, but the Workspace that owns the contest cannot be confirmed.
+#[test]
+fn a_save_whose_route_does_not_check_out_runs_once_when_it_does() {
+    for notified_again in [false, true] {
+        let mut watch = Watch::new();
+        let source = observed(&watch.path(D));
+        let epoch = watch.index.sources[&source].epoch;
+        let manifest = watch.temp.path().join(".atc-workspace.toml");
+        let moved = watch.temp.path().join("moved.toml");
+        fs::rename(&manifest, &moved).unwrap();
+        watch.notice(D);
+        fs::rename(&moved, &manifest).unwrap();
+        assert_eq!(accepted(&watch.index), 0);
+        assert_eq!(waiting(&watch.index), 0);
+        // What the next turn does after the failure. The contest stays the same one.
+        assert!(watch.index.topology_dirty);
+        watch.index.reconcile(None).unwrap();
+        assert_eq!(watch.index.sources[&source].epoch, epoch);
+        watch.runs.assert_none_started();
+
+        if notified_again {
+            watch.save(D);
+        } else {
+            periodic_pass(&mut watch.index);
+        }
+        watch.run_test(D);
+        // Recovered only once.
+        periodic_pass(&mut watch.index);
+        assert_eq!(accepted(&watch.index), 1);
+        watch.runs.assert_none_started();
     }
 }
 

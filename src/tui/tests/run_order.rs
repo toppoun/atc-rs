@@ -1,7 +1,7 @@
 //! The order of runs in the single-contest Watch.
 
 use super::*;
-use crate::commands::controlled_runs::{ControlledRuns, Operation};
+use crate::commands::controlled_runs::{ControlledRun, ControlledRuns, Operation};
 use crate::source_name::SourceName;
 use crate::tui::message::{RunGeneration, RunHoldGuard, UserInputRunStatus};
 
@@ -74,6 +74,11 @@ impl Watch {
             .unwrap();
     }
 
+    /// The save of the problem has arrived, and is not handled yet.
+    fn arrive(&self, problem: usize) {
+        self.detect(problem, Self::source(problem), Instant::now());
+    }
+
     fn handle(&mut self) {
         handle_messages(&mut self.app, &self.inbox, &self.runs.sender()).unwrap();
         self.runs.settle();
@@ -81,7 +86,7 @@ impl Watch {
     }
 
     fn save(&mut self, problem: usize) {
-        self.detect(problem, Self::source(problem), Instant::now());
+        self.arrive(problem);
         self.handle();
     }
 
@@ -97,12 +102,28 @@ impl Watch {
         self.handle();
     }
 
-    /// `r` on the problem.
+    fn press(&mut self, code: KeyCode) {
+        let key = key(code, KeyEventKind::Press);
+        assert!(handle_key_event(&mut self.app, key, &self.runs.sender()).unwrap());
+    }
+
+    /// `r` on the problem. An open editor of a User Input takes the key, so it is closed first.
     fn rerun(&mut self, problem: usize) {
         self.app.select_problem(problem);
-        let run = key(KeyCode::Char('r'), KeyEventKind::Press);
-        assert!(handle_key_event(&mut self.app, run, &self.runs.sender()).unwrap());
+        if self.app.user_input_editor_active() {
+            self.press(KeyCode::Escape);
+        }
+        self.press(KeyCode::Char('r'));
         self.handle();
+    }
+
+    /// Asks for the normal test, with `r` or with a save.
+    fn test(&mut self, problem: usize, rerun: bool) {
+        if rerun {
+            self.rerun(problem);
+        } else {
+            self.save(problem);
+        }
     }
 
     fn operate(&mut self, operation: Operation, problem: usize) {
@@ -126,14 +147,31 @@ impl Watch {
         self.app.apply_execution_updates();
     }
 
+    /// `operate`, and the attempt that it starts.
+    #[track_caller]
+    fn start(&mut self, operation: Operation, problem: usize) -> ControlledRun {
+        self.operate(operation, problem);
+        let run = self.runs.next();
+        assert_eq!(run.request.target, self.app.run_target(problem));
+        assert_ne!(run.request.kind, message::RunKind::Samples);
+        run
+    }
+
+    /// What is displayed of the User Input that `operate` runs, if it has a result.
+    fn input_status(&self, problem: usize) -> Option<UserInputRunStatus> {
+        let inputs = self.app.problems()[problem].user_inputs.ready().unwrap();
+        inputs
+            .last_run(app::UserInputSelection::Persisted(Operation::INPUT_ID))
+            .map(|run| run.status)
+    }
+
     fn shows_cancelled(&self, operation: Operation, problem: usize) -> bool {
-        let state = &self.app.problems()[problem];
         match operation {
-            Operation::Stress => state.stress.phase == app::StressPhase::Cancelled,
+            Operation::Stress => {
+                self.app.problems()[problem].stress.phase == app::StressPhase::Cancelled
+            }
             Operation::UserInput => {
-                let inputs = state.user_inputs.ready().unwrap();
-                let selection = app::UserInputSelection::Persisted(Operation::INPUT_ID);
-                inputs.last_run(selection).unwrap().status == UserInputRunStatus::Cancelled
+                self.input_status(problem).unwrap() == UserInputRunStatus::Cancelled
             }
         }
     }
@@ -156,6 +194,106 @@ impl Watch {
     fn stop(self) {
         self.runs.assert_none_started();
         self.runs.stop();
+    }
+}
+
+/// A save that is handled late counts as the later one, though it arrived before the operation.
+#[test]
+fn a_save_or_rerun_cancels_an_operation_on_any_problem_and_then_runs_once() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Test {
+        Save,
+        LateSave,
+        Rerun,
+    }
+    for operation in Operation::ALL {
+        for on in [D, E] {
+            for test in [Test::Save, Test::LateSave, Test::Rerun] {
+                let mut watch = Watch::new();
+                if test == Test::LateSave {
+                    watch.arrive(D);
+                }
+                let run = watch.start(operation, on);
+                match test {
+                    Test::Save => watch.save(D),
+                    Test::LateSave => watch.handle(),
+                    Test::Rerun => watch.rerun(D),
+                }
+                assert!(run.is_cancelled(), "{operation:?} on {on}, {test:?}");
+                if on == D && test != Test::Rerun && matches!(operation, Operation::UserInput) {
+                    // A save takes the results of the User Inputs of its problem away.
+                    assert_eq!(watch.input_status(D), None);
+                } else {
+                    assert!(watch.shows_cancelled(operation, on));
+                }
+                watch.run_latest_test(D);
+                watch.stop();
+            }
+        }
+    }
+}
+
+#[test]
+fn an_operation_interrupts_a_test_and_only_that_of_another_problem_runs_again() {
+    for operation in Operation::ALL {
+        for on in [D, E] {
+            for rerun in [false, true] {
+                let mut watch = Watch::new();
+                watch.test(D, rerun);
+                let test = watch.runs.next();
+                let run = watch.start(operation, on);
+                assert!(test.is_cancelled());
+                watch.runs.assert_none_started();
+                assert!(!run.is_cancelled());
+                assert!(!watch.shows_cancelled(operation, on));
+                run.finish();
+                if on == E {
+                    let displayed = watch.app.problems()[D].run.id;
+                    assert_eq!(displayed, Some(test.request.run_id));
+                    watch.run_latest_test(D);
+                }
+                watch.stop();
+            }
+        }
+    }
+}
+
+#[test]
+fn of_successive_saves_and_reruns_only_the_last_one_runs_to_its_end() {
+    let mut watch = Watch::new();
+    watch.save(D);
+    for rerun in [false, true, true, false] {
+        let replaced = watch.runs.next();
+        watch.test(D, rerun);
+        assert!(replaced.is_cancelled());
+    }
+    watch.run_latest_test(D);
+    watch.stop();
+}
+
+#[test]
+fn a_removed_source_does_not_run_again_and_a_new_one_of_its_name_does() {
+    for operation in Operation::ALL {
+        for recreated in [false, true] {
+            let mut watch = Watch::new();
+            watch.save(D);
+            let removed = watch.runs.next();
+            let run = watch.start(operation, E);
+            assert!(removed.is_cancelled());
+            // Its test waits to run again.
+            watch.remove(D);
+            assert!(!run.is_cancelled());
+            if recreated {
+                watch.save(D);
+                assert!(run.is_cancelled());
+                let displayed = watch.app.problems()[D].run.id;
+                assert_ne!(displayed, Some(removed.request.run_id));
+                watch.run_latest_test(D);
+            } else {
+                run.finish();
+            }
+            watch.stop();
+        }
     }
 }
 
