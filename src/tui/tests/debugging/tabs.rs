@@ -371,6 +371,44 @@ fn the_test_tab_tells_the_newest_result() {
     check(&mut watch, "Failed", Color::Red);
 }
 
+/// The test of another source goes on while the debugged one is shown again.
+#[test]
+fn the_test_tab_tells_nothing_of_the_test_of_another_source() {
+    let mut watch = Watch::debugging();
+    watch.press(KeyCode::Tab);
+    let nothing = |watch: &mut Watch| {
+        let expected = "[ Test - ]    Debug".to_owned();
+        assert_eq!(tabs(watch, 78), (expected, Some(Color::DarkGray)));
+    };
+    let phase = |watch: &Watch| watch.app.current_problem().unwrap().run.phase;
+    watch.select(D, "D.2.cpp", 2);
+    let request = watch.app.queue_run(D).unwrap();
+    watch.select(D, "D.cpp", 2);
+    assert_eq!(phase(&watch), app::RunPhase::Queued);
+    nothing(&mut watch);
+    assert!(watch.app.run_started(D, request.run_id));
+    assert_eq!(phase(&watch), app::RunPhase::Compiling);
+    nothing(&mut watch);
+    let elapsed = Duration::from_millis(3);
+    for event in [
+        TestEvent::TestRunStarted { total_cases: 3 },
+        TestEvent::TestCaseAccepted { number: 1, elapsed },
+        TestEvent::TestCaseAccepted { number: 2, elapsed },
+    ] {
+        watch.app.run_event(D, request.run_id, event);
+        assert_eq!(phase(&watch), app::RunPhase::Running);
+        nothing(&mut watch);
+    }
+    // The details have the room for the name.
+    let details = usual_details(&mut watch);
+    assert!(details.contains("source     D.2.cpp"), "{details}");
+
+    // Its own test is told as before.
+    watch.app.queue_run(D).unwrap();
+    let expected = "[ Test Queued ]    Debug".to_owned();
+    assert_eq!(tabs(&mut watch, 78), (expected, Some(Color::Yellow)));
+}
+
 #[test]
 fn a_narrow_or_low_screen_keeps_the_selected_tab() {
     let mut watch = Watch::debugging();

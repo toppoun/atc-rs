@@ -96,7 +96,10 @@ struct TestHeading {
 fn test_heading(app: &WatchApp, problem: &ProblemState) -> TestHeading {
     let case = (app.selected_test_case()).and_then(|index| problem.run.cases.get(index));
     let finished = case.and_then(case_verdict);
+    // There is no room to name another source, whose test stays visible until it ends.
+    let of_another = (problem.other_source(problem.run.source.as_ref())).is_some();
     let (verdict, color) = match (problem.run.phase, finished) {
+        _ if of_another => ("-", Color::DarkGray),
         (RunPhase::Queued, _) => ("Queued", Color::Yellow),
         (RunPhase::Compiling, _) => ("Compiling", Color::Yellow),
         (RunPhase::Running, None) => ("Running", Color::Yellow),
