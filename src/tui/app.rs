@@ -2995,6 +2995,9 @@ impl WatchApp {
         // the Stress view, so that the attempt (labeled with its own file) stays visible and
         // can be stopped. A save queues a sample run, which supersedes the attempt.
         let state = &mut self.problems[problem];
+        // A save of the problem whose samples are shown leaves the case that is looked at.
+        let keeps_case =
+            changed && self.selected_problem == problem && state.detail_mode == DetailMode::Samples;
         let keeps_running_stress = !changed
             && matches!(
                 state.stress.phase,
@@ -3008,7 +3011,11 @@ impl WatchApp {
             state.set_detail_mode(DetailMode::Samples);
         }
         self.selected_problem = problem;
-        self.case_selection = self.problems[problem].first_case_selection();
+        if keeps_case {
+            self.reconcile_case_selection(problem);
+        } else {
+            self.case_selection = self.problems[problem].first_case_selection();
+        }
         self.reset_folds_if_displayed_case_changed(previous_detail_case);
         self.reset_detail_scroll();
         self.invalidate_detail();
@@ -4664,6 +4671,12 @@ mod tests {
         assert!(app.problems[0].run.cases.is_empty());
 
         assert!(app.source_changed(0, PathBuf::from("A.py"), Language::Python));
+        assert_case_selection(
+            &app,
+            Some(CaseSelection::UserInput(UserInputSelection::Persisted(3))),
+        );
+        assert!(app.next_case());
+        assert_case_selection(&app, Some(CaseSelection::Test(0)));
         assert!(app.queue_stress(0, 1).is_some());
         assert_eq!(app.problems[0].detail_mode, DetailMode::Stress);
         assert!(app.next_case());
@@ -5095,15 +5108,75 @@ mod tests {
     }
 
     #[test]
-    fn source_change_on_the_current_problem_still_resets_case() {
+    fn a_save_of_the_shown_problem_keeps_the_selected_case() {
+        let samples = 3;
+        let mut app = WatchApp::new_with_session_data(
+            &contest(2),
+            vec![samples; 2],
+            vec![
+                Some(crate::model::Sample {
+                    input: "1".into(),
+                    output: "2".into(),
+                }),
+                None,
+            ],
+            vec![loaded_user_inputs(&[(7, "stdin")]), loaded_user_inputs(&[])],
+        )
+        .unwrap();
+        let cpp = || PathBuf::from("A.cpp");
+        for selection in [
+            CaseSelection::Test(0),
+            CaseSelection::Test(2),
+            // The saved Stress case, and a User Input.
+            CaseSelection::Test(samples),
+            CaseSelection::UserInput(UserInputSelection::Persisted(7)),
+        ] {
+            app.case_selection = Some(selection);
+            assert!(app.source_changed(0, cpp(), Language::Cpp));
+            assert_case_selection(&app, Some(selection));
+            // The test that the save starts leaves it as well.
+            assert!(app.queue_run(0).is_some());
+            assert_case_selection(&app, Some(selection));
+            // So does a save of another file of the problem.
+            assert!(app.source_changed(0, PathBuf::from("A.py"), Language::Python));
+            assert_case_selection(&app, Some(selection));
+        }
+
+        // Opening a file is not a save.
+        app.case_selection = Some(CaseSelection::Test(2));
+        assert!(app.source_opened(
+            0,
+            SourceState::new(cpp(), SourceName::primary_fixture("A", Language::Cpp)).unwrap()
+        ));
+        assert_case_selection(&app, Some(CaseSelection::Test(0)));
+
+        // A save of another problem shows that one from its first sample, and so does a save while
+        // Stress is shown.
+        app.case_selection = Some(CaseSelection::Test(2));
+        assert!(app.source_changed(1, PathBuf::from("B.cpp"), Language::Cpp));
+        assert_eq!(app.selected_problem(), Some(1));
+        assert_case_selection(&app, Some(CaseSelection::Test(0)));
+        app.case_selection = Some(CaseSelection::Test(2));
+        app.problems[1].set_detail_mode(DetailMode::Stress);
+        assert!(app.source_changed(1, PathBuf::from("B.cpp"), Language::Cpp));
+        assert_case_selection(&app, Some(CaseSelection::Test(0)));
+    }
+
+    #[test]
+    fn a_source_that_is_removed_and_written_again_keeps_the_selected_case() {
         let mut app = WatchApp::new(&contest(1), vec![3]).unwrap();
-        app.previous_case();
-        assert_eq!(app.selected_case(), 2);
+        let path = PathBuf::from("A.cpp");
+        assert!(app.source_changed(0, path.clone(), Language::Cpp));
+        app.case_selection = Some(CaseSelection::Test(1));
 
-        assert!(app.source_changed(0, PathBuf::from("A.cpp"), Language::Cpp));
+        let name = SourceName::primary_fixture("A", Language::Cpp);
+        assert!(app.source_removed(0, &path, &name).is_some());
+        assert!(app.current_problem().unwrap().source.is_none());
+        assert_case_selection(&app, Some(CaseSelection::Test(1)));
 
-        assert_eq!(app.selected_case(), 0);
-        assert_selection_invariant(&app);
+        assert!(app.source_changed(0, path, Language::Cpp));
+        assert!(app.current_problem().unwrap().source.is_some());
+        assert_case_selection(&app, Some(CaseSelection::Test(1)));
     }
 
     #[test]
@@ -5605,7 +5678,6 @@ mod tests {
         app.source_changed(0, PathBuf::from("A.py"), Language::Python);
         let request = app.queue_run(0).unwrap();
         assert!(app.run_started(0, request.run_id));
-        app.previous_case();
         assert_eq!(app.selected_case(), 2);
         app.scroll_detail_down(20);
 

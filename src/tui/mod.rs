@@ -5835,6 +5835,31 @@ mod tests {
     }
 
     #[test]
+    fn saved_selection_of_the_shown_problem_keeps_the_selected_sample() {
+        let destination = Path::new("workspace/abc123");
+        let mut app = app_with_problems(&[3, 3]);
+        let events = VecDeque::new();
+        let save = |app: &mut WatchApp, problem: usize, source: &str| {
+            let mut view = select_on_unblocked_save(SavedSource {
+                target: app.run_target(problem),
+                path: destination.join(source),
+                name: crate::source_name::SourceName::fixture(&["A", "B"], source),
+            });
+            poll_saved_view(&mut view, app, destination, &events, false);
+        };
+        assert!(app.select_sample(2));
+        // The same problem, first with a source it did not have, then with the same one.
+        for source in ["A.cpp", "A.cpp", "A.py"] {
+            save(&mut app, 0, source);
+            assert_eq!(app.selected_problem(), Some(0));
+            assert_eq!(app.selected_test_case(), Some(1), "{source}");
+        }
+        save(&mut app, 1, "B.cpp");
+        assert_eq!(app.selected_problem(), Some(1));
+        assert_eq!(app.selected_test_case(), Some(0));
+    }
+
+    #[test]
     fn saved_selection_waits_for_submit_without_changing_the_confirmed_source() {
         let temp = tempfile::tempdir().unwrap();
         let destination = temp.path();
