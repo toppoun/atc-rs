@@ -326,16 +326,26 @@ impl Session<'_> {
     /// them from being opened for a moment (a sharing violation, seen once in DBG1-WF): the test
     /// looks again, briefly. The owner keeps its own handles and never opens them again.
     fn files(&self) -> SessionDir {
+        self.open()
+            .unwrap_or_else(|error| panic!("the session cannot be opened: {error}"))
+    }
+
+    fn open(&self) -> io::Result<SessionDir> {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             match SessionDir::open(&self.machine.store().sessions, &self.id) {
-                Ok(files) => return files,
                 Err(error) if error.raw_os_error() == Some(32) && Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                Err(error) => panic!("the session cannot be opened: {error}"),
+                opened => return opened,
             }
         }
+    }
+
+    /// Whether atc removed the session. It first moves the whole directory away.
+    fn is_removed(&self) -> bool {
+        let names = self.machine.store().sessions.names().unwrap();
+        !names.iter().any(|name| name == self.id.as_str())
     }
 
     /// The session in the form for tools, as the extension names it (`realpathSync.native`).
@@ -391,6 +401,24 @@ impl Session<'_> {
 
     /// `certain` as the extension marks it (DBG1_WINDOWS_SPEC.md 4.5).
     fn told(&mut self, start: u32, event: EditorEvent, certain: bool) {
+        self.tell(start, event, certain)
+            .unwrap_or_else(|error| panic!("a notice cannot be written: {error}"));
+    }
+
+    /// The last notice: the debug session of the editor is over. It comes after the end of the
+    /// adapter, which is enough for atc to end the session and to remove it, so on a busy PC there
+    /// may be nothing left to write to. Only this notice may find that; how the session ended is
+    /// checked with its completion.
+    fn ended(&mut self, start: u32) {
+        if let Err(error) = self.tell(start, EditorEvent::Ended, false) {
+            assert!(
+                self.is_removed(),
+                "the last notice cannot be written: {error}"
+            );
+        }
+    }
+
+    fn tell(&mut self, start: u32, event: EditorEvent, certain: bool) -> io::Result<()> {
         self.notices += 1;
         let notice = EditorNotice {
             start: EditorStart(start),
@@ -398,10 +426,9 @@ impl Session<'_> {
             launch_failed: false,
             event,
         };
-        self.files()
+        self.open()?
             .status
             .publish(&format!("{}.json", self.notices), &notice)
-            .unwrap();
     }
 
     /// `args` as the extension builds them (DBG1_WINDOWS_SPEC.md 5.2, item 1).
@@ -480,7 +507,7 @@ impl Session<'_> {
         self.notice(adapter.start, EditorEvent::Disconnecting);
         adapter.dap.send("disconnect", json!({"restart": false}));
         adapter.wait_end();
-        self.notice(adapter.start, EditorEvent::Ended);
+        self.ended(adapter.start);
     }
 
     /// The Stop button: `terminate`, then `disconnect` once the adapter says that it is over.
@@ -490,7 +517,7 @@ impl Session<'_> {
         adapter.dap.event("terminated");
         adapter.dap.send("disconnect", json!({"restart": false}));
         adapter.wait_end();
-        self.notice(adapter.start, EditorEvent::Ended);
+        self.ended(adapter.start);
     }
 
     /// The Restart button with GDB: this adapter ends, and VS Code starts another one.
@@ -588,7 +615,7 @@ impl Session<'_> {
         adapter.dap.event_within("terminated", WAIT);
         adapter.dap.send("disconnect", json!({"restart": false}));
         adapter.wait_end();
-        self.notice(adapter.start, EditorEvent::Ended);
+        self.ended(adapter.start);
     }
 
     /// The process that the host of `adapter` started: GDB.
@@ -1178,7 +1205,7 @@ fn gdb_a_terminate_soon_after_the_run_started_is_answered() {
             adapter.dap.send("disconnect", json!({"restart": false}));
         }
         adapter.wait_end();
-        session.notice(adapter.start, EditorEvent::Ended);
+        session.ended(adapter.start);
         let completion = session.completion();
         assert_eq!(completion.reclaim, Reclaim::Reclaimed, "{completion:?}");
     }
@@ -1290,6 +1317,36 @@ fn gdb_a_crash_that_is_continued_to_its_end_is_a_runtime_error() {
         assert_eq!(session.ends(), [exited], "{command}");
         session.assert_removed();
     }
+}
+
+/// atc may be done with a session before the editor says that its debug session is over. These tests
+/// must not take that for a failure, but only for this last notice.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_the_last_notice_may_come_after_the_session_was_removed() {
+    let _quiet = quiet();
+    let machine = Machine::new();
+    let mut session = machine.start("plain");
+    session.claim();
+    let mut adapter = session.adapter();
+    session.launch(&mut adapter, &[]);
+    session.exited(&mut adapter, true);
+    adapter.dap.event("terminated");
+    session.notice(adapter.start, EditorEvent::Disconnecting);
+    adapter.dap.send("disconnect", json!({"restart": false}));
+    adapter.wait_end();
+    let expected = Completion {
+        reason: EndReason::Finished,
+        kind: EndKind::Finished,
+        reclaim: Reclaim::Reclaimed,
+    };
+    assert_eq!(session.completion(), expected);
+    session.assert_removed();
+
+    session.ended(adapter.start);
+    let other = session.tell(adapter.start, EditorEvent::Disconnecting, false);
+    assert_eq!(other.unwrap_err().kind(), io::ErrorKind::NotFound);
+    session.assert_removed();
 }
 
 /// The first run crashes and is continued to its end, the user restarts it, and the second one ends
@@ -1476,7 +1533,7 @@ fn gdb_a_crash_of_gdb_or_its_host_and_a_hung_gdb_are_reclaimed() {
     eprintln!("the host said: {:?}", adapter.host_errors());
     // The extension of DBG1-WE says nothing more about an adapter that failed than that its debug
     // session ended (DBG1_WINDOWS_SPEC.md 2.5).
-    session.notice(adapter.start, EditorEvent::Ended);
+    session.ended(adapter.start);
     let completion = session.completion();
     assert!(
         matches!(&completion.reason, EndReason::AdapterFailed(_)),
@@ -2265,7 +2322,7 @@ fn gdb_measure_how_often_the_end_of_a_session_is_proved() {
                 None => host_unseen += 1,
             }
             if command != "loop" {
-                session.notice(adapter.start, EditorEvent::Ended);
+                session.ended(adapter.start);
             }
             let completion = session.completion();
             times.push(ended.elapsed());
@@ -2559,7 +2616,7 @@ fn gdb_measure_one_handle_for_the_input_and_the_output_of_the_host() {
         "N-5 the editor saw the end: {} (first look {closed})",
         readable(&server).is_none()
     );
-    session.notice(1, EditorEvent::Ended);
+    session.ended(1);
     let completion = session.completion();
     eprintln!(
         "N-5 session: {}; host: {}",
