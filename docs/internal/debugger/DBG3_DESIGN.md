@@ -262,9 +262,13 @@ Windows では `python -B tools\debugger-check\install.py` で実行します。
 
 ### 5.4 DBG4 での使い方
 
+> **今は違う（DBG4 の後）**: エディタを開く操作は見送り、作っていません。Watch は、始められない理由と、VS Code で開くフォルダを `Debug` タブに出すだけです。`open_editor` と `PrepareStep::OpeningEditor` はありません。
+
 TUI は、開始の結果が `NotPrepared(Editor(NotRunning | OtherWorkspace))` なら、理由と「VS Code で開く」操作を示し、利用者が選べば `open_editor` を立てて開始し直します。待つ間は、Snapshot の `Phase::Preparing(OpeningEditor)` を表示します。TUI の画面の設計は DBG4 で行います。
 
 ### 5.5 実装の時期
+
+> **今は違う（DBG4 の後）**: 開く操作は DBG4 でも作っていません（5.4）。
 
 **推奨: DBG3-B では文言だけを改め、開く操作は DBG4 で実装する（U-3 の (a)）。** 理由は次のとおりです。
 
@@ -458,7 +462,7 @@ U-1〜U-5 を推奨どおりに決めた場合です。
 | --- | --- | --- | --- |
 | U-1 | 導入の方法 | (a) 導入スクリプト（3.2）。(b) `extensionDevelopmentPath` のまま。(c) 手作業の VSIX | (a) |
 | U-2 | 開発版の名前と場所 | (a) `atc-dev` を専用のディレクトリに置く（3.4）。PATH は利用者が決める。(b) `atc` の名前で安定版より先に置き、安定版を置き換える | (a) |
-| U-3 | OpenEditor | (a) DBG3-B は文言だけ。開く操作は DBG4 で 5.3 のとおり実装する。(b) DBG3-B で 5.3 を実装する（`--open-editor`）。(c) 作らない | (a) |
+| U-3 | OpenEditor | (a) DBG3-B は文言だけ。開く操作は DBG4 で 5.3 のとおり実装する。(b) DBG3-B で 5.3 を実装する（`--open-editor`）。(c) 作らない | (a)（**今は違う**: DBG4 では見送った。5.4） |
 | U-4 | atc と拡張機能のビルドの照合 | (a) 照合しない（スクリプトの記録と再読み込みの案内で防ぐ）。(b) 8 章のビルドの照合を加える | (a)。更新の後の再読み込みを忘れやすいと分かったら (b) |
 | U-5 | OpenEditor で開くもの（U-3 で (a)・(b) を選んだ場合） | (a) Contest のディレクトリ。(b) Workspace の根 | (a)（受け手として必要十分で、Windows の実体のパスの条件も満たしやすい） |
 | U-6 | 実機の検証の実施 | DBG3-C で、Developer mode の無効化と再有効化（利用者が `sudo` で実行）、必要なら再ログイン、回収未確認になる場面の実施（隔離した状態に残り、再起動の後に消す）、通常の VS Code への導入を、それぞれ承認するか | 7 章の順序で実施する |
@@ -475,7 +479,7 @@ U-1〜U-5 を推奨どおりに決めた場合です。
 | --- | --- |
 | U-1 | (a) Python の導入スクリプト |
 | U-2 | (a) 専用のディレクトリの `atc-dev`。macOS は `~/.local/share/atc-dev/atc-dev`、Windows は `%LOCALAPPDATA%\atc-dev\atc-dev.exe` |
-| U-3 | (a) DBG3-B では案内の文言だけ。OpenEditor の実装は DBG4 |
+| U-3 | (a) DBG3-B では案内の文言だけ。OpenEditor の実装は DBG4（**今は違う**: DBG4 では見送った。5.4） |
 | U-4 | (a) ビルドの照合の仕組みは作らない |
 | U-5 | (a) Contest のディレクトリ |
 | U-6 | 実機の検証の計画は承認。ただし、実際の環境の変更（Developer mode・再ログイン・再起動・通常の VS Code への導入）は、DBG3-C で別に承認を得る |

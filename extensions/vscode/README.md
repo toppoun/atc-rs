@@ -1,7 +1,8 @@
 # atc Debugger for VS Code (development version)
 
-Runs debug sessions that `atc debugger start` requests in VS Code's debug UI. It is only needed for
-the debugger; every other `atc` command works without it. macOS and Windows. Not published.
+Runs debug sessions of atc in VS Code's debug UI: select a sample in Watch and press `D`, or run
+`atc debugger start`. It is only needed for the debugger; everything else in atc works without it.
+macOS and Windows. Not published.
 
 On Windows atc debugs C++ with GDB. The checks with a real VS Code were done in DBG1-WF
 (`docs/internal/debugger/DBG1_WF_WINDOWS_RESULTS.md`), with a build of atc that chose GDB before the
@@ -22,7 +23,8 @@ the extension in VS Code's default profile. The stable `atc` stays as it is. The
 `atc.executablePath` in the VS Code user settings to the path of `atc-dev` that it prints; after each
 install, reload the VS Code windows (Developer: Reload Window). Quit `atc-dev` and VS Code before an
 update. Open the Workspace or the Contest directory in VS Code (a trusted folder: the extension does
-not run in Restricted Mode), set breakpoints, and start a session from a terminal in the Contest:
+not run in Restricted Mode) and set breakpoints. Then open the Contest in `atc-dev`, select a sample
+in Watch, and press `D`. Or start a session from a terminal in the Contest:
 
 ```sh
 ~/.local/share/atc-dev/atc-dev debugger start A --sample 1
@@ -33,7 +35,7 @@ extension itself, load it from the checkout instead, with an atc of the same che
 
 ```sh
 code --extensionDevelopmentPath="$PWD/extensions/vscode" <contest directory>
-atc debugger start A --sample 1
+atc debugger start A --sample 1   # or select a sample in Watch and press D
 ```
 
 If VS Code does not find `atc`, set `atc.executablePath` in the user settings to its absolute path.

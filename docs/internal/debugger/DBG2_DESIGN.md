@@ -932,7 +932,7 @@ R3 の記録は「プログラムの作成が長引く状態を模して」と�
 | フェーズ | 事項 |
 | --- | --- |
 | DBG3 | 受け手のないときにエディタを開く操作（`OpenEditor`）。拡張機能の配布。Snapshot の `Phase` と `Launching` を、拡張機能の表示や待ち時間の説明に使うか。**R3-1 の実際の認証ダイアログでの検証**（D-6。正式配布の前。Developer mode の変更は別途承認を得る。修正は DBG2-1 の案 W。ダイアログに答える・取り消す・期限まで閉じない、の 3 通りを確かめる）。**エディタの Stop の直後の `go` の修正（DBG2-2 の必須事項。DBG2-2 で修正し、テストと模擬で確かめた）の、実際の VS Code での検証**も正式配布の前に済ませる。**2026-12-17 の方針変更（20.5・20.6）**: 一般の利用者向けの配布は延期し、DBG3 の「拡張機能の配布」は、利用者自身の Windows・macOS への導入と更新に改めた。上の 2 つの検証は、DBG3 で利用者自身が使い始める前の必須事項として残る |
-| DBG4 | TUI の `App` がハンドルを持つ。`RunScope`・選択中のソース・Sample の番号を `StartRequest` に変える接続層。`wake` から TUI の Message への変換と、`next_event(ZERO)` の読み出し。出力の表示（`output()` と位置）。TUI の終了・Home・Contest の切り替えでの扱い（`force` と上限付きの待ち。プロセスの終了は安全側）。`Note` と準備の失敗の表示。O-M1（単独の CR の表示）は TUI の表示で扱う |
+| DBG4 | （**今は違う**: ハンドルは画面ではなく、Workspace の実行期間に 1 つの `DebugHub` が持つ。`wake` は使わず、`poll` ごとに Event を読む。[ARCHITECTURE.md](../ARCHITECTURE.md)）TUI の `App` がハンドルを持つ。`RunScope`・選択中のソース・Sample の番号を `StartRequest` に変える接続層。`wake` から TUI の Message への変換と、`next_event(ZERO)` の読み出し。出力の表示（`output()` と位置）。TUI の終了・Home・Contest の切り替えでの扱い（`force` と上限付きの待ち。プロセスの終了は安全側）。`Note` と準備の失敗の表示。O-M1（単独の CR の表示）は TUI の表示で扱う |
 | DBG5 | 入力の種類（User Input・Stress の反例）を `StartRequest` と `prepare::resolve` に加える。Watch との共存の通知（ソースの変更・削除、Contest のデータの更新）を Snapshot と Event に加える。保存・削除・Refresh・Home の各ケース |
 | DBG6 | 両 OS の総合検証。macOS のゾンビを残す 6 件と Developer mode が無効な実機（R3-1 の実際のダイアログを含む）。Windows の変更していない製品のバイナリでの実機の確認と、DBG2 の変更の Windows 実機での確認。利用者向けの文書 |
 | 範囲外のまま | R3-4（既存の runner）。WF の O-1〜O-3（Windows 実機が要る）。C-8 と `REMOVES_AFTER_RESTART`。GDB 18.1・GCC 16.2 |
@@ -1095,6 +1095,8 @@ if let EndReason::NotPrepared(error) = completion.reason {
     return Err(error.into());                          // 今と同じ表示と終了コード
 }
 ```
+
+> **今は違う（DBG4 の後）**: TUI では `DebugHub` がハンドルを持ち、`wake` を使わずに `poll` ごとに Event を読みます。次の段落は DBG2 の時点の計画です。
 
 TUI（DBG4）は、`wake` で自分の Message を送り、UI スレッドで `next_event(Duration::ZERO)` を空になるまで読み、`snapshot()` を見ます。実行中のハンドルを UI スレッドで捨ててはいけません（`Drop` は強制してから `join` するので、待つことがある。5.7 の 5）。
 

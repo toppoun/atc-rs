@@ -1,7 +1,7 @@
 {
   "name": "atc-debugger",
   "displayName": "atc Debugger",
-  "description": "Runs debug sessions that are started with `atc debugger start` in VS Code's debug UI.",
+  "description": "Runs debug sessions of atc in VS Code's debug UI: select a sample in Watch and press `D`, or run `atc debugger start`.",
   "publisher": "toppoun",
   "version": "0.0.2",
   "private": true,

@@ -444,7 +444,7 @@ sessions/<session>/                完成したセッションだけ
 | 実行 | 起動フックの失敗、接続なし、ガードなし、Restart を確認できない、アダプタの異常終了 | 同上 |
 | 回収 | 回収未確認 | ディレクトリを残して失敗 |
 
-デバッガの失敗は、通常の Test・Watch・TUI に影響しません。拡張機能・lldb-dap の確認は `atc debugger start` だけが行います。
+デバッガの失敗は、通常の Test・Watch・TUI に影響しません。拡張機能・lldb-dap の確認は、デバッグを始めるとき（`atc debugger start` と、DBG4 からは Watch の `D`）だけ行います。
 
 ## 12. 暫定 CLI
 

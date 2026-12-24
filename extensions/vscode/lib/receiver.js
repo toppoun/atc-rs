@@ -384,7 +384,9 @@ class Receiver {
   /** Only sessions of atc can be started. @param {import("vscode").DebugConfiguration} configuration */
   resolve(configuration) {
     if (this.sessions.has(configuration.atcSession)) return configuration;
-    this.vscode.window.showErrorMessage("Start the atc debugger from a terminal: atc debugger start <PROBLEM> --sample <N>");
+    this.vscode.window.showErrorMessage(
+      "Start the atc debugger from atc: select a sample in Watch and press D, or run atc debugger start <PROBLEM> --sample <N>",
+    );
     return undefined;
   }
 

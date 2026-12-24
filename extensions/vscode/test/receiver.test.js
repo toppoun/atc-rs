@@ -748,6 +748,7 @@ test("configurations that atc did not request are not started", async (t) => {
   for (const configuration of [{ type: "atc" }, { type: "atc", atcSession: ID, program: "/bin/sh" }]) {
     assert.equal(editor.provider.resolveDebugConfiguration(undefined, configuration), undefined);
   }
+  assert.match(editor.errors[0], /select a sample in Watch and press D/);
   assert.match(editor.errors[0], /atc debugger start/);
 });
 
