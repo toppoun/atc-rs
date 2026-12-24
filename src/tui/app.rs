@@ -1477,12 +1477,9 @@ impl WatchApp {
     pub(super) fn set_debug_view(&mut self, view: DebugView) -> bool {
         let changed = self.debug_view != view;
         if changed {
-            let queued = self.selected_run_waits_for_debugging();
             let same_target = self.debug_view.has_target_of(&view);
             self.debug_view = view;
-            if self.selected_run_waits_for_debugging() != queued
-                || self.shows_debug_detail && !same_target
-            {
+            if self.shows_debug_detail && !same_target {
                 self.invalidate_detail();
             }
         }
@@ -1568,24 +1565,10 @@ impl WatchApp {
         self.problems.get(problem)?.user_input_start_gate.source()
     }
 
-    /// Whether the sample run of `problem` waits until the debugging of its source is over.
-    pub(super) fn run_waits_for_debugging(&self, problem: &ProblemState) -> bool {
-        problem.run.phase == RunPhase::Queued
-            && problem.run.source.as_ref().is_some_and(|source| {
-                self.debug_view
-                    .holds_tests_of(&problem.task_id, source.file_name())
-            })
-    }
-
     /// Whether the sample that is debugged, or whose result is shown, is selected.
     pub(super) fn is_on_debug_target(&self) -> bool {
         (self.debug_view.target())
             .is_some_and(|target| SampleId::selected(self).as_ref() == Some(target))
-    }
-
-    fn selected_run_waits_for_debugging(&self) -> bool {
-        self.current_problem()
-            .is_some_and(|problem| self.run_waits_for_debugging(problem))
     }
 
     pub(super) fn shortcut_help_visible(&self) -> bool {

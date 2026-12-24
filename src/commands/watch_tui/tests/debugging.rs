@@ -271,10 +271,10 @@ enum Leave {
 }
 
 /// The end of the session can be reported right before the contest is left, or long after a new
-/// generation of it accepts saves. In no order does a test of the old generation run, nor one of
-/// the new generation before the end was taken.
+/// generation of it accepts saves. In no order does a test of the old generation start again, and
+/// those of the new one never wait for the end.
 #[test]
-fn leaving_the_debugged_contest_runs_only_the_latest_test_of_its_new_generation() {
+fn leaving_the_debugged_contest_runs_only_the_tests_of_its_new_generation() {
     for (cross_contest, leave) in [
         (false, Leave::Home),
         (false, Leave::Switch),
@@ -290,7 +290,7 @@ fn leaving_the_debugged_contest_runs_only_the_latest_test_of_its_new_generation(
             let debugged = bench.debug(&session);
             let old = session.run_generation.scope().clone();
             bench.request_test(&session);
-            bench.attempts.assert_none_started();
+            let running = bench.attempts.next();
             if ends_before {
                 debugged.complete(EndKind::Finished);
             }
@@ -307,19 +307,24 @@ fn leaving_the_debugged_contest_runs_only_the_latest_test_of_its_new_generation(
                 Leave::Refresh => bench.refresh(session),
             };
             assert_eq!((debugged.ends.get(), debugged.forces.get()), (1, 0));
-            assert_ne!(*session.run_generation.scope(), old);
-            bench.request_test(&session);
-            let latest = bench.request_test(&session);
+            assert!(running.is_cancelled());
             bench.attempts.assert_none_started();
+            let new = session.run_generation.scope();
+            assert_ne!(*new, old);
+            let runs_at_once = || {
+                let request = bench.request_test(&session);
+                assert_eq!(bench.runs_one(new), request);
+            };
+            runs_at_once();
             bench.poll();
             if !ends_before {
                 bench.assert_state("ending abc466/A.py#1");
-                bench.attempts.assert_none_started();
+                runs_at_once();
                 debugged.complete(EndKind::EndedByCaller);
                 bench.poll();
             }
             bench.assert_state("nothing");
-            assert_eq!(bench.runs_one(session.run_generation.scope()), latest);
+            runs_at_once();
 
             bench.runs.return_home(session).unwrap();
             bench.finish();
@@ -335,8 +340,10 @@ fn debugging_goes_on_while_another_contest_is_shown_and_reloaded() {
     let debugged = bench.debug(&session);
 
     let session = bench.switch(session, RELOADED);
-    bench.save(OTHER, "pass # 1\n");
-    bench.save(OTHER, "pass # 2\n");
+    for content in ["pass # 1\n", "pass # 2\n"] {
+        bench.save(OTHER, content);
+        bench.runs_one(&scope);
+    }
     let session = bench.refresh(session);
     bench.poll();
     bench.assert_state("running abc481/A.py#1");
@@ -350,7 +357,6 @@ fn debugging_goes_on_while_another_contest_is_shown_and_reloaded() {
     bench.poll();
     let result = "result abc481/A.py#1: Finished";
     bench.assert_state(result);
-    bench.runs_one(&scope);
 
     let session = bench.switch(session, RELOADED);
     let session = bench.refresh(session);
@@ -406,6 +412,7 @@ fn workspace_home_does_not_wait_for_the_end_and_takes_it_later() {
         let session = bench.open(OTHER);
         let debugged = bench.debug(&session);
         bench.request_test(&session);
+        let running = bench.attempts.next();
         let (first, second) = (Rc::clone(&debugged), Rc::clone(&bench.runs.debug));
         let mut terminal = Terminal::new(&bench, Ok(SessionExit::ReturnToWorkspaceHome))
             .then(move || {
@@ -415,10 +422,10 @@ fn workspace_home_does_not_wait_for_the_end_and_takes_it_later() {
             })
             .then(move || {
                 assert_eq!(second.borrow().describe(), "nothing");
-                assert_eq!(second.borrow().holds().held(), None);
                 Ok(Some(test_key_press('q')))
             });
         bench.run_atc(session, &mut terminal).unwrap();
+        assert!(running.is_cancelled());
         assert_eq!(debugged.forces.get(), 0);
         // Nothing is debugged any more, so this end of atc is the usual one.
         assert_eq!(terminal.probe.submission_stops.get(), 0);
@@ -434,6 +441,7 @@ fn the_end_of_atc_waits_for_the_session_and_starts_no_test() {
         let session = bench.open(OTHER);
         let debugged = bench.debug(&session);
         bench.request_test(&session);
+        let running = bench.attempts.next();
         let mut terminal = Terminal::new(&bench, Ok(SessionExit::Quit));
         let probe = terminal.probe.clone();
         let (first, last) = (Rc::clone(&debugged), Rc::clone(&debugged));
@@ -452,8 +460,9 @@ fn the_end_of_atc_waits_for_the_session_and_starts_no_test() {
         bench.assert_state("nothing");
         assert_eq!((debugged.ends.get(), debugged.forces.get()), (1, 0));
         assert!(debugged.dropped.get());
-        // The test that was held never starts.
+        // Its worker was asked to stop. That waits for the worker.
         bench.finish();
+        assert!(running.is_cancelled());
     }
 }
 

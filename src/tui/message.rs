@@ -62,9 +62,8 @@ impl SourceRunLifetime {
     }
 }
 
-/// Holds back the start of normal tests of one source, while a debug session uses it. All
-/// Samples requests of the source in one generation share this state, also those issued
-/// before a hold began.
+/// Holds back the start of normal tests of one source. All Samples requests of the source in one
+/// generation share this state, also those issued before a hold began.
 ///
 /// Its lock is the innermost one: no other lock is taken while it is held.
 #[derive(Debug, Clone, Default)]
@@ -130,14 +129,13 @@ impl Drop for RunHoldGuard {
     }
 }
 
-/// Holds back the normal tests of the source that is debugged, in whatever generation its
-/// contest has. A Refresh and Workspace Home end a generation while a session is still being
-/// ended, and the next generation can accept a save before anyone looks at it, so a new
-/// generation is held from its registration on.
+/// Which generations of runs accept requests. Every run worker of a Workspace runtime tells it that
+/// under the control lock of the worker, and [`super::debug_hub::DebugHub`] asks it.
 ///
-/// Every run worker of a Workspace runtime tells it which generations accept runs, under the
-/// control lock of the worker. Only the owner of the debug session begins and ends holds.
-/// Locks are taken in this order: control of the worker, this, holds of a generation, hold.
+/// It can also hold back the normal tests of one source, in whatever generation its contest has: a
+/// new generation is held from its registration on. No product code does so any more, since the
+/// normal tests run while their source is debugged. Locks are taken in this order: control of the
+/// worker, this, holds of a generation, hold.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DebugHolds(Arc<Mutex<DebugHoldState>>);
 
@@ -184,8 +182,8 @@ impl HeldSource {
     }
 }
 
-// Without a debugger nothing begins a hold.
-#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+// Only the tests begin a hold. What does it goes away in a change of its own.
+#[allow(dead_code)]
 impl DebugHolds {
     fn lock(&self) -> std::sync::MutexGuard<'_, DebugHoldState> {
         self.0
@@ -235,7 +233,7 @@ impl DebugHolds {
     }
 
     /// Lets the latest held test of every generation start. An exit that ends a generation has
-    /// to end it before this is called ("待機の所有者の条件" in INVARIANTS.md, section 5).
+    /// to end it before this is called.
     pub(crate) fn release(&self) {
         if let Some(held) = self.lock().held.take() {
             held.release();

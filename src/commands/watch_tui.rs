@@ -556,8 +556,8 @@ struct WorkspaceRuntime<S = crate::tui::SubmissionHub> {
 #[derive(Default)]
 struct WorkspaceRuns {
     worker: OnceCell<Arc<RunWorker>>,
-    /// What is debugged. Every worker of the runtime shares its holds, so that a generation is held
-    /// from its registration on, also when Workspace Home replaced the worker.
+    /// What is debugged. Every worker of the runtime tells it which generations of runs have not
+    /// ended, also one that replaced another in Workspace Home.
     debug: Rc<RefCell<DebugHub>>,
     closed: Cell<bool>,
     // Keep the chosen mode through display switches and Refresh until Workspace Home.
@@ -698,8 +698,7 @@ impl WorkspaceRuns {
     }
 
     fn return_home(&mut self, session: ContestSession) -> io::Result<()> {
-        // Only asks for the end. The hold of its tests is released by a later poll, when their
-        // generations have ended.
+        // Only asks for the end, which a later poll takes.
         self.debug.borrow_mut().leave_all();
         // Close admission and stop the attempt before the view is shut down.
         let home = self.enter_home();

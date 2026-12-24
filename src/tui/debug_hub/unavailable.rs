@@ -1,5 +1,5 @@
-//! [`DebugHub`] for the systems without a debugger: nothing is ever debugged, so nothing is held,
-//! and nothing has to be waited for. There is no [`Target`] either, so nothing can be asked for.
+//! [`DebugHub`] for the systems without a debugger: nothing is ever debugged, so nothing has to be
+//! waited for. There is no [`Target`] either, so nothing can be asked for.
 
 use std::fmt;
 use std::num::NonZeroUsize;

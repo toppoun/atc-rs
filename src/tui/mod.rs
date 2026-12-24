@@ -3558,7 +3558,7 @@ pub(crate) fn poll_saved_view(
 }
 
 /// Lets what is debugged go on. While input that was read still waits, it does nothing: that input
-/// can end a generation of runs, which comes before a hold of its tests is released.
+/// can end a generation of runs, which comes before a start of the next target in it.
 pub(crate) fn poll_debug(
     debug: &RefCell<debug_hub::DebugHub>,
     terminal_events: &VecDeque<TerminalEvent>,

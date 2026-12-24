@@ -1,6 +1,5 @@
 //! What the user stopped in the editor: the view is free at once, and what is left goes on.
 
-use super::runs::Runs;
 use super::*;
 
 const FIRST: ExecutionGeneration = ExecutionGeneration(1);
@@ -41,7 +40,7 @@ impl Bench {
     }
 }
 
-/// Whatever is found out afterwards leaves no result, and the hold ends with the session.
+/// Whatever is found out afterwards leaves no result.
 #[test]
 fn a_stop_in_the_editor_frees_the_view_before_the_session_is_over() {
     for kind in [
@@ -71,12 +70,10 @@ fn a_stop_in_the_editor_frees_the_view_before_the_session_is_over() {
         bench.last().reclaim();
         bench.poll();
         assert_eq!(bench.state(), "stopped A.cpp#1");
-        assert_eq!(bench.held(), Some("abc123/A.cpp".into()));
         assert_eq!(bench.asked(0), (0, 0), "it ends by itself");
         bench.last().complete(kind);
         bench.poll();
         assert_eq!(bench.state(), "nothing");
-        assert_eq!(bench.held(), None);
     }
 
     // What may be left of it is told like for every other end.
@@ -269,29 +266,5 @@ fn a_stop_in_the_editor_after_atc_wanted_the_end_changes_nothing() {
             "result A.cpp#1: generation ended"
         };
         assert_eq!(bench.state(), after);
-    }
-}
-
-/// The view is back before the session is over, but a test still waits for that, and runs once.
-#[test]
-fn a_test_after_a_stop_in_the_editor_runs_once_when_the_session_is_over() {
-    for asked_twice in [false, true] {
-        let mut bench = Runs::running();
-        bench.world.last().publish("1");
-        bench.world.last().add(Event::StoppedInEditor);
-        bench.poll();
-        bench.assert_state("stopped A.cpp#1");
-        let mut request = bench.noticed("A");
-        if asked_twice {
-            request = bench.noticed("A");
-        }
-        bench.settle();
-        bench.world.last().reclaim();
-        bench.settle();
-        bench.runs.assert_none_started();
-        bench.complete(EndKind::StoppedInEditor);
-        bench.assert_state("nothing");
-        bench.runs_only(&request);
-        bench.stop();
     }
 }

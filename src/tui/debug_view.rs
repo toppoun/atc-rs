@@ -92,8 +92,6 @@ pub(crate) struct DebugView {
     target: Option<TargetView>,
     /// The name of what atc is ending now.
     stopping: Option<String>,
-    /// The task ID and the file name of the source of this contest whose tests wait for the end.
-    held: Option<(String, String)>,
     /// Something of an earlier session may still run.
     pub(super) warning: bool,
 }
@@ -160,13 +158,9 @@ impl DebugView {
                 kept: Kept::of(&current),
             }
         });
-        let held = hub.holds().held_source();
         Self {
             target,
             stopping: hub.ending().map(|target| name(target, contest_id)),
-            held: held
-                .filter(|(held, ..)| **held == *contest_id)
-                .map(|(_, task_id, source)| (task_id.to_string(), source.file_name().into())),
             warning: hub.has_warnings(),
         }
     }
@@ -212,13 +206,6 @@ impl DebugView {
     /// Whether the details of the target are the same as in `other`.
     pub(super) fn has_target_of(&self, other: &Self) -> bool {
         self.target == other.target
-    }
-
-    /// Whether the normal tests of `source` wait until its debugging is over.
-    pub(super) fn holds_tests_of(&self, task_id: &str, source: &str) -> bool {
-        self.held
-            .as_ref()
-            .is_some_and(|(task, file)| task == task_id && file == source)
     }
 
     /// The parts that the top line gets. Without debugging there are none. In the short form, what

@@ -1163,13 +1163,7 @@ pub(super) fn render_frontend_with_pointer(
     let debug = debug_status(app);
 
     let summary = current_problem
-        .map(|problem| {
-            if app.run_waits_for_debugging(problem) {
-                format!("{} (debugging)", run_summary(problem))
-            } else {
-                run_summary(problem)
-            }
-        })
+        .map(run_summary)
         .unwrap_or_else(|| "-".to_string());
 
     let title_spans = vec![

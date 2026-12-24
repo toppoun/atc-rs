@@ -1236,40 +1236,20 @@ fn the_mark_is_at_the_target_and_the_verdicts_stay() {
     assert!(!watch.samples().concat().contains('▶'));
 }
 
+/// The normal test of what is debugged runs at once, and is shown as every other one.
 #[test]
-fn a_test_that_waits_for_the_debugging_says_so() {
-    let mut watch = Watch::debugging();
-    watch.app.previous_case();
-    watch.press(char('r'));
-    assert_eq!(
-        title(&mut watch, 110),
-        "abc400 │ D.cpp │ C++ │ DEBUG OFF │ Queued (debugging) │ ▶ Debugging D #2"
-    );
-    assert!(
-        watch
-            .screen(78, 24)
-            .concat()
-            .contains("Queued until debugging ends...")
-    );
-
-    // Also while it is stopping, but not for another source.
-    let mut watch = Watch::stopping();
-    watch.press(char('r'));
-    assert!(title(&mut watch, 110).ends_with("│ Queued (debugging) │ Stopping D #2"));
-    watch.select(E, "E.cpp", 1);
-    watch.press(char('r'));
-    let line = title(&mut watch, 110);
-    assert!(
-        line.ends_with("│ Stopping D #2") && !line.contains("(debugging)"),
-        "{line}"
-    );
-
-    // After the end it waits like every other one.
-    watch.app.select_problem(D);
-    watch.ended();
-    let screen = watch.screen(110, 24).concat();
-    assert!(screen.contains("│ Queued"), "{screen}");
-    assert!(!screen.contains("debugging"), "{screen}");
+fn a_test_during_debugging_is_shown_as_usual() {
+    for (name, state) in STATES {
+        let mut watch = state();
+        watch.app.previous_case();
+        watch.press(char('r'));
+        assert_eq!(watch.tests(), ["D.cpp"], "{name}");
+        let line = title(&mut watch, 110);
+        assert!(line.contains("│ DEBUG OFF │ Queued │ "), "{name}: {line}");
+        let screen = watch.screen(78, 24).concat();
+        assert!(!screen.contains("until debugging ends"), "{name}: {screen}");
+        assert!(!screen.contains("(debugging)"), "{name}: {screen}");
+    }
 }
 
 /// The line at the bottom: the help, why nothing started, what may be left, and then the rest.

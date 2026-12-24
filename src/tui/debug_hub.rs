@@ -7,8 +7,9 @@
 //!
 //! All of it happens in [`DebugHub::poll`], which never waits and touches no file. What the user or
 //! a save asks for in between only changes what the next `poll` does, so that whatever ends a
-//! generation of runs in the same turn comes before a start, and before a hold of the normal tests
-//! is released (section 5 of INVARIANTS.md, "待機の所有者の条件").
+//! generation of runs in the same turn comes before a start.
+//!
+//! The normal tests are none of its business: they run beside a session, in whatever state that is.
 //!
 //! ```text
 //!         start            end asked for           completed
@@ -348,8 +349,7 @@ enum Verdict {
 }
 
 /// Whether a comparison ends what it was made for: the debug session, the next target, or the
-/// result that is shown. A normal test is due after every save in any case, and runs once nothing
-/// holds it back.
+/// result that is shown. A normal test is due after every save in any case.
 ///
 /// This is the only place that knows it. To let a save without a change end the session as well,
 /// the answer for `Same` is not enough: a notice of a save from before the start can come after it,
@@ -373,7 +373,7 @@ impl fmt::Display for GenerationEnded {
 
 pub(crate) struct DebugHub {
     service: Box<dyn DebugService>,
-    /// Held for a source from its start until nothing of its session is left to wait for.
+    /// Only asked which generations of runs have not ended. Nothing is held.
     holds: DebugHolds,
     session: Option<Active>,
     /// What starts when the session, which is ending then, is over.
@@ -588,9 +588,6 @@ impl DebugHub {
             self.compare(cause, content, now);
         }
         self.begin_next();
-        if !self.needs_hold() {
-            self.holds.release();
-        }
     }
 
     /// The session while it is not ending.
@@ -609,18 +606,6 @@ impl DebugHub {
             Some(active) => active.ending.is_none().then_some(&mut active.subject),
             None => self.result.as_mut().map(|result| &mut result.subject),
         }
-    }
-
-    fn needs_hold(&self) -> bool {
-        self.session.is_some()
-            || self.next.is_some()
-            // The session was over without `Event::Reclaiming`, as after a failed preparation, while a
-            // second request for it was compared: a normal test must not run before the start that
-            // this can lead to.
-            || self
-                .check
-                .as_ref()
-                .is_some_and(|check| check.cause == Cause::SameTarget)
     }
 
     /// Makes `subject` the next one to start, in the place of everything before it.
@@ -652,8 +637,8 @@ impl DebugHub {
         }
     }
 
-    /// Once the session is over, moves the hold to the next target, and starts that. A comparison
-    /// with its baseline comes first; a read for the baseline alone goes on with the new session.
+    /// Once the session is over, starts the next target. A comparison with its baseline comes first;
+    /// a read for the baseline alone goes on with the new session.
     fn begin_next(&mut self) {
         if self.session.is_some() {
             return;
@@ -661,14 +646,14 @@ impl DebugHub {
         let Some(next) = &self.next else {
             return;
         };
-        let held = (self.holds).hold_only(&next.target.run, next.target.source());
-        if held && next.baseline.is_some() && self.check.is_some() {
+        let registered = self.holds.is_registered(&next.target.run.scope);
+        if registered && next.baseline.is_some() && self.check.is_some() {
             return;
         }
         let Some(subject) = self.next.take() else {
             return;
         };
-        if !held {
+        if !registered {
             self.drop_check();
             self.result = Some(DebugResult {
                 subject,
@@ -770,7 +755,7 @@ impl DebugHub {
     }
 
     /// The user stopped it in the editor. What is left of it goes on in the background: the end is
-    /// not asked for, and [`Event::Completed`] decides as ever when the hold can be released.
+    /// not asked for.
     fn stopped_in_editor(&mut self, now: Instant) {
         let again = self.asked_again();
         if self.running().is_none() {

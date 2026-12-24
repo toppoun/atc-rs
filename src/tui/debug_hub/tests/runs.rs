@@ -1,15 +1,15 @@
-//! The hub with a real run worker: which normal tests run, and when.
+//! The hub with a real run worker: the normal tests run at once, whatever is debugged.
 
 use super::*;
-use crate::commands::controlled_runs::ControlledRuns;
+use crate::commands::controlled_runs::{ControlledRun, ControlledRuns, Operation};
 use crate::model::{Contest, Problem};
 use crate::tui::message::{RunRequest, RunWorkerCommand};
 
-pub(super) struct Runs {
-    pub(super) world: Rc<StandIn>,
+struct Runs {
+    world: Rc<StandIn>,
     hub: DebugHub,
     now: Instant,
-    pub(super) runs: ControlledRuns,
+    runs: ControlledRuns,
     contest: Contest,
     generation: RunGeneration,
 }
@@ -46,7 +46,7 @@ impl Runs {
     }
 
     /// A is debugged. Its baseline is `1`.
-    pub(super) fn running() -> Self {
+    fn running() -> Self {
         let mut bench = Self::new();
         bench.start("A1");
         bench.settle();
@@ -71,37 +71,61 @@ impl Runs {
             .write(path(CONTEST, &format!("{problem}.cpp")), content);
     }
 
-    /// The Watch noticed a save: it asks for the normal test, and tells the hub.
-    pub(super) fn noticed(&mut self, problem: &str) -> RunRequest {
-        let source = SourceName::fixture(&[problem], &format!("{problem}.cpp"));
+    fn source(problem: &str) -> SourceName {
+        SourceName::fixture(&[problem], &format!("{problem}.cpp"))
+    }
+
+    /// Asks for the normal test, as a save and `r` do.
+    fn request(&self, problem: &str) -> RunRequest {
         let task = task_id(CONTEST, problem);
-        let request =
-            (self.generation).samples_request(&task, source.clone(), false, Instant::now());
+        let source = Self::source(problem);
+        let request = (self.generation).samples_request(&task, source, false, Instant::now());
         let command = RunWorkerCommand::Run(request.clone());
         self.runs.sender().send(command).unwrap();
         self.runs.settle();
-        self.hub.source_changed(CONTEST, &task, &source, self.now);
-        self.poll();
         request
     }
 
-    fn save(&mut self, problem: &str, content: &str) -> RunRequest {
-        self.write(problem, content);
-        self.noticed(problem)
+    fn operate(&self, operation: Operation, problem: &str) -> RunRequest {
+        let task = task_id(CONTEST, problem);
+        let source = Self::source(problem);
+        let revision = self.generation.source_gate(&task).select_source(&source);
+        let request = operation.issue(&self.generation, &task, &source, revision);
+        let command = RunWorkerCommand::Run(request.clone());
+        self.runs.sender().send(command).unwrap();
+        self.runs.settle();
+        request
     }
 
-    pub(super) fn poll(&mut self) {
+    /// The Watch noticed a save: it asks for the normal test, which runs at once, and tells the hub.
+    #[track_caller]
+    fn noticed(&mut self, problem: &str) {
+        let request = self.request(problem);
+        self.runs_only(&request);
+        let source = Self::source(problem);
+        let task = task_id(CONTEST, problem);
+        self.hub.source_changed(CONTEST, &task, &source, self.now);
+        self.poll();
+    }
+
+    #[track_caller]
+    fn save(&mut self, problem: &str, content: &str) {
+        self.write(problem, content);
+        self.noticed(problem);
+    }
+
+    fn poll(&mut self) {
         self.hub.poll(self.now);
     }
 
-    pub(super) fn settle(&mut self) {
+    fn settle(&mut self) {
         for _ in 0..3 {
             self.now += SETTLE_GAP;
             self.poll();
         }
     }
 
-    pub(super) fn complete(&mut self, kind: EndKind) {
+    fn complete(&mut self, kind: EndKind) {
         self.world.last().complete(kind);
         self.poll();
     }
@@ -118,13 +142,13 @@ impl Runs {
     }
 
     #[track_caller]
-    pub(super) fn assert_state(&self, state: &str) {
+    fn assert_state(&self, state: &str) {
         assert_eq!(self.hub.describe().replace("abc123/", ""), state);
     }
 
     /// The next normal test is `request`, and nothing follows it.
     #[track_caller]
-    pub(super) fn runs_only(&self, request: &RunRequest) {
+    fn runs_only(&self, request: &RunRequest) {
         let run = self.runs.next();
         assert_eq!(run.request, *request);
         run.finish();
@@ -132,31 +156,165 @@ impl Runs {
     }
 
     #[track_caller]
-    pub(super) fn stop(self) {
+    fn stop(self) {
         self.runs.assert_none_started();
         self.world.finish();
         self.runs.stop();
     }
 }
 
-/// The finding L-1 of the plan.
+type RunsColumn = (&'static str, fn() -> Runs);
+
+/// Everything that can be the matter with the session of A, or with what is left of it.
+const SESSIONS: [RunsColumn; 7] = [
+    ("running A.cpp#1", || {
+        let mut bench = Runs::new();
+        bench.start("A1");
+        bench
+    }),
+    ("running A.cpp#1", || {
+        let mut bench = Runs::running();
+        let generation = ExecutionGeneration::FIRST;
+        bench.world.last().publish("1");
+        for event in [
+            Event::Claimed,
+            Event::Launching { generation },
+            Event::Started { generation, pid: 1 },
+        ] {
+            bench.world.last().add(event);
+        }
+        bench.poll();
+        bench
+    }),
+    ("reclaiming A.cpp#1", || {
+        let mut bench = Runs::running();
+        bench.world.last().publish("1");
+        bench.world.last().reclaim();
+        bench.poll();
+        bench
+    }),
+    ("ending A.cpp#1", || {
+        let mut bench = Runs::running();
+        bench.hub.dismiss();
+        bench
+    }),
+    ("ending A.cpp#1 then A.cpp#1", || {
+        let mut bench = Runs::running();
+        bench.restart();
+        bench.settle();
+        bench
+    }),
+    ("stopped A.cpp#1", || {
+        let mut bench = Runs::running();
+        bench.world.last().publish("1");
+        bench.world.last().add(Event::StoppedInEditor);
+        bench.poll();
+        bench
+    }),
+    ("nothing", || {
+        let mut bench = Runs::running();
+        let reclaim = unconfirmed(Some("left"));
+        (bench.world.last()).complete_with(EndKind::StoppedInEditor, reclaim);
+        bench.poll();
+        assert!(bench.hub.has_warnings());
+        bench
+    }),
+];
+
 #[test]
-fn saves_of_the_same_content_go_on_debugging_and_run_one_test_afterwards() {
+fn a_save_and_a_rerun_run_at_once_whatever_the_session_does() {
+    for (state, column) in SESSIONS {
+        let mut bench = column();
+        bench.assert_state(state);
+        bench.noticed("A");
+        bench.runs_only(&bench.request("A"));
+        bench.noticed("B");
+        bench.settle();
+        bench.assert_state(state);
+
+        // Saves that come faster than their tests: the last one counts.
+        let older = [(); 2].map(|()| {
+            let request = bench.request("A");
+            let run = bench.runs.next();
+            assert_eq!(run.request, request);
+            run
+        });
+        let latest = bench.request("A");
+        assert!(older.iter().all(ControlledRun::is_cancelled));
+        bench.runs_only(&latest);
+        bench.poll();
+        bench.assert_state(state);
+        bench.stop();
+    }
+}
+
+/// What a normal test of A, of a save that was detected before `operation`, does to that, and what
+/// that does to one that runs.
+fn order(bench: &Runs, operation: Operation, on: &str) -> Vec<String> {
+    let mut log = Vec::new();
+    let detected_at = Instant::now();
+    bench.operate(operation, on);
+    let active = bench.runs.next();
+    let task = task_id(CONTEST, "A");
+    let test = (bench.generation).samples_request(&task, Runs::source("A"), false, detected_at);
+    let command = RunWorkerCommand::Run(test.clone());
+    bench.runs.sender().send(command).unwrap();
+    bench.runs.settle();
+    log.push(format!("cancelled: {}", active.is_cancelled()));
+    if !active.is_cancelled() {
+        active.finish();
+    }
+    bench.runs_only(&test);
+
+    bench.request("A");
+    let active = bench.runs.next();
+    let operation = bench.operate(operation, on);
+    log.push(format!("cancelled: {}", active.is_cancelled()));
+    let run = bench.runs.next();
+    assert_eq!(run.request, operation);
+    run.finish();
+    bench.runs.settle();
+    // The test of another problem comes again.
+    if on != "A" {
+        bench.runs.next().finish();
+        log.push("again".into());
+    }
+    bench.runs.assert_none_started();
+    log
+}
+
+#[test]
+fn stress_and_user_inputs_are_ordered_and_cancelled_as_without_debugging() {
+    std::thread::scope(|scope| {
+        for (operation, on) in Operation::ALL.map(|it| [(it, "A"), (it, "B")]).concat() {
+            scope.spawn(move || {
+                let bench = Runs::new();
+                let usual = order(&bench, operation, on);
+                bench.stop();
+                for (state, column) in SESSIONS {
+                    let bench = column();
+                    let order = order(&bench, operation, on);
+                    assert_eq!(order, usual, "{operation:?} on {on}: {state}");
+                    bench.stop();
+                }
+            });
+        }
+    });
+}
+
+/// The finding L-1 of the plan of B1.
+#[test]
+fn saves_of_the_same_content_go_on_debugging() {
     let mut bench = Runs::running();
     bench.world.last().publish("1");
-    let mut latest = bench.save("A", "1");
-    for _ in 0..3 {
+    for _ in 0..4 {
+        bench.save("A", "1");
         bench.settle();
-        latest = bench.save("A", "1");
     }
-    bench.settle();
+    bench.save("B", "2");
     bench.assert_state("running A.cpp#1");
-    // Another problem is not held.
-    let other = bench.save("B", "2");
-    bench.runs_only(&other);
     bench.complete(EndKind::Finished);
     bench.assert_state("result A.cpp#1: Finished");
-    bench.runs_only(&latest);
     bench.stop();
 }
 
@@ -169,13 +327,11 @@ fn a_late_notice_of_a_save_before_the_start_goes_on_debugging() {
     bench.settle();
     bench.noticed("A");
     bench.settle();
-    let latest = bench.save("A", "2");
+    bench.save("A", "2");
     bench.world.last().publish("2");
     bench.settle();
     bench.assert_state("running A.cpp#1");
-    bench.runs.assert_none_started();
     bench.complete(EndKind::Finished);
-    bench.runs_only(&latest);
     bench.stop();
 }
 
@@ -188,10 +344,7 @@ fn a_notice_for_saves_before_and_after_a_request_never_loses_the_changed_one() {
         if read_before_the_change {
             bench.settle();
         }
-        bench.write("B", "2");
-        let test = bench.noticed("B");
-        // The source of the next target is not held before the end of the present session.
-        bench.runs_only(&test);
+        bench.save("B", "2");
         bench.settle();
         let state = if read_before_the_change {
             "ending A.cpp#1"
@@ -207,28 +360,26 @@ fn a_notice_for_saves_before_and_after_a_request_never_loses_the_changed_one() {
 /// The finding R-2: the session ends while the source of the next target is compared.
 #[test]
 fn a_change_after_a_request_is_never_debugged_as_the_requested_content() {
-    // The same source, so that its test is held all the time.
     for noticed_before_the_end in [true, false] {
         let mut bench = Runs::running();
         bench.restart();
         bench.settle();
         bench.write("A", "2");
-        let mut test = noticed_before_the_end.then(|| bench.noticed("A"));
+        if noticed_before_the_end {
+            bench.noticed("A");
+        }
         bench.complete(EndKind::EndedByCaller);
         if noticed_before_the_end {
             bench.assert_state("waiting A.cpp#1");
-            bench.runs.assert_none_started();
             bench.settle();
         } else {
             bench.assert_state("running A.cpp#1");
-            test = Some(bench.noticed("A"));
+            bench.noticed("A");
             bench.settle();
             bench.assert_state("ending A.cpp#1");
-            bench.runs.assert_none_started();
             bench.complete(EndKind::EndedByCaller);
         }
         bench.assert_state("nothing");
-        bench.runs_only(&test.unwrap());
         bench.stop();
     }
 }
@@ -247,170 +398,44 @@ fn a_save_right_before_the_same_target_is_debugged_whenever_it_is_noticed() {
         bench.assert_state("ending A.cpp#1 then A.cpp#1");
         bench.complete(EndKind::EndedByCaller);
         bench.assert_state("running A.cpp#1");
-        let latest = bench.noticed("A");
+        bench.noticed("A");
         bench.world.last().publish("2");
         bench.settle();
         bench.assert_state("running A.cpp#1");
-        bench.runs.assert_none_started();
         bench.complete(EndKind::Finished);
-        bench.runs_only(&latest);
         bench.stop();
     }
 }
 
+/// Of the ended generation nothing runs any more, whenever the session is over. The saves of the new
+/// one do not wait for that.
 #[test]
-fn a_program_of_a_content_that_was_changed_back_ends_for_the_latest_test() {
-    let mut bench = Runs::running();
-    bench.save("A", "2");
-    let latest = bench.save("A", "1");
-    bench.world.last().publish("2");
-    bench.poll();
-    bench.assert_state("ending A.cpp#1");
-    bench.runs.assert_none_started();
-    bench.complete(EndKind::EndedByCaller);
-    bench.runs_only(&latest);
-    bench.stop();
-}
-
-#[test]
-fn no_test_runs_between_two_sessions_of_one_source() {
-    enum Then {
-        Starts,
-        Dismissed,
-        Fails,
-    }
-    for then in [Then::Starts, Then::Dismissed, Then::Fails] {
-        let mut bench = Runs::running();
-        let latest = bench.save("A", "1");
-        bench.settle();
-        bench.restart();
-        bench.poll();
-        match then {
-            Then::Starts => {}
-            Then::Dismissed => bench.hub.dismiss(),
-            Then::Fails => *bench.world.start_error.borrow_mut() = Some("no thread".into()),
-        }
-        bench.runs.assert_none_started();
-        bench.complete(EndKind::EndedByCaller);
-        if matches!(then, Then::Starts) {
-            bench.assert_state("running A.cpp#1");
-            bench.runs.assert_none_started();
-            bench.complete(EndKind::Finished);
-        }
-        bench.runs_only(&latest);
-        bench.stop();
-    }
-}
-
-#[test]
-fn no_test_runs_before_the_comparison_that_can_start_the_same_target_again() {
-    for kind in [EndKind::StartFailed, EndKind::Unidentified] {
-        // The session is over without a reclaim while the second request is compared.
-        let ended = || {
-            let mut bench = Runs::running();
-            let latest = bench.save("A", "2");
-            bench.start("A1");
-            bench.complete(kind);
-            bench.runs.assert_none_started();
-            (bench, latest)
-        };
-        let (mut bench, latest) = ended();
-        bench.settle();
-        bench.assert_state("running A.cpp#1");
-        bench.runs.assert_none_started();
-        bench.complete(EndKind::Finished);
-        bench.runs_only(&latest);
-        bench.stop();
-
-        // Another source meanwhile leaves nothing of the first hold.
-        let (mut bench, latest) = ended();
-        bench.start("B1");
-        bench.runs_only(&latest);
-        let held = bench.save("B", "1");
-        bench.runs.assert_none_started();
-        bench.complete(EndKind::Finished);
-        bench.runs_only(&held);
-        bench.stop();
-    }
-}
-
-/// The program ended, or was stopped in the editor, and the same target is asked for again before
-/// that is over: its source stays held from one session to the next.
-#[test]
-fn no_test_runs_between_a_reclaim_and_the_same_target_again() {
-    for kind in [EndKind::Finished, EndKind::StoppedInEditor] {
-        for asked_first in [true, false] {
-            for content in ["1", "2"] {
-                let mut bench = Runs::running();
-                let session = bench.world.last();
-                session.publish("1");
-                bench.poll();
-                if !asked_first {
-                    session.reclaim();
-                    bench.poll();
-                }
-                bench.save("A", content);
-                bench.start("A1");
-                if asked_first {
-                    session.reclaim();
-                    bench.poll();
-                }
-                bench.assert_state("ending A.cpp#1 then A.cpp#1");
-                // The late notice of the same save does not withdraw the request.
-                bench.settle();
-                let latest = bench.noticed("A");
-                bench.settle();
-                bench.assert_state("ending A.cpp#1 then A.cpp#1");
-                bench.runs.assert_none_started();
-                bench.complete(kind);
-                bench.assert_state("running A.cpp#1");
-                bench.world.last().publish(content);
-                bench.settle();
-                bench.assert_state("running A.cpp#1");
-                bench.runs.assert_none_started();
-                bench.complete(EndKind::Finished);
-                bench.runs_only(&latest);
-                bench.stop();
-            }
-        }
-    }
-}
-
-/// The new generation is held before anyone tells the hub about it, and of the ended one nothing
-/// runs any more, whenever the session is over.
-#[test]
-fn an_end_around_a_reload_runs_only_the_latest_save_of_the_new_generation() {
+fn after_a_reload_only_the_new_generation_runs_and_at_once() {
     for home in [true, false] {
         for completes_before_the_poll in [true, false] {
             let mut bench = Runs::running();
-            bench.save("A", "1");
+            // One runs when the generation ends, and another one waits to come again.
+            bench.request("A");
+            let preempted = bench.runs.next();
+            let old = bench.request("B");
+            assert!(preempted.is_cancelled());
+            let running = bench.runs.next();
+            assert_eq!(running.request, old);
             if completes_before_the_poll {
                 bench.world.last().complete(EndKind::EndedByCaller);
             }
             bench.reload(home);
-            // Before the next poll, as by the thread of the watcher.
-            let source = SourceName::fixture(&["A"], "A.cpp");
-            let task = task_id(CONTEST, "A");
-            let requests = [0; 2].map(|_| {
-                let request = (bench.generation).samples_request(
-                    &task,
-                    source.clone(),
-                    false,
-                    Instant::now(),
-                );
-                let command = RunWorkerCommand::Run(request.clone());
-                bench.runs.sender().send(command).unwrap();
-                request
-            });
+            assert!(running.is_cancelled());
             bench.runs.assert_none_started();
+
+            bench.runs_only(&bench.request("A"));
             bench.poll();
             if !completes_before_the_poll {
                 bench.assert_state("ending A.cpp#1");
-                bench.runs.assert_none_started();
+                bench.runs_only(&bench.request("A"));
                 bench.complete(EndKind::EndedByCaller);
             }
             bench.assert_state("nothing");
-            bench.runs_only(&requests[1]);
             bench.stop();
         }
     }

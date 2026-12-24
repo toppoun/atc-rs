@@ -662,7 +662,7 @@ fn after_a_stop_in_the_editor_the_normal_view_is_back_at_once() {
 
 #[test]
 fn keys_after_a_stop_in_the_editor_are_for_what_comes_next() {
-    // `r` asks for the normal test, which waits. It does not end anything.
+    // `r` asks for the normal test, which does not wait. It does not end anything.
     let mut watch = stopped_in_editor();
     watch.press(char('r'));
     watch.turn();
@@ -670,10 +670,7 @@ fn keys_after_a_stop_in_the_editor_are_for_what_comes_next() {
     watch.assert_state("stopped abc400/D.cpp#2");
     assert_eq!(watch.last().ends.get(), 0);
     let line = title(&mut watch, 110);
-    assert!(
-        line.ends_with("│ Queued (debugging) │ Stopping D #2"),
-        "{line}"
-    );
+    assert!(line.ends_with("│ Queued │ Stopping D #2"), "{line}");
 
     // `D` starts the next one afterwards, once. Only that needs the end.
     for (problem, name) in [(D, "D"), (E, "E")] {

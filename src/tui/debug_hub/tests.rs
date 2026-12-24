@@ -99,7 +99,6 @@ impl Bench {
         bench.saved("B");
         bench.completed(0);
         assert_eq!(bench.state(), "waiting B.cpp#1");
-        assert_eq!(bench.held(), Some("abc123/B.cpp".into()));
         bench
     }
 
@@ -183,27 +182,10 @@ impl Bench {
                     .is_none_or(|it| it.ending.as_ref().is_some_and(|ending| ending.asked))
             );
         }
-        let held = match (&hub.session, &hub.next, &hub.result) {
-            (Some(active), _, _) => Some(&active.subject),
-            (None, Some(next), _) => Some(next),
-            (None, None, Some(result)) => (hub.check.as_ref())
-                .is_some_and(|check| check.cause == Cause::SameTarget)
-                .then_some(&result.subject),
-            (None, None, None) => {
-                assert!(hub.check.is_none());
-                None
-            }
-        };
-        let held = held.map(|subject| {
-            let target = &subject.target;
-            let contest = target.run.scope.contest_id();
-            format!("{contest}/{}", target.source().file_name())
-        });
-        assert_eq!(self.held(), held);
-    }
-
-    fn held(&self) -> Option<String> {
-        (self.hub.holds.held()).map(|(contest, source)| format!("{contest}/{source}"))
+        if hub.session.is_none() && hub.next.is_none() && hub.result.is_none() {
+            assert!(hub.check.is_none());
+        }
+        assert_eq!(hub.holds.held(), None, "no normal test ever waits");
     }
 
     #[track_caller]
@@ -841,7 +823,7 @@ fn without_a_baseline_what_a_save_finds_becomes_it() {
 }
 
 #[test]
-fn a_start_that_fails_leaves_the_reason_and_no_hold() {
+fn a_start_that_fails_leaves_the_reason() {
     let failing = |mut bench: Bench| {
         *bench.world.start_error.borrow_mut() = Some("no thread".into());
         bench.settle();
@@ -865,19 +847,17 @@ fn a_start_that_fails_leaves_the_reason_and_no_hold() {
     assert_eq!(bench.world.start_requests.get(), 2);
 }
 
-/// An exit that ends the generations only asks: what is held stays held until the next `poll`,
-/// which comes after the end of the generations.
+/// An exit that ends the generations only asks: what follows comes with the next `poll`, which is
+/// after the end of the generations.
 #[test]
 fn leaving_ends_what_belongs_to_the_ended_generations() {
     for home in [true, false] {
         let leave = |bench: &mut Bench| {
-            let held = bench.held();
             if home {
                 bench.hub.leave_all();
             } else {
                 bench.hub.leave_contest(CONTEST);
             }
-            assert_eq!(bench.held(), held);
             bench.hub.holds.retired(bench.contest.scope());
             bench.poll();
         };
@@ -1062,15 +1042,14 @@ fn what_is_done_last_counts() {
     bench.settle();
     assert_eq!(bench.state(), "running A.cpp#1");
 
-    // Another target, then save the first source: it only waits for the end.
+    // Another target, then save the first source: nothing depends on it any more.
     let mut bench = Bench::ending();
     bench.write("A", "2");
     bench.saved("A");
     bench.settle();
     assert_eq!(bench.state(), "ending A.cpp#1 then B.cpp#1");
-    assert_eq!(bench.held(), Some("abc123/A.cpp".into()));
     bench.completed(0);
-    assert_eq!(bench.held(), Some("abc123/B.cpp".into()));
+    assert_eq!(bench.state(), "running B.cpp#1");
 
     // Another target, then save that. The other rows are in the tests of the states.
     let mut bench = Bench::ending();
@@ -1347,7 +1326,7 @@ fn a_request_during_the_reclaim_can_be_withdrawn_like_any_other() {
         assert_eq!(bench.state(), "ending A.cpp#1", "{name}");
         bench.last().complete(EndKind::Finished);
         bench.settle();
-        assert_eq!((bench.state().as_str(), bench.held()), ("nothing", None));
+        assert_eq!(bench.state(), "nothing");
         assert_eq!(bench.world.started(), 1);
     }
 }
@@ -1365,7 +1344,6 @@ fn a_save_during_the_reclaim_leaves_no_result_of_another_content() {
             }
             bench.last().complete(EndKind::Finished);
             bench.poll();
-            assert_eq!(bench.held(), None, "a normal test can run again");
             bench.settle();
             let state = match found {
                 Found::Same => "result A.cpp#1: Finished",
@@ -1385,7 +1363,6 @@ fn ended_during_a_second_request(kind: EndKind) -> Bench {
     bench.last().complete(kind);
     bench.poll();
     assert!(bench.state().starts_with("result A.cpp#1"));
-    assert_eq!(bench.held(), Some("abc123/A.cpp".into()));
     bench
 }
 
@@ -1404,8 +1381,6 @@ fn an_end_during_a_second_request_waits_for_the_comparison() {
                 Found::Unreadable => format!("result A.cpp#1?: {kind:?}"),
             };
             assert_eq!(bench.state(), state);
-            // Released, or held for the new session. `poll` checks that as well.
-            assert_eq!(bench.held().is_some(), found == Found::Changed);
         }
     }
     // Without a result there is nothing to compare a save with.
@@ -1419,27 +1394,24 @@ fn an_end_during_a_second_request_waits_for_the_comparison() {
 }
 
 #[test]
-fn whatever_follows_an_end_during_a_second_request_keeps_or_releases_the_hold() {
+fn whatever_follows_an_end_during_a_second_request_takes_its_place() {
     let bench = || ended_during_a_second_request(EndKind::StartFailed);
     for leave in [DebugHub::dismiss, DebugHub::leave_all] {
         let mut bench = bench();
         leave(&mut bench.hub);
         bench.poll();
-        assert_eq!((bench.state().as_str(), bench.held()), ("nothing", None));
+        assert_eq!(bench.state(), "nothing");
     }
     let mut ended = bench();
     ended.hub.holds.retired(ended.contest.scope());
     ended.poll();
     assert_eq!(ended.state(), "result A.cpp#1: generation ended");
-    assert_eq!(ended.held(), None);
 
-    // Another source takes the hold along.
     let mut another = bench();
     another.start("B1");
     assert_eq!(another.state(), "running B.cpp#1");
-    assert_eq!(another.held(), Some("abc123/B.cpp".into()));
 
-    // The same one keeps it, starts once, and is no more compared for the earlier request.
+    // The same one starts once, and is no more compared for the earlier request.
     let again: [fn(&mut Bench); 2] = [|it| it.start("A1"), Bench::restart];
     for again in again {
         for fails in [false, true] {
@@ -1451,19 +1423,19 @@ fn whatever_follows_an_end_during_a_second_request_keeps_or_releases_the_hold() 
             again(&mut bench);
             bench.settle();
             assert_eq!(bench.world.start_requests.get(), 2);
-            let (state, held) = if fails {
-                ("result A.cpp#1: no thread", None)
+            let state = if fails {
+                "result A.cpp#1: no thread"
             } else {
-                ("running A.cpp#1", Some("abc123/A.cpp".into()))
+                "running A.cpp#1"
             };
-            assert_eq!((bench.state().as_str(), bench.held()), (state, held));
+            assert_eq!(bench.state(), state);
         }
     }
 }
 
 /// The hub of the systems without a debugger has what the Watch uses of this one.
 #[test]
-fn without_a_debugger_nothing_is_ever_debugged_or_held() {
+fn without_a_debugger_nothing_is_ever_debugged() {
     let mut hub = super::unavailable::DebugHub::default();
     let generation = RunGeneration::new(CONTEST);
     hub.holds().registered(&generation);
