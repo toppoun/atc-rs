@@ -187,6 +187,7 @@ impl ControlledRuns {
     }
 
     /// Ends the generation like a Refresh or an exit to Home.
+    #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))] // Nothing is debugged.
     pub(crate) fn invalidate(&self, scope: &RunScope) {
         self.worker.invalidate_and_join(scope).unwrap();
     }
@@ -208,6 +209,7 @@ impl ControlledRuns {
         self.worker.clone()
     }
 
+    #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))] // Nothing is debugged.
     pub(crate) fn generations(&self) -> RegisteredGenerations {
         self.worker.generations()
     }

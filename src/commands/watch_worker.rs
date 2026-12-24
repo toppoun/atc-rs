@@ -351,6 +351,7 @@ impl RunWorker {
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))] // Nothing is debugged.
     pub(super) fn generations(&self) -> RegisteredGenerations {
         self.control.generations.clone()
     }
