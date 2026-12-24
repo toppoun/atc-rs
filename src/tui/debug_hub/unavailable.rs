@@ -67,10 +67,6 @@ impl DebugHub {
         match target {}
     }
 
-    pub(crate) fn restart(&mut self, target: Target, _now: Instant) -> Result<(), GenerationEnded> {
-        match target {}
-    }
-
     pub(crate) fn dismiss(&mut self) {}
 
     pub(crate) fn source_changed(

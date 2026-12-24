@@ -89,7 +89,7 @@ fn a_stop_in_the_editor_frees_the_view_before_the_session_is_over() {
 #[test]
 fn what_needs_the_end_of_a_stopped_session_asks_for_it_once() {
     type Need = (&'static str, fn(&mut Bench), &'static str, &'static str);
-    let needs: [Need; 9] = [
+    let needs: [Need; 8] = [
         (
             "the same target",
             |bench| bench.start("A1"),
@@ -101,15 +101,6 @@ fn what_needs_the_end_of_a_stopped_session_asks_for_it_once() {
             |bench| bench.start("B1"),
             "ending A.cpp#1 then B.cpp#1",
             "running B.cpp#1",
-        ),
-        (
-            "anew",
-            |bench| {
-                let target = bench.target("A1");
-                bench.hub.restart(target, bench.now).unwrap();
-            },
-            "ending A.cpp#1 then A.cpp#1",
-            "running A.cpp#1",
         ),
         (
             "dismissed",
@@ -196,8 +187,8 @@ fn a_restart_in_the_editor_after_a_stop_is_debugged_again() {
         assert_eq!(bench.state(), "running A.cpp#1");
         let run = |hub: &DebugHub| hub.current().unwrap().followed.unwrap().run().unwrap();
         assert_eq!(run(&bench.hub).generation, SECOND);
-        // It is what it was: compared with the source of its program, and ended when asked.
-        bench.start("A1");
+        // It is what it was, also compared with the source of its program.
+        bench.saved("A");
         bench.settle();
         assert_eq!(bench.state(), "running A.cpp#1");
         if kind == EndKind::StoppedInEditor {
@@ -215,33 +206,6 @@ fn a_restart_in_the_editor_after_a_stop_is_debugged_again() {
         };
         assert_eq!(bench.state(), left);
     }
-}
-
-/// The user asked for the same target again, and stopped it in the editor before that was decided.
-#[test]
-fn a_stop_during_a_second_request_makes_it_the_next_one() {
-    for found in Found::ALL {
-        let mut bench = Bench::started();
-        bench.finds("A", found);
-        bench.start("A1");
-        assert_eq!(bench.state(), "running A.cpp#1");
-        bench.last().add(Event::StoppedInEditor);
-        bench.poll();
-        assert_eq!(bench.state(), "ending A.cpp#1 then A.cpp#1");
-        bench.settle();
-        assert_eq!(bench.asked(0), (1, 0));
-        bench.completed(0);
-        bench.settle();
-        assert_eq!(bench.world.started(), 2, "{found:?}");
-    }
-
-    // A look because of a save is no request.
-    let mut bench = Bench::started();
-    bench.saved("A");
-    bench.poll();
-    bench.last().add(Event::StoppedInEditor);
-    bench.settle();
-    assert_eq!(bench.state(), "stopped A.cpp#1");
 }
 
 #[test]

@@ -15,9 +15,10 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use super::app::{
-    CaseSelection, CaseVerdict, DetailMode, ProblemState, RunPhase, SidePaneMode, StressPhase,
-    StressSetupState, UserInputEditTarget, UserInputSelection, WatchApp,
+    CaseSelection, CaseState, CaseVerdict, DetailMode, DetailTab, ProblemState, RunPhase,
+    SidePaneMode, StressPhase, StressSetupState, UserInputEditTarget, UserInputSelection, WatchApp,
 };
+use super::debug_tabs;
 use super::debug_view::{self, DebugView, Tone};
 use super::detail::{
     DetailDocument, DetailFoldAnimationFrame, DetailSectionClip, DetailSectionKind,
@@ -263,7 +264,7 @@ fn fit_command_palette_row(text: &str, width: usize) -> String {
     fitted
 }
 
-fn fit_styled_row(mut spans: Vec<Span<'static>>, width: usize) -> Line<'static> {
+pub(super) fn fit_styled_row(mut spans: Vec<Span<'static>>, width: usize) -> Line<'static> {
     if width == 0 {
         return Line::default();
     }
@@ -409,6 +410,14 @@ pub(super) struct CasesRowTarget {
     pub(super) revision: u64,
 }
 
+/// A tab above the details. The revision tells whether it is still where it was drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DetailTabTarget {
+    pub(super) tab: DetailTab,
+    pub(super) area: Rect,
+    pub(super) detail_revision: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RenderInfo {
     pub max_detail_scroll: Option<usize>,
@@ -416,7 +425,9 @@ pub struct RenderInfo {
     pub samples_area: Option<Rect>,
     pub(super) samples_body_area: Option<Rect>,
     pub(super) new_input_area: Option<Rect>,
+    /// With the rows above the details that do not scroll.
     pub detail_area: Rect,
+    pub(super) detail_tabs: Vec<DetailTabTarget>,
     pub(super) detail_scrollbar: Option<DetailScrollbarInteraction>,
     pub(super) detail_section_headers: Vec<DetailSectionHeaderTarget>,
     pub(super) user_input_detail_actions: Vec<UserInputDetailActionTarget>,
@@ -436,6 +447,17 @@ impl RenderInfo {
             Some(target.problem) == app.selected_problem()
                 && target.revision == app.detail_revision()
                 && contains_rect(target.area, column, row)
+        })
+    }
+
+    pub(super) fn detail_tab_at(
+        &self,
+        detail_revision: u64,
+        column: u16,
+        row: u16,
+    ) -> Option<DetailTabTarget> {
+        self.detail_tabs.iter().copied().find(|target| {
+            target.detail_revision == detail_revision && contains_rect(target.area, column, row)
         })
     }
 
@@ -540,7 +562,8 @@ fn footer_hints(app: &WatchApp, workspace_available: bool) -> Vec<FooterHint> {
     let mut hints = vec![FooterHint::new(COMMANDS_HINT, Primary)];
     let on_target = app.is_on_debug_target();
     if on_target {
-        hints.push(FooterHint::new("r re-debug", Primary));
+        hints.push(FooterHint::new("Tab switch", Primary));
+        hints.push(FooterHint::new("D re-debug", Primary));
         hints.push(FooterHint::new(
             if app.debug_view().is_over() {
                 "Esc close"
@@ -577,16 +600,14 @@ fn footer_hints(app: &WatchApp, workspace_available: bool) -> Vec<FooterHint> {
         Secondary,
     );
 
-    if !on_target {
-        push_available_footer_hint(
-            &mut hints,
-            app,
-            workspace_available,
-            FrontendAction::RunTests,
-            "r rerun",
-            Navigation,
-        );
-    }
+    push_available_footer_hint(
+        &mut hints,
+        app,
+        workspace_available,
+        FrontendAction::RunTests,
+        "r rerun",
+        Navigation,
+    );
     if app.current_problem().is_some() {
         hints.extend([
             FooterHint::new("↑↓ case", Navigation),
@@ -618,14 +639,16 @@ fn footer_hints(app: &WatchApp, workspace_available: bool) -> Vec<FooterHint> {
         "d debug",
         Additional,
     );
-    push_available_footer_hint(
-        &mut hints,
-        app,
-        workspace_available,
-        FrontendAction::DebugSample,
-        "D debugger",
-        Additional,
-    );
+    if !on_target {
+        push_available_footer_hint(
+            &mut hints,
+            app,
+            workspace_available,
+            FrontendAction::DebugSample,
+            "D debugger",
+            Additional,
+        );
+    }
     if app.current_problem().is_some() {
         hints.push(FooterHint::new("wheel scroll", Additional));
     }
@@ -1278,6 +1301,38 @@ pub(super) fn render_frontend_with_pointer(
         }
     }
 
+    let whole_detail_area = detail_area;
+    let fixed = debug_tabs::fixed_rows(
+        app,
+        usize::from(detail_area.width),
+        usize::from(detail_area.height),
+    );
+    let fixed_height = fixed.lines.len() as u16;
+    frame.render_widget(
+        Paragraph::new(fixed.lines),
+        Rect {
+            height: fixed_height,
+            ..detail_area
+        },
+    );
+    let detail_tabs = (fixed.tabs.iter())
+        .map(|place| DetailTabTarget {
+            tab: place.tab,
+            area: Rect::new(
+                detail_area.x + place.column as u16,
+                detail_area.y + place.row as u16,
+                place.width as u16,
+                1,
+            ),
+            detail_revision: app.detail_revision(),
+        })
+        .collect();
+    let detail_area = Rect {
+        y: detail_area.y + fixed_height,
+        height: detail_area.height - fixed_height,
+        ..detail_area
+    };
+
     let full_detail_document = DetailDocument::from_app(app);
     let mut animation_wrap_width = detail_area.width;
     let section_clip = fold_animation.and_then(|animation| {
@@ -1398,7 +1453,8 @@ pub(super) fn render_frontend_with_pointer(
         samples_area,
         samples_body_area,
         new_input_area,
-        detail_area,
+        detail_area: whole_detail_area,
+        detail_tabs,
         detail_scrollbar,
         detail_section_headers,
         user_input_detail_actions,
@@ -1422,6 +1478,10 @@ pub(super) fn render_frontend_with_pointer(
                 target.area,
                 Style::default().fg(Color::White).bg(Color::DarkGray),
             );
+        } else if let Some(tab) = render_info.detail_tab_at(app.detail_revision(), column, row) {
+            frame
+                .buffer_mut()
+                .set_style(tab.area, Style::default().bg(Color::DarkGray));
         } else if let Some(action) =
             render_info.user_input_detail_action_at(app.detail_revision(), column, row)
         {
@@ -1479,13 +1539,7 @@ fn title_line(mut spans: Vec<Span<'static>>, debug: &DebugView, width: usize) ->
             if !spans.is_empty() {
                 spans.push(Span::raw(TITLE_SEPARATOR));
             }
-            let style = match part.tone {
-                Tone::Active => Style::default().fg(Color::Yellow),
-                Tone::Failed => Style::default().fg(Color::Red),
-                Tone::Plain => Style::default(),
-                Tone::Faint => Style::default().fg(Color::DarkGray),
-            };
-            spans.push(Span::styled(part.text, style));
+            spans.push(Span::styled(part.text, tone_style(part.tone)));
         }
         spans
     };
@@ -1516,6 +1570,15 @@ fn title_line(mut spans: Vec<Span<'static>>, debug: &DebugView, width: usize) ->
         line.push(Span::raw(" "));
     }
     Line::from(line)
+}
+
+pub(super) fn tone_style(tone: Tone) -> Style {
+    match tone {
+        Tone::Active => Style::default().fg(Color::Yellow),
+        Tone::Failed => Style::default().fg(Color::Red),
+        Tone::Plain => Style::default(),
+        Tone::Faint => Style::default().fg(Color::DarkGray),
+    }
 }
 
 fn contains_rect(area: Rect, column: u16, row: u16) -> bool {
@@ -2999,21 +3062,10 @@ fn sample_line(
 ) -> Line<'static> {
     let case = problem.run.cases.get(flat_index);
 
-    let (verdict, mut style) = match case {
-        Some(case) => match case.verdict {
-            CaseVerdict::Pending => ("·", Style::default().fg(Color::DarkGray)),
-
-            CaseVerdict::Accepted => ("AC", Style::default().fg(Color::Green)),
-
-            CaseVerdict::WrongAnswer => ("WA", Style::default().fg(Color::Red)),
-
-            CaseVerdict::RuntimeError => ("RE", Style::default().fg(Color::Red)),
-
-            CaseVerdict::TimedOut => ("TLE", Style::default().fg(Color::Red)),
-        },
-
-        None => ("·", Style::default().fg(Color::DarkGray)),
-    };
+    let (verdict, color) = case
+        .and_then(case_verdict)
+        .unwrap_or(("·", Color::DarkGray));
+    let mut style = Style::default().fg(color);
 
     let is_selected = selected == Some(flat_index);
     let marker = if is_selected { ">" } else { " " };
@@ -3036,6 +3088,17 @@ fn sample_line(
     Line::styled(text, style)
 }
 
+/// The verdict of a test that is over, and its colour.
+pub(super) fn case_verdict(case: &CaseState) -> Option<(&'static str, Color)> {
+    match case.verdict {
+        CaseVerdict::Pending => None,
+        CaseVerdict::Accepted => Some(("AC", Color::Green)),
+        CaseVerdict::WrongAnswer => Some(("WA", Color::Red)),
+        CaseVerdict::RuntimeError => Some(("RE", Color::Red)),
+        CaseVerdict::TimedOut => Some(("TLE", Color::Red)),
+    }
+}
+
 /// Puts `▶` behind the cursor of a sample line, where nothing else is.
 fn mark_debugged(line: &mut Line<'static>) {
     if let Some(text) = line.spans.first_mut()
@@ -3045,7 +3108,7 @@ fn mark_debugged(line: &mut Line<'static>) {
     }
 }
 
-fn compact_elapsed_label(elapsed: Duration) -> String {
+pub(super) fn compact_elapsed_label(elapsed: Duration) -> String {
     format!("{:.1}ms", elapsed.as_secs_f64() * 1000.0)
 }
 

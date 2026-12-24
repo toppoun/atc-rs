@@ -181,7 +181,10 @@ impl<'a> DetailDocument<'a> {
             return document;
         };
 
-        document.push_owned(format!("{} - {}\n\n", problem.index, problem.title));
+        // Beside the tabs it has a line of its own that does not scroll.
+        if app.shown_tab().is_none() {
+            document.push_owned(format!("{} - {}\n\n", problem.index, problem.title));
+        }
         document.push_problem_detail(app, problem);
         document
     }
@@ -228,7 +231,7 @@ impl<'a> DetailDocument<'a> {
 
     fn push_problem_detail(&mut self, app: &'a WatchApp, problem: &'a ProblemState) {
         if let Some(detail) = app.debug_detail() {
-            self.push_debug_detail(app, problem, detail);
+            self.push_debug_detail(app, detail);
             return;
         }
         match problem.detail_mode {
@@ -237,32 +240,22 @@ impl<'a> DetailDocument<'a> {
         }
     }
 
-    /// The sample that is debugged, instead of its normal test.
-    fn push_debug_detail(
-        &mut self,
-        app: &'a WatchApp,
-        problem: &'a ProblemState,
-        detail: DebugDetail<'a>,
-    ) {
-        let number = app.selected_test_case().map_or(0, |index| index + 1);
-        self.push_owned(format!(
-            "debug sample {number} / {}   {}\nr Re-debug   Esc {}",
-            problem.sample_cases,
-            detail.state,
-            if detail.over { "Close" } else { "Stop" }
-        ));
-        if detail.unverified {
-            self.push_static("\n(source not checked)");
-        }
-        for note in detail.notes {
-            self.push_static("\n");
+    /// The sample that is debugged, instead of its normal test. Its state is not here: that stays
+    /// above while this scrolls.
+    fn push_debug_detail(&mut self, app: &'a WatchApp, detail: DebugDetail<'a>) {
+        for (index, note) in detail.notes.into_iter().enumerate() {
+            if index > 0 {
+                self.push_static("\n");
+            }
             self.push_shared_slice(note);
         }
         if let Some(reason) = detail.reason {
-            self.push_owned(format!("\n\n{reason}"));
+            self.push_paragraph_gap();
+            self.push_owned(reason);
         }
         if let Some(output) = detail.compiler_output {
-            self.push_static("\n\ncompiler output\n");
+            self.push_paragraph_gap();
+            self.push_static("compiler output\n");
             self.push_shared_slice(output);
         }
         let mut sections = Vec::new();
@@ -892,7 +885,17 @@ impl<'a> DetailDocument<'a> {
         }
     }
 
+    /// Between two paragraphs, but not before the first one.
+    fn push_paragraph_gap(&mut self) {
+        if !self.segments.is_empty() {
+            self.push_static("\n\n");
+        }
+    }
+
     fn push_semantic_section_gap(&mut self) {
+        if self.segments.is_empty() {
+            return;
+        }
         // A trailing line feed already terminates the preceding body line, so only one more
         // is needed to render the single blank row between semantic sections. The shared body
         // segment itself remains untouched.

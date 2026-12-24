@@ -13,7 +13,8 @@ use super::{DebugHub, DebugService, DebugSession, Outcome, Target};
 use crate::config::RunnerConfig;
 use crate::debugger::{
     Completion, DebugCase, DebugTarget, DebuggerError, EndKind, EndReason, Event,
-    ExecutionGeneration, OutputChunk, Reclaim, SourceContent, StartRequest, Stream, StreamState,
+    ExecutionGeneration, OutputChunk, Phase, Reclaim, SourceContent, StartRequest, Stream,
+    StreamState,
 };
 use crate::model::Problem;
 use crate::source_name::SourceName;
@@ -361,7 +362,7 @@ impl DebugHub {
         };
         match (&self.session, &self.next, &self.result) {
             (Some(active), None, None) if active.ending.is_none() => {
-                let state = if active.reclaiming {
+                let state = if matches!(active.snapshot.phase, Phase::Reclaiming { .. }) {
                     "reclaiming"
                 } else {
                     "running"

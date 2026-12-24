@@ -60,12 +60,6 @@ impl Runs {
         self.poll();
     }
 
-    #[track_caller]
-    fn restart(&mut self) {
-        let target = self.hub.target().unwrap().clone();
-        self.hub.restart(target, self.now).unwrap();
-    }
-
     fn write(&self, problem: &str, content: &str) {
         self.world
             .write(path(CONTEST, &format!("{problem}.cpp")), content);
@@ -200,7 +194,7 @@ const SESSIONS: [RunsColumn; 7] = [
     }),
     ("ending A.cpp#1 then A.cpp#1", || {
         let mut bench = Runs::running();
-        bench.restart();
+        bench.start("A1");
         bench.settle();
         bench
     }),
@@ -362,7 +356,7 @@ fn a_notice_for_saves_before_and_after_a_request_never_loses_the_changed_one() {
 fn a_change_after_a_request_is_never_debugged_as_the_requested_content() {
     for noticed_before_the_end in [true, false] {
         let mut bench = Runs::running();
-        bench.restart();
+        bench.start("A1");
         bench.settle();
         bench.write("A", "2");
         if noticed_before_the_end {

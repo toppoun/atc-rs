@@ -131,8 +131,7 @@ enum Outcome {
 /// What the details of the target tell, in their order.
 pub(super) struct DebugDetail<'a> {
     pub(super) state: Cow<'static, str>,
-    /// Only the result is left.
-    pub(super) over: bool,
+    pub(super) tone: Tone,
     pub(super) unverified: bool,
     pub(super) notes: Vec<&'a str>,
     /// Why it ended, if that is not clear from the state.
@@ -170,7 +169,7 @@ impl DebugView {
         Self::default()
     }
 
-    /// What `r` and Esc act on when it is selected, and what the mark is at.
+    /// The sample that has the mark, and the tabs when it is selected.
     pub(super) fn target(&self) -> Option<&SampleId> {
         self.target.as_ref().map(|target| &target.sample)
     }
@@ -271,7 +270,7 @@ impl TargetView {
         };
         DebugDetail {
             state,
-            over: self.over,
+            tone: self.tone,
             unverified: self.unverified,
             notes: self.kept.notes.iter().map(|note| &**note).collect(),
             reason,

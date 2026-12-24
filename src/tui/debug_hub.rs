@@ -24,8 +24,10 @@
 //! restart the program in the editor. If they do that before anything asked, it is running again.
 //!
 //! A session can also end by itself. While what is left of it is looked at then, it still counts as
-//! running, because its result may stay; only a request for the same target is one for the next
-//! session already.
+//! running, because its result may stay.
+//!
+//! A request to debug always starts anew, from the build, whatever is debugged and whatever is in
+//! the source.
 //!
 //! Whether to go on after a save is decided by the content of the source alone, never by the time
 //! or the order of the notices: a notice of a save from before the start can come after it.
@@ -173,12 +175,6 @@ impl Target {
             .join(self.source().file_name())
     }
 
-    fn is(&self, other: &Self) -> bool {
-        self.run == other.run
-            && self.source().file_name() == other.source().file_name()
-            && self.sample() == other.sample()
-    }
-
     fn is_source(&self, contest_id: &str, task_id: &str, source: &SourceName) -> bool {
         self.contest_id() == contest_id
             && self.task_id() == task_id
@@ -198,10 +194,10 @@ struct Subject {
 }
 
 impl Subject {
-    fn new(target: Target, baseline: Option<String>) -> Self {
+    fn new(target: Target) -> Self {
         Self {
             target,
-            baseline,
+            baseline: None,
             unverified: false,
         }
     }
@@ -255,9 +251,6 @@ struct Active {
     snapshot: SessionSnapshot,
     /// Once atc wants the end, or the user stopped it in the editor.
     ending: Option<Ending>,
-    /// Its end is decided, whoever asked for it ([`Event::Reclaiming`]). [`Event::Completed`]
-    /// follows, which can take a while.
-    reclaiming: bool,
 }
 
 #[derive(Default)]
@@ -321,8 +314,6 @@ enum Cause {
     Request,
     /// It may have been saved or removed.
     Save,
-    /// The same target was asked for again: if the source is another one, debug that.
-    SameTarget,
 }
 
 /// The one look at a source that is in progress. It belongs to what [`DebugHub::compared`] returns.
@@ -340,10 +331,10 @@ struct Read {
     wanted: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Verdict {
     Same,
-    Changed(String),
+    Changed,
     Missing,
     Unknown,
 }
@@ -354,10 +345,10 @@ enum Verdict {
 /// This is the only place that knows it. To let a save without a change end the session as well,
 /// the answer for `Same` is not enough: a notice of a save from before the start can come after it,
 /// and must not end what was just started. The content does not tell the two apart.
-fn ends_debugging(verdict: &Verdict) -> bool {
+fn ends_debugging(verdict: Verdict) -> bool {
     match verdict {
         Verdict::Same | Verdict::Unknown => false,
-        Verdict::Changed(_) | Verdict::Missing => true,
+        Verdict::Changed | Verdict::Missing => true,
     }
 }
 
@@ -471,31 +462,17 @@ impl DebugHub {
         (self.warnings.iter()).map(|it| (it.directory.as_deref(), it.detail.as_str()))
     }
 
-    /// Debugs `target`, after the end of what is debugged now. While that is `target` itself, only a
-    /// changed source starts it anew, unless its end is decided already. Of several requests the
-    /// last one counts.
+    /// Debugs `target` from the build on, after the end of what is debugged now, also if that is the
+    /// same. It takes the place of everything before it, so of several requests the last one counts.
     pub(crate) fn start(&mut self, target: Target, now: Instant) -> Result<(), GenerationEnded> {
         if !self.holds.is_registered(&target.run.scope) {
             return Err(GenerationEnded);
         }
-        if self
-            .running()
-            .is_some_and(|active| !active.reclaiming && active.subject.target.is(&target))
-        {
-            self.look(Cause::SameTarget, now);
-        } else {
-            self.start_anew(Subject::new(target, None), now);
-        }
-        Ok(())
-    }
-
-    /// Debugs `target` anew, whatever is in its source, also while it is debugged. It takes the place
-    /// of everything before it.
-    pub(crate) fn restart(&mut self, target: Target, now: Instant) -> Result<(), GenerationEnded> {
-        if !self.holds.is_registered(&target.run.scope) {
-            return Err(GenerationEnded);
-        }
-        self.start_anew(Subject::new(target, None), now);
+        self.end(None);
+        self.drop_check();
+        self.result = None;
+        self.next = Some(Subject::new(target));
+        self.look(Cause::Request, now);
         Ok(())
     }
 
@@ -582,10 +559,10 @@ impl DebugHub {
             else {
                 break;
             };
-            self.apply(event, now);
+            self.apply(event);
         }
         if let Some((cause, content)) = self.advance_check(now) {
-            self.compare(cause, content, now);
+            self.compare(cause, content);
         }
         self.begin_next();
     }
@@ -605,18 +582,6 @@ impl DebugHub {
         match &mut self.session {
             Some(active) => active.ending.is_none().then_some(&mut active.subject),
             None => self.result.as_mut().map(|result| &mut result.subject),
-        }
-    }
-
-    /// Makes `subject` the next one to start, in the place of everything before it.
-    fn start_anew(&mut self, subject: Subject, now: Instant) {
-        self.end(None);
-        self.drop_check();
-        self.result = None;
-        let known = subject.baseline.is_some();
-        self.next = Some(subject);
-        if !known {
-            self.look(Cause::Request, now);
         }
     }
 
@@ -674,7 +639,6 @@ impl DebugHub {
                     },
                     snapshot: SessionSnapshot::default(),
                     ending: None,
-                    reclaiming: false,
                 });
             }
             Err(error) => {
@@ -718,7 +682,7 @@ impl DebugHub {
         }
     }
 
-    fn apply(&mut self, event: Event, now: Instant) {
+    fn apply(&mut self, event: Event) {
         if let Some(active) = &mut self.session {
             active.snapshot.apply(&event);
             match &event {
@@ -733,40 +697,23 @@ impl DebugHub {
             Event::Preparing(PrepareStep::Building) => {
                 self.warnings.retain(|warning| warning.directory.is_none());
             }
-            Event::Published => self.compare_built(now),
-            Event::StoppedInEditor => self.stopped_in_editor(now),
+            Event::Published => self.compare_built(),
+            Event::StoppedInEditor => self.stopped_in_editor(),
             Event::Launching { .. } => self.restarted_in_editor(),
-            Event::Reclaiming { .. } => self.reclaiming(now),
             Event::Completed(completion) => self.completed(completion),
             _ => {}
         }
     }
 
-    /// The end of the session is decided. If atc did not ask for it, the result is still open. But
-    /// what was asked for again is not debugged any more, whatever its source has become.
-    fn reclaiming(&mut self, now: Instant) {
-        let again = self.asked_again();
-        if let Some(active) = &mut self.session {
-            active.reclaiming = true;
-        }
-        if let Some(target) = again {
-            self.start_anew(Subject::new(target, None), now);
-        }
-    }
-
     /// The user stopped it in the editor. What is left of it goes on in the background: the end is
     /// not asked for.
-    fn stopped_in_editor(&mut self, now: Instant) {
-        let again = self.asked_again();
+    fn stopped_in_editor(&mut self) {
         if self.running().is_none() {
             return;
         }
         self.drop_check();
         if let Some(active) = &mut self.session {
             active.ending = Some(Ending::default());
-        }
-        if let Some(target) = again {
-            self.start_anew(Subject::new(target, None), now);
         }
     }
 
@@ -776,13 +723,6 @@ impl DebugHub {
         if let Some(active) = &mut self.session {
             active.ending.take_if(|ending| !ending.asked);
         }
-    }
-
-    /// The target of the running session, while a second request for it is compared.
-    fn asked_again(&self) -> Option<Target> {
-        let check = self.check.as_ref()?;
-        let active = self.running()?;
-        (check.cause == Cause::SameTarget).then(|| active.subject.target.clone())
     }
 
     fn completed(&mut self, completion: Completion) {
@@ -822,7 +762,7 @@ impl DebugHub {
 
     /// The program was built. If that was from another content than the baseline, it is not what the
     /// user asked for, even when the source is the same again by now.
-    fn compare_built(&mut self, now: Instant) {
+    fn compare_built(&mut self) {
         let Some(active) = self
             .session
             .as_mut()
@@ -841,10 +781,7 @@ impl DebugHub {
                     check.cause = check.cause.max(Cause::Save);
                 }
             }
-            Some(baseline) if *baseline != case.source_sha256 => match self.asked_again() {
-                Some(target) => self.start_anew(Subject::new(target, None), now),
-                None => self.end(None),
-            },
+            Some(baseline) if *baseline != case.source_sha256 => self.end(None),
             Some(_) => {}
         }
     }
@@ -932,13 +869,13 @@ impl DebugHub {
     }
 
     /// The end of a check: `content` is what is in the source of [`Self::compared`].
-    fn compare(&mut self, cause: Cause, content: SourceContent, now: Instant) {
+    fn compare(&mut self, cause: Cause, content: SourceContent) {
         let Some(subject) = self.compared() else {
             return;
         };
         let verdict = match (content, &subject.baseline) {
             (SourceContent::Sha256(found), Some(baseline)) if found != *baseline => {
-                Verdict::Changed(found)
+                Verdict::Changed
             }
             (SourceContent::Sha256(found), _) => {
                 subject.baseline = Some(found);
@@ -950,14 +887,7 @@ impl DebugHub {
             (SourceContent::Unreadable(_), _) => Verdict::Unknown,
         };
         subject.unverified = verdict == Verdict::Unknown;
-        if !ends_debugging(&verdict) {
-            return;
-        }
-        if let (Cause::SameTarget, Verdict::Changed(found)) = (cause, verdict) {
-            // A late notice of the save that this found is then no change any more.
-            let target = subject.target.clone();
-            self.start_anew(Subject::new(target, Some(found)), now);
-        } else if self.next.take().is_none() {
+        if ends_debugging(verdict) && self.next.take().is_none() {
             if self.session.is_some() {
                 self.end(None);
             } else {

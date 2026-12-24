@@ -849,6 +849,7 @@ pub struct WatchApp {
     selected_problem: usize,
     case_selection: Option<CaseSelection>,
 
+    /// Where the user is in the details, except in those of [`DetailTab::Debug`].
     detail_scroll: usize,
     detail_revision: u64,
     detail_folds: DetailFoldState,
@@ -859,12 +860,36 @@ pub struct WatchApp {
     debug_view: DebugView,
     #[cfg(any(target_os = "macos", windows))]
     debug_output: DebugOutput,
-    /// Whether the details were those of what is debugged when they were drawn last.
-    shows_debug_detail: bool,
+    /// The tab that is selected, also while there are none.
+    detail_tab: DetailTab,
+    /// The tab that the details were drawn for last, if there were tabs.
+    shown_tab: Option<DetailTab>,
+    /// Where the user is in the details of [`DetailTab::Debug`]. Only a new request to debug takes
+    /// them back to the start.
+    debug_scroll: usize,
+    debug_folds: DetailFoldState,
     /// See [`Self::take_entered`].
     entered: bool,
     /// Why a request to debug was refused. The next key takes it away.
     pub(super) debug_notice: Option<String>,
+}
+
+/// What the details of the sample that is debugged show.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum DetailTab {
+    /// Its normal test, as ever.
+    Test,
+    #[default]
+    Debug,
+}
+
+impl DetailTab {
+    pub(super) fn other(self) -> Self {
+        match self {
+            Self::Test => Self::Debug,
+            Self::Debug => Self::Test,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1454,7 +1479,10 @@ impl WatchApp {
             debug_view: DebugView::default(),
             #[cfg(any(target_os = "macos", windows))]
             debug_output: DebugOutput::default(),
-            shows_debug_detail: false,
+            detail_tab: DetailTab::default(),
+            shown_tab: None,
+            debug_scroll: 0,
+            debug_folds: DetailFoldState::default(),
             entered: true,
             debug_notice: None,
         })
@@ -1479,27 +1507,54 @@ impl WatchApp {
         if changed {
             let same_target = self.debug_view.has_target_of(&view);
             self.debug_view = view;
-            if self.shows_debug_detail && !same_target {
+            if self.shown_tab == Some(DetailTab::Debug) && !same_target {
                 self.invalidate_detail();
             }
         }
-        let shows_debug_detail = self.is_on_debug_target();
-        if self.shows_debug_detail == shows_debug_detail {
+        let shown_tab = self.is_on_debug_target().then_some(self.detail_tab);
+        if self.shown_tab == shown_tab {
             return changed;
         }
-        // Other details take the place of these, with the same sections.
-        self.shows_debug_detail = shows_debug_detail;
-        self.reset_detail_folds();
-        self.reset_detail_scroll();
+        // Other details take the place of these.
+        self.shown_tab = shown_tab;
         self.invalidate_detail();
         true
+    }
+
+    /// The selected tab, whether or not there are any.
+    pub(super) fn detail_tab(&self) -> DetailTab {
+        self.detail_tab
+    }
+
+    /// The tab that the details are for, since the last [`Self::set_debug_view`]. Without tabs they
+    /// are as ever.
+    pub(super) fn shown_tab(&self) -> Option<DetailTab> {
+        self.shown_tab
+    }
+
+    /// Returns whether another tab is selected now. Whether there are tabs is not looked at.
+    pub(super) fn select_detail_tab(&mut self, tab: DetailTab) -> bool {
+        if self.detail_tab == tab {
+            return false;
+        }
+        self.detail_tab = tab;
+        self.invalidate_detail();
+        true
+    }
+
+    /// A request to debug was accepted: its details are shown from their start.
+    pub(super) fn debug_requested(&mut self) {
+        self.detail_tab = DetailTab::Debug;
+        self.debug_scroll = 0;
+        self.debug_folds = DetailFoldState::default();
+        self.invalidate_detail();
     }
 
     /// Call it after [`Self::set_debug_view`]. While `later`, the output that is shown stays as it
     /// is. Returns whether the screen changes.
     #[cfg(any(target_os = "macos", windows))]
     pub(super) fn read_debug_output(&mut self, hub: &DebugHub, now: Instant, later: bool) -> bool {
-        if !self.shows_debug_detail {
+        if self.shown_tab != Some(DetailTab::Debug) {
             return false;
         }
         let followed = hub.current().and_then(|current| current.followed);
@@ -1515,9 +1570,9 @@ impl WatchApp {
         false
     }
 
-    /// What the details show in the place of the normal test, on the sample that is debugged.
+    /// What the details show in the place of the normal test, on the tab for that.
     pub(super) fn debug_detail(&self) -> Option<DebugDetail<'_>> {
-        self.is_on_debug_target()
+        (self.shown_tab == Some(DetailTab::Debug))
             .then(|| self.debug_view.detail())
             .flatten()
     }
@@ -2258,7 +2313,17 @@ impl WatchApp {
     }
 
     pub fn detail_scroll(&self) -> usize {
-        self.detail_scroll
+        match self.shown_tab {
+            Some(DetailTab::Debug) => self.debug_scroll,
+            _ => self.detail_scroll,
+        }
+    }
+
+    fn shown_scroll_mut(&mut self) -> &mut usize {
+        match self.shown_tab {
+            Some(DetailTab::Debug) => &mut self.debug_scroll,
+            _ => &mut self.detail_scroll,
+        }
     }
 
     pub(super) fn detail_revision(&self) -> u64 {
@@ -2266,14 +2331,20 @@ impl WatchApp {
     }
 
     pub(super) fn detail_fold_state(&self) -> DetailFoldState {
-        self.detail_folds
+        match self.shown_tab {
+            Some(DetailTab::Debug) => self.debug_folds,
+            _ => self.detail_folds,
+        }
     }
 
     pub(super) fn toggle_detail_section(&mut self, kind: DetailSectionKind) {
         if kind == DetailSectionKind::Input && self.user_input_editor_active() {
             return;
         }
-        self.detail_folds.toggle(kind);
+        match self.shown_tab {
+            Some(DetailTab::Debug) => self.debug_folds.toggle(kind),
+            _ => self.detail_folds.toggle(kind),
+        }
         self.invalidate_detail();
     }
 
@@ -2283,38 +2354,29 @@ impl WatchApp {
 
     #[cfg(test)]
     pub fn scroll_detail_up(&mut self, lines: usize) -> bool {
-        let previous = self.detail_scroll;
-
-        self.detail_scroll = self.detail_scroll.saturating_sub(lines);
-
-        self.detail_scroll != previous
+        self.set_detail_scroll_from_user(self.detail_scroll().saturating_sub(lines))
     }
 
     #[cfg(test)]
     pub fn scroll_detail_down(&mut self, lines: usize) -> bool {
-        let previous = self.detail_scroll;
-
-        self.detail_scroll = self.detail_scroll.saturating_add(lines);
-
-        self.detail_scroll != previous
+        self.set_detail_scroll_from_user(self.detail_scroll().saturating_add(lines))
     }
 
     pub(super) fn set_detail_scroll_from_user(&mut self, absolute_row: usize) -> bool {
-        let previous = self.detail_scroll;
-        self.detail_scroll = absolute_row;
-        self.detail_scroll != previous
+        std::mem::replace(self.shown_scroll_mut(), absolute_row) != absolute_row
     }
 
     pub fn clamp_detail_scroll(&mut self, max: usize) {
-        self.detail_scroll = self.detail_scroll.min(max);
+        let scroll = self.shown_scroll_mut();
+        *scroll = (*scroll).min(max);
     }
 
     pub(super) fn reconcile_detail_scroll(&mut self, absolute_row: usize) -> bool {
-        let previous = self.detail_scroll;
-        self.detail_scroll = absolute_row;
-        self.detail_scroll != previous
+        std::mem::replace(self.shown_scroll_mut(), absolute_row) != absolute_row
     }
 
+    /// Not those of [`DetailTab::Debug`]: nothing that happens to the normal tests or to the
+    /// selection moves them.
     fn reset_detail_scroll(&mut self) {
         self.detail_scroll = 0;
     }

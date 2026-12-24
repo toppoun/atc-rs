@@ -9,6 +9,7 @@ pub(crate) mod debug_hub;
 mod debug_keys;
 #[cfg(any(target_os = "macos", windows))]
 mod debug_output;
+mod debug_tabs;
 pub(crate) mod debug_view;
 #[cfg(debug_assertions)]
 pub(crate) mod demo;
@@ -91,6 +92,8 @@ const REFRESH_EDIT_NOTICE: &str = "Finish editing the User Input before refreshi
 pub(crate) struct FrontendPreferences {
     debug: bool,
     side_pane: app::SidePaneState,
+    /// The tab that comes back with the sample that is debugged.
+    detail_tab: app::DetailTab,
     /// The key that is held down when a view takes the place of another one goes on in that.
     held_keys: debug_keys::HeldKeys,
 }
@@ -101,11 +104,13 @@ impl FrontendPreferences {
             app.toggle_debug();
         }
         app.set_side_pane_state(self.side_pane);
+        app.select_detail_tab(self.detail_tab);
     }
 
     fn capture(&mut self, app: &WatchApp) {
         self.debug = app.debug_enabled();
         self.side_pane = app.side_pane_state();
+        self.detail_tab = app.detail_tab();
     }
 }
 
@@ -3004,6 +3009,9 @@ impl DetailScrollbarDragState {
             let header = render_info
                 .detail_section_header_at(detail_revision, position.0, position.1)
                 .map(|header| header.kind);
+            let tab = render_info
+                .detail_tab_at(detail_revision, position.0, position.1)
+                .map(|target| target.tab);
             let new_input = render_info
                 .new_input_area
                 .is_some_and(|area| contains(area, position.0, position.1));
@@ -3017,7 +3025,7 @@ impl DetailScrollbarDragState {
                     None
                 }
             });
-            (action, header, new_input, delete)
+            (action, header, tab, new_input, delete)
         };
         let previous = self.hover_position.map(hover_target);
         let next = hover_target(position);
@@ -4714,6 +4722,16 @@ fn handle_terminal_event_after_shortcut_help(
                 mouse_mode,
                 app.detail_revision(),
             );
+            if pointer.kind == PointerKind::Down(PointerButton::Left)
+                && let Some((column, row)) = project_pointer_to_cells(pointer, mouse_mode)
+                && let Some(target) = render_info.detail_tab_at(app.detail_revision(), column, row)
+            {
+                detail_scrollbar_drag.cancel();
+                let disarmed = app.disarm_user_input_delete();
+                let switched =
+                    (input.debug.as_ref()).is_some_and(|debug| debug.tab_clicked(app, target.tab));
+                return Ok(hover_changed | disarmed | switched);
+            }
             let changed = hover_changed
                 | handle_pointer_event_with_mouse_mode(
                     app,

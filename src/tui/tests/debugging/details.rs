@@ -12,7 +12,7 @@ use crate::tui::message::RunKind;
 /// Between two looks at what the program wrote.
 const LOOK: Duration = Duration::from_millis(100);
 
-const SAMPLE: &str = "\n\n▼ Input\ninput 2\n\n▼ Expected\nexpected 2";
+const SAMPLE: &str = "▼ Input\ninput 2\n\n▼ Expected\nexpected 2";
 
 impl Watch {
     /// The text of the details, as if they had room for all of it.
@@ -22,13 +22,29 @@ impl Watch {
         document.segments().map(|segment| segment.text()).collect()
     }
 
-    /// The details below the title and the line with the keys.
+    /// The rows above the details, as if they had room for all of it.
+    fn fixed(&mut self) -> Vec<String> {
+        self.look();
+        let rows = debug_tabs::fixed_rows(&self.app, 200, 200);
+        rows.lines
+            .iter()
+            .map(|line| line.to_string().trim_end().to_owned())
+            .collect()
+    }
+
+    /// The details of the Debug tab, below the rows that tell `state` and what Esc does.
     #[track_caller]
-    fn below(&mut self, state: &str, keys: &str) -> String {
-        let details = self.details();
-        let head = format!("D - Distance\n\ndebug sample 2 / 3   {state}\nr Re-debug   Esc {keys}");
-        let rest = details.strip_prefix(&head);
-        rest.unwrap_or_else(|| panic!("{details}")).to_owned()
+    fn below(&mut self, state: &str, esc: &str) -> String {
+        let fixed = self.fixed();
+        let [problem, tabs, keys, blank, sample, end] = &fixed[..] else {
+            panic!("{fixed:?}");
+        };
+        assert_eq!(problem, "D - Distance");
+        assert!(tabs.ends_with("    [ Debug ]"), "{tabs}");
+        assert_eq!(*keys, format!("Tab Switch   D Re-debug   Esc {esc}"));
+        assert_eq!(*sample, format!("sample 2 / 3   {state}"));
+        assert!(blank.is_empty() && end.is_empty());
+        self.details()
     }
 
     fn body(&mut self, kind: DetailSectionKind) -> Option<String> {
@@ -74,16 +90,16 @@ fn the_details_tell_every_state() {
     }
     watch.last().publish(BUILT);
     watch.turn();
-    let notes = "\n-O2 was left out\na warning";
+    let notes = "-O2 was left out\na warning";
     // The sample is fixed now, and nothing ran yet.
     assert_eq!(
         watch.below("Waiting for VS Code", "Stop"),
-        format!("{notes}{SAMPLE}")
+        format!("{notes}\n\n{SAMPLE}")
     );
     watch.runs();
     watch.last().write(Stream::Stdout, "7\n");
     watch.later();
-    let run = format!("{notes}{SAMPLE}\n\n▼ Stdout\n7\n\n▼ Stderr\n(empty)");
+    let run = format!("{notes}\n\n{SAMPLE}\n\n▼ Stdout\n7\n\n▼ Stderr\n(empty)");
     assert_eq!(watch.below("Debugging", "Stop"), run);
     watch.last().reclaim();
     watch.turn();
@@ -108,7 +124,7 @@ fn the_details_tell_every_state() {
     assert_eq!(
         watch.below("Ended, but atc could not confirm why", "Close"),
         format!(
-            "\n\nthe editor was closed while the program was debugged{SAMPLE}\n\n▼ Stdout\n7\n\n\
+            "the editor was closed while the program was debugged\n\n{SAMPLE}\n\n▼ Stdout\n7\n\n\
              ▼ Stderr\n(empty)"
         )
     );
@@ -123,7 +139,7 @@ fn the_details_tell_every_state() {
     watch.assert_state("result abc400/D.cpp#2: generation ended");
     assert_eq!(
         watch.below("Debug ended", "Close"),
-        "\n\nthe contest was closed or reloaded"
+        "the contest was closed or reloaded"
     );
 }
 
@@ -209,7 +225,7 @@ fn a_failure_begins_with_its_reason() {
         let mut watch = preparing();
         watch.last().fail(error);
         watch.turn();
-        assert_eq!(watch.below(state, "Close"), format!("\n\n{text}"));
+        assert_eq!(watch.below(state, "Close"), text);
     }
 
     // It could not even be asked for.
@@ -217,7 +233,7 @@ fn a_failure_begins_with_its_reason() {
     *watch.world.start_error.borrow_mut() = Some("no thread".into());
     watch.press(char('D'));
     watch.turn();
-    assert_eq!(watch.below("Debug failed", "Close"), "\n\nno thread");
+    assert_eq!(watch.below("Debug failed", "Close"), "no thread");
 }
 
 /// The rows of the details as they are drawn, for the reason of a compiler that failed.
@@ -231,18 +247,15 @@ fn the_details_are_drawn_beside_the_samples() {
         output: output.into(),
     });
     watch.turn();
-    let screen = watch.screen(78, 20);
-    let pane = |row: usize| {
-        let line = screen[row].trim_end_matches(['│', ' ']);
-        line.rsplit_once('│')
-            .map_or("", |(_, pane)| pane)
-            .to_owned()
-    };
     assert_eq!(
-        [5, 6, 8, 9].map(pane),
+        watch.pane(78, 20)[..8],
         [
-            "debug sample 2 / 3   Compile Error",
-            "r Re-debug   Esc Close",
+            "D - Distance",
+            "  Test -    [ Debug ]",
+            "Tab Switch   D Re-debug   Esc Close",
+            "",
+            "sample 2 / 3   Compile Error",
+            "",
             "compiler output",
             output,
         ]
@@ -256,16 +269,14 @@ fn a_save_that_could_not_be_compared_is_told() {
         watch.destination.path().join("D.cpp"),
         crate::debugger::SourceContent::Unreadable("busy".into()),
     );
-    watch.press(char('D'));
+    let (task, source) = (task_id(CONTEST, "D"), SourceName::fixture(&["D"], "D.cpp"));
+    (watch.hub.borrow_mut()).source_changed(CONTEST, &task, &source, watch.now);
     for _ in 0..60 {
         watch.later();
     }
     watch.assert_state("running abc400/D.cpp#2?");
-    assert!(
-        watch
-            .below("Debugging", "Stop")
-            .starts_with("\n(source not checked)\n\n▼ Input\n")
-    );
+    let details = watch.below("Debugging (source not checked)", "Stop");
+    assert!(details.starts_with("▼ Input\n"), "{details}");
 }
 
 /// Neither the sample nor the output of a run is ever shown for another one.
@@ -287,7 +298,7 @@ fn nothing_of_an_earlier_run_is_shown() {
     assert_eq!(watch.stdout(), "second");
 
     // Debugged anew. The generations begin again with the first.
-    watch.press(char('r'));
+    watch.press(char('D'));
     watch.ended();
     watch.assert_state("running abc400/D.cpp#2");
     assert_eq!(watch.below("Checking", "Stop"), "");
@@ -305,8 +316,8 @@ fn nothing_of_an_earlier_run_is_shown() {
     watch.press(char('D'));
     watch.ended();
     watch.turn();
-    let details = watch.details();
-    assert!(details.ends_with("debug sample 3 / 3   Checking\nr Re-debug   Esc Stop"));
+    assert_eq!(watch.fixed()[4], "sample 3 / 3   Checking");
+    assert_eq!(watch.details(), "");
 }
 
 /// One turn while a section folds.
@@ -340,19 +351,40 @@ fn the_output_is_looked_at_ten_times_a_second_while_it_is_shown() {
     assert_eq!(session.copies.get(), 1);
     assert_eq!(watch.app.detail_revision(), revision);
 
-    // Nor while the details of something else are shown.
-    watch.app.previous_case();
-    watch.look();
-    session.write(Stream::Stdout, "2");
-    let revision = watch.app.detail_revision();
-    for _ in 0..5 {
-        watch.now += LOOK;
-        assert!(!watch.look());
+    // Nor while the details of something else are shown. It is there at once with the tab.
+    type Go = fn(&mut Watch);
+    let away: [(Go, Go); 2] = [
+        (
+            |watch| {
+                watch.app.previous_case();
+            },
+            |watch| {
+                watch.app.next_case();
+            },
+        ),
+        (
+            |watch| {
+                watch.input([KeyCode::Tab]);
+            },
+            |watch| {
+                watch.input([KeyCode::Tab]);
+            },
+        ),
+    ];
+    for (index, (leave, come_back)) in away.into_iter().enumerate() {
+        leave(&mut watch);
+        watch.look();
+        session.write(Stream::Stdout, "2");
+        let revision = watch.app.detail_revision();
+        for _ in 0..5 {
+            watch.now += LOOK;
+            assert!(!watch.look());
+        }
+        assert_eq!(session.copies.get(), 1 + index);
+        assert_eq!(watch.app.detail_revision(), revision);
+        come_back(&mut watch);
+        assert_eq!(watch.stdout(), format!("1{}", "2".repeat(index + 1)));
     }
-    assert_eq!(session.copies.get(), 1);
-    assert_eq!(watch.app.detail_revision(), revision);
-    watch.app.next_case();
-    assert_eq!(watch.stdout(), "12");
 
     // What a program wrote last stays with its result, also that there was more.
     session.write(Stream::Stdout, "3");
@@ -362,7 +394,7 @@ fn the_output_is_looked_at_ten_times_a_second_while_it_is_shown() {
     watch.later();
     assert_eq!(
         watch.stdout(),
-        "123\n(5 more bytes were not kept, so they cannot be shown)"
+        "1223\n(5 more bytes were not kept, so they cannot be shown)"
     );
 }
 
@@ -370,7 +402,7 @@ fn the_output_is_looked_at_ten_times_a_second_while_it_is_shown() {
 #[test]
 fn new_output_waits_while_a_section_folds_or_the_scrollbar_is_dragged() {
     let mut watch = Watch::debugging();
-    watch.screen(78, 12);
+    watch.screen(78, 16);
     let kind = DetailSectionKind::Stderr;
     (watch.drag).toggle_fold_animation(&mut watch.app, kind, watch.now);
     watch.last().write(Stream::Stdout, "1");
@@ -386,7 +418,7 @@ fn new_output_waits_while_a_section_folds_or_the_scrollbar_is_dragged() {
     // The details do not fit, so there is a scrollbar.
     watch.last().write(Stream::Stdout, "\n2".repeat(40));
     watch.later();
-    watch.screen(78, 12);
+    watch.screen(78, 16);
     let scrollbar = watch.info.detail_scrollbar.as_ref().expect("a scrollbar");
     let geometry = &scrollbar.geometry;
     let (x, y) = (geometry.gutter.x, geometry.thumb_start_row);
@@ -395,7 +427,7 @@ fn new_output_waits_while_a_section_folds_or_the_scrollbar_is_dragged() {
     assert!(watch.drag.active.is_some());
     watch.last().write(Stream::Stdout, "\n3");
     watch.later();
-    watch.screen(78, 12);
+    watch.screen(78, 16);
     watch.drag.reconcile_render_info(&watch.info);
     assert!(watch.drag.active.is_some());
     assert!(!watch.stdout().ends_with('3'));
@@ -435,48 +467,6 @@ fn a_long_output_shows_its_end_and_keeps_the_scroll_position() {
         assert!(watch.layout.take_analysis_command().is_none());
         assert_eq!(watch.app.detail_scroll(), scroll);
     }
-}
-
-/// The two kinds of details have the same sections, so neither gets the folds and the scroll
-/// position of the other. The normal results stay what they were.
-#[test]
-fn the_normal_details_come_back_as_they_were() {
-    let mut watch = Watch::new();
-    with_tests(&mut watch);
-    let normal = watch.details();
-    assert!(normal.contains("sample 2 / 3   WA"), "{normal}");
-    let kind = DetailSectionKind::Input;
-    watch.app.toggle_detail_section(kind);
-    watch.app.scroll_detail_down(1);
-
-    watch.press(char('D'));
-    watch.turn();
-    watch.runs();
-    assert!(watch.details().contains("Debugging"));
-    assert!(!watch.app.detail_fold_state().is_collapsed(kind));
-    assert_eq!(watch.app.detail_scroll(), 0);
-
-    // Beside the target everything is normal.
-    watch.app.previous_case();
-    assert!(watch.details().contains("sample 1 / 3   AC"));
-    watch.app.next_case();
-    assert!(watch.details().contains("Debugging"));
-
-    watch.app.toggle_detail_section(kind);
-    watch.app.scroll_detail_down(1);
-    watch
-        .last()
-        .complete(EndKind::RuntimeError { exit_code: 1 });
-    watch.turn();
-    // Another state of the same details keeps both.
-    assert!(watch.details().contains("Runtime Error"));
-    assert!(watch.app.detail_fold_state().is_collapsed(kind));
-    assert_eq!(watch.app.detail_scroll(), 1);
-    watch.press(KeyCode::Escape);
-    watch.turn();
-    assert_eq!(watch.details(), normal);
-    assert!(!watch.app.detail_fold_state().is_collapsed(kind));
-    assert_eq!(watch.app.detail_scroll(), 0);
 }
 
 #[test]
@@ -549,7 +539,7 @@ fn the_target_is_selected_in_a_view_that_was_opened_again() {
     assert_eq!(watch.app.case_selection(), Some(CaseSelection::Test(1)));
     // Nothing runs because of it.
     assert_eq!(watch.tests(), <[&str; 0]>::default());
-    watch.press(char('r'));
+    watch.press(char('D'));
     watch.assert_after_turn("ending abc400/D.cpp#2 then abc400/D.cpp#2");
     watch.press(KeyCode::Escape);
     watch.assert_after_turn("ending abc400/D.cpp#2");

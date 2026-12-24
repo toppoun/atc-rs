@@ -1,15 +1,15 @@
-//! What the keys of the Watch do to the debugging: `D`, and `r` and Esc on the sample that is
-//! debugged.
+//! What the keys of the Watch do to the debugging: `D`, and Esc and Tab on the sample that is
+//! debugged. A click on a tab is like Tab.
 //!
 //! They get here only after everything else that takes keys. What they do depends on
-//! [`DebugHub::target`] at that moment, not on what was drawn last.
+//! [`DebugHub::target`] at that moment, not on what was drawn last, and not on the tab.
 
 use std::cell::RefCell;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use super::app::{CaseSelection, DetailMode, WatchApp};
-use super::debug_hub::{DebugHub, GenerationEnded, Target};
+use super::app::{CaseSelection, DetailMode, DetailTab, WatchApp};
+use super::debug_hub::{DebugHub, Target};
 use super::debug_view::SampleId;
 use super::terminal::{KeyCode, KeyEvent, KeyEventKind};
 use super::{FrontendAction, SavedSource};
@@ -21,9 +21,15 @@ use crate::workspace::{SourceFileCheck, check_source_file};
 /// The same key after less than this counts as held down. Both systems report a held key as one
 /// that is pressed again and again, and nothing but the time tells the two apart.
 ///
-/// It is shorter than the longest delays before a key repeats that can be set (known limit in
-/// section 5 of INVARIANTS.md).
-const HELD_KEY_GAP: Duration = Duration::from_millis(700);
+/// `D` has more time than the others, because each one starts the debugging anew. Still both are
+/// shorter than the longest delays before a key repeats that can be set (known limits in section 5
+/// of INVARIANTS.md).
+fn held_key_gap(code: KeyCode) -> Duration {
+    Duration::from_millis(match code {
+        KeyCode::Char('D') => 1200,
+        _ => 700,
+    })
+}
 
 /// Tells a key that is held down from one that is pressed again. It has to see every key, also those
 /// that go to a dialog, and the time is that of handling them.
@@ -37,7 +43,7 @@ impl HeldKeys {
     /// Returns whether `key` is held down.
     pub(super) fn pressed(&mut self, key: KeyEvent, now: Instant) -> bool {
         let again = self.last.is_some_and(|(code, last)| {
-            code == key.code && now.saturating_duration_since(last) < HELD_KEY_GAP
+            code == key.code && now.saturating_duration_since(last) < held_key_gap(code)
         });
         self.last = Some((key.code, now));
         self.held = again || key.kind == KeyEventKind::Repeat;
@@ -102,8 +108,8 @@ pub(super) fn select_target(hub: &DebugHub, app: &mut WatchApp, destination: &Pa
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Request {
     Start,
-    Restart,
     Stop,
+    SwitchTab,
 }
 
 pub(super) struct DebugInput<'a> {
@@ -122,27 +128,42 @@ impl DebugInput<'_> {
     /// Returns whether the screen changes, or `None` for any other key.
     pub(super) fn handle(&mut self, app: &mut WatchApp, key: KeyEvent, used: bool) -> Option<bool> {
         let request = self.request(app, key)?;
-        if used || self.keys.held {
+        // To switch the tabs too often loses nothing.
+        if used || (self.keys.held && request != Request::SwitchTab) {
             return Some(false);
         }
         match request {
             Request::Start => self.start(app),
-            Request::Restart => self.ask(app, DebugHub::restart),
             Request::Stop => self.stop(),
+            Request::SwitchTab => {
+                app.select_detail_tab(app.detail_tab().other());
+            }
         }
         Some(true)
+    }
+
+    /// A tab was clicked where it was drawn last. Returns whether the screen changes.
+    pub(super) fn tab_clicked(&self, app: &mut WatchApp, tab: DetailTab) -> bool {
+        self.is_on_target(app) && app.select_detail_tab(tab)
     }
 
     fn request(&self, app: &WatchApp, key: KeyEvent) -> Option<Request> {
         if key.kind != KeyEventKind::Press {
             return None;
         }
-        match FrontendAction::from_shortcut(key) {
-            Some(FrontendAction::DebugSample) => Some(Request::Start),
-            Some(FrontendAction::RunTests) if self.is_on_target(app) => Some(Request::Restart),
-            None if key.code == KeyCode::Escape && self.is_on_target(app) => Some(Request::Stop),
-            _ => None,
+        if FrontendAction::from_shortcut(key) == Some(FrontendAction::DebugSample) {
+            return Some(Request::Start);
         }
+        let request = match key.code {
+            KeyCode::Escape => Request::Stop,
+            KeyCode::Tab
+                if !key.modifiers.control && !key.modifiers.alt && !key.modifiers.super_key =>
+            {
+                Request::SwitchTab
+            }
+            _ => return None,
+        };
+        self.is_on_target(app).then_some(request)
     }
 
     fn is_on_target(&self, app: &WatchApp) -> bool {
@@ -151,28 +172,27 @@ impl DebugInput<'_> {
             .is_some_and(|target| SampleId::selected(app) == Some(SampleId::of(target)))
     }
 
-    /// Debugs the selected sample, or tells why not.
+    /// Debugs the selected sample from the build on, also if it is debugged already, or tells why
+    /// not.
     pub(super) fn start(&mut self, app: &mut WatchApp) {
-        self.ask(app, DebugHub::start);
+        let started = match self.selected(app) {
+            Ok(target) => {
+                (self.hub.borrow_mut().start(target, self.now)).map_err(|ended| ended.to_string())
+            }
+            Err(reason) => Err(reason.to_owned()),
+        };
+        match started {
+            Ok(()) => {
+                app.debug_requested();
+                app.debug_notice = None;
+            }
+            Err(reason) => app.debug_notice = Some(format!("Cannot debug: {reason}")),
+        }
     }
 
     /// Ends what is debugged, or forgets what comes next or what is left, whatever is selected.
     pub(super) fn stop(&mut self) {
         self.hub.borrow_mut().dismiss();
-    }
-
-    fn ask(
-        &mut self,
-        app: &mut WatchApp,
-        ask: fn(&mut DebugHub, Target, Instant) -> Result<(), GenerationEnded>,
-    ) {
-        let refused = match self.selected(app) {
-            Ok(target) => ask(&mut self.hub.borrow_mut(), target, self.now)
-                .err()
-                .map(|ended| ended.to_string()),
-            Err(reason) => Some(reason.to_owned()),
-        };
-        app.debug_notice = refused.map(|reason| format!("Cannot debug: {reason}"));
     }
 
     /// The selected sample with the selected source, as they are now. Nothing takes their place.
