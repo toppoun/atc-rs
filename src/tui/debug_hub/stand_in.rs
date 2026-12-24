@@ -72,6 +72,7 @@ pub(crate) struct StandInSession {
     pub(crate) request: StartRequest,
     events: RefCell<VecDeque<Event>>,
     case: RefCell<Option<Arc<DebugCase>>>,
+    reclaims: Cell<bool>,
     pub(crate) ends: Cell<usize>,
     pub(crate) forces: Cell<usize>,
     /// The hub took [`Event::Completed`].
@@ -156,6 +157,7 @@ impl DebugService for Service {
             request,
             events: RefCell::default(),
             case: RefCell::default(),
+            reclaims: Cell::default(),
             ends: Cell::default(),
             forces: Cell::default(),
             completed: Cell::default(),
@@ -237,11 +239,25 @@ impl StandInSession {
         self.add(Event::Published);
     }
 
+    /// Its end is decided, and what is left is looked at: the last event before the completion.
+    pub(crate) fn reclaim(&self) {
+        assert!(!self.reclaims.replace(true), "told once");
+        self.add(Event::Reclaiming {
+            reason: EndReason::Finished,
+            awaits_launch: false,
+        });
+    }
+
     pub(crate) fn complete(&self, kind: EndKind) {
         self.complete_with(kind, Reclaim::Reclaimed);
     }
 
+    /// Like the real one, a session that was published tells [`Event::Reclaiming`] before, and one
+    /// that was not does not (E6 and E7 of DBG2_DESIGN.md).
     pub(crate) fn complete_with(&self, kind: EndKind, reclaim: Reclaim) {
+        if self.case.borrow().is_some() && !self.reclaims.get() {
+            self.reclaim();
+        }
         self.add(Event::Completed(Completion {
             reason: EndReason::Finished,
             kind,
@@ -265,7 +281,12 @@ impl DebugHub {
         };
         match (&self.session, &self.next, &self.result) {
             (Some(active), None, None) if active.ending.is_none() => {
-                format!("running {}", name(&active.subject))
+                let state = if active.reclaiming {
+                    "reclaiming"
+                } else {
+                    "running"
+                };
+                format!("{state} {}", name(&active.subject))
             }
             (Some(active), None, None) => format!("ending {}", name(&active.subject)),
             (Some(active), Some(next), None) => {

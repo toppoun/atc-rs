@@ -17,6 +17,10 @@
 //!                   └───────────────────────┴──▶ waits for a comparison of its source, if any
 //! ```
 //!
+//! A session can also end by itself or in the editor. While what is left of it is looked at then, it
+//! still counts as running, because atc did not ask for the end and its result may stay; only a
+//! request for the same target is one for the next session already.
+//!
 //! Whether to go on after a save is decided by the content of the source alone, never by the time
 //! or the order of the notices: a notice of a save from before the start can come after it.
 
@@ -179,6 +183,9 @@ struct Active {
     session: Box<dyn DebugSession>,
     /// Once atc asked for the end.
     ending: Option<Ending>,
+    /// Its end is decided, whoever asked for it ([`Event::Reclaiming`]). [`Event::Completed`]
+    /// follows, which can take a while.
+    reclaiming: bool,
 }
 
 #[derive(Default)]
@@ -319,14 +326,15 @@ impl DebugHub {
     }
 
     /// Debugs `target`, after the end of what is debugged now. While that is `target` itself, only a
-    /// changed source starts it anew. Of several requests the last one counts.
+    /// changed source starts it anew, unless its end is decided already. Of several requests the
+    /// last one counts.
     pub(crate) fn start(&mut self, target: Target, now: Instant) -> Result<(), GenerationEnded> {
         if !self.holds.is_registered(&target.run.scope) {
             return Err(GenerationEnded);
         }
         if self
             .running()
-            .is_some_and(|active| active.subject.target.is(&target))
+            .is_some_and(|active| !active.reclaiming && active.subject.target.is(&target))
         {
             self.look(Cause::SameTarget, now);
         } else {
@@ -426,14 +434,15 @@ impl DebugHub {
     /// turn was looked at, and not while input that was read is still waiting.
     pub(crate) fn poll(&mut self, now: Instant) {
         self.notice_ended_generations();
-        if let Some((cause, content)) = self.advance_check(now) {
-            self.compare(cause, content, now);
-        }
+        // Before the comparison: what already happened to the session decides what a request means.
         for _ in 0..EVENTS_PER_POLL {
             let Some(event) = (self.session.as_ref()).and_then(|it| it.session.next_event()) else {
                 break;
             };
             self.apply(event, now);
+        }
+        if let Some((cause, content)) = self.advance_check(now) {
+            self.compare(cause, content, now);
         }
         self.begin_next();
         if !self.needs_hold() {
@@ -462,8 +471,9 @@ impl DebugHub {
     fn needs_hold(&self) -> bool {
         self.session.is_some()
             || self.next.is_some()
-            // The program ended while a second request for it was compared: a normal test must not
-            // run before the start that this can lead to.
+            // The session was over without `Event::Reclaiming`, as after a failed preparation, while a
+            // second request for it was compared: a normal test must not run before the start that
+            // this can lead to.
             || self
                 .check
                 .as_ref()
@@ -526,6 +536,7 @@ impl DebugHub {
                     subject,
                     session,
                     ending: None,
+                    reclaiming: false,
                 });
             }
             Err(error) => {
@@ -570,9 +581,29 @@ impl DebugHub {
                 self.warnings.retain(|warning| warning.directory.is_none());
             }
             Event::Published => self.compare_built(now),
+            Event::Reclaiming { .. } => self.reclaiming(now),
             Event::Completed(completion) => self.completed(completion),
             _ => {}
         }
+    }
+
+    /// The end of the session is decided. If atc did not ask for it, the result is still open. But
+    /// what was asked for again is not debugged any more, whatever its source has become.
+    fn reclaiming(&mut self, now: Instant) {
+        let again = self.asked_again();
+        if let Some(active) = &mut self.session {
+            active.reclaiming = true;
+        }
+        if let Some(target) = again {
+            self.start_anew(Subject::new(target, None), now);
+        }
+    }
+
+    /// The target of the running session, while a second request for it is compared.
+    fn asked_again(&self) -> Option<Target> {
+        let check = self.check.as_ref()?;
+        let active = self.running()?;
+        (check.cause == Cause::SameTarget).then(|| active.subject.target.clone())
     }
 
     fn completed(&mut self, completion: Completion) {
@@ -580,6 +611,7 @@ impl DebugHub {
             subject,
             session,
             ending,
+            ..
         }) = self.session.take()
         else {
             return;
@@ -630,15 +662,10 @@ impl DebugHub {
                     check.cause = check.cause.max(Cause::Save);
                 }
             }
-            Some(baseline) if *baseline != case.source_sha256 => {
-                let again = (self.check.as_ref())
-                    .is_some_and(|check| check.cause == Cause::SameTarget)
-                    .then(|| active.subject.target.clone());
-                match again {
-                    Some(target) => self.start_anew(Subject::new(target, None), now),
-                    None => self.end(None),
-                }
-            }
+            Some(baseline) if *baseline != case.source_sha256 => match self.asked_again() {
+                Some(target) => self.start_anew(Subject::new(target, None), now),
+                None => self.end(None),
+            },
             Some(_) => {}
         }
     }

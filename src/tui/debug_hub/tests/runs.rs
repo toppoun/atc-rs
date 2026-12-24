@@ -298,8 +298,8 @@ fn no_test_runs_between_two_sessions_of_one_source() {
 
 #[test]
 fn no_test_runs_before_the_comparison_that_can_start_the_same_target_again() {
-    for kind in [EndKind::Finished, EndKind::StartFailed] {
-        // The session ends by itself while the second request is compared.
+    for kind in [EndKind::StartFailed, EndKind::Unidentified] {
+        // The session is over without a reclaim while the second request is compared.
         let ended = || {
             let mut bench = Runs::running();
             let latest = bench.save("A", "2");
@@ -325,6 +325,48 @@ fn no_test_runs_before_the_comparison_that_can_start_the_same_target_again() {
         bench.complete(EndKind::Finished);
         bench.runs_only(&held);
         bench.stop();
+    }
+}
+
+/// The program ended, or was stopped in the editor, and the same target is asked for again before
+/// that is over: its source stays held from one session to the next.
+#[test]
+fn no_test_runs_between_a_reclaim_and_the_same_target_again() {
+    for kind in [EndKind::Finished, EndKind::StoppedInEditor] {
+        for asked_first in [true, false] {
+            for content in ["1", "2"] {
+                let mut bench = Runs::running();
+                let session = bench.world.last();
+                session.publish("1");
+                bench.poll();
+                if !asked_first {
+                    session.reclaim();
+                    bench.poll();
+                }
+                bench.save("A", content);
+                bench.start("A1");
+                if asked_first {
+                    session.reclaim();
+                    bench.poll();
+                }
+                bench.assert_state("ending A.cpp#1 then A.cpp#1");
+                // The late notice of the same save does not withdraw the request.
+                bench.settle();
+                let latest = bench.noticed("A");
+                bench.settle();
+                bench.assert_state("ending A.cpp#1 then A.cpp#1");
+                bench.runs.assert_none_started();
+                bench.complete(kind);
+                bench.assert_state("running A.cpp#1");
+                bench.world.last().publish(content);
+                bench.settle();
+                bench.assert_state("running A.cpp#1");
+                bench.runs.assert_none_started();
+                bench.complete(EndKind::Finished);
+                bench.runs_only(&latest);
+                bench.stop();
+            }
+        }
     }
 }
 

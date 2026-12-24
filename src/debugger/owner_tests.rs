@@ -2187,8 +2187,25 @@ fn a_session_whose_files_cannot_be_removed_yet_has_still_ended() {
         Reclaim::ReclaimedWithWarning { zombies: 0, files: Some(message) } if message.contains("busy")
     ));
     drop(held);
-    assert_eq!(sweep(&store).unwrap(), Survey::default());
+    assert_eq!(sweep_as_begin(&store), Survey::default());
     fixture.assert_everything_is_removed();
+}
+
+/// Looks again, like [`begin`], only while the obstacle may pass, and not without a limit: a test
+/// that runs at the same time can start a process, which has the locks of this one until its `exec`.
+/// Nothing else may be found meanwhile, as the last look would not tell it any more.
+fn sweep_as_begin(store: &Store) -> Survey {
+    let deadline = Instant::now() + EARLIER_LIMIT;
+    loop {
+        let survey = sweep(store).unwrap();
+        match &survey.obstacle {
+            Some(obstacle) if obstacle.may_pass && Instant::now() < deadline => {
+                assert!(survey.notes.is_empty(), "{:?}", survey.notes);
+            }
+            _ => return survey,
+        }
+        std::thread::sleep(EARLIER_POLL);
+    }
 }
 
 /// The editor reports the end of its debug session at any moment, also while the files are

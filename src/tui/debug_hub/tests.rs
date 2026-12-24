@@ -73,6 +73,16 @@ impl Bench {
         bench
     }
 
+    /// The program of A ended by itself, and what is left of it is still looked at.
+    fn reclaiming() -> Self {
+        let mut bench = Self::running();
+        bench.last().publish("1");
+        bench.last().reclaim();
+        bench.poll();
+        assert_eq!(bench.state(), "reclaiming A.cpp#1");
+        bench
+    }
+
     /// A ends for B, whose baseline is known.
     fn ending() -> Self {
         let mut bench = Self::running();
@@ -220,17 +230,19 @@ impl Drop for Bench {
 type Column = (&'static str, fn() -> Bench);
 
 /// The columns of the table in the plan, with the case of a result for the first one.
-const COLUMNS: [Column; 5] = [
+/// "reclaiming" is a session that runs no more, although atc did not ask for its end.
+const COLUMNS: [Column; 6] = [
     ("nothing", Bench::new),
     ("result", Bench::result),
     ("running", Bench::running),
+    ("reclaiming", Bench::reclaiming),
     ("ending", Bench::ending),
     ("waiting", Bench::waiting),
 ];
 
 /// Runs `event` in every state, and compares what follows with `expected`.
 #[track_caller]
-fn row(event: impl Fn(&mut Bench), expected: [&str; 5]) -> [Bench; 5] {
+fn row(event: impl Fn(&mut Bench), expected: [&str; 6]) -> [Bench; 6] {
     let mut expected = expected.into_iter();
     COLUMNS.map(|(name, column)| {
         let mut bench = column();
@@ -255,11 +267,11 @@ fn another_target_replaces_what_is_debugged_and_what_waits() {
         let ending = format!("ending A.cpp#1 then {state}");
         let benches = row(
             |bench| bench.start(another),
-            [&running, &running, &ending, &ending, &running],
+            [&running, &running, &ending, &ending, &ending, &running],
         );
         for (mut bench, (name, _)) in benches.into_iter().zip(COLUMNS) {
             bench.settle();
-            if matches!(name, "running" | "ending") {
+            if matches!(name, "running" | "reclaiming" | "ending") {
                 assert_eq!(bench.state(), ending, "{name}");
                 bench.completed(0);
             }
@@ -282,6 +294,7 @@ fn the_same_target_starts_anew_unless_it_runs() {
             "running A.cpp#1",
             "running A.cpp#1",
             "running A.cpp#1",
+            "ending A.cpp#1 then A.cpp#1",
             "ending A.cpp#1 then A.cpp#1",
             "running A.cpp#1",
         ],
@@ -344,14 +357,17 @@ fn a_restart_debugs_the_present_target_whatever_its_content() {
             "nothing",
             "running A.cpp#1",
             "ending A.cpp#1 then A.cpp#1",
+            "ending A.cpp#1 then A.cpp#1",
             "ending A.cpp#1 then B.cpp#1",
             "running B.cpp#1",
         ],
     );
-    let [_, _, mut running, _, _] = benches;
-    running.completed(0);
-    assert_eq!(running.state(), "running A.cpp#1");
-    assert_eq!(running.world.started(), 2);
+    let [_, _, running, reclaiming, _, _] = benches;
+    for mut bench in [running, reclaiming] {
+        bench.completed(0);
+        assert_eq!(bench.state(), "running A.cpp#1");
+        assert_eq!(bench.world.started(), 2);
+    }
 
     // Without a next target, that of the session which ends already.
     let mut bench = Bench::running();
@@ -399,6 +415,7 @@ fn dismissing_ends_everything_but_the_warnings() {
             "nothing",
             "ending A.cpp#1",
             "ending A.cpp#1",
+            "ending A.cpp#1",
             "nothing",
         ],
     );
@@ -420,7 +437,7 @@ fn only_a_save_of_the_compared_source_is_looked_at() {
         let state = bench.state();
         let compared = match name {
             "nothing" => "",
-            "result" | "running" => "A",
+            "result" | "running" | "reclaiming" => "A",
             _ => "B",
         };
         for problem in ["A", "B", "C"] {
@@ -443,19 +460,25 @@ fn only_a_save_of_the_compared_source_is_looked_at() {
 #[test]
 fn a_save_is_decided_by_the_content_alone() {
     for found in Found::ALL {
-        let (result, running, ending, waiting) = match found {
+        let (result, running, reclaiming, ending, waiting) = match found {
             Found::Same => (
                 "result A.cpp#1: Finished",
                 "running A.cpp#1",
+                "reclaiming A.cpp#1",
                 "ending A.cpp#1 then B.cpp#1",
                 "running B.cpp#1",
             ),
-            Found::Changed | Found::Missing => {
-                ("nothing", "ending A.cpp#1", "ending A.cpp#1", "nothing")
-            }
+            Found::Changed | Found::Missing => (
+                "nothing",
+                "ending A.cpp#1",
+                "ending A.cpp#1",
+                "ending A.cpp#1",
+                "nothing",
+            ),
             Found::Unreadable => (
                 "result A.cpp#1?: Finished",
                 "running A.cpp#1?",
+                "reclaiming A.cpp#1?",
                 "ending A.cpp#1 then B.cpp#1?",
                 "running B.cpp#1?",
             ),
@@ -468,7 +491,7 @@ fn a_save_is_decided_by_the_content_alone() {
                 }
                 bench.settle();
             },
-            ["nothing", result, running, ending, waiting],
+            ["nothing", result, running, reclaiming, ending, waiting],
         );
         for mut bench in benches {
             if bench.state() == "ending A.cpp#1" {
@@ -501,11 +524,12 @@ fn a_generation_that_ends_takes_its_debugging_with_it_and_leaves_the_reason() {
             "result A.cpp#1: generation ended",
             "ending A.cpp#1",
             "ending A.cpp#1",
+            "ending A.cpp#1",
             "result B.cpp#1: generation ended",
         ],
     );
-    let [_, result, running, ending, waiting] = benches;
-    for (mut bench, left) in [(running, "A"), (ending, "B")] {
+    let [_, result, running, reclaiming, ending, waiting] = benches;
+    for (mut bench, left) in [(running, "A"), (reclaiming, "A"), (ending, "B")] {
         bench.completed(0);
         let state = format!("result {left}.cpp#1: generation ended");
         assert_eq!(bench.state(), state);
@@ -612,10 +636,15 @@ fn an_end_leaves_a_result_only_if_atc_did_not_want_it() {
         unconfirmed(Some("left")),
         unconfirmed(None),
     ];
-    for (reason, before, left) in reasons {
+    // The reason comes while the program runs, or after the end was decided without it.
+    let columns: [fn() -> Bench; 2] = [Bench::running, Bench::reclaiming];
+    for (column, (reason, before, left)) in columns
+        .into_iter()
+        .flat_map(|column| reasons.map(|reason| (column, reason)))
+    {
         for (kind, own) in kinds {
             for reclaim in &reclaims {
-                let mut bench = Bench::running();
+                let mut bench = column();
                 before(&mut bench);
                 bench.world.session(0).complete_with(kind, reclaim.clone());
                 bench.poll();
@@ -844,11 +873,12 @@ fn leaving_ends_what_belongs_to_the_ended_generations() {
                 "nothing",
                 "ending A.cpp#1",
                 "ending A.cpp#1",
+                "ending A.cpp#1",
                 "nothing",
             ],
         );
-        let [_, _, running, ending, _] = benches;
-        for mut bench in [running, ending] {
+        let [_, _, running, reclaiming, ending, _] = benches;
+        for mut bench in [running, reclaiming, ending] {
             bench.completed(0);
             assert_eq!(bench.state(), "nothing");
         }
@@ -893,7 +923,8 @@ fn an_exit_waits_only_for_a_session_and_forces_it_once() {
     for (name, column) in COLUMNS {
         let mut bench = column();
         bench.hub.request_exit();
-        assert_eq!(bench.hub.is_active(), matches!(name, "running" | "ending"));
+        let active = matches!(name, "running" | "reclaiming" | "ending");
+        assert_eq!(bench.hub.is_active(), active);
         bench.poll();
         if name == "result" {
             assert_eq!(bench.state(), "result A.cpp#1: Finished");
@@ -949,7 +980,7 @@ fn other_events_and_late_ones_of_an_earlier_session_change_nothing() {
     bench.settle();
     assert_eq!(bench.state(), "running B.cpp#1");
     assert_eq!(bench.hub.warning_count(), 0);
-    assert_eq!(earlier.pending(), 2);
+    assert_eq!(earlier.pending(), 3, "nobody takes them any more");
 }
 
 #[test]
@@ -1190,11 +1221,151 @@ fn a_read_for_the_baseline_alone_does_not_delay_the_next_target() {
     assert_eq!(bench.hub.compared().unwrap().baseline, Some("1".into()));
 }
 
-/// The program ends by itself while the second request for it is compared.
-fn ended_during_a_second_request(kind: EndKind) -> Bench {
+/// The end of a session is decided before, after, or while the same target is asked for again. In any
+/// case that is later, so it is what is debugged next, whatever is in the source.
+#[test]
+fn a_second_request_around_the_decided_end_is_the_next_one() {
+    enum Asked {
+        /// The comparison is still in progress when the end is decided.
+        Before,
+        /// The same, and the completion comes in the same turn.
+        BeforeBoth,
+        After,
+    }
+    for asked in [Asked::Before, Asked::BeforeBoth, Asked::After] {
+        for kind in [
+            EndKind::Finished,
+            EndKind::RuntimeError { exit_code: 3 },
+            EndKind::StoppedInEditor,
+            EndKind::Unidentified,
+        ] {
+            for found in Found::ALL {
+                let mut bench = Bench::running();
+                let session = bench.last();
+                session.publish("1");
+                bench.poll();
+                bench.finds("A", found);
+                if matches!(asked, Asked::After) {
+                    session.reclaim();
+                    bench.poll();
+                }
+                bench.start("A1");
+                if matches!(asked, Asked::Before) {
+                    session.reclaim();
+                    bench.poll();
+                }
+                if !matches!(asked, Asked::BeforeBoth) {
+                    assert_eq!(bench.state(), "ending A.cpp#1 then A.cpp#1");
+                    assert_eq!(bench.world.started(), 1);
+                }
+                session.complete(kind);
+                bench.poll();
+                assert_eq!(bench.state(), "running A.cpp#1");
+                bench.settle();
+                assert_eq!(bench.state(), "running A.cpp#1");
+                assert_eq!(bench.world.started(), 2);
+                assert!(session.ends.get() <= 1);
+                assert_eq!(bench.last().ends.get(), 0);
+            }
+        }
+    }
+
+    // However far the comparison is, also when the same turn would answer it.
+    let mut turns = 0;
+    loop {
+        let mut bench = Bench::running();
+        bench.last().publish("1");
+        bench.poll();
+        bench.start("A1");
+        for _ in 0..turns {
+            bench.pass(SETTLE_GAP);
+        }
+        if bench.hub.check.is_none() {
+            break;
+        }
+        bench.last().reclaim();
+        bench.pass(SETTLE_GAP);
+        assert_eq!(bench.state(), "ending A.cpp#1 then A.cpp#1", "{turns}");
+        turns += 1;
+    }
+    assert!(turns > 1, "it takes more than one turn");
+
+    // What was compared before the end is answered. The program was the requested one until then.
     let mut bench = Bench::running();
     bench.last().publish("1");
+    bench.start("A1");
+    bench.settle();
+    bench.last().complete(EndKind::Finished);
     bench.poll();
+    assert_eq!(bench.state(), "result A.cpp#1: Finished");
+
+    // atc asked for the end itself: that it is decided then is nothing new.
+    let mut bench = Bench::running();
+    bench.last().publish("1");
+    bench.hub.dismiss();
+    bench.last().reclaim();
+    bench.poll();
+    assert_eq!(bench.state(), "ending A.cpp#1");
+    bench.completed(0);
+    assert_eq!(bench.state(), "nothing");
+}
+
+/// A request that takes the place of the result has the same end as any other next target.
+#[test]
+fn a_request_during_the_reclaim_can_be_withdrawn_like_any_other() {
+    type Withdraw = fn(&mut Bench);
+    let withdrawals: [(&str, Withdraw); 3] = [
+        ("dismissed", |it| it.hub.dismiss()),
+        ("home", |it| it.hub.leave_all()),
+        ("save", |it| {
+            it.settle();
+            it.write("A", "2");
+            it.saved("A");
+            it.settle();
+        }),
+    ];
+    for (name, withdraw) in withdrawals {
+        let mut bench = Bench::reclaiming();
+        bench.start("A1");
+        withdraw(&mut bench);
+        bench.poll();
+        assert_eq!(bench.state(), "ending A.cpp#1", "{name}");
+        bench.last().complete(EndKind::Finished);
+        bench.settle();
+        assert_eq!((bench.state().as_str(), bench.held()), ("nothing", None));
+        assert_eq!(bench.world.started(), 1);
+    }
+}
+
+/// A save during the reclaim is compared with what was debugged, before or after the completion.
+#[test]
+fn a_save_during_the_reclaim_leaves_no_result_of_another_content() {
+    for settles_first in [true, false] {
+        for found in Found::ALL {
+            let mut bench = Bench::reclaiming();
+            bench.finds("A", found);
+            bench.saved("A");
+            if settles_first {
+                bench.settle();
+            }
+            bench.last().complete(EndKind::Finished);
+            bench.poll();
+            assert_eq!(bench.held(), None, "a normal test can run again");
+            bench.settle();
+            let state = match found {
+                Found::Same => "result A.cpp#1: Finished",
+                Found::Changed | Found::Missing => "nothing",
+                Found::Unreadable => "result A.cpp#1?: Finished",
+            };
+            assert_eq!(bench.state(), state);
+        }
+    }
+}
+
+/// The session is over without [`Event::Reclaiming`] while the second request for it is compared:
+/// its preparation failed, or its thread stopped unexpectedly.
+fn ended_during_a_second_request(kind: EndKind) -> Bench {
+    let mut bench = Bench::running();
     bench.start("A1");
     bench.last().complete(kind);
     bench.poll();
@@ -1205,7 +1376,7 @@ fn ended_during_a_second_request(kind: EndKind) -> Bench {
 
 #[test]
 fn an_end_during_a_second_request_waits_for_the_comparison() {
-    for kind in [EndKind::Finished, EndKind::StartFailed] {
+    for kind in [EndKind::StartFailed, EndKind::Unidentified] {
         for found in Found::ALL {
             let mut bench = ended_during_a_second_request(kind);
             bench.finds("A", found);
@@ -1222,17 +1393,19 @@ fn an_end_during_a_second_request_waits_for_the_comparison() {
             assert_eq!(bench.held().is_some(), found == Found::Changed);
         }
     }
-    // Without a result there is nothing to compare for.
+    // Without a result there is nothing to compare a save with.
     let mut bench = Bench::running();
-    bench.start("A1");
+    bench.last().publish("1");
+    bench.saved("A");
     bench.last().complete(EndKind::StoppedInEditor);
     bench.poll();
     assert_eq!(bench.state(), "nothing");
+    assert!(bench.hub.check.is_none());
 }
 
 #[test]
 fn whatever_follows_an_end_during_a_second_request_keeps_or_releases_the_hold() {
-    let bench = || ended_during_a_second_request(EndKind::Finished);
+    let bench = || ended_during_a_second_request(EndKind::StartFailed);
     for leave in [DebugHub::dismiss, DebugHub::leave_all] {
         let mut bench = bench();
         leave(&mut bench.hub);
