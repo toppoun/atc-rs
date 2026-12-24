@@ -114,6 +114,27 @@ fn the_details_tell_every_state() {
     let none = format!("{SAMPLE}\n\n▼ Stdout\n(empty)\n\n▼ Stderr\n(empty)");
     assert_eq!(watch.below("Exited (exit code 0)", "Close"), none);
 
+    // An access violation on Windows, and a program that ended without a known exit code.
+    let exit_code = -1_073_741_819;
+    for (kind, state, reason) in [
+        (
+            EndKind::RuntimeError { exit_code },
+            "Runtime Error (exit code -1073741819)",
+            "",
+        ),
+        (
+            EndKind::Unidentified,
+            "Ended, but atc could not confirm why",
+            "the debug session ended in the editor\n\n",
+        ),
+    ] {
+        let mut watch = Watch::debugging();
+        let session = watch.last();
+        session.complete_for(EndReason::Finished, kind, Reclaim::Reclaimed);
+        watch.turn();
+        assert_eq!(watch.below(state, "Close"), format!("{reason}{none}"));
+    }
+
     // Ended in a way that tells nothing about the program: what is known, and its output.
     let mut watch = Watch::debugging();
     watch.last().write(Stream::Stdout, "7\n");

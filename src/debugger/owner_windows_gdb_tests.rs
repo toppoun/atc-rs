@@ -51,6 +51,13 @@ struct Early {
     }
 } early;
 
+int deepen(int depth) {
+    volatile int room[64];
+    room[depth % 64] = depth;
+    if (depth < 0) return 0;
+    return deepen(depth + 1) + room[depth % 64];
+}
+
 int main() { // MAIN
     { ofstream("reached-main.txt") << GetCurrentProcessId(); }
     string command;
@@ -64,7 +71,15 @@ int main() { // MAIN
     cout << "out " << command << ' ' << total << endl; // AFTER
     cerr << "err " << command << endl;
     if (command == "exit7") return 7;
+    if (command == "exit1") return 1;
     if (command == "abort") abort();
+    if (command == "divide") { volatile int zero = 0; total /= zero; }
+    if (command == "recurse") total = deepen(total);
+    if (command == "once" && !ifstream("crashed-once.txt")) {
+        { ofstream("crashed-once.txt") << 1; }
+        volatile int *nowhere = nullptr;
+        *nowhere = 1;
+    }
     if (command == "segv") { volatile int *nowhere = nullptr; *nowhere = 1; }
     if (command == "spawn") {
         STARTUPINFOA startup{};
@@ -83,7 +98,11 @@ int main() { // MAIN
 "#;
 
 /// The commands of the samples, sample 1 first.
-const SAMPLES: [&str; 6] = ["plain", "exit7", "abort", "segv", "spawn", "loop"];
+const SAMPLES: [&str; 10] = [
+    "plain", "exit7", "abort", "segv", "spawn", "loop", "exit1", "divide", "recurse",
+    // Crashes only in its first run.
+    "once",
+];
 
 /// What the program writes in its working directory once it reached `main`.
 const MARK: &str = "reached-main.txt";
@@ -433,6 +452,27 @@ impl Session<'_> {
         };
         self.told(adapter.start, event, certain);
         exit_code
+    }
+
+    /// The program stopped because it crashed, and the user continues it to its end. It stops at the
+    /// same place once more on the way.
+    fn continue_a_crash(&mut self, adapter: &mut Adapter) {
+        for _ in 0..2 {
+            let stopped = adapter.dap.event("stopped");
+            assert_eq!(stopped["body"]["reason"], "signal", "{stopped}");
+            adapter.proceed(stopped["body"]["threadId"].as_i64().unwrap());
+        }
+    }
+
+    /// What was told about the ends of runs.
+    fn ends(&self) -> Vec<Event> {
+        let ends = self.events.iter().filter(|event| {
+            matches!(
+                event,
+                Event::Exited { .. } | Event::ExitUnknown { .. } | Event::Stopped { .. }
+            )
+        });
+        ends.cloned().collect()
     }
 
     /// VS Code ends the adapter after `terminated`: the extension announces it first.
@@ -1206,6 +1246,127 @@ fn gdb_an_abort_and_an_access_violation_stop_and_end() {
     assert_eq!(completion.reason, EndReason::Finished, "{completion:?}");
     assert_eq!(completion.kind, EndKind::StoppedInEditor);
     assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+    session.assert_removed();
+}
+
+/// A program that crashed and is continued to its end is no program that ended with 0, although GDB
+/// says so: atc tells the code that Windows recorded. The code 1, which atc also gives what it ends
+/// itself, is that of the program when GDB tells it.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_a_crash_that_is_continued_to_its_end_is_a_runtime_error() {
+    let _quiet = quiet();
+    let machine = Machine::new();
+    for (command, crashes, code) in [
+        ("segv", true, 0xC000_0005_u32),
+        ("divide", true, 0xC000_0094),
+        ("recurse", true, 0xC000_00FD),
+        ("exit1", false, 1),
+    ] {
+        let mut session = machine.start(command);
+        session.claim();
+        let mut adapter = session.adapter();
+        session.launch(&mut adapter, &[]);
+        if crashes {
+            session.continue_a_crash(&mut adapter);
+        }
+        let exit_code = i64::from(code.cast_signed());
+        let told_by_gdb = session.run_to_end(&mut adapter);
+        assert_eq!(
+            told_by_gdb,
+            if crashes { 0 } else { exit_code },
+            "{command}"
+        );
+        let expected = Completion {
+            reason: EndReason::Finished,
+            kind: EndKind::RuntimeError { exit_code },
+            reclaim: Reclaim::Reclaimed,
+        };
+        assert_eq!(session.completion(), expected, "{command}");
+        let exited = Event::Exited {
+            generation: ExecutionGeneration(1),
+            exit_code,
+        };
+        assert_eq!(session.ends(), [exited], "{command}");
+        session.assert_removed();
+    }
+}
+
+/// The first run crashes and is continued to its end, the user restarts it, and the second one ends
+/// as it should: each has its own exit code, and the session ended with the second one.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_a_crash_before_a_restart_is_not_the_end_of_the_next_run() {
+    let _quiet = quiet();
+    let machine = Machine::new();
+    let mut session = machine.start("once");
+    session.claim();
+    let mut first = session.adapter();
+    session.launch(&mut first, &[]);
+    session.continue_a_crash(&mut first);
+    assert_eq!(session.exited(&mut first, true), 0);
+    first.dap.event("terminated");
+    session.notice(first.start, EditorEvent::RestartRequested { restarts: 0 });
+    first.dap.send("disconnect", json!({"restart": true}));
+    first.wait_end();
+
+    let mut second = session.adapter();
+    session.launch(&mut second, &[]);
+    assert_eq!(session.run_to_end(&mut second), 0);
+    let expected = Completion {
+        reason: EndReason::Finished,
+        kind: EndKind::Finished,
+        reclaim: Reclaim::Reclaimed,
+    };
+    assert_eq!(session.completion(), expected);
+    let exited = |generation, code: u32| Event::Exited {
+        generation: ExecutionGeneration(generation),
+        exit_code: i64::from(code.cast_signed()),
+    };
+    assert_eq!(session.ends(), [exited(1, 0xC000_0005), exited(2, 0)]);
+    session.assert_removed();
+}
+
+/// `detach` in the Debug Console: GDB tells that the program ended with 0 and lets go of it, but it
+/// runs on until the host of the adapter, or the owner, ends the job. Whichever of that atc sees
+/// when it reads the notice, it is no ordinary end, and no error of the program either.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_a_program_that_the_user_detached_has_no_known_end() {
+    let _quiet = quiet();
+    let machine = Machine::new();
+    let mut session = machine.start("loop");
+    session.claim();
+    let mut adapter = session.adapter();
+    session.launch(&mut adapter, &[line_of("BREAK")]);
+    adapter.stopped_at(line_of("BREAK"));
+    let name = numbered(1, "launched");
+    let recorded = session.files().generations.read::<Launched>(&name);
+    let program = Process::find(recorded.unwrap().unwrap().process)
+        .unwrap()
+        .unwrap();
+    let detached = adapter.dap.request(
+        "evaluate",
+        json!({"expression": "detach", "context": "repl"}),
+    );
+    assert_eq!(detached["success"], true, "{detached}");
+    assert_eq!(session.exited(&mut adapter, true), 0);
+    adapter.dap.event("terminated");
+    // It goes on without the debugger.
+    session.wait_for_output(1, Stream::Stdout, "out loop 6\n");
+    assert!(!program.has_ended().unwrap());
+    session.disconnect(&mut adapter);
+    let expected = Completion {
+        reason: EndReason::Finished,
+        kind: EndKind::Unidentified,
+        reclaim: Reclaim::Reclaimed,
+    };
+    assert_eq!(session.completion(), expected);
+    let unknown = Event::ExitUnknown {
+        generation: ExecutionGeneration(1),
+    };
+    assert_eq!(session.ends(), [unknown]);
+    assert!(program.has_ended().unwrap());
     session.assert_removed();
 }
 

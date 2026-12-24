@@ -19,7 +19,7 @@ use crate::cli::{DebuggerCommand, DebuggerStartArgs};
 use crate::config::Config;
 use crate::debugger::{
     self, Completion, DebugTarget, DebuggerError, EditorStart, EndReason, Event,
-    ExecutionGeneration, PrepareStep, Reclaim, SYSTEM, SessionHandle, StartRequest, Stream,
+    ExecutionGeneration, PrepareStep, Reclaim, RunEnd, SYSTEM, SessionHandle, StartRequest, Stream,
 };
 use crate::error::AppError;
 use crate::language::Language;
@@ -185,11 +185,12 @@ fn follow(
             Some(Event::Exited {
                 generation,
                 exit_code,
-            }) => console.message(&format!("run {generation} exited with code {exit_code}")),
+            }) => console.message(&run_ended(generation, RunEnd::Exited(exit_code))),
+            Some(Event::ExitUnknown { generation }) => {
+                console.message(&run_ended(generation, RunEnd::Unknown));
+            }
             Some(Event::Stopped { generation }) => {
-                console.message(&format!(
-                    "run {generation} was ended together with the session"
-                ));
+                console.message(&run_ended(generation, RunEnd::Stopped));
             }
             Some(Event::Stopping) => console.message("ending the debug session"),
             Some(Event::Forcing) => console.message("ending the debugger without the editor"),
@@ -207,6 +208,15 @@ fn follow(
                 return completion;
             }
         }
+    }
+}
+
+/// How a run ended. `tools/debugger-check` looks for the first of these.
+fn run_ended(generation: ExecutionGeneration, end: RunEnd) -> String {
+    match end {
+        RunEnd::Exited(exit_code) => format!("run {generation} exited with code {exit_code}"),
+        RunEnd::Unknown => format!("run {generation} ended, but atc could not confirm why"),
+        RunEnd::Stopped => format!("run {generation} was ended together with the session"),
     }
 }
 
@@ -744,6 +754,25 @@ mod tests {
             text,
             "[1:out] a\n[1:out] bc\n[1:err] error\n[1:out] d\n[2:out] e\natc: one\natc: two\n"
         );
+    }
+
+    /// Only a run whose exit code is known is said to have exited with one.
+    #[test]
+    fn the_end_of_a_run_is_told_with_its_exit_code_only_if_that_is_known() {
+        for (end, text) in [
+            (RunEnd::Exited(0), "run 1 exited with code 0"),
+            (
+                RunEnd::Exited(-1_073_741_819),
+                "run 1 exited with code -1073741819",
+            ),
+            (
+                RunEnd::Unknown,
+                "run 1 ended, but atc could not confirm why",
+            ),
+            (RunEnd::Stopped, "run 1 was ended together with the session"),
+        ] {
+            assert_eq!(run_ended(RUN, end), text);
+        }
     }
 
     #[test]

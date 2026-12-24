@@ -420,6 +420,11 @@ pub(crate) enum Event {
         generation: ExecutionGeneration,
         exit_code: i64,
     },
+    /// The editor reported the end of the program, but atc cannot tell how it ended: the exit code
+    /// that was reported may not be its own, and the system told no other one. For display only.
+    ExitUnknown {
+        generation: ExecutionGeneration,
+    },
     /// The program ended while the session was being ended, so that its exit code is not its
     /// own. For display only.
     Stopped {
@@ -499,6 +504,8 @@ pub(crate) struct RunStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RunEnd {
     Exited(i64),
+    /// See [`Event::ExitUnknown`].
+    Unknown,
     /// It ended while the session was being ended.
     Stopped,
 }
@@ -565,6 +572,12 @@ impl SessionSnapshot {
                 }
                 return;
             }
+            Event::ExitUnknown { .. } => {
+                if let Some(run) = run {
+                    run.end = Some(RunEnd::Unknown);
+                }
+                return;
+            }
             Event::Stopped { .. } => {
                 if let Some(run) = run {
                     run.end = Some(RunEnd::Stopped);
@@ -626,6 +639,7 @@ fn event_generation(event: &Event) -> Option<ExecutionGeneration> {
         | Event::Output { generation }
         | Event::Expired { generation }
         | Event::Exited { generation, .. }
+        | Event::ExitUnknown { generation }
         | Event::Stopped { generation } => Some(*generation),
         _ => None,
     }
@@ -941,6 +955,40 @@ mod tests {
         let mut snapshot = folded(&running[..3]);
         snapshot.apply(&Event::Expired { generation: ONE });
         assert_eq!((snapshot.phase, snapshot.run), (Phase::BetweenRuns, None));
+    }
+
+    #[test]
+    fn a_run_keeps_how_it_ended_and_no_exit_code_that_is_not_known() {
+        let running = [
+            Event::Launching { generation: ONE },
+            Event::Started {
+                generation: ONE,
+                pid: 7,
+            },
+        ];
+        type Told = fn(ExecutionGeneration) -> Event;
+        let ends: [(Told, RunEnd); 3] = [
+            (
+                |generation| Event::Exited {
+                    generation,
+                    exit_code: 0,
+                },
+                RunEnd::Exited(0),
+            ),
+            (
+                |generation| Event::ExitUnknown { generation },
+                RunEnd::Unknown,
+            ),
+            (|generation| Event::Stopped { generation }, RunEnd::Stopped),
+        ];
+        for (told, end) in ends {
+            let mut snapshot = folded(&running);
+            snapshot.apply(&told(TWO));
+            assert_eq!(snapshot.run.unwrap().end, None, "of another run: {end:?}");
+            snapshot.apply(&told(ONE));
+            assert_eq!(snapshot.run.unwrap().end, Some(end));
+            assert_eq!(snapshot.phase, Phase::Running(ONE));
+        }
     }
 
     #[test]

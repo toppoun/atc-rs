@@ -195,6 +195,13 @@ pub(super) enum Input {
         start: EditorStart,
         restarts: u32,
     },
+    /// The editor told that the program ended after `restarts` restarts, but the exit code that it
+    /// told is not known to be that of the program, and the system told the owner no other one.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    ExitUnknown {
+        start: EditorStart,
+        restarts: u32,
+    },
     /// The guard of this generation's program is lost, so the program was ended.
     Unguarded {
         generation: ExecutionGeneration,
@@ -686,6 +693,9 @@ impl Session {
                     self.end(end, now, &mut actions);
                 }
             }
+            Input::ExitUnknown { start, restarts } => {
+                self.program_ended(start, restarts, None, &mut actions);
+            }
             Input::Unguarded { generation, nonce } => {
                 if self.current_with(generation, &nonce).is_some() {
                     let reason = "the guard of the program disappeared, so the program was ended";
@@ -1097,34 +1107,7 @@ impl Session {
             EditorEvent::Exited {
                 restarts,
                 exit_code,
-            } => {
-                // The end of a program that is replaced is part of the Restart.
-                if adapter.is_replaced {
-                    return;
-                }
-                // A program that is ended by the debugger reports the signal that did it.
-                let stopped = self.ending.is_some() || adapter.disconnect_by.is_some();
-                if let Some(generation) = self.generation_of(start, restarts)
-                    && self.current().is_some_and(|current| {
-                        current.id == generation && current.stage == GenerationStage::Active
-                    })
-                {
-                    if certain
-                        && !stopped
-                        && let Some(current) = &mut self.generation
-                    {
-                        current.exit_code = Some(exit_code);
-                    }
-                    actions.push(Action::Notify(if stopped {
-                        Event::Stopped { generation }
-                    } else {
-                        Event::Exited {
-                            generation,
-                            exit_code,
-                        }
-                    }));
-                }
-            }
+            } => self.program_ended(start, restarts, Some((exit_code, certain)), actions),
             EditorEvent::Disconnecting | EditorEvent::Ended => {
                 // This can follow a Stop, the end of the program, and the failure of the
                 // adapter. What it was is decided when the adapter has ended. For a Restart,
@@ -1133,6 +1116,46 @@ impl Session {
                 self.disconnected(is_stop, certain, now, actions);
             }
         }
+    }
+
+    /// The editor says that the program ended that its adapter `start` ran after `restarts` restarts
+    /// of its own. With its exit code and whether that is certain, or `None` if it is not known.
+    fn program_ended(
+        &mut self,
+        start: EditorStart,
+        restarts: u32,
+        exit_code: Option<(i64, bool)>,
+        actions: &mut Vec<Action>,
+    ) {
+        // The end of a program that is replaced is part of the Restart.
+        if self.is_replaced() {
+            return;
+        }
+        // A program that is ended by the debugger reports the signal that did it.
+        let stopped = self.ending.is_some() || self.is_adapter_ending();
+        let Some(generation) = self.generation_of(start, restarts) else {
+            return;
+        };
+        let Some(current) = self.generation.as_mut().filter(|current| {
+            !current.is_expired
+                && current.id == generation
+                && current.stage == GenerationStage::Active
+        }) else {
+            return;
+        };
+        actions.push(Action::Notify(match exit_code {
+            _ if stopped => Event::Stopped { generation },
+            Some((exit_code, certain)) => {
+                if certain {
+                    current.exit_code = Some(exit_code);
+                }
+                Event::Exited {
+                    generation,
+                    exit_code,
+                }
+            }
+            None => Event::ExitUnknown { generation },
+        }));
     }
 
     /// The editor says that its debug session is over or that it ends an adapter, but the host
@@ -4481,6 +4504,103 @@ mod tests {
             let gone = driver.over(stopped(StopCause::EditorGone));
             assert_eq!(gone, (EndReason::EditorGone, EndKind::Unidentified));
         }
+    }
+
+    /// The end of a program whose exit code nobody knows is told as that, and the session does not
+    /// take it for an ordinary end or an error. Where an exit code counts for nothing, it does not
+    /// either.
+    #[test]
+    fn an_end_without_a_known_exit_code_is_no_ordinary_end_and_no_error() {
+        let unknown = |start, restarts| Input::ExitUnknown {
+            start: EditorStart(start),
+            restarts,
+        };
+        let shown = |event| [Action::Notify(event)];
+        let first = ExecutionGeneration::FIRST;
+        let stop = || EditorEvent::Disconnecting;
+        for restarts in EITHER {
+            let ended = || {
+                let mut driver = Driver::running(restarts);
+                let told = driver.send(unknown(1, 0));
+                assert_eq!(told, shown(Event::ExitUnknown { generation: first }));
+                driver
+            };
+            // The editor ends its debug session after that, or atc does.
+            let mut driver = ended();
+            driver.send(about(1, stop()));
+            let expected = (EndReason::Finished, EndKind::Unidentified);
+            assert_eq!(driver.over(IN_ORDER), expected);
+            assert_eq!(ended().over(IN_ORDER), expected);
+            for force in [false, true] {
+                let mut driver = ended();
+                driver.send(Input::End { force });
+                let expected = (EndReason::Requested, EndKind::EndedByCaller);
+                assert_eq!(driver.over(IN_ORDER), expected);
+            }
+
+            // Once the program is being ended, that is what is told.
+            for (end, expected) in [
+                (
+                    sure(1, stop()),
+                    (EndReason::Finished, EndKind::StoppedInEditor),
+                ),
+                (
+                    about(1, stop()),
+                    (EndReason::Finished, EndKind::Unidentified),
+                ),
+                (
+                    Input::End { force: false },
+                    (EndReason::Requested, EndKind::EndedByCaller),
+                ),
+                (
+                    Input::End { force: true },
+                    (EndReason::Requested, EndKind::EndedByCaller),
+                ),
+            ] {
+                let mut driver = Driver::running(restarts);
+                driver.send(end);
+                let told = driver.send(unknown(1, 0));
+                assert_eq!(told, shown(Event::Stopped { generation: first }));
+                assert_eq!(driver.over(IN_ORDER), expected);
+            }
+
+            // It never ran, or that is not the run that the editor means.
+            let mut driver = Driver::attached(restarts);
+            let request = driver.request(1);
+            driver.send(asks(request.clone()));
+            driver.launch(&request);
+            assert!(driver.send(unknown(1, 0)).is_empty());
+            let mut driver = Driver::running(restarts);
+            for (start, count) in [(7, 0), (1, 1)] {
+                assert!(driver.send(unknown(start, count)).is_empty());
+            }
+
+            // After a Restart, only what is told of the last run counts, whenever the rest comes.
+            for (code, kind) in [
+                (0, EndKind::Finished),
+                (5, EndKind::RuntimeError { exit_code: 5 }),
+            ] {
+                let mut driver = ended();
+                let own = driver.again(restarts, 2);
+                assert!(driver.send(unknown(1, 0)).is_empty(), "of the first run");
+                driver.send(sure(driver.id.0, exit(own, code)));
+                driver.send(about(driver.id.0, stop()));
+                assert_eq!(driver.over(IN_ORDER), (EndReason::Finished, kind));
+
+                let mut driver = Driver::running(restarts);
+                driver.send(sure(1, exit(0, code)));
+                let own = driver.again(restarts, 2);
+                let generation = ExecutionGeneration(2);
+                let told = driver.send(unknown(driver.id.0, own));
+                assert_eq!(told, shown(Event::ExitUnknown { generation }));
+                driver.send(about(driver.id.0, stop()));
+                assert_eq!(driver.over(IN_ORDER).1, EndKind::Unidentified);
+            }
+        }
+        // The adapter is being replaced: the end of its program is part of the Restart.
+        let mut driver = Driver::replacing();
+        driver.announce();
+        assert!(driver.send(unknown(1, 0)).is_empty());
     }
 
     #[test]

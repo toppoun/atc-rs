@@ -12,7 +12,7 @@ use super::*;
 use crate::debugger::adapter::AdapterKind;
 use crate::debugger::bridge::{
     AdapterEnd, AdapterProcess, AdapterResult, AdapterStarted, EditorEvent, EditorNotice, Go, LOST,
-    Left, Lost, REQUEST, Ready, Request, STOP, StopCause,
+    Left, Lost, ProcessId, REQUEST, Ready, Request, STOP, StopCause,
 };
 use crate::debugger::output::Outputs;
 use crate::debugger::owner::{
@@ -20,7 +20,9 @@ use crate::debugger::owner::{
 };
 use crate::debugger::platform::host::{HostProof, HostResult};
 use crate::debugger::platform::test_support::{Helper, Member, hiding, idle_program, quiet};
-use crate::debugger::platform::{Debugged, Observed, job_name, observe, pipe_name, restrict};
+use crate::debugger::platform::{
+    Debugged, Ending, Observed, job_name, observe, pipe_name, restrict,
+};
 use crate::debugger::session::Limits;
 use crate::debugger::types::{EndKind, EndReason, SourceContent};
 use serde::Serialize;
@@ -208,9 +210,13 @@ impl Fixture {
 
     /// The same under `number`, for a test that does not write them in order.
     fn numbered_notice(&self, number: u32, start: u32, event: EditorEvent) {
+        self.publish_notice(number, start, event, false);
+    }
+
+    fn publish_notice(&self, number: u32, start: u32, event: EditorEvent, certain: bool) {
         let notice = EditorNotice {
             start: EditorStart(start),
-            certain: false,
+            certain,
             launch_failed: false,
             event,
         };
@@ -223,14 +229,7 @@ impl Fixture {
     /// One that can mean nothing else. Returns once the owner has read it.
     fn certain_notice(&mut self, start: u32, event: EditorEvent) {
         self.notices += 1;
-        let notice = EditorNotice {
-            start: EditorStart(start),
-            certain: true,
-            launch_failed: false,
-            event,
-        };
-        let name = format!("{}.json", self.notices);
-        self.files().status.publish(&name, &notice).unwrap();
+        self.publish_notice(self.notices, start, event, true);
         self.until_removed(self.notices);
     }
 
@@ -367,12 +366,25 @@ impl Fixture {
     }
 
     fn completion(&self) -> Completion {
-        until("the end", || {
+        self.ends().1
+    }
+
+    /// Waits for the end. With what was told until then about how runs ended.
+    fn ends(&self) -> (Vec<Event>, Completion) {
+        let mut ends = Vec::new();
+        let completion = until("the end", || {
             match self.handle.next_event(Duration::from_millis(10)) {
-                Some(Event::Completed(completion)) => Some(completion),
-                _ => None,
+                Some(Event::Completed(completion)) => return Some(completion),
+                Some(
+                    event @ (Event::Exited { .. }
+                    | Event::ExitUnknown { .. }
+                    | Event::Stopped { .. }),
+                ) => ends.push(event),
+                _ => {}
             }
-        })
+            None
+        });
+        (ends, completion)
     }
 
     fn output(&self, number: u32, stream: Stream) -> Option<Vec<u8>> {
@@ -509,6 +521,13 @@ impl Program {
 
     fn has_ended(&self) -> bool {
         self.member.process.has_ended().unwrap()
+    }
+
+    /// Lets it end by itself with `code`, as Windows shows it.
+    fn exit(&mut self, code: u32) {
+        self.member.tell(&format!("exit {}", code.cast_signed()));
+        assert!(self.member.process.wait(WAIT).unwrap());
+        assert_eq!(self.member.process.exit_code().unwrap(), Some(code));
     }
 }
 
@@ -653,6 +672,173 @@ fn what_was_found_out_about_a_program_belongs_to_its_record_alone() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// The exit code that Windows recorded.
+
+/// Of an access violation.
+const CRASHED: u32 = 0xC000_0005;
+
+/// What an owner holds of the runs of a session, without the owner: each adapter with its job, and
+/// with a program that was found in it.
+struct Runs {
+    state: State,
+    adapters: Vec<KnownAdapter>,
+    _locks: Locks,
+    _temp: tempfile::TempDir,
+}
+
+impl Runs {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let store = store(&temp.path().join("state"));
+        let (_, directory, locks) = create(&store, &standard()).unwrap();
+        Self {
+            state: State::new(&directory).unwrap(),
+            adapters: Vec::new(),
+            _locks: locks,
+            _temp: temp,
+        }
+    }
+
+    /// The next adapter, which the editor calls `start`. `launch` starts its program in its job.
+    fn add<P>(
+        &mut self,
+        start: u32,
+        launch: impl FnOnce(&Job) -> P,
+        id: impl FnOnce(&P) -> ProcessId,
+    ) -> P {
+        let record = &self.state.record;
+        let adapter = AdapterInstanceId(self.adapters.len() as u32 + 1);
+        let session = record.record.session.clone();
+        let account = Ok(record.account.clone());
+        let same = SameAccount::admit(&session, adapter, &record.account, account).unwrap();
+        let known = KnownAdapter {
+            id: adapter,
+            nonce: Nonce::random().unwrap(),
+            start: EditorStart(start),
+            finished: false,
+            account: record.account.clone(),
+        };
+        let binding = Binding {
+            session,
+            adapter,
+            nonce: known.nonce.clone(),
+            generation: ExecutionGeneration(adapter.0),
+            boot: record.record.boot.clone(),
+        };
+        let job = Job::create(&binding.job()).unwrap();
+        let watched = self.state.ledger.watch(job, binding.clone(), same).unwrap();
+        let program = launch(watched.job());
+        let nonce = Nonce::random().unwrap();
+        let mut permitted = Permitted {
+            binding,
+            nonce: nonce.clone(),
+            watched: Some(watched),
+            output: Output::Unknown,
+            replacement: Replacement::NotBegun,
+            program: None,
+            dismissed: None,
+        };
+        let process = id(&program);
+        permitted
+            .check_program(&Launched { nonce, process })
+            .unwrap();
+        self.state.permitted.push(permitted);
+        self.adapters.push(known);
+        program
+    }
+
+    /// With a program that ends when it is told to.
+    fn add_program(&mut self, start: u32) -> Program {
+        self.add(start, Program::start, |program| program.member.process.id())
+    }
+
+    fn job(&self) -> &Job {
+        let last = self.state.permitted.last().unwrap();
+        last.watched.as_ref().unwrap().job()
+    }
+
+    fn own_exit_code(&self, start: u32) -> Option<u32> {
+        self.state.own_exit_code(&self.adapters, EditorStart(start))
+    }
+}
+
+/// The code is that of the program of the adapter that the notice is about, wherever that is among
+/// the runs of the session: never that of the last one because it is the last one.
+#[test]
+fn an_exit_code_is_read_from_the_program_of_the_adapter_that_ended() {
+    for codes in [[CRASHED, 0], [0, CRASHED]] {
+        let mut runs = Runs::new();
+        // The editor does not have to count like the hosts.
+        let mut programs = [3, 5].map(|start| (start, runs.add_program(start)));
+        for (start, _) in &programs {
+            assert_eq!(runs.own_exit_code(*start), None, "it runs");
+        }
+        // The later one ends first, and that tells nothing about the other one.
+        for (index, (start, program)) in programs.iter_mut().enumerate().rev() {
+            assert_eq!(runs.own_exit_code(*start), None);
+            program.exit(codes[index]);
+            assert_eq!(runs.own_exit_code(*start), Some(codes[index]));
+        }
+        assert_eq!(
+            [3, 5].map(|start| runs.own_exit_code(start)),
+            codes.map(Some)
+        );
+        for unknown in [1, 2, 4, 6] {
+            assert_eq!(runs.own_exit_code(unknown), None);
+        }
+    }
+}
+
+/// Whatever atc ends has an exit code too, which is not that of the program. The real functions end
+/// it here: if they ever give another code, this test fails, and [`ENDED_BY_ATC`] has to follow.
+#[test]
+fn a_program_that_atc_may_have_ended_has_no_exit_code_of_its_own() {
+    let _quiet = quiet();
+    type End = fn(&Job, &Process);
+    let ends: [(&str, End); 2] = [
+        ("the program alone", |job, process| {
+            assert!(job.end_member(process.id()).unwrap());
+        }),
+        ("the whole job", |job, _| {
+            assert_eq!(job.end(&|| Ok(true), WAIT), Ending::Confirmed);
+        }),
+    ];
+    for (what, end) in ends {
+        let mut runs = Runs::new();
+        let program = runs.add_program(1);
+        end(runs.job(), &program.member.process);
+        assert!(program.member.process.wait(WAIT).unwrap());
+        let recorded = program.member.process.recorded_exit_code().unwrap();
+        assert_eq!(recorded, Some(ENDED_BY_ATC), "{what}");
+        assert_eq!(runs.own_exit_code(1), None, "{what}");
+    }
+
+    // One that was created, but never let run.
+    let mut runs = Runs::new();
+    let (suspended, member) = runs.add(
+        1,
+        |job| Member::suspended(job, &idle_program()),
+        |(_, member)| member.process.id(),
+    );
+    assert_eq!(runs.own_exit_code(1), None);
+    drop(suspended);
+    assert!(member.process.wait(WAIT).unwrap());
+    let recorded = member.process.recorded_exit_code().unwrap();
+    assert_eq!(recorded, Some(ENDED_BY_ATC));
+    assert_eq!(runs.own_exit_code(1), None);
+
+    // The owner let go of the job: whatever the code is, the end of the job can be why.
+    for code in [CRASHED, 0] {
+        let mut runs = Runs::new();
+        let mut program = runs.add_program(1);
+        program.exit(code);
+        assert_eq!(runs.own_exit_code(1), Some(code));
+        runs.state.permitted[0].watched = None;
+        assert_eq!(runs.own_exit_code(1), None);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // A session from its start to its end.
 
 /// The ordinary way, with a program that ends with an exit code of its own: the session runs, and
@@ -779,7 +965,11 @@ fn the_kind_of_an_end_comes_from_the_notices_that_are_certain() {
         let mut fixture = Fixture::new(limits());
         fixture.claim();
         let mut host = fixture.host(1);
-        let _program = fixture.run(&mut host, 1);
+        let mut program = fixture.run(&mut host, 1);
+        // A 0 is compared with what Windows recorded, so the program ends with it.
+        if event == code(0) {
+            program.exit(0);
+        }
         if certain {
             fixture.certain_notice(1, event.clone());
         } else {
@@ -793,6 +983,196 @@ fn the_kind_of_an_end_comes_from_the_notices_that_are_certain() {
             reclaim: Reclaim::Reclaimed,
         };
         assert_eq!(fixture.completion(), expected, "{event:?} {certain}");
+    }
+}
+
+/// GDB tells 0 for a program that died of an exception, and for one that it let go of. What is told
+/// of the run and of the session is what Windows recorded, and without that, that it is not known:
+/// never an ordinary end that nobody has seen, and never an error that atc caused itself.
+#[test]
+fn a_zero_is_told_only_of_a_program_that_ended_with_it() {
+    let exited = |exit_code| Event::Exited {
+        generation: ExecutionGeneration::FIRST,
+        exit_code,
+    };
+    let unknown = Event::ExitUnknown {
+        generation: ExecutionGeneration::FIRST,
+    };
+    type End = fn(&Host, &mut Program);
+    let runs: End = |_, _| {};
+    let is_cleaned_up: End = |host, program| {
+        let job = host.job.as_ref().unwrap();
+        assert_eq!(job.end(&|| Ok(true), WAIT), Ending::Confirmed);
+        assert!(program.has_ended());
+    };
+    let crashed = i64::from(CRASHED.cast_signed());
+    let error = |exit_code| EndKind::RuntimeError { exit_code };
+    let cases: [(&str, End, i64, bool, Event, EndKind); 7] = [
+        (
+            "it crashed",
+            |_, program| program.exit(CRASHED),
+            0,
+            true,
+            exited(crashed),
+            error(crashed),
+        ),
+        (
+            "it ended with 0",
+            |_, program| program.exit(0),
+            0,
+            true,
+            exited(0),
+            EndKind::Finished,
+        ),
+        (
+            "it still runs",
+            runs,
+            0,
+            true,
+            unknown.clone(),
+            EndKind::Unidentified,
+        ),
+        (
+            "the host cleaned up",
+            is_cleaned_up,
+            0,
+            true,
+            unknown.clone(),
+            EndKind::Unidentified,
+        ),
+        // Any other code is that of the program: GDB does not make one up.
+        (
+            "it ended with 1",
+            |_, program| program.exit(1),
+            1,
+            true,
+            exited(1),
+            error(1),
+        ),
+        // What the editor is not certain of counts as little as before, and a 0 is not shown.
+        (
+            "it ended with 0, or was ended",
+            |_, program| program.exit(0),
+            0,
+            false,
+            unknown,
+            EndKind::Unidentified,
+        ),
+        (
+            "it ended with 7, or was ended",
+            |_, program| program.exit(7),
+            7,
+            false,
+            exited(7),
+            EndKind::Unidentified,
+        ),
+    ];
+    let _quiet = quiet();
+    for (what, end, exit_code, certain, told, kind) in cases {
+        let mut fixture = Fixture::new(limits());
+        fixture.claim();
+        let mut host = fixture.host(1);
+        let mut program = fixture.run(&mut host, 1);
+        end(&host, &mut program);
+        fixture.notices += 1;
+        let event = EditorEvent::Exited {
+            restarts: 0,
+            exit_code,
+        };
+        fixture.publish_notice(fixture.notices, 1, event, certain);
+        fixture.until_removed(fixture.notices);
+        fixture.notice(1, EditorEvent::Disconnecting);
+        host.end(&fixture, AdapterEnd::Exited { code: 0 });
+        let expected = Completion {
+            reason: EndReason::Finished,
+            kind,
+            reclaim: Reclaim::Reclaimed,
+        };
+        assert_eq!(fixture.ends(), (vec![told], expected), "{what}");
+        assert!(program.has_ended());
+        fixture.assert_everything_is_removed();
+    }
+}
+
+/// When the notice of the end of the first run is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FirstEnd {
+    BeforeTheRestart,
+    OnceTheNextRunStarted,
+    WithTheNextEnd,
+}
+
+/// A crash, a Restart, and an ordinary end, and the other way round: each end is told with the exit
+/// code of its own run, and only the last run tells how the session ended, however late the notice
+/// of the first one comes. GDB tells 0 every time.
+#[test]
+fn a_restart_never_mixes_up_the_exit_codes_of_two_runs() {
+    let _quiet = quiet();
+    let zero = || EditorEvent::Exited {
+        restarts: 0,
+        exit_code: 0,
+    };
+    for codes in [[CRASHED, 0], [0, CRASHED]] {
+        for first_end in [
+            FirstEnd::BeforeTheRestart,
+            FirstEnd::OnceTheNextRunStarted,
+            FirstEnd::WithTheNextEnd,
+        ] {
+            let mut fixture = Fixture::new(limits());
+            fixture.claim();
+            let mut host = fixture.host(1);
+            let mut program = fixture.run(&mut host, 1);
+            program.exit(codes[0]);
+            if first_end == FirstEnd::BeforeTheRestart {
+                fixture.certain_notice(1, zero());
+            }
+            fixture.notice(1, EditorEvent::RestartRequested { restarts: 0 });
+            host.end(&fixture, AdapterEnd::Exited { code: 0 });
+
+            let mut host = fixture.host(2);
+            let mut program = fixture.run(&mut host, 2);
+            if first_end == FirstEnd::OnceTheNextRunStarted {
+                fixture.certain_notice(1, zero());
+            }
+            program.exit(codes[1]);
+            if first_end == FirstEnd::WithTheNextEnd {
+                // Nobody looks at the second one before the first one is there.
+                let number = fixture.notices + 1;
+                fixture.notices += 2;
+                fixture.publish_notice(number + 1, 2, zero(), true);
+                fixture.publish_notice(number, 1, zero(), true);
+                fixture.until_removed(number + 1);
+            } else {
+                fixture.certain_notice(2, zero());
+            }
+            fixture.notice(2, EditorEvent::Disconnecting);
+            host.end(&fixture, AdapterEnd::Exited { code: 0 });
+
+            let [before, last] = codes.map(|code| i64::from(code.cast_signed()));
+            let mut told = vec![Event::Exited {
+                generation: ExecutionGeneration(2),
+                exit_code: last,
+            }];
+            // Once the run is replaced, nobody is told how it ended.
+            if first_end == FirstEnd::BeforeTheRestart {
+                let first = Event::Exited {
+                    generation: ExecutionGeneration(1),
+                    exit_code: before,
+                };
+                told.insert(0, first);
+            }
+            let kind = match last {
+                0 => EndKind::Finished,
+                exit_code => EndKind::RuntimeError { exit_code },
+            };
+            let expected = Completion {
+                reason: EndReason::Finished,
+                kind,
+                reclaim: Reclaim::Reclaimed,
+            };
+            let found = fixture.ends();
+            assert_eq!(found, (told, expected), "{codes:x?} {first_end:?}");
+        }
     }
 }
 
@@ -1005,15 +1385,24 @@ fn the_output_of_an_earlier_session_is_not_taken_for_that_of_the_next_one() {
     }
 }
 
-/// A Stop that the editor carries out, and an end without the editor.
+/// A Stop that the editor carries out, and an end without the editor. Both go the same way after
+/// GDB told that the program ended, while it still runs: nothing waits for an exit code.
 #[test]
 fn a_session_that_atc_ends_is_ended_with_or_without_the_editor() {
     let _quiet = quiet();
-    for force in [false, true] {
+    for (force, let_go) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut fixture = Fixture::new(limits());
         fixture.claim();
         let mut host = fixture.host(1);
         let program = fixture.run(&mut host, 1);
+        if let_go {
+            let zero = EditorEvent::Exited {
+                restarts: 0,
+                exit_code: 0,
+            };
+            fixture.certain_notice(1, zero);
+            assert!(!program.has_ended());
+        }
         let end = fixture.handle.end_handle();
         if force {
             end.force();
@@ -1037,6 +1426,7 @@ fn a_session_that_atc_ends_is_ended_with_or_without_the_editor() {
         }
         let completion = fixture.completion();
         assert_eq!(completion.reason, EndReason::Requested, "force: {force}");
+        assert_eq!(completion.kind, EndKind::EndedByCaller, "force: {force}");
         assert_eq!(completion.reclaim, Reclaim::Reclaimed, "force: {force}");
         assert!(program.has_ended());
         fixture.assert_everything_is_removed();

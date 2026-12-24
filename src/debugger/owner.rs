@@ -1593,6 +1593,29 @@ impl Owner {
                 start: notice.start,
                 restarts,
             },
+            // GDB has no exit code for a program that died of an exception, and tells 0. Windows
+            // has it.
+            #[cfg(windows)]
+            EditorEvent::Exited {
+                restarts,
+                exit_code: 0,
+            } => {
+                let start = notice.start;
+                let recorded = (notice.certain)
+                    .then(|| self.windows.own_exit_code(&self.adapters, start))
+                    .flatten();
+                match recorded {
+                    Some(code) => Input::Notice(EditorNotice {
+                        event: EditorEvent::Exited {
+                            restarts,
+                            // As GDB tells the others: the codes of exceptions are negative.
+                            exit_code: i64::from(code.cast_signed()),
+                        },
+                        ..notice
+                    }),
+                    None => Input::ExitUnknown { start, restarts },
+                }
+            }
             _ => Input::Notice(notice),
         }
     }
@@ -1892,6 +1915,7 @@ impl Owner {
         match event {
             Event::Started { generation, .. }
             | Event::Exited { generation, .. }
+            | Event::ExitUnknown { generation }
             | Event::Stopped { generation }
                 if self.unpermitted == Some(generation) => {}
             Event::Started { generation, .. } => {

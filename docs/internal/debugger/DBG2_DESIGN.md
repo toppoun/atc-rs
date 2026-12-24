@@ -353,6 +353,8 @@ pub(crate) struct RunStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RunEnd {
     Exited(i64),
+    /// 終わったが、終了コードは分からない（Windows）。
+    Unknown,
     Stopped,
 }
 ```
@@ -385,6 +387,7 @@ pub(crate) enum Event {
     Started { generation, pid },                  // 既存
     Output { generation: ExecutionGeneration },   // 新規。合図だけで、データは `output()`
     Exited { generation, exit_code },             // 既存
+    ExitUnknown { generation },                   // Windows だけ。終わったが、終了コードは分からない
     Stopped { generation },                       // 既存
     Expired { generation },                       // 既存
     StoppedInEditor,                              // DBG4-C1 で追加
@@ -442,6 +445,7 @@ pub(crate) enum EndKind {
 ```
 
 - 根拠にする通知は、拡張機能が `certain` を付けたものだけです（条件は [DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) 4.5）。印のない通知しか書かない古い拡張機能では `Unidentified` になります。
+- Windows では、確実な終了コードが 0 なら、所有者が Windows の記録した値に置き換えてから渡します。読めなければ `Input::ExitUnknown` を渡し、`session.rs` は終了コードを記録しないので、ほかの根拠がなければ `Unidentified` になります（[DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) 2.6）。
 - 判定は `session.rs` が `reason` と同じ場所で行い、`Action::Finish(End { reason, kind })` で渡します。終了コードは世代に、利用者の Stop はアダプタに記録するので、どちらも Restart の後に残りません。同じアダプタの中の Restart（lldb-dap）では、予告を読んだ時点で前の終了コードを捨てます。
 - `reason` が `Finished`・`Requested`・`EditorGone` のとき、atc の終了の求めより前に届いた確実な終了コードを最優先にし、次に `Requested`、最後に確実な Stop を見ます。`RuntimeError` になるのは、確実な終了コードが Stop より先に届いた場合だけです。不正アクセスなどでデバッガがプログラムを止めている間は、プログラムはまだ終わっておらず終了コードもないので、そこで Stop を押すと `StoppedInEditor` です。
 - 起動の失敗の証拠は、`disconnecting` より前に届いたものだけです。Stop の後の `startFailed`・フックの失敗・ホストの `NotStarted` は、Stop の結果でも起きるので証拠にしません。確実な Stop なら `StoppedInEditor`、そうでなければ `Unidentified` です。`reason` と表示は変えません。期限切れ・受付の拒否は証拠になります。証拠なしに動く前に終わっただけなら `StartFailed` にしません。
@@ -452,7 +456,7 @@ pub(crate) enum EndKind {
 - `AdapterFailed`・`HostLost`・`Failed`・`RestartNotConfirmed` は `Unidentified` です。
 - `StartFailed` は、すべて回収できたことを意味しません。残ったものは `reclaim` だけが示します。
 
-分かっている限界: GDB は、終了コードのない終わり方（Debug Console の `kill` など）も 0 と報告するので、`Finished` になります。macOS では、所有者が遅れると、届いていた通知より先にアダプタの終わりを処理することがあり、`Unidentified` になります。所有者は、atc の終了の求めを、まだ読んでいない通知より先に処理します。そのため、終了コードの通知が書かれてから所有者が読むまでの短い間（見回りは 20 ms ごと）に atc が終了を求めると、終了コードが先に書かれていても `EndedByCaller` になります。GDB で、Restart で始まったアダプタに `restart` の付かない `disconnect` が最初に届くと、拡張機能は通知を書かずに最大 1 秒保留します（`receiver.js` の `hold`）。その間は、通知を読み直しても `disconnect` があったことは分からず、プログラムが終われば `exited` が `disconnecting` より先に書かれます。そのため、起動の失敗が `disconnect` の後でも、失敗が先だったと判断して `StartFailed` にすることがあります。利用者の Stop は `terminate` から始まるので保留されず、保留中の `disconnect` が原因で起動が失敗する経路は見つかっていません。影響は `kind` だけで、`reason`・表示・回収は変わりません。VS Code のウィンドウを閉じた場合は、macOS では `Unidentified`、Windows では Stop と同じになることがあります（受け入れ済み）。
+分かっている限界: Debug Console の `kill` で終わらせたプログラムは、GDB の報告も Windows の記録も 0 なので、`Finished` になります。macOS では、所有者が遅れると、届いていた通知より先にアダプタの終わりを処理することがあり、`Unidentified` になります。所有者は、atc の終了の求めを、まだ読んでいない通知より先に処理します。そのため、終了コードの通知が書かれてから所有者が読むまでの短い間（見回りは 20 ms ごと）に atc が終了を求めると、終了コードが先に書かれていても `EndedByCaller` になります。GDB で、Restart で始まったアダプタに `restart` の付かない `disconnect` が最初に届くと、拡張機能は通知を書かずに最大 1 秒保留します（`receiver.js` の `hold`）。その間は、通知を読み直しても `disconnect` があったことは分からず、プログラムが終われば `exited` が `disconnecting` より先に書かれます。そのため、起動の失敗が `disconnect` の後でも、失敗が先だったと判断して `StartFailed` にすることがあります。利用者の Stop は `terminate` から始まるので保留されず、保留中の `disconnect` が原因で起動が失敗する経路は見つかっていません。影響は `kind` だけで、`reason`・表示・回収は変わりません。VS Code のウィンドウを閉じた場合は、macOS では `Unidentified`、Windows では Stop と同じになることがあります（受け入れ済み）。
 
 ### 5.5 Event の順序の契約
 
@@ -461,13 +465,13 @@ pub(crate) enum EndKind {
 | E1 | 最初は `Preparing(Checking)`、最後はちょうど 1 回の `Completed`。その後は何も来ない |
 | E2 | `Preparing` は `Checking` →（`WaitingForEarlier`）→ `Building` の順で各 1 回まで。`Note` と同じく `Published` の後には来ない |
 | E3 | `Published` は準備が成功したときだけ 1 回。`Claimed` はその後に 1 回まで。受付の前に終わったセッションには来ない。来る場合は、どの `Launching` よりも前（`session.rs` は、アダプタの登録の後に届いた受付を受け付けないため。8.4 の修正で、ホストが手順に従う限り、受付は登録より先に届く） |
-| E4 | 世代 n は `Launching{n}` → `Started{n}` → `Output{n}`* →（`Exited{n}` か `Stopped{n}`）→ `Expired{n}` の順。`Launching{n}` は `ready`（実行の許可）の公開の後、`Started{n}` は `go` の公開の後にだけ来る（5.7 の 8）。`Started{n}` が来ないこともある（起動の失敗）。`Exited{n}`・`Stopped{n}` は、`session.rs` が現在の世代を実行中（`Active`）として持つ間だけ来る。`go` の公開に失敗した世代には `Started{n}`・`Exited{n}`・`Stopped{n}` を送らない。`Output{n}` は `Started{n}` の後、`Expired{n}` の前にだけ来る。`Expired{n}` の後に n の Event は来ない。`Expired{n}` は `Launching{n+1}` より前。許可の前に取り下げられた世代（前のアダプタの終わりを待っていた `Held`）には、`Launching{n}` なしに `Expired{n}` が来ることがある |
+| E4 | 世代 n は `Launching{n}` → `Started{n}` → `Output{n}`* →（`Exited{n}`・`ExitUnknown{n}`・`Stopped{n}` のどれか）→ `Expired{n}` の順。`Launching{n}` は `ready`（実行の許可）の公開の後、`Started{n}` は `go` の公開の後にだけ来る（5.7 の 8）。`Started{n}` が来ないこともある（起動の失敗）。`Exited{n}`・`ExitUnknown{n}`・`Stopped{n}` は、`session.rs` が現在の世代を実行中（`Active`）として持つ間だけ来る。`go` の公開に失敗した世代には `Started{n}`・`Exited{n}`・`ExitUnknown{n}`・`Stopped{n}` を送らない。`Output{n}` は `Started{n}` の後、`Expired{n}` の前にだけ来る。`Expired{n}` の後に n の Event は来ない。`Expired{n}` は `Launching{n+1}` より前。許可の前に取り下げられた世代（前のアダプタの終わりを待っていた `Held`）には、`Launching{n}` なしに `Expired{n}` が来ることがある |
 | E5 | `Stopping`・`Forcing` は各 1 回まで。`Forcing` の前に必ず `Stopping` がある |
 | E6 | 公開したセッションでは、`Reclaiming{reason: r, ..}` がちょうど 1 回あり、その後は `Completed` だけが来て、`Completed.reason == r`。例外はセッションのスレッドの panic で、失敗の `Completed`（回収未確認）を、巻き戻しの中の見張り（`Departure`）か、スレッドの終了を見たハンドルが 1 回だけ作る（`Reclaiming` はない。5.7 の 4） |
 | E7 | 公開しなかったセッションには `Published`・`Reclaiming` は来ず、`Completed(NotPrepared(..))` で終わる |
 | E8 | `StoppedInEditor` は `Published` の後、`Stopping`・`Reclaiming` の前にだけ、アダプタごとに 1 回まで来る。プログラムの終わりではないので、その後に `Stopped{n}`・`Expired{n}` が来る。Restart されれば `Launching{n+1}` も来る（DBG4-C1） |
 
-E3〜E5 は `session.rs` の動作で成り立っています [コード: `accept` は新しい世代の `Prepare` の前に `expire` する。`current()` は失効した世代を返さないので、失効の後に `Exited`・`Stopped` は出ない。`force` は `ending` があるときだけ動く]。E4 の「`go` の公開の後」は、DBG2-1 の時点の所有者が `go` の公開に失敗しても `Started` を送っていたので、DBG2-2 で直しました（`Owner::permit`。17.4）。
+E3〜E5 は `session.rs` の動作で成り立っています [コード: `accept` は新しい世代の `Prepare` の前に `expire` する。`current()` は失効した世代を返さないので、失効の後に `Exited`・`ExitUnknown`・`Stopped` は出ない。`force` は `ending` があるときだけ動く]。E4 の「`go` の公開の後」は、DBG2-1 の時点の所有者が `go` の公開に失敗しても `Started` を送っていたので、DBG2-2 で直しました（`Owner::permit`。17.4）。
 
 ### 5.6 畳み込みの規則
 
@@ -482,7 +486,7 @@ E3〜E5 は `session.rs` の動作で成り立っています [コード: `accep
 | `Launching{n}` | `Launching(n)` | | |
 | `Started{n, pid}` | `Running(n)` | `{n, pid, expired: false, end: None}` | |
 | `Output{n}` | 変えない（`revision` も） | | |
-| `Exited{n, c}`・`Stopped{n}` | 変えない | `run.generation == n` なら `end` | |
+| `Exited{n, c}`・`ExitUnknown{n}`・`Stopped{n}` | 変えない | `run.generation == n` なら `end` | |
 | `Expired{n}` | `Launching(n)`・`Running(n)` なら `BetweenRuns` | `run.generation == n` なら `expired` | |
 | `StoppedInEditor` | 変えない（`revision` は増やす） | | |
 | `Stopping`・`Forcing` | `Ending{forced}` | | |
@@ -1163,7 +1167,7 @@ TUI（DBG4）は、`wake` で自分の Message を送り、UI スレッドで `n
 ### 17.4 `ready`・`go` と `Launching`・`Started`
 
 - `Launching{n}` は、`Action::Prepare` が `ready` を公開できた後にだけ送ります。公開できなければ送りません。今までどおり、拒否して終わります（`a_permission_to_start_that_cannot_be_published_is_no_launch`）。
-- `Started{n}` は、`Action::Proceed` が `go` を公開できた後にだけ送ります。`Owner::permit` は公開の失敗を `unpermitted` に覚え、`notify` はその世代の `Started`・`Exited`・`Stopped` を送りません。セッションは失敗の入力で終わりに向かい、その世代はフックの `go` の待ちが時間切れになって、`failed` で終わります。Snapshot に `Running` は現れません（`a_permission_to_run_that_cannot_be_published_starts_nothing`）。`session.rs` の中では、その世代は `Active` のままです。ただしセッションは終わりに入っているので、外に出る Event と矛盾し続けることはありません。
+- `Started{n}` は、`Action::Proceed` が `go` を公開できた後にだけ送ります。`Owner::permit` は公開の失敗を `unpermitted` に覚え、`notify` はその世代の `Started`・`Exited`・`ExitUnknown`・`Stopped` を送りません。セッションは失敗の入力で終わりに向かい、その世代はフックの `go` の待ちが時間切れになって、`failed` で終わります。Snapshot に `Running` は現れません（`a_permission_to_run_that_cannot_be_published_starts_nothing`）。`session.rs` の中では、その世代は `Active` のままです。ただしセッションは終わりに入っているので、外に出る Event と矛盾し続けることはありません。
 - `Started{n}` は許可の公開だけを示します。フックが `go` を読み、lldb-dap が続行したことは示しません。
 
 ### 17.5 I-1・I-2・I-3（I-4 は対応しない）

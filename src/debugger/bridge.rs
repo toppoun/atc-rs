@@ -142,8 +142,9 @@ pub(super) struct EditorNotice {
     pub(super) start: EditorStart,
     /// The extension saw nothing that could make this mean something else: an exit code is that of
     /// a program that ended by itself, and [`EditorEvent::Disconnecting`] is a Stop of the user
-    /// (DBG1_WINDOWS_SPEC.md 4.5). Without it, the notice counts as before, but it is no evidence
-    /// for [`EndKind`](super::types::EndKind).
+    /// (DBG1_WINDOWS_SPEC.md 4.5). A 0 of GDB is still compared with what Windows recorded (2.6
+    /// there). Without it, the notice counts as before, but it is no evidence for
+    /// [`EndKind`](super::types::EndKind), and a 0 of GDB is not shown.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) certain: bool,
     /// Only with [`EditorEvent::Disconnecting`]: the adapter had already said that it could not

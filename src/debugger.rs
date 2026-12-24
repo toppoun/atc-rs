@@ -47,7 +47,7 @@ pub(crate) use types::DebuggerError;
 #[cfg(any(target_os = "macos", windows))]
 pub(crate) use types::{
     Completion, DebugTarget, EditorStart, EndReason, Event, ExecutionGeneration, PrepareStep,
-    Reclaim, StartRequest, Stream,
+    Reclaim, RunEnd, StartRequest, Stream,
 };
 // The rest of the boundary, for the TUI (DBG4): the CLI does not need it.
 #[cfg(any(target_os = "macos", windows))]
@@ -60,7 +60,5 @@ pub(crate) use {
     editor::{EditorUnavailable, INSTALL as INSTALL_EDITOR_EXTENSION},
     output::{OutputChunk, StreamState},
     owner::{EndHandle, Wake, read_source},
-    types::{
-        DebugCase, EndKind, NOT_COMPILED, Phase, RunEnd, RunStatus, SessionSnapshot, SourceContent,
-    },
+    types::{DebugCase, EndKind, NOT_COMPILED, Phase, RunStatus, SessionSnapshot, SourceContent},
 };

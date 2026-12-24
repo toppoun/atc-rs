@@ -457,6 +457,11 @@ struct Permitted {
 /// a Restart: GDB answers once the program has ended.
 const DISMISSED_PROGRAM_LIMIT: Duration = Duration::from_secs(2);
 
+/// The exit code of everything that atc ends: a member of a job (`Job::end_member`), a whole job
+/// (`Job::end`, also by the host of the adapter), and a program that was never resumed
+/// (`spawn::Suspended`).
+const ENDED_BY_ATC: u32 = 1;
+
 /// How far the end of a job is, before the next generation.
 #[derive(Debug, Clone, Copy)]
 enum Replacement {
@@ -521,6 +526,38 @@ impl State {
             };
             permitted.output = Output::Done(sinks.finish_within(FINISH_LIMIT));
         }
+    }
+
+    /// The exit code that Windows recorded for the program of the adapter that the editor calls
+    /// `start`, if that program certainly ended by itself. Asked when GDB tells that a program ended
+    /// with 0: it tells that also of one that died of an exception, and of one that it let go of
+    /// (DBG1_WINDOWS_SPEC.md 2.6).
+    ///
+    /// Nothing is waited for: the system has the code by the time that GDB tells of the end. `None`
+    /// if it cannot be told: the program still runs, it cannot be looked at, or atc may have ended
+    /// it. The last one is so
+    ///
+    /// - if the code is [`ENDED_BY_ATC`]. GDB tells the 1 of a program that ends itself with it, so
+    ///   beside a 0 of GDB it comes from the end of the job, after GDB let go of the program.
+    /// - once the owner let go of the job, whose last handle ends what is left in it.
+    ///
+    /// An adapter runs one program, so nothing of an earlier or a later run is ever read. While the
+    /// job is watched, its ledger holds the program, so that its number is not used again.
+    pub(super) fn own_exit_code(
+        &self,
+        adapters: &[KnownAdapter],
+        start: EditorStart,
+    ) -> Option<u32> {
+        let adapter = adapters.iter().find(|adapter| adapter.start == start)?.id;
+        let permitted = (self.permitted.iter())
+            .find(|permitted| permitted.binding.adapter == adapter)
+            .filter(|permitted| permitted.watched.is_some())?;
+        let Some((launched, Ok(()))) = &permitted.program else {
+            return None;
+        };
+        let program = Process::find(launched.process).ok().flatten()?;
+        let code = program.recorded_exit_code().ok().flatten()?;
+        Some(code).filter(|&code| code != ENDED_BY_ATC)
     }
 
     fn of_generation_mut(&mut self, generation: ExecutionGeneration) -> Option<&mut Permitted> {

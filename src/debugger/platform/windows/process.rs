@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime};
 use windows_sys::Win32::Foundation::SetLastError;
 use windows_sys::Win32::Foundation::{
     CompareObjectHandles, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_INVALID_PARAMETER,
-    ERROR_NO_MORE_FILES, FILETIME, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_NO_MORE_FILES, FILETIME, INVALID_HANDLE_VALUE, STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -151,12 +151,30 @@ impl Process {
         if !self.has_ended()? {
             return Ok(None);
         }
+        self.code().map(Some)
+    }
+
+    /// The same without waiting for the end: also of a process that the system does not show as
+    /// ended yet, but whose code it has. It has the code from when the process began to end, which
+    /// is some milliseconds earlier, and it does not change any more (DBG1_WINDOWS_SPEC.md 2.1).
+    ///
+    /// `None` while it runs. A process that ends with the code that stands for "running" cannot be
+    /// told from one that runs until it has ended.
+    pub(in crate::debugger) fn recorded_exit_code(&self) -> io::Result<Option<u32>> {
+        // Asked first: what is read after the end is the code, whatever it is.
+        let has_ended = self.has_ended()?;
+        let code = self.code()?;
+        Ok(Some(code).filter(|&code| has_ended || code != STILL_ACTIVE as u32))
+    }
+
+    /// What the system answers now, which stands for "running" as long as it has no code.
+    fn code(&self) -> io::Result<u32> {
         let mut code = 0;
         // SAFETY: plain system call on an open handle with a valid output.
         if unsafe { GetExitCodeProcess(self.handle.as_raw_handle(), &mut code) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(Some(code))
+        Ok(code)
     }
 }
 
@@ -518,6 +536,51 @@ pub(super) mod tests {
             drop((held, again, helper));
             // Now nobody holds it, apart from a moment in which the system still does.
             assert!(wait_until(LIMIT, || Process::find(id).unwrap().is_none()));
+        }
+    }
+
+    #[test]
+    fn the_recorded_exit_code_is_that_of_the_process_once_it_ends() {
+        for code in [0, 1, 7, 259, 0xC000_0005_u32] {
+            let mut helper = helper();
+            let held = Process::with_number(number(&helper.child))
+                .unwrap()
+                .unwrap();
+            assert_eq!(held.recorded_exit_code().unwrap(), None);
+            helper.tell(&code.cast_signed().to_string());
+            assert!(held.wait(LIMIT).unwrap());
+            assert_eq!(held.recorded_exit_code().unwrap(), Some(code));
+            // Also for whoever finds it only then.
+            let again = Process::find(held.id()).unwrap().unwrap();
+            assert_eq!(again.recorded_exit_code().unwrap(), Some(code));
+        }
+    }
+
+    /// The system has the code before it shows the process as ended. A debugger keeps the process
+    /// right there until it lets the end through, so nothing here depends on how long that takes.
+    #[test]
+    fn the_exit_code_is_recorded_before_the_process_is_shown_as_ended() {
+        use crate::debugger::platform::windows::job::tests::{Debugged, new_job};
+        use windows_sys::Win32::System::Threading::TerminateProcess;
+
+        for code in [0, 1, 0xC000_0005_u32] {
+            let job = new_job();
+            let mut debugged = Debugged::start(&job);
+            assert_eq!(debugged.process.recorded_exit_code().unwrap(), None);
+            // SAFETY: plain system call on the handle of a child that this test started and holds.
+            let told = unsafe { TerminateProcess(debugged.child.as_raw_handle(), code) };
+            assert_ne!(told, 0, "{}", io::Error::last_os_error());
+            let found = Process::find(debugged.process.id()).unwrap().unwrap();
+            for process in [&debugged.process, &found] {
+                assert!(!process.has_ended().unwrap());
+                assert_eq!(process.exit_code().unwrap(), None);
+                assert_eq!(process.recorded_exit_code().unwrap(), Some(code));
+            }
+            debugged.let_end();
+            for process in [&debugged.process, &found] {
+                assert_eq!(process.exit_code().unwrap(), Some(code));
+                assert_eq!(process.recorded_exit_code().unwrap(), Some(code));
+            }
         }
     }
 
