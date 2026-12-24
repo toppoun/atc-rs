@@ -387,7 +387,6 @@ mod tests {
     fn request(problem: usize, run_id: RunId) -> RunRequest {
         RunRequest {
             source_lifetime: Default::default(),
-            issued_at: std::time::Instant::now(),
             run_id,
             target: RunTarget::fixture(problem),
             source: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),
@@ -819,7 +818,6 @@ mod tests {
 
         let duplicate = RunRequest {
             source_lifetime: Default::default(),
-            issued_at: std::time::Instant::now(),
             run_id: 3,
             target: RunTarget::fixture(0),
             source: crate::source_name::SourceName::primary_fixture("A", Language::Python),
@@ -1100,7 +1098,6 @@ mod tests {
         let mut scheduler = RunScheduler::default();
         let python_debug = RunRequest {
             source_lifetime: Default::default(),
-            issued_at: std::time::Instant::now(),
             run_id: 1,
             target: RunTarget::fixture(0),
             source: crate::source_name::SourceName::primary_fixture("A", Language::Python),

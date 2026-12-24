@@ -113,11 +113,11 @@ impl Bench {
     /// Asks for the normal test of A in the contest of `session`, as after a save.
     fn request_test(&self, session: &ContestSession) -> RunRequest {
         let generation = &session.run_generation;
-        let request = generation.samples_request(
+        let request = generation.request(
             &stand_in::task_id(generation.scope().contest_id(), "A"),
             SourceName::primary_fixture("A", Language::Python),
             false,
-            Instant::now(),
+            RunKind::Samples,
         );
         let command = RunWorkerCommand::Run(request.clone());
         session.run_tx.send(command).unwrap();

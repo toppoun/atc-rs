@@ -80,7 +80,7 @@ pub(crate) struct WatchInterests {
 struct WorkspaceInbox {
     interests: WatchInterests,
     deadline: Option<Instant>,
-    paths: HashMap<PathBuf, ReadyNotification>,
+    paths: HashMap<PathBuf, (u64, u64)>,
     /// Callbacks in pending contest directories, with their arrival sequence.
     early: HashMap<PathBuf, HeldNotification>,
     sequence: u64,
@@ -99,43 +99,14 @@ struct WorkspaceInbox {
     ignore_native: bool,
 }
 
-/// Callbacks for one indexed path, coalesced until the next batch.
-#[derive(Clone, Copy)]
-struct ReadyNotification {
-    generation: u64,
-    /// The arrival of the latest callback, which orders the batch.
-    sequence: u64,
-    /// The arrival of the first callback, see `NotifiedPath::detected_at`.
-    detected_at: Instant,
-}
-
 pub(crate) struct HeldNotification {
     pub(crate) directory: crate::workspace::PhysicalDirectoryIdentity,
     sequence: u64,
-    /// The arrival of the latest callback, which the fixed window is compared with.
     received: Instant,
-    /// The arrival of the first callback, see `NotifiedPath::detected_at`.
-    pub(crate) detected_at: Instant,
-}
-
-/// A path of a batch. `detected_at` is when the first of its coalesced callbacks arrived, so
-/// whatever the user started after the watch noticed the save counts as later than the save.
-#[derive(Debug, Clone)]
-pub(crate) struct NotifiedPath {
-    pub(crate) path: PathBuf,
-    pub(crate) epoch: u64,
-    pub(crate) detected_at: Instant,
-}
-
-#[cfg(test)]
-impl PartialEq<(PathBuf, u64)> for NotifiedPath {
-    fn eq(&self, (path, epoch): &(PathBuf, u64)) -> bool {
-        self.path == *path && self.epoch == *epoch
-    }
 }
 
 pub(crate) struct WorkspaceBatch {
-    pub(crate) paths: Vec<NotifiedPath>,
+    pub(crate) paths: Vec<(PathBuf, u64)>,
     pub(crate) reconcile: bool,
     pub(crate) rescan: bool,
     #[cfg(test)]
@@ -210,21 +181,7 @@ impl WorkspaceInbox {
                             continue;
                         }
                         self.sequence += 1;
-                        let sequence = self.sequence;
-                        self.paths
-                            .entry(path)
-                            .and_modify(|ready| {
-                                if ready.generation != generation {
-                                    ready.detected_at = now;
-                                }
-                                ready.generation = generation;
-                                ready.sequence = sequence;
-                            })
-                            .or_insert(ReadyNotification {
-                                generation,
-                                sequence,
-                                detected_at: now,
-                            });
+                        self.paths.insert(path, (generation, self.sequence));
                         self.peak_paths = self.peak_paths.max(self.paths.len());
                     } else {
                         self.reconcile = true;
@@ -263,18 +220,12 @@ impl WorkspaceInbox {
             return;
         }
         self.sequence += 1;
-        let detected_at = self
-            .early
-            .get(&path)
-            .filter(|held| held.directory == *directory)
-            .map_or(now, |held| held.detected_at);
         self.early.insert(
             path,
             HeldNotification {
                 directory: directory.clone(),
                 sequence: self.sequence,
                 received: now,
-                detected_at,
             },
         );
     }
@@ -287,7 +238,7 @@ impl WorkspaceInbox {
         // Finish the held callbacks in this window before publishing its last save.
         // Also fence any older callback if indexed paths received after the deadline
         // joined the batch before we took the lock.
-        let last = self.paths.values().map(|ready| ready.sequence).max();
+        let last = self.paths.values().map(|(_, sequence)| *sequence).max();
         if self
             .early
             .values()
@@ -302,15 +253,11 @@ impl WorkspaceInbox {
     fn take_received(&mut self) -> Option<WorkspaceBatch> {
         self.deadline.take()?;
         let mut ordered: Vec<_> = self.paths.drain().collect();
-        ordered.sort_unstable_by_key(|(_, ready)| ready.sequence);
+        ordered.sort_unstable_by_key(|(_, (_, sequence))| *sequence);
         Some(WorkspaceBatch {
             paths: ordered
                 .into_iter()
-                .map(|(path, ready)| NotifiedPath {
-                    path,
-                    epoch: ready.generation,
-                    detected_at: ready.detected_at,
-                })
+                .map(|(path, (generation, _))| (path, generation))
                 .collect(),
             reconcile: std::mem::take(&mut self.reconcile),
             rescan: std::mem::take(&mut self.rescan),
@@ -397,8 +344,7 @@ impl WorkspaceFileWatcher {
     }
 
     /// Installs the indexed sources of a pending contest directory. Held callbacks for those
-    /// sources join the next batch with `epoch`, in their arrival order. A path that already
-    /// waits in that batch keeps its last place and its first detection. Callbacks for other
+    /// sources join the next batch with `epoch`, in their arrival order. Callbacks for other
     /// files there are dropped. One lock, so no callback falls between the two interests.
     pub(crate) fn index_sources(&self, directory: &Path, sources: &[(PathBuf, u64)]) {
         let mut inbox = self
@@ -426,16 +372,10 @@ impl WorkspaceFileWatcher {
                 inbox.rescan = true;
                 inbox.sample_version += 1;
             } else {
-                let ready = inbox.paths.entry(path).or_insert(ReadyNotification {
-                    generation: *epoch,
-                    sequence: held.sequence,
-                    detected_at: held.detected_at,
-                });
-                if ready.sequence < held.sequence {
-                    ready.generation = *epoch;
-                    ready.sequence = held.sequence;
+                let ready = inbox.paths.entry(path).or_insert((*epoch, held.sequence));
+                if ready.1 < held.sequence {
+                    *ready = (*epoch, held.sequence);
                 }
-                ready.detected_at = ready.detected_at.min(held.detected_at);
                 inbox.peak_paths = inbox.peak_paths.max(inbox.paths.len());
             }
             inbox
@@ -645,7 +585,7 @@ impl WorkspaceFileWatcher {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .paths
             .get(path)
-            .is_some_and(|ready| ready.generation == epoch)
+            .is_some_and(|(generation, _)| *generation == epoch)
     }
 
     pub(crate) fn recovery_pending(&self) -> bool {
@@ -790,26 +730,9 @@ fn is_topology_event(kind: EventKind) -> bool {
     )
 }
 
-/// A callback and its arrival.
-type Received = (Instant, notify::Result<Event>);
-
-/// A changed path. `detected_at` is when the first of its coalesced callbacks arrived.
-#[derive(Debug, Clone)]
-pub(crate) struct DetectedPath {
-    pub(crate) path: PathBuf,
-    pub(crate) detected_at: Instant,
-}
-
-#[cfg(test)]
-impl PartialEq<PathBuf> for DetectedPath {
-    fn eq(&self, path: &PathBuf) -> bool {
-        self.path == *path
-    }
-}
-
 pub struct FileWatcher {
     _watcher: RecommendedWatcher,
-    rx: mpsc::Receiver<Received>,
+    rx: mpsc::Receiver<notify::Result<Event>>,
     path_mapper: EventPathMapper,
 }
 
@@ -818,7 +741,7 @@ impl FileWatcher {
         let (tx, rx) = mpsc::channel();
 
         let mut watcher = notify::recommended_watcher(move |result| {
-            let _ = tx.send((Instant::now(), result));
+            let _ = tx.send(result);
         })
         .map_err(io::Error::other)?;
 
@@ -838,11 +761,11 @@ impl FileWatcher {
         receive_next_batch(&self.rx, DEBOUNCE_DURATION, &self.path_mapper)
     }
 
-    pub(crate) fn next_batch_timeout_with_cancel(
+    pub fn next_batch_timeout_with_cancel(
         &self,
         timeout: Duration,
         is_cancelled: &dyn Fn() -> bool,
-    ) -> io::Result<Option<Vec<DetectedPath>>> {
+    ) -> io::Result<Option<Vec<PathBuf>>> {
         receive_next_batch_timeout_with_cancel(
             &self.rx,
             DEBOUNCE_DURATION,
@@ -888,7 +811,7 @@ impl EventPathMapper {
 }
 
 fn receive_next_batch(
-    rx: &mpsc::Receiver<Received>,
+    rx: &mpsc::Receiver<notify::Result<Event>>,
     debounce_duration: Duration,
     path_mapper: &EventPathMapper,
 ) -> io::Result<Vec<PathBuf>> {
@@ -900,7 +823,7 @@ fn receive_next_batch(
         let pending = collect_batch_ordered(rx, first, debounce_duration, None, path_mapper)?;
 
         if !pending.is_empty() {
-            let mut paths: Vec<_> = pending.into_iter().map(|changed| changed.path).collect();
+            let mut paths = pending;
             paths.sort();
             return Ok(paths);
         }
@@ -909,11 +832,11 @@ fn receive_next_batch(
 
 #[cfg(test)]
 fn receive_next_batch_timeout(
-    rx: &mpsc::Receiver<Received>,
+    rx: &mpsc::Receiver<notify::Result<Event>>,
     debounce_duration: Duration,
     timeout: Duration,
     path_mapper: &EventPathMapper,
-) -> io::Result<Option<Vec<DetectedPath>>> {
+) -> io::Result<Option<Vec<PathBuf>>> {
     let first = match rx.recv_timeout(timeout) {
         Ok(result) => result,
         Err(mpsc::RecvTimeoutError::Timeout) => return Ok(None),
@@ -936,12 +859,12 @@ fn receive_next_batch_timeout(
 }
 
 fn receive_next_batch_timeout_with_cancel(
-    rx: &mpsc::Receiver<Received>,
+    rx: &mpsc::Receiver<notify::Result<Event>>,
     debounce_duration: Duration,
     timeout: Duration,
     is_cancelled: &dyn Fn() -> bool,
     path_mapper: &EventPathMapper,
-) -> io::Result<Option<Vec<DetectedPath>>> {
+) -> io::Result<Option<Vec<PathBuf>>> {
     if is_cancelled() {
         return Ok(None);
     }
@@ -991,12 +914,12 @@ fn receive_next_batch_timeout_with_cancel(
 }
 
 fn collect_batch_ordered(
-    rx: &mpsc::Receiver<Received>,
-    first: Received,
+    rx: &mpsc::Receiver<notify::Result<Event>>,
+    first: notify::Result<Event>,
     debounce_duration: Duration,
     deadline: Option<Instant>,
     path_mapper: &EventPathMapper,
-) -> io::Result<Vec<DetectedPath>> {
+) -> io::Result<Vec<PathBuf>> {
     let mut pending = Vec::new();
     collect_result_ordered(first, &mut pending, path_mapper)?;
 
@@ -1025,8 +948,8 @@ fn collect_batch_ordered(
 }
 
 fn collect_result_ordered(
-    (received, result): Received,
-    pending: &mut Vec<DetectedPath>,
+    result: notify::Result<Event>,
+    pending: &mut Vec<PathBuf>,
     path_mapper: &EventPathMapper,
 ) -> io::Result<()> {
     let event = result.map_err(io::Error::other)?;
@@ -1037,12 +960,10 @@ fn collect_result_ordered(
 
     for path in event.paths {
         let path = path_mapper.map(path);
-        // The last callback orders the path; the first one dates it.
-        let detected_at = pending
-            .iter()
-            .position(|existing| existing.path == path)
-            .map_or(received, |position| pending.remove(position).detected_at);
-        pending.push(DetectedPath { path, detected_at });
+        if let Some(position) = pending.iter().position(|existing| existing == &path) {
+            pending.remove(position);
+        }
+        pending.push(path);
     }
 
     Ok(())
@@ -1072,10 +993,6 @@ mod tests {
 
     fn event(kind: EventKind, path: &Path) -> notify::Result<Event> {
         Ok(Event::new(kind).add_path(path.to_path_buf()))
-    }
-
-    fn received(kind: EventKind, path: &Path) -> Received {
-        (Instant::now(), event(kind, path))
     }
 
     fn source_event(kind: EventKind, path: &Path, _epoch: u64) -> notify::Result<Event> {
@@ -1122,8 +1039,8 @@ mod tests {
         let batch = inbox.take_ready(start + DEBOUNCE_DURATION).unwrap();
         assert_eq!(batch.paths.len(), MAX_WORKSPACE_PATHS_PER_BATCH);
         assert_eq!(batch.peak_paths, MAX_WORKSPACE_PATHS_PER_BATCH);
-        assert_eq!(batch.paths.first().unwrap(), &(files[1].clone(), 7));
-        assert_eq!(batch.paths.last().unwrap(), &(files[0].clone(), 7));
+        assert_eq!(batch.paths.first(), Some(&(files[1].clone(), 7)));
+        assert_eq!(batch.paths.last(), Some(&(files[0].clone(), 7)));
         assert!(batch.rescan);
         assert_eq!(
             inbox.sample_version, 2,
@@ -1276,13 +1193,13 @@ mod tests {
         let mut pending = Vec::new();
 
         collect_result_ordered(
-            received(EventKind::Modify(ModifyKind::Any), &source),
+            event(EventKind::Modify(ModifyKind::Any), &source),
             &mut pending,
             &mapper,
         )
         .unwrap();
         collect_result_ordered(
-            received(EventKind::Modify(ModifyKind::Any), &unrelated),
+            event(EventKind::Modify(ModifyKind::Any), &unrelated),
             &mut pending,
             &mapper,
         )
@@ -1360,13 +1277,13 @@ mod tests {
         let a = PathBuf::from("A.cpp");
         let b = PathBuf::from("B.py");
 
-        tx.send(received(EventKind::Access(AccessKind::Any), &a))
+        tx.send(event(EventKind::Access(AccessKind::Any), &a))
             .unwrap();
-        tx.send(received(EventKind::Modify(ModifyKind::Any), &b))
+        tx.send(event(EventKind::Modify(ModifyKind::Any), &b))
             .unwrap();
-        tx.send(received(EventKind::Create(CreateKind::Any), &a))
+        tx.send(event(EventKind::Create(CreateKind::Any), &a))
             .unwrap();
-        tx.send(received(EventKind::Modify(ModifyKind::Any), &b))
+        tx.send(event(EventKind::Modify(ModifyKind::Any), &b))
             .unwrap();
 
         let batch = receive_next_batch(&rx, Duration::from_millis(1), &identity_mapper()).unwrap();
@@ -1376,7 +1293,7 @@ mod tests {
 
     #[test]
     fn disconnected_watcher_is_a_broken_pipe_error() {
-        let (tx, rx) = mpsc::channel::<Received>();
+        let (tx, rx) = mpsc::channel::<notify::Result<Event>>();
         drop(tx);
 
         let error =
@@ -1387,7 +1304,7 @@ mod tests {
 
     #[test]
     fn timeout_wait_returns_none_without_an_event() {
-        let (_tx, rx) = mpsc::channel::<Received>();
+        let (_tx, rx) = mpsc::channel::<notify::Result<Event>>();
 
         let batch = receive_next_batch_timeout(
             &rx,
@@ -1403,7 +1320,7 @@ mod tests {
     #[test]
     fn cancellation_interrupts_an_active_debounce_without_returning_a_partial_batch() {
         let (tx, rx) = mpsc::channel();
-        tx.send(received(
+        tx.send(event(
             EventKind::Modify(ModifyKind::Any),
             Path::new("A.cpp"),
         ))
@@ -1432,11 +1349,11 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let a = PathBuf::from("A.cpp");
         let b = PathBuf::from("B.py");
-        tx.send(received(EventKind::Modify(ModifyKind::Any), &b))
+        tx.send(event(EventKind::Modify(ModifyKind::Any), &b))
             .unwrap();
-        tx.send(received(EventKind::Create(CreateKind::Any), &a))
+        tx.send(event(EventKind::Create(CreateKind::Any), &a))
             .unwrap();
-        tx.send(received(EventKind::Modify(ModifyKind::Any), &b))
+        tx.send(event(EventKind::Modify(ModifyKind::Any), &b))
             .unwrap();
 
         let batch = receive_next_batch_timeout(
@@ -1452,43 +1369,10 @@ mod tests {
     }
 
     #[test]
-    fn a_coalesced_path_keeps_its_last_place_and_its_first_detection() {
-        let (tx, rx) = mpsc::channel();
+    fn workspace_batches_order_a_path_by_its_last_callback() {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         let modify = EventKind::Modify(ModifyKind::Any);
-        for (ms, file) in [(1, "B.py"), (2, "A.cpp"), (3, "B.py")] {
-            tx.send((at(ms), event(modify, Path::new(file)))).unwrap();
-        }
-        let batch = receive_next_batch_timeout_with_cancel(
-            &rx,
-            Duration::from_millis(1),
-            Duration::ZERO,
-            &|| false,
-            &identity_mapper(),
-        )
-        .unwrap()
-        .unwrap();
-        let batch: Vec<_> = batch
-            .into_iter()
-            .map(|changed| (changed.path, changed.detected_at))
-            .collect();
-        assert_eq!(batch, [("A.cpp".into(), at(2)), ("B.py".into(), at(1))]);
-    }
-
-    #[test]
-    fn workspace_batches_date_a_save_by_its_first_callback() {
-        let start = Instant::now();
-        let at = |ms| start + Duration::from_millis(ms);
-        let modify = EventKind::Modify(ModifyKind::Any);
-        let taken = |inbox: &mut WorkspaceInbox| -> Vec<_> {
-            let batch = inbox.take_received().unwrap();
-            batch
-                .paths
-                .into_iter()
-                .map(|changed| (changed.path, changed.epoch, changed.detected_at))
-                .collect()
-        };
         let (a, b) = (PathBuf::from("abc1/A.py"), PathBuf::from("abc1/B.py"));
         let mut inbox = WorkspaceInbox::default();
         inbox.interests.paths.insert(a.clone(), Some(1));
@@ -1496,19 +1380,17 @@ mod tests {
         for (ms, path) in [(0, &b), (1, &a), (2, &b)] {
             inbox.record(source_event(modify, path, 1), at(ms));
         }
-        assert_eq!(
-            taken(&mut inbox),
-            [(a.clone(), 1, at(1)), (b.clone(), 1, at(0))]
-        );
-        // The next batch starts again, and so does a new registration of the same path.
+        let batch = inbox.take_received().unwrap();
+        assert_eq!(batch.paths, [(a.clone(), 1), (b, 1)]);
+        // The next batch starts again. A new registration of a path replaces the old one.
         inbox.record(source_event(modify, &a, 1), at(5));
         inbox.interests.paths.insert(a.clone(), Some(2));
         inbox.record(source_event(modify, &a, 2), at(6));
-        assert_eq!(taken(&mut inbox), [(a, 2, at(6))]);
+        assert_eq!(inbox.take_received().unwrap().paths, [(a, 2)]);
     }
 
     #[test]
-    fn held_callbacks_join_the_batch_with_their_first_detection() {
+    fn held_callbacks_join_the_batch_in_the_order_of_their_last_callbacks() {
         let temp = tempfile::tempdir().unwrap();
         let directory = temp.path();
         let source = directory.join("A.py");
@@ -1530,14 +1412,8 @@ mod tests {
         // Another callback of `other` already waits in the batch when the contest is indexed.
         watcher.record_source_for_test(&other, 3, at(3));
         watcher.index_sources(directory, &[(source.clone(), 3), (other.clone(), 3)]);
-        let batch: Vec<_> = watcher
-            .take_received()
-            .unwrap()
-            .paths
-            .into_iter()
-            .map(|changed| (changed.path, changed.epoch, changed.detected_at))
-            .collect();
-        assert_eq!(batch, [(source, 3, at(0)), (other, 3, at(1))]);
+        let batch = watcher.take_received().unwrap();
+        assert_eq!(batch.paths, [(source, 3), (other, 3)]);
     }
 
     /// The directory for `watch_end_helper`, which does nothing without it.

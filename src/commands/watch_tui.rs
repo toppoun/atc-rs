@@ -400,12 +400,12 @@ fn run_watcher_guarded(panic_tx: mpsc::Sender<Message>, run: impl FnOnce()) -> i
 
 /// Tells `changed` every source of `paths` right away, whatever becomes of its test.
 fn send_source_changes(
-    paths: Vec<watcher::DetectedPath>,
+    paths: Vec<std::path::PathBuf>,
     sources: &ContestSources,
     changed: impl Fn(&SourceName),
     tx: &mpsc::Sender<Message>,
 ) -> bool {
-    for watcher::DetectedPath { path, detected_at } in paths {
+    for path in paths {
         // Any file directly in the Contest directory whose name is a source of a known
         // label, including one created after the watch started.
         let Some((problem, name)) = sources.classify(&path) else {
@@ -422,7 +422,6 @@ fn send_source_changes(
                 problem,
                 path,
                 name,
-                detected_at,
             }
         } else {
             Message::SourceRemoved {
@@ -7990,7 +7989,6 @@ mod tests {
             .run_tx
             .send(RunWorkerCommand::Run(RunRequest {
                 source_lifetime: Default::default(),
-                issued_at: std::time::Instant::now(),
                 run_id: 1,
                 target,
                 source: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),
@@ -8021,7 +8019,6 @@ mod tests {
                     problem: 0,
                     path: old_destination.join("A.cpp"),
                     name: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),
-                    detected_at: std::time::Instant::now(),
                 })
                 .is_err()
         );
@@ -8081,7 +8078,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
 
         assert!(send_source_changes(
-            detected(vec![helper, nested, b_cpp.clone(), a_py.clone()]),
+            vec![helper, nested, b_cpp.clone(), a_py.clone()],
             &watched_sources,
             |_| {},
             &tx,
@@ -8091,12 +8088,12 @@ mod tests {
         assert_eq!(messages.len(), 2);
         assert!(matches!(
             &messages[0],
-            Message::SourceChanged { problem: 0, path, name, .. }
+            Message::SourceChanged { problem: 0, path, name }
                 if path == &b_cpp && name.language() == crate::language::Language::Cpp
         ));
         assert!(matches!(
             &messages[1],
-            Message::SourceChanged { problem: 1, path, name, .. }
+            Message::SourceChanged { problem: 1, path, name }
                 if path == &a_py && name.language() == crate::language::Language::Python
         ));
     }
@@ -8115,7 +8112,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
 
         assert!(send_source_changes(
-            detected(vec![source.clone()]),
+            vec![source.clone()],
             &watched_sources,
             |_| {},
             &tx,
@@ -8123,48 +8120,9 @@ mod tests {
 
         assert!(matches!(
             rx.try_recv().unwrap(),
-            Message::SourceChanged { problem: 0, path, name, .. }
+            Message::SourceChanged { problem: 0, path, name }
                 if path == source && name.language() == crate::language::Language::Python
         ));
-    }
-
-    fn detected(paths: Vec<std::path::PathBuf>) -> Vec<watcher::DetectedPath> {
-        let detected_at = std::time::Instant::now();
-        paths
-            .into_iter()
-            .map(|path| watcher::DetectedPath { path, detected_at })
-            .collect()
-    }
-
-    #[test]
-    fn a_reported_save_carries_its_own_detection_time() {
-        let temp = tempfile::tempdir().unwrap();
-        let contest = Contest {
-            contest_id: "contest".into(),
-            problems: vec![problem("A"), problem("B")],
-        };
-        let sources = ContestSources::new(temp.path(), &contest);
-        let first = std::time::Instant::now();
-        let later = first + Duration::from_millis(7);
-        let changed = [("A.py", first), ("B.py", later)].map(|(file, detected_at)| {
-            let path = temp.path().join(file);
-            std::fs::write(&path, "source").unwrap();
-            watcher::DetectedPath { path, detected_at }
-        });
-        let (tx, rx) = mpsc::channel();
-        assert!(send_source_changes(changed.into(), &sources, |_| {}, &tx));
-        let times: Vec<_> = rx
-            .try_iter()
-            .map(|message| match message {
-                Message::SourceChanged {
-                    problem,
-                    detected_at,
-                    ..
-                } => (problem, detected_at),
-                other => panic!("unexpected message {other:?}"),
-            })
-            .collect();
-        assert_eq!(times, [(0, first), (1, later)]);
     }
 
     /// What `send_source_changes` reported, as `(changed?, problem, file name)`.
@@ -8175,7 +8133,6 @@ mod tests {
                     problem,
                     path,
                     name,
-                    ..
                 } => {
                     assert_eq!(path.file_name().unwrap(), name.file_name());
                     (true, problem, name.file_name().to_owned())
@@ -8235,7 +8192,7 @@ mod tests {
         ]);
         let (tx, rx) = mpsc::channel();
 
-        assert!(send_source_changes(detected(paths), &sources, |_| {}, &tx));
+        assert!(send_source_changes(paths, &sources, |_| {}, &tx));
 
         assert_eq!(
             source_messages(&rx),
@@ -8279,7 +8236,7 @@ mod tests {
         let linked = paths.len() == 2;
         let (tx, rx) = mpsc::channel();
 
-        assert!(send_source_changes(detected(paths), &sources, |_| {}, &tx));
+        assert!(send_source_changes(paths, &sources, |_| {}, &tx));
 
         let mut expected = vec![(!ignores_case, 0, "A.2_GEN.py".to_owned())];
         if linked {
@@ -8392,7 +8349,7 @@ mod tests {
                     .next_batch_timeout_with_cancel(remaining, &|| false)
                     .unwrap()
                 {
-                    if paths.iter().any(|changed| *changed == ready) {
+                    if paths.contains(&ready) {
                         break;
                     }
                     seen.extend(paths);
@@ -8407,10 +8364,7 @@ mod tests {
                 .next_batch_timeout_with_cancel(Duration::from_secs(3), &|| false)
                 .unwrap()
                 .expect("a real removal notification");
-            assert!(
-                paths.iter().any(|changed| *changed == source),
-                "rename={rename}: {paths:?}"
-            );
+            assert!(paths.contains(&source), "rename={rename}: {paths:?}");
             let (tx, rx) = mpsc::channel();
             assert!(send_source_changes(paths, &watched, |_| {}, &tx));
             assert!(matches!(rx.try_recv().unwrap(),
@@ -8425,7 +8379,7 @@ mod tests {
                 .expect("a real recreation notification");
             assert!(send_source_changes(paths, &watched, |_| {}, &tx));
             assert!(matches!(rx.try_recv().unwrap(),
-                Message::SourceChanged { problem: 0, path, name, .. }
+                Message::SourceChanged { problem: 0, path, name }
                 if path == source && name.language() == crate::language::Language::Python));
         }
     }

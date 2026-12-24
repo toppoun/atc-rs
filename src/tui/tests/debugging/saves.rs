@@ -42,7 +42,6 @@ impl Watch {
                 problem,
                 path: self.path(source),
                 name: Self::name(source),
-                detected_at: self.now,
             }),
             Kind::CrossContest => {
                 let target = self.app.run_target(problem);

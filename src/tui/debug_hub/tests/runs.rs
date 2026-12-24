@@ -3,7 +3,7 @@
 use super::*;
 use crate::commands::controlled_runs::{ControlledRun, ControlledRuns, Operation};
 use crate::model::{Contest, Problem};
-use crate::tui::message::{RunRequest, RunWorkerCommand};
+use crate::tui::message::{RunKind, RunRequest, RunWorkerCommand};
 
 struct Runs {
     world: Rc<StandIn>,
@@ -74,7 +74,7 @@ impl Runs {
     fn request(&self, problem: &str) -> RunRequest {
         let task = task_id(CONTEST, problem);
         let source = Self::source(problem);
-        let request = (self.generation).samples_request(&task, source, false, Instant::now());
+        let request = (self.generation).request(&task, source, false, RunKind::Samples);
         let command = RunWorkerCommand::Run(request.clone());
         self.runs.sender().send(command).unwrap();
         self.runs.settle();
@@ -239,18 +239,12 @@ fn a_save_and_a_rerun_run_at_once_whatever_the_session_does() {
     }
 }
 
-/// What a normal test of A, of a save that was detected before `operation`, does to that, and what
-/// that does to one that runs.
+/// What a normal test of A does to `operation` while that runs, and what that does to one that runs.
 fn order(bench: &Runs, operation: Operation, on: &str) -> Vec<String> {
     let mut log = Vec::new();
-    let detected_at = Instant::now();
     bench.operate(operation, on);
     let active = bench.runs.next();
-    let task = task_id(CONTEST, "A");
-    let test = (bench.generation).samples_request(&task, Runs::source("A"), false, detected_at);
-    let command = RunWorkerCommand::Run(test.clone());
-    bench.runs.sender().send(command).unwrap();
-    bench.runs.settle();
+    let test = bench.request("A");
     log.push(format!("cancelled: {}", active.is_cancelled()));
     if !active.is_cancelled() {
         active.finish();

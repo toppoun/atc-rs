@@ -170,7 +170,6 @@ fn source_message_between_preflights_preserves_editor_routing_and_exact_edit_sta
                     if problem == 0 { "A" } else { "B" },
                     Language::Python,
                 ),
-                detected_at: std::time::Instant::now(),
             })
             .unwrap();
             handle_messages_with_destination(&mut app, &rx, &run_tx, Some(&destination)).unwrap();
@@ -230,7 +229,6 @@ fn background_tick_waits_for_all_delivered_terminal_events_not_only_q() {
         problem: 1,
         path: destination.join("B.py"),
         name: crate::source_name::SourceName::primary_fixture("B", Language::Python),
-        detected_at: std::time::Instant::now(),
     })
     .unwrap();
     for event in [
@@ -395,7 +393,6 @@ fn source_removal_invalidates_old_runs_preserves_edits_and_allows_recreation() {
         problem: 0,
         path: destination.join("A.py"),
         name: crate::source_name::SourceName::primary_fixture("A", Language::Python),
-        detected_at: std::time::Instant::now(),
     })
     .unwrap();
     handle_messages_with_destination(&mut app, &rx, &run_tx, Some(&destination)).unwrap();
@@ -483,7 +480,6 @@ fn source_notifications_clear_finished_input_results_only_for_the_changed_proble
                 problem: 0,
                 path,
                 name: crate::source_name::SourceName::primary_fixture("A", Language::Python),
-                detected_at: std::time::Instant::now(),
             }
         };
         tx.send(message).unwrap();

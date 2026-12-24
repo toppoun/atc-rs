@@ -3314,7 +3314,6 @@ fn handle_view_messages(
                 problem,
                 path,
                 name,
-                detected_at,
             }) => {
                 let previous_problem = app.selected_problem();
                 if let Some(source) = SourceState::new(path, name)
@@ -3322,9 +3321,7 @@ fn handle_view_messages(
                 {
                     sync_user_inputs_on_problem_entry(app, previous_problem, current_destination);
                     changed = true;
-                    if let Some(request) = app.queue_run_at(problem, detected_at) {
-                        send_run_request(run_tx, request)?;
-                    }
+                    queue_problem_run(app, problem, run_tx)?;
                 }
             }
 
@@ -10636,7 +10633,6 @@ mod tests {
                 problem: 0,
                 path: PathBuf::from("old-session").join("A.cpp"),
                 name: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),
-                detected_at: std::time::Instant::now(),
             })
             .unwrap();
         assert!(handle_messages(&mut old_app, &old_rx, &run_tx).unwrap());
@@ -10751,7 +10747,6 @@ mod tests {
                 problem: 0,
                 path: PathBuf::from("old-session-still-live").join("A.cpp"),
                 name: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),
-                detected_at: std::time::Instant::now(),
             })
             .unwrap();
         assert!(handle_messages(&mut old_app, &old_rx, &run_tx).unwrap());
@@ -10789,7 +10784,6 @@ mod tests {
                 problem: 0,
                 path: PathBuf::from("old-session-after-repair-failure").join("A.cpp"),
                 name: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),
-                detected_at: std::time::Instant::now(),
             })
             .unwrap();
         assert!(handle_messages(&mut old_app, &old_rx, &run_tx).unwrap());
@@ -11755,14 +11749,12 @@ mod tests {
             problem: 1,
             path: PathBuf::from("B.cpp"),
             name: name("B.cpp"),
-            detected_at: std::time::Instant::now(),
         })
         .unwrap();
         tx.send(Message::SourceChanged {
             problem: 1,
             path: PathBuf::from("B.2.cpp"),
             name: name("B.2.cpp"),
-            detected_at: std::time::Instant::now(),
         })
         .unwrap();
         assert!(handle_messages(&mut app, &rx, &run_tx).unwrap());
@@ -11783,7 +11775,6 @@ mod tests {
             problem: 1,
             path: PathBuf::from("B.cpp"),
             name: name("B.retry.cpp"),
-            detected_at: std::time::Instant::now(),
         })
         .unwrap();
         // Removing a non-selected source retires its request and keeps the selection.
@@ -11823,7 +11814,6 @@ mod tests {
             problem: 1,
             path: PathBuf::from("B.retry.py"),
             name: name("B.retry.py"),
-            detected_at: std::time::Instant::now(),
         })
         .unwrap();
         assert!(handle_messages(&mut app, &rx, &run_tx).unwrap());
@@ -11892,7 +11882,6 @@ mod tests {
                 problem: 0,
                 path: PathBuf::from("old-session").join("A.py"),
                 name: crate::source_name::SourceName::primary_fixture("A", Language::Python),
-                detected_at: std::time::Instant::now(),
             })
             .unwrap();
 
@@ -12209,21 +12198,18 @@ mod tests {
             problem: 0,
             path: PathBuf::from("A.cpp"),
             name: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),
-            detected_at: std::time::Instant::now(),
         })
         .unwrap();
         tx.send(Message::SourceChanged {
             problem: 1,
             path: PathBuf::from("B.cpp"),
             name: crate::source_name::SourceName::primary_fixture("B", Language::Cpp),
-            detected_at: std::time::Instant::now(),
         })
         .unwrap();
         tx.send(Message::SourceChanged {
             problem: 1,
             path: PathBuf::from("B.py"),
             name: crate::source_name::SourceName::primary_fixture("B", Language::Python),
-            detected_at: std::time::Instant::now(),
         })
         .unwrap();
 
@@ -12252,7 +12238,6 @@ mod tests {
                 problem: 0,
                 path: PathBuf::from("A.cpp"),
                 name: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),
-                detected_at: std::time::Instant::now(),
             })
             .unwrap();
         }
@@ -12262,7 +12247,6 @@ mod tests {
             problem: 0,
             path: PathBuf::from("A.py"),
             name: crate::source_name::SourceName::primary_fixture("A", Language::Python),
-            detected_at: std::time::Instant::now(),
         })
         .unwrap();
 
@@ -12548,7 +12532,6 @@ mod tests {
             problem: 1,
             path: PathBuf::from("B.py"),
             name: crate::source_name::SourceName::primary_fixture("B", Language::Python),
-            detected_at: std::time::Instant::now(),
         })
         .unwrap();
 
@@ -12629,7 +12612,6 @@ mod tests {
             problem: 0,
             path: source,
             name: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),
-            detected_at: std::time::Instant::now(),
         })
         .unwrap();
         assert!(handle_messages(&mut app, &rx, &run_tx).unwrap());
@@ -12693,7 +12675,6 @@ mod tests {
             problem: 0,
             path: PathBuf::from("A.cpp"),
             name: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),
-            detected_at: std::time::Instant::now(),
         })
         .unwrap();
         tx.send(Message::RunStarted {
@@ -12705,7 +12686,6 @@ mod tests {
             problem: 0,
             path: PathBuf::from("A.py"),
             name: crate::source_name::SourceName::primary_fixture("A", Language::Python),
-            detected_at: std::time::Instant::now(),
         })
         .unwrap();
         tx.send(Message::RunEvent {
@@ -14116,7 +14096,6 @@ mod tests {
                 problem: 1,
                 path: destination.join("B.py"),
                 name: crate::source_name::SourceName::primary_fixture("B", Language::Python),
-                detected_at: std::time::Instant::now(),
             })
             .unwrap();
         assert!(
@@ -17758,7 +17737,6 @@ mod tests {
                 problem: 0,
                 path: PathBuf::from("A.cpp"),
                 name: crate::source_name::SourceName::primary_fixture("A", Language::Cpp),
-                detected_at: std::time::Instant::now(),
             })
             .unwrap();
         assert!(handle_messages(&mut app, &message_rx, &run_tx).unwrap());
@@ -17785,7 +17763,6 @@ mod tests {
                 problem: 0,
                 path: PathBuf::from("A.py"),
                 name: crate::source_name::SourceName::primary_fixture("A", Language::Python),
-                detected_at: std::time::Instant::now(),
             })
             .unwrap();
         assert!(handle_messages(&mut app, &message_rx, &run_tx).unwrap());
@@ -17843,7 +17820,6 @@ mod tests {
                                 "A",
                                 Language::Cpp,
                             ),
-                            detected_at: std::time::Instant::now(),
                         })
                         .unwrap();
                     assert!(handle_messages(&mut app, &message_rx, &run_tx).unwrap());

@@ -198,7 +198,6 @@ mod tests {
         let source = crate::source_name::SourceName::primary_fixture("A", language);
         RunRequest {
             source_lifetime: Default::default(),
-            issued_at: std::time::Instant::now(),
             target: RunScope::fixture().target("abc123_a"),
             run_id: 17,
             debug: false,
@@ -470,7 +469,6 @@ mod tests {
         let sender = worker.sender();
         let x = RunRequest {
             source_lifetime: Default::default(),
-            issued_at: std::time::Instant::now(),
             target: RunScope::fixture().target("abc123_b"),
             run_id: 1,
             source: crate::source_name::SourceName::primary_fixture("B", Language::Python),

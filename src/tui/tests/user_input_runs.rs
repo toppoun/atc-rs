@@ -722,7 +722,6 @@ fn source_revision_clears_all_results_preserves_editor_and_only_queues_samples()
         problem: 0,
         path,
         name: crate::source_name::SourceName::primary_fixture("A", Language::Python),
-        detected_at: std::time::Instant::now(),
     })
     .unwrap();
     handle_messages_with_destination(&mut app, &rx, &run_tx, Some(&destination)).unwrap();
@@ -1278,7 +1277,6 @@ fn source_a_b_run_b_restore_a_delayed_notification_never_retains_b_result() {
             problem: 0,
             path,
             name: crate::source_name::SourceName::primary_fixture("A", Language::Python),
-            detected_at: std::time::Instant::now(),
         }],
     );
     assert!(last(&app, 7).is_none());
@@ -1329,7 +1327,6 @@ fn source_notification_during_execution_rejects_old_worker_messages() {
         problem: 0,
         path: destination.join("A.py"),
         name: crate::source_name::SourceName::primary_fixture("A", Language::Python),
-        detected_at: std::time::Instant::now(),
     }];
     batch.extend(messages);
     let queued = deliver(&mut app, &destination, batch);
@@ -1366,7 +1363,6 @@ fn opening_current_source_keeps_result_but_notification_clears_it_and_only_runs_
             problem: 0,
             path: path.clone(),
             name: crate::source_name::SourceName::primary_fixture("A", Language::Python),
-            detected_at: std::time::Instant::now(),
         }],
     );
     assert!(last(&app, 7).is_none());
@@ -1395,7 +1391,6 @@ fn source_notification_for_missing_file_clears_result_and_never_resurrects_it() 
             problem: 0,
             path: destination.join("A.py"),
             name: crate::source_name::SourceName::primary_fixture("A", Language::Python),
-            detected_at: std::time::Instant::now(),
         }],
     );
     assert!(matches!(
