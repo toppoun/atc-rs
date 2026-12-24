@@ -13,6 +13,7 @@ use crate::language::Language;
 use crate::model::Contest;
 use crate::safe_file::WatchedFileStamp;
 use crate::source_name::SourceName;
+use crate::tui::debugged_source::DebuggedSource;
 use crate::tui::message::WorkspaceSavePermit;
 use crate::tui::message::{Message, RunGeneration, RunResults, RunTarget, RunWorkerCommand};
 use crate::watcher::{
@@ -296,10 +297,13 @@ impl WorkspaceWatcher {
         root: &Path,
         config: RunnerConfig,
         worker: Arc<RunWorker>,
+        debugged: DebuggedSource,
         slot: &WorkspaceWatchSlot,
     ) -> io::Result<Self> {
         let lifetime = slot.reserve()?;
-        Self::start_with(root, config, worker, lifetime, |_| {})
+        Self::start_with(root, config, worker, lifetime, move |index| {
+            index.debugged = debugged;
+        })
     }
 
     pub(super) fn ensure_available(slot: &WorkspaceWatchSlot) -> io::Result<()> {
@@ -641,6 +645,8 @@ struct WatchIndex {
     root_identity: PhysicalDirectoryIdentity,
     config: RunnerConfig,
     worker: Arc<RunWorker>,
+    /// Told every change of a source that can be read, whatever becomes of its test.
+    debugged: DebuggedSource,
     file_watcher: WorkspaceFileWatcher,
     stop: Arc<AtomicBool>,
     status: Arc<Mutex<WatchStatus>>,
@@ -898,6 +904,7 @@ impl WatchIndex {
             next_token: 0,
             verifier: None,
             sample_version: 0,
+            debugged: DebuggedSource::default(),
             wake: None,
             waking: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
@@ -1595,6 +1602,14 @@ impl WatchIndex {
                 return Ok(());
             }
         };
+        let different = match (&stamp, &source.stamp) {
+            (Some(found), Some(known)) => !found.same_write_as(known),
+            (None, None) => false,
+            _ => true,
+        };
+        if notified || different {
+            (self.debugged).changed(source.target.scope.contest_id(), &source.name);
+        }
         // FSEvents can repeat creation/data flags on a chmod. A ctime-only change with
         // the same fingerprint and mtime is not evidence of a save. Keep the baseline
         // so repeated notifications for that metadata state are ignored too.
@@ -2942,9 +2957,14 @@ mod tests {
 
     fn start(root: &Path, config: RunnerConfig) -> (Arc<RunWorker>, WorkspaceWatcher) {
         let worker = Arc::new(RunWorker::start_workspace().unwrap());
-        let watcher =
-            WorkspaceWatcher::start(root, config, worker.clone(), &WorkspaceWatchSlot::default())
-                .unwrap();
+        let watcher = WorkspaceWatcher::start(
+            root,
+            config,
+            worker.clone(),
+            DebuggedSource::default(),
+            &WorkspaceWatchSlot::default(),
+        )
+        .unwrap();
         watcher.wait_initialized_for_test().unwrap();
         (worker, watcher)
     }
@@ -6278,6 +6298,69 @@ mod tests {
             assert!(Instant::now() < deadline, "{id} check did not finish");
             thread::sleep(Duration::from_millis(2));
             index.advance_admissions().unwrap();
+        }
+    }
+
+    /// Nobody shows the contests here. Neither a sample check that is not over, nor one that fails,
+    /// nor a save that has to wait, nor a write that has no test keeps the mark back.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_change_of_the_debugged_source_is_marked_whatever_becomes_of_its_test() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        config(root, "");
+        fixture(root, "abc480", true);
+        fixture(root, "abc481", true);
+        break_samples(root, "abc481", BrokenSample::InvalidUtf8);
+        let gate = Arc::new(CheckGate::default());
+        let mut index = gated_index(root, &gate);
+        let debugged = index.debugged.clone();
+        let name = SourceName::primary_fixture("A", Language::Python);
+        for (id, accepted) in [("abc480", 3), ("abc481", 0)] {
+            let path = root.join(id).join("A.py");
+            let other = root.join(if id == "abc480" { "abc481" } else { "abc480" });
+            debugged.want(Some((id, &name)));
+
+            gate.hold(id);
+            for content in ["print(1)\n", "print(2)\n"] {
+                index.immediate_remaining = 0;
+                fs::write(&path, content).unwrap();
+                notify_unsettled(&mut index, &path);
+                assert!(debugged.take_changed(), "{id}");
+            }
+            assert_eq!(waiting(&index), 2);
+            // The same content is written again, or another save is noticed late.
+            notify_unsettled(&mut index, &path);
+            assert!(debugged.take_changed(), "{id}");
+            gate.release(id);
+            index.settle_admissions();
+            assert_eq!(index.status.lock().unwrap().accepted, accepted);
+
+            // Nothing notifies of this one. A pass finds it, once.
+            fs::write(&path, "print('found')\n").unwrap();
+            for is_new in [true, false] {
+                periodic_pass(&mut index);
+                assert_eq!(debugged.take_changed(), is_new, "{id}");
+            }
+            fs::remove_file(&path).unwrap();
+            for _ in 0..2 {
+                notify_unsettled(&mut index, &path);
+                assert!(debugged.take_changed(), "{id}");
+            }
+            periodic_pass(&mut index);
+            assert!(!debugged.take_changed());
+
+            // Other sources, and one that this Watch does not look at.
+            fs::write(root.join(id).join("A.2.py"), "print(3)\n").unwrap();
+            for source in [other.join("A.py"), root.join(id).join("A.cpp")] {
+                fs::write(&source, "other\n").unwrap();
+                notify(&mut index, &source);
+                fs::remove_file(&source).unwrap();
+                notify(&mut index, &source);
+            }
+            periodic_pass(&mut index);
+            assert!(!debugged.take_changed(), "{id}");
+            index.status.lock().unwrap().accepted = 0;
         }
     }
 

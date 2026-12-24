@@ -11,6 +11,7 @@ mod debug_keys;
 mod debug_output;
 mod debug_tabs;
 pub(crate) mod debug_view;
+pub(crate) mod debugged_source;
 #[cfg(debug_assertions)]
 pub(crate) mod demo;
 mod detail;

@@ -248,7 +248,7 @@ mod tests {
         hub.holds().registered(&generation);
         let start = Instant::now();
         let target = stand_in::target(generation.scope(), "D", "D.cpp", 2);
-        hub.start(target, start).unwrap();
+        hub.start(target).unwrap();
         hub.poll(start);
         hub.request_exit();
         let session = world.last();

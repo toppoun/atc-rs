@@ -176,9 +176,7 @@ impl DebugInput<'_> {
     /// not.
     pub(super) fn start(&mut self, app: &mut WatchApp) {
         let started = match self.selected(app) {
-            Ok(target) => {
-                (self.hub.borrow_mut().start(target, self.now)).map_err(|ended| ended.to_string())
-            }
+            Ok(target) => (self.hub.borrow_mut().start(target)).map_err(|ended| ended.to_string()),
             Err(reason) => Err(reason.to_owned()),
         };
         match started {

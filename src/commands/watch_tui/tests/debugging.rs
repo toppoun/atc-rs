@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::commands::controlled_runs::ControlledRuns;
-use crate::debugger::{EndKind, Event, Reclaim};
+use crate::debugger::{EndKind, Event, Reclaim, SourceContent};
 use crate::source_name::SourceName;
 use crate::tui::debug_hub::stand_in::{self, StandIn, StandInSession};
 use crate::tui::message::RunScope;
@@ -93,9 +93,7 @@ impl Bench {
         let scope = session.run_generation.scope();
         let target = stand_in::target(scope, "A", "A.py", 1);
         let started = self.world.started();
-        (self.runs.debug.borrow_mut())
-            .start(target, Instant::now())
-            .unwrap();
+        (self.runs.debug.borrow_mut()).start(target).unwrap();
         self.poll();
         assert_eq!(self.world.started(), started + 1);
         self.assert_state(&format!("running {}/A.py#1", scope.contest_id()));
@@ -371,6 +369,75 @@ fn debugging_goes_on_while_another_contest_is_shown_and_reloaded() {
     bench.finish();
 }
 
+/// From the files on the disk to what is told, for both kinds of Watch. What a source contains is
+/// what the stand-in says; the watchers only say when to look.
+#[test]
+fn saves_and_removals_reach_the_debugging_in_both_watches() {
+    for cross_contest in [false, true] {
+        let mut bench = Bench::new(cross_contest);
+        let session = bench.open(OTHER);
+        assert_eq!(session.workspace_watched, cross_contest);
+        let scope = session.run_generation.scope().clone();
+        let debugged = bench.debug(&session);
+        debugged.publish("1");
+        let file = bench.root.path().join(OTHER).join("A.py");
+        let known = stand_in::path(OTHER, "A.py");
+        let mut count = 0;
+        let mut write = |bench: &Bench, content: Option<&str>| {
+            count += 1;
+            if let Some(content) = content {
+                bench.world.write(known.clone(), content);
+                std::fs::write(&file, format!("pass # {count}\n")).unwrap();
+            } else {
+                bench.world.set(known.clone(), SourceContent::Missing);
+                std::fs::remove_file(&file).unwrap();
+            }
+        };
+        let told = |bench: &Bench, state: &str| {
+            SavedViewTerminal::wait(state, || {
+                bench.poll();
+                (bench.runs.debug.borrow().describe() == state).then_some(())
+            });
+        };
+        let (same, outdated) = ("running abc481/A.py#1", "running abc481/A.py#1!");
+        for (content, state) in [
+            (Some("2"), outdated),
+            (Some("1"), same),
+            (None, outdated),
+            (Some("1"), same),
+        ] {
+            write(&bench, content);
+            told(&bench, state);
+            // The watcher of a normal Watch leaves the tests to its view.
+            if cross_contest && content.is_some() {
+                bench.runs_one(&scope);
+            }
+        }
+        if !cross_contest {
+            bench.runs.return_home(session).unwrap();
+            debugged.complete(EndKind::EndedByCaller);
+            bench.poll();
+            bench.finish();
+            continue;
+        }
+
+        // Nobody looks at it now.
+        let session = bench.switch(session, RELOADED);
+        for (content, state) in [("2", outdated), ("1", same), ("3", outdated)] {
+            write(&bench, Some(content));
+            told(&bench, state);
+            bench.runs_one(&scope);
+        }
+        debugged.complete(EndKind::Finished);
+        told(&bench, "result abc481/A.py#1!: Finished");
+        write(&bench, Some("1"));
+        told(&bench, "result abc481/A.py#1: Finished");
+        bench.runs_one(&scope);
+        bench.runs.return_home(session).unwrap();
+        bench.finish();
+    }
+}
+
 #[test]
 fn a_contest_that_disappears_ends_its_debugging_with_the_reason() {
     let mut bench = Bench::new(true);
@@ -396,7 +463,7 @@ fn an_input_that_waits_comes_before_the_next_step() {
     let session = bench.open(OTHER);
     let target = stand_in::target(session.run_generation.scope(), "A", "A.py", 1);
     let debug = Rc::clone(&bench.runs.debug);
-    debug.borrow_mut().start(target, Instant::now()).unwrap();
+    debug.borrow_mut().start(target).unwrap();
     poll_debug(&debug, &VecDeque::from([test_key_press('j')]));
     assert_eq!(bench.world.started(), 0);
     poll_debug(&debug, &VecDeque::new());
@@ -493,7 +560,7 @@ fn what_may_still_run_is_explained_in_the_terminal_after_the_end() {
         let generation = RunGeneration::new(OTHER);
         hub.holds().registered(&generation);
         let target = stand_in::target(generation.scope(), "A", "A.cpp", 1);
-        hub.start(target, Instant::now()).unwrap();
+        hub.start(target).unwrap();
         hub.poll(Instant::now());
         let reclaim = if is_left {
             Reclaim::Unconfirmed {

@@ -5208,6 +5208,38 @@ mod tests {
     }
 
     #[test]
+    fn a_save_of_the_shown_problem_keeps_an_edited_user_input() {
+        for persisted in [true, false] {
+            let mut app = WatchApp::new_with_session_data(
+                &contest(1),
+                vec![2],
+                vec![None],
+                vec![loaded_user_inputs(&[(7, "stdin")])],
+            )
+            .unwrap();
+            assert!(app.source_changed(0, PathBuf::from("A.cpp"), Language::Cpp));
+            if persisted {
+                app.case_selection =
+                    Some(CaseSelection::UserInput(UserInputSelection::Persisted(7)));
+                assert!(app.begin_selected_user_input_edit().unwrap());
+            } else {
+                assert!(app.begin_new_user_input().unwrap());
+            }
+            assert!(app.edit_user_input_insert("typed "));
+            let selected = app.case_selection();
+            let typed = app.selected_user_input_edit().unwrap().buffer().to_owned();
+            assert!(typed.contains("typed "));
+            for source in ["A.cpp", "A.py"] {
+                let language = SourceName::fixture(&["A"], source).language();
+                assert!(app.source_changed(0, PathBuf::from(source), language));
+                assert!(app.queue_run(0).is_some());
+                assert_case_selection(&app, selected);
+                assert_eq!(app.selected_user_input_edit().unwrap().buffer(), typed);
+            }
+        }
+    }
+
+    #[test]
     fn a_source_that_is_removed_and_written_again_keeps_the_selected_case() {
         let mut app = WatchApp::new(&contest(1), vec![3]).unwrap();
         let path = PathBuf::from("A.cpp");

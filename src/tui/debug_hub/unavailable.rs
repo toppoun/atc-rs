@@ -6,6 +6,7 @@ use std::num::NonZeroUsize;
 use std::time::Instant;
 
 use crate::source_name::SourceName;
+use crate::tui::debugged_source::DebuggedSource;
 use crate::tui::message::DebugHolds;
 
 /// What to debug: nothing.
@@ -51,6 +52,10 @@ impl DebugHub {
         self.holds.clone()
     }
 
+    pub(crate) fn debugged_source(&self) -> DebuggedSource {
+        DebuggedSource::default()
+    }
+
     pub(crate) fn is_active(&self) -> bool {
         false
     }
@@ -63,20 +68,11 @@ impl DebugHub {
         None
     }
 
-    pub(crate) fn start(&mut self, target: Target, _now: Instant) -> Result<(), GenerationEnded> {
+    pub(crate) fn start(&mut self, target: Target) -> Result<(), GenerationEnded> {
         match target {}
     }
 
     pub(crate) fn dismiss(&mut self) {}
-
-    pub(crate) fn source_changed(
-        &mut self,
-        _contest_id: &str,
-        _task_id: &str,
-        _source: &SourceName,
-        _now: Instant,
-    ) {
-    }
 
     pub(crate) fn leave_all(&mut self) {}
 

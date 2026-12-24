@@ -19,7 +19,7 @@ use super::app::{
     SidePaneMode, StressPhase, StressSetupState, UserInputEditTarget, UserInputSelection, WatchApp,
 };
 use super::debug_tabs;
-use super::debug_view::{self, DebugView, Tone};
+use super::debug_view::{self, MARK_TONE, TitleForm, Tone};
 use super::detail::{
     DetailDocument, DetailFoldAnimationFrame, DetailSectionClip, DetailSectionKind,
 };
@@ -1206,7 +1206,7 @@ pub(super) fn render_frontend_with_pointer(
     ];
     // Between the corners.
     let title_width = usize::from(area.width.saturating_sub(2));
-    let title = title_line(title_spans, app.debug_view(), title_width);
+    let title = title_line(title_spans, app, title_width);
 
     let outer = Block::default().title(title).borders(Borders::ALL);
 
@@ -1530,21 +1530,26 @@ pub(super) fn render_frontend_with_pointer(
     render_info
 }
 
-/// The top line: `spans`, and what is debugged. A narrow line loses the end of `spans` first and all
-/// of it at last, so that what is debugged always stays.
-fn title_line(mut spans: Vec<Span<'static>>, debug: &DebugView, width: usize) -> Line<'static> {
-    let debugging = |short| {
+/// The top line: `spans`, and what is debugged. A narrow line loses the end of `spans` first, then
+/// all of it, then what is told about the source, and names at last, so that the state of what is
+/// debugged always stays.
+fn title_line(mut spans: Vec<Span<'static>>, app: &WatchApp, width: usize) -> Line<'static> {
+    let debugging = |form| {
         let mut spans = Vec::new();
-        for part in debug.title(short) {
+        for part in app.debug_view().title(app, form) {
             if !spans.is_empty() {
                 spans.push(Span::raw(TITLE_SEPARATOR));
             }
             spans.push(Span::styled(part.text, tone_style(part.tone)));
+            if let Some(mark) = part.mark {
+                spans.push(Span::raw(" "));
+                spans.push(Span::styled(mark, tone_style(MARK_TONE)));
+            }
         }
         spans
     };
     let width_of = |spans: &[Span<'static>]| spans.iter().map(Span::width).sum::<usize>();
-    let full = debugging(false);
+    let full = debugging(TitleForm::Full);
     if full.is_empty() {
         spans.push(Span::raw(" "));
         return Line::from(spans);
@@ -1558,10 +1563,14 @@ fn title_line(mut spans: Vec<Span<'static>>, debug: &DebugView, width: usize) ->
         spans.extend(full);
         spans
     } else {
-        let full_fits = width_of(&full) + 2 <= width;
-        let debugging = if full_fits { full } else { debugging(true) };
+        let forms = [full, debugging(TitleForm::Unmarked)];
         let mut line = vec![Span::raw(" ")];
-        line.extend(debugging);
+        line.extend(
+            forms
+                .into_iter()
+                .find(|spans| width_of(spans) + 2 <= width)
+                .unwrap_or_else(|| debugging(TitleForm::Short)),
+        );
         line
     };
     if width_of(&line) >= width {
@@ -1575,6 +1584,7 @@ fn title_line(mut spans: Vec<Span<'static>>, debug: &DebugView, width: usize) ->
 pub(super) fn tone_style(tone: Tone) -> Style {
     match tone {
         Tone::Active => Style::default().fg(Color::Yellow),
+        Tone::Debugging => Style::default().fg(Color::Cyan),
         Tone::Failed => Style::default().fg(Color::Red),
         Tone::Plain => Style::default(),
         Tone::Faint => Style::default().fg(Color::DarkGray),

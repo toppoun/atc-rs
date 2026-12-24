@@ -64,16 +64,22 @@ fn debug_flags(flags: &[String]) -> (Vec<String>, Vec<String>) {
     (kept, removed)
 }
 
-/// Builds the source into the session. A failed or cancelled build leaves files only in the
-/// session directory, which the caller removes. The compiler runs in the contest directory and
-/// gets every path in the form for tools, which the debug information keeps.
+/// Builds the source, whose content has the hash `source_sha256`, into the session. A failed or
+/// cancelled build leaves files only in the session directory, which the caller removes. The
+/// compiler runs in the contest directory and gets every path in the form for tools, which the
+/// debug information keeps.
 pub(super) fn build(
     runner: &RunnerConfig,
     tools: &ToolPaths,
+    source_sha256: &str,
     directory: &SessionDir,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<String>, DebuggerError> {
-    let failed = |message: String, output: String| Err(DebuggerError::Build { message, output });
+    let failed = |message: String, output: String| DebuggerError::Build {
+        message,
+        output,
+        source_sha256: source_sha256.into(),
+    };
     let (flags, removed) = debug_flags(&runner.cpp_flags);
     let temp = directory.root.create_child(TEMP)?;
     let program = for_tools(directory.program.path())?.join(PROGRAM);
@@ -91,31 +97,36 @@ pub(super) fn build(
         &tools.contest_directory,
     )
     .map_err(|error| match DebuggerError::from(error) {
-        DebuggerError::Io { message, .. } => DebuggerError::Build {
-            message: format!(
+        DebuggerError::Io { message, .. } => failed(
+            format!(
                 "the compiler {:?} could not be run: {message}",
                 runner.cpp_compiler
             ),
-            output: String::new(),
-        },
+            String::new(),
+        ),
         error => error,
     })?;
     match result.outcome {
         ExecutionOutcome::Exited(status) if status.success() => {}
         ExecutionOutcome::Exited(_) => {
-            return failed(NOT_COMPILED.into(), result.stderr);
+            return Err(failed(NOT_COMPILED.into(), result.stderr));
         }
         ExecutionOutcome::TimedOut => {
-            return failed(
+            return Err(failed(
                 format!(
                     "compiling took longer than runner.compile_timeout_seconds ({})",
                     runner.compile_timeout_seconds
                 ),
                 result.stderr,
-            );
+            ));
         }
     }
-    check_debug_information(&program, &result.stderr)?;
+    if !program_has_debug_information(&program) {
+        return Err(failed(
+            "the compiler produced no debug information; check runner.cpp_flags".into(),
+            result.stderr,
+        ));
+    }
     // Windows does not remove a directory that is open.
     drop(temp);
     directory.root.remove_child(TEMP)?;
@@ -136,42 +147,29 @@ pub(super) fn build(
 /// On macOS the compiler driver collects the debug information in `main.dSYM`. Some flags
 /// (for example from a response file) leave it empty without an error.
 #[cfg(target_os = "macos")]
-fn check_debug_information(program: &Path, output: &str) -> Result<(), DebuggerError> {
+fn program_has_debug_information(program: &Path) -> bool {
     let symbols = program
         .with_extension("dSYM")
         .join("Contents/Resources/DWARF")
         .join(PROGRAM);
     let section = b"__debug_info";
-    let found = std::fs::read(symbols).is_ok_and(|contents| {
+    std::fs::read(symbols).is_ok_and(|contents| {
         contents
             .windows(section.len())
             .any(|window| window == section)
-    });
-    if found {
-        return Ok(());
-    }
-    Err(DebuggerError::Build {
-        message: "the compiler produced no debug information; check runner.cpp_flags".into(),
-        output: output.to_owned(),
     })
 }
 
 /// On Windows the debug information is in the program itself, in the section `.debug_info`. Some
 /// flags (for example from a response file) leave it out without an error.
 #[cfg(windows)]
-fn check_debug_information(program: &Path, output: &str) -> Result<(), DebuggerError> {
-    if std::fs::read(program).is_ok_and(|image| has_debug_information(&image)) {
-        return Ok(());
-    }
-    Err(DebuggerError::Build {
-        message: "the compiler produced no debug information; check runner.cpp_flags".into(),
-        output: output.to_owned(),
-    })
+fn program_has_debug_information(program: &Path) -> bool {
+    std::fs::read(program).is_ok_and(|image| has_debug_information(&image))
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
-fn check_debug_information(_program: &Path, _output: &str) -> Result<(), DebuggerError> {
-    Ok(())
+fn program_has_debug_information(_program: &Path) -> bool {
+    true
 }
 
 /// A directory of the session as the compiler is to get it.
@@ -357,7 +355,7 @@ mod tests {
     mod build_on_windows {
         use super::super::*;
         use crate::debugger::prepare::tests::{contest_named, request};
-        use crate::debugger::prepare::{materialize, resolve, tool_paths};
+        use crate::debugger::prepare::{materialize, resolve, sha256, tool_paths};
         use crate::debugger::store::Store;
         use crate::debugger::types::{SessionId, StartRequest};
         use std::fs;
@@ -365,6 +363,18 @@ mod tests {
         /// The build, and the session directory that it made, or `None` without a compiler.
         fn build(
             flags: &[&str],
+        ) -> Option<(
+            tempfile::TempDir,
+            SessionDir,
+            Result<Vec<String>, DebuggerError>,
+        )> {
+            build_while(flags, |_| {})
+        }
+
+        /// The same with `during`, which gets the source, again and again during the build.
+        fn build_while(
+            flags: &[&str],
+            during: impl Fn(&Path),
         ) -> Option<(
             tempfile::TempDir,
             SessionDir,
@@ -388,8 +398,11 @@ mod tests {
                 .extend(flags.iter().copied().map(String::from));
             let resolved = resolve(&request).unwrap();
             let tools = tool_paths(&resolved).unwrap();
-            let built = materialize(&request, &resolved, &tools, &directory, &|| false)
-                .map(|prepared| prepared.notes);
+            let built = materialize(&request, &resolved, &tools, &directory, &|| {
+                during(&resolved.source);
+                false
+            })
+            .map(|prepared| prepared.notes);
             Some((temp, directory, built))
         }
 
@@ -421,6 +434,42 @@ mod tests {
                 "{error}"
             );
             assert!(directory.program.contains("main.exe").unwrap());
+        }
+
+        /// So that a front end can compare a later save with it.
+        #[test]
+        fn a_failed_build_tells_the_content_that_it_was_for() {
+            let before = {
+                let temp = tempfile::tempdir().unwrap();
+                sha256(&contest_named(temp.path(), "abc 123").join("A.cpp")).unwrap()
+            };
+            type During = fn(&Path);
+            let cases: [(&[&str], During, &str); 3] = [
+                (&["-Dmain="], |_| {}, NOT_COMPILED),
+                (
+                    &[],
+                    |source| fs::write(source, "int main() { return 1; }\n").unwrap(),
+                    "the source changed while it was compiled; run the command again",
+                ),
+                // Either the compiler does not find it, or the look after it.
+                (&[], |source| drop(fs::remove_file(source)), ""),
+            ];
+            for (flags, during, expected) in cases {
+                let Some((_temp, _, built)) = build_while(flags, during) else {
+                    return;
+                };
+                let error = built.unwrap_err();
+                let DebuggerError::Build {
+                    message,
+                    source_sha256,
+                    ..
+                } = &error
+                else {
+                    panic!("{error}");
+                };
+                assert!(message.starts_with(expected), "{error}");
+                assert_eq!(**source_sha256, *before, "{error}");
+            }
         }
     }
 
@@ -527,8 +576,10 @@ mod tests {
             };
             fs::write(fixture.destination.join("A.cpp"), "int main() { x; }\n").unwrap();
             let error = fixture.build(&fixture.request(&[]), &|| false).unwrap_err();
-            assert!(matches!(&error, DebuggerError::Build { output, .. }
-                if output.contains("A.cpp")));
+            assert!(
+                matches!(&error, DebuggerError::Build { output, source_sha256, .. }
+                if output.contains("A.cpp") && source_sha256.len() == 64)
+            );
             assert!(!fixture.program().exists());
 
             let Some(fixture) = Fixture::new() else {

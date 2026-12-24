@@ -648,6 +648,8 @@ pub(crate) enum DebuggerError {
     Build {
         message: String,
         output: String,
+        /// Of the source right before the compiler got it.
+        source_sha256: Box<str>,
     },
     Cancelled,
     /// A file or directory could not be used. Only what tells the error is kept, so that the
@@ -670,10 +672,12 @@ impl fmt::Display for DebuggerError {
             | Self::Environment(message)
             | Self::Busy(message) => formatter.write_str(message),
             Self::Editor(error) => error.fmt(formatter),
-            Self::Build { message, output } if output.trim().is_empty() => {
-                formatter.write_str(message)
-            }
-            Self::Build { message, output } => {
+            Self::Build {
+                message, output, ..
+            } if output.trim().is_empty() => formatter.write_str(message),
+            Self::Build {
+                message, output, ..
+            } => {
                 write!(formatter, "{message}\n{}", output.trim_end())
             }
             Self::Cancelled => formatter.write_str("cancelled before the debugger started"),

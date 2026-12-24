@@ -6,6 +6,7 @@ use crate::auth::{AuthSnapshot, SessionAuth};
 use crate::config::{Config, RunnerConfig};
 use crate::error::AppError;
 use crate::model::{Contest, Problem};
+use crate::source_name::SourceName;
 use crate::workspace::{self, TestsHealth};
 use crate::workspace_registry::store::{RegistryApply, RegistryLoad, RegistryStore};
 use crate::workspace_registry::{
@@ -32,6 +33,7 @@ use super::watch_worker::RunWorker;
 use super::workspace_watch::{WatchSlotRef, WorkspaceWatcher};
 use crate::tui::app::{PersistedUserInputState, UserInputState};
 use crate::tui::debug_hub::DebugHub;
+use crate::tui::debugged_source::DebuggedSource;
 use crate::tui::detail_analysis::DetailAnalysisWorker;
 use crate::tui::message::{Message, RunGeneration, RunResults};
 use crate::ui::Reporter;
@@ -338,9 +340,11 @@ impl Drop for WatcherThread {
 fn start_watcher(
     destination: &Path,
     contest: &Contest,
+    debugged: DebuggedSource,
     tx: mpsc::Sender<Message>,
 ) -> io::Result<WatcherThread> {
     let sources = ContestSources::new(destination, contest);
+    let contest_id = contest.contest_id.clone();
 
     let file_watcher = watcher::FileWatcher::new(destination)?;
 
@@ -366,7 +370,8 @@ fn start_watcher(
                         }
                     };
 
-                    if !send_source_changes(paths, &sources, &tx) {
+                    let changed = |name: &_| debugged.changed(&contest_id, name);
+                    if !send_source_changes(paths, &sources, changed, &tx) {
                         return;
                     }
                 }
@@ -393,9 +398,11 @@ fn run_watcher_guarded(panic_tx: mpsc::Sender<Message>, run: impl FnOnce()) -> i
     Err(error)
 }
 
+/// Tells `changed` every source of `paths` right away, whatever becomes of its test.
 fn send_source_changes(
     paths: Vec<watcher::DetectedPath>,
     sources: &ContestSources,
+    changed: impl Fn(&SourceName),
     tx: &mpsc::Sender<Message>,
 ) -> bool {
     for watcher::DetectedPath { path, detected_at } in paths {
@@ -404,6 +411,7 @@ fn send_source_changes(
         let Some((problem, name)) = sources.classify(&path) else {
             continue;
         };
+        changed(&name);
 
         // notify rename events contain both old and new paths. Resolve each source path
         // against the post-debounce filesystem state, including missing paths. A path that
@@ -607,6 +615,7 @@ impl WorkspaceRuns {
                 root,
                 config.clone(),
                 self.worker()?.clone(),
+                self.debug.borrow().debugged_source(),
                 &self.slot,
             )?);
             self.saves_from.set(0);
@@ -2500,6 +2509,7 @@ impl ContestSession {
                 Some(start_watcher(
                     &input.destination,
                     &input.contest,
+                    runs.debug.borrow().debugged_source(),
                     message_tx.clone(),
                 )?),
                 None,
@@ -7905,8 +7915,13 @@ mod tests {
         let input = PreparedWatchInput::load(&old_destination, Some("abc123")).unwrap();
 
         let (message_tx, message_rx) = mpsc::channel();
-        let watcher_thread =
-            start_watcher(&input.destination, &input.contest, message_tx.clone()).unwrap();
+        let watcher_thread = start_watcher(
+            &input.destination,
+            &input.contest,
+            DebuggedSource::default(),
+            message_tx.clone(),
+        )
+        .unwrap();
         let (started_tx, started_rx) = mpsc::channel();
         let (published_tx, published_rx) = mpsc::channel();
         let attempt_messages = message_tx.clone();
@@ -8070,6 +8085,7 @@ mod tests {
         assert!(send_source_changes(
             detected(vec![helper, nested, b_cpp.clone(), a_py.clone()]),
             &watched_sources,
+            |_| {},
             &tx,
         ));
 
@@ -8103,6 +8119,7 @@ mod tests {
         assert!(send_source_changes(
             detected(vec![source.clone()]),
             &watched_sources,
+            |_| {},
             &tx,
         ));
 
@@ -8137,7 +8154,7 @@ mod tests {
             watcher::DetectedPath { path, detected_at }
         });
         let (tx, rx) = mpsc::channel();
-        assert!(send_source_changes(changed.into(), &sources, &tx));
+        assert!(send_source_changes(changed.into(), &sources, |_| {}, &tx));
         let times: Vec<_> = rx
             .try_iter()
             .map(|message| match message {
@@ -8220,7 +8237,7 @@ mod tests {
         ]);
         let (tx, rx) = mpsc::channel();
 
-        assert!(send_source_changes(detected(paths), &sources, &tx));
+        assert!(send_source_changes(detected(paths), &sources, |_| {}, &tx));
 
         assert_eq!(
             source_messages(&rx),
@@ -8264,7 +8281,7 @@ mod tests {
         let linked = paths.len() == 2;
         let (tx, rx) = mpsc::channel();
 
-        assert!(send_source_changes(detected(paths), &sources, &tx));
+        assert!(send_source_changes(detected(paths), &sources, |_| {}, &tx));
 
         let mut expected = vec![(!ignores_case, 0, "A.2_GEN.py".to_owned())];
         if linked {
@@ -8289,7 +8306,7 @@ mod tests {
                 .unwrap()
             {
                 let (tx, rx) = mpsc::channel();
-                assert!(send_source_changes(paths, sources, &tx));
+                assert!(send_source_changes(paths, sources, |_| {}, &tx));
                 seen.extend(source_messages(&rx));
             }
         }
@@ -8397,7 +8414,7 @@ mod tests {
                 "rename={rename}: {paths:?}"
             );
             let (tx, rx) = mpsc::channel();
-            assert!(send_source_changes(paths, &watched, &tx));
+            assert!(send_source_changes(paths, &watched, |_| {}, &tx));
             assert!(matches!(rx.try_recv().unwrap(),
                 Message::SourceRemoved { problem: 0, path, name }
                 if path == source && name.language() == crate::language::Language::Python));
@@ -8408,7 +8425,7 @@ mod tests {
                 .next_batch_timeout_with_cancel(Duration::from_secs(3), &|| false)
                 .unwrap()
                 .expect("a real recreation notification");
-            assert!(send_source_changes(paths, &watched, &tx));
+            assert!(send_source_changes(paths, &watched, |_| {}, &tx));
             assert!(matches!(rx.try_recv().unwrap(),
                 Message::SourceChanged { problem: 0, path, name, .. }
                 if path == source && name.language() == crate::language::Language::Python));

@@ -6,7 +6,7 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use super::app::{DetailTab, ProblemState, RunPhase, WatchApp};
-use super::debug_view::DebugDetail;
+use super::debug_view::{DebugDetail, MARK_TONE};
 use super::view::{case_verdict, compact_elapsed_label, fit_styled_row, tone_style};
 
 /// The details keep at least this many rows, as long as something above them can be left out.
@@ -215,12 +215,9 @@ fn state(
         detail.state.clone().into_owned(),
         tone_style(detail.tone),
     )];
-    if detail.unverified {
+    if let Some(mark) = detail.mark {
         spans.push(Span::raw(" "));
-        spans.push(Span::styled(
-            "(source not checked)",
-            Style::default().fg(Color::Yellow),
-        ));
+        spans.push(Span::styled(mark, tone_style(MARK_TONE)));
     }
     let number = app.selected_test_case().map_or(0, |index| index + 1);
     let sample = format!("sample {number} / {}{GAP}", problem.sample_cases);

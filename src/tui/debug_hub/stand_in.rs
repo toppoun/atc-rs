@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
-use super::{DebugHub, DebugService, DebugSession, Outcome, Target};
+use super::{DebugHub, DebugService, DebugSession, Outcome, SourceState, Target};
 use crate::config::RunnerConfig;
 use crate::debugger::{
     Completion, DebugCase, DebugTarget, DebuggerError, EndKind, EndReason, Event,
@@ -348,8 +348,8 @@ impl StandInSession {
 }
 
 impl DebugHub {
-    /// What is debugged, what comes next, or what is left, in words. A `?` stands behind a source
-    /// that could not be compared.
+    /// What is debugged, what comes next, or what is left, in words. A `!` stands behind a source
+    /// that is not that of the program any more, and a `?` behind one that could not be compared.
     pub(crate) fn describe(&self) -> String {
         let name = |subject: &super::Subject| {
             format!(
@@ -357,7 +357,11 @@ impl DebugHub {
                 subject.target.run.scope.contest_id(),
                 subject.target.source().file_name(),
                 subject.target.sample(),
-                if subject.unverified { "?" } else { "" }
+                match subject.source {
+                    SourceState::Current => "",
+                    SourceState::Outdated => "!",
+                    SourceState::Unverified => "?",
+                }
             )
         };
         match (&self.session, &self.next, &self.result) {

@@ -9,7 +9,6 @@ impl Bench {
     /// The program of A runs.
     fn started() -> Self {
         let mut bench = Self::running();
-        bench.last().publish("1");
         for event in [
             Event::Claimed,
             Event::Launching { generation: FIRST },
@@ -20,7 +19,7 @@ impl Bench {
         ] {
             bench.last().add(event);
         }
-        bench.poll();
+        bench.settle();
         assert_eq!(bench.state(), "running A.cpp#1");
         bench
     }
@@ -175,19 +174,33 @@ fn what_needs_the_end_of_a_stopped_session_asks_for_it_once() {
     }
 }
 
+/// It is what it was, and what was saved meanwhile is told, noticed or not.
 #[test]
 fn a_restart_in_the_editor_after_a_stop_is_debugged_again() {
-    for kind in [EndKind::Finished, EndKind::StoppedInEditor] {
+    let kinds = [EndKind::Finished, EndKind::StoppedInEditor];
+    for (kind, found) in kinds
+        .into_iter()
+        .flat_map(|kind| Found::ALL.map(|it| (kind, it)))
+    {
         let mut bench = Bench::stopped();
         bench.last().add(Event::Expired { generation: FIRST });
         bench.poll();
+        assert_eq!(bench.state(), "stopped A.cpp#1");
+        bench.finds("A", found);
+        if kind == EndKind::Finished {
+            bench.saved("A");
+        }
+        bench.settle();
         assert_eq!(bench.state(), "stopped A.cpp#1");
         bench.last().add(Event::Launching { generation: SECOND });
         bench.poll();
         assert_eq!(bench.state(), "running A.cpp#1");
         let run = |hub: &DebugHub| hub.current().unwrap().followed.unwrap().run().unwrap();
         assert_eq!(run(&bench.hub).generation, SECOND);
-        // It is what it was, also compared with the source of its program.
+        bench.settle();
+        let state = format!("running A.cpp#1{}", found.mark());
+        assert_eq!(bench.state(), state);
+        bench.finds("A", Found::Same);
         bench.saved("A");
         bench.settle();
         assert_eq!(bench.state(), "running A.cpp#1");

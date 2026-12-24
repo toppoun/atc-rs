@@ -45,10 +45,11 @@ impl Runs {
         }
     }
 
-    /// A is debugged. Its baseline is `1`.
+    /// A is debugged. It was built from `1`.
     fn running() -> Self {
         let mut bench = Self::new();
         bench.start("A1");
+        bench.world.last().publish("1");
         bench.settle();
         bench
     }
@@ -56,7 +57,7 @@ impl Runs {
     #[track_caller]
     fn start(&mut self, name: &str) {
         let target = Bench::target_in(&self.generation, name);
-        self.hub.start(target, self.now).unwrap();
+        self.hub.start(target).unwrap();
         self.poll();
     }
 
@@ -91,14 +92,13 @@ impl Runs {
         request
     }
 
-    /// The Watch noticed a save: it asks for the normal test, which runs at once, and tells the hub.
+    /// The Watch noticed a save: it marks the source, and asks for the normal test, which runs at
+    /// once.
     #[track_caller]
     fn noticed(&mut self, problem: &str) {
+        (self.hub.debugged_source()).changed(CONTEST, &Self::source(problem));
         let request = self.request(problem);
         self.runs_only(&request);
-        let source = Self::source(problem);
-        let task = task_id(CONTEST, problem);
-        self.hub.source_changed(CONTEST, &task, &source, self.now);
         self.poll();
     }
 
@@ -169,7 +169,6 @@ const SESSIONS: [RunsColumn; 7] = [
     ("running A.cpp#1", || {
         let mut bench = Runs::running();
         let generation = ExecutionGeneration::FIRST;
-        bench.world.last().publish("1");
         for event in [
             Event::Claimed,
             Event::Launching { generation },
@@ -182,7 +181,6 @@ const SESSIONS: [RunsColumn; 7] = [
     }),
     ("reclaiming A.cpp#1", || {
         let mut bench = Runs::running();
-        bench.world.last().publish("1");
         bench.world.last().reclaim();
         bench.poll();
         bench
@@ -200,7 +198,6 @@ const SESSIONS: [RunsColumn; 7] = [
     }),
     ("stopped A.cpp#1", || {
         let mut bench = Runs::running();
-        bench.world.last().publish("1");
         bench.world.last().add(Event::StoppedInEditor);
         bench.poll();
         bench
@@ -298,9 +295,8 @@ fn stress_and_user_inputs_are_ordered_and_cancelled_as_without_debugging() {
 
 /// The finding L-1 of the plan of B1.
 #[test]
-fn saves_of_the_same_content_go_on_debugging() {
+fn saves_of_the_same_content_are_not_told() {
     let mut bench = Runs::running();
-    bench.world.last().publish("1");
     for _ in 0..4 {
         bench.save("A", "1");
         bench.settle();
@@ -314,67 +310,64 @@ fn saves_of_the_same_content_go_on_debugging() {
 
 /// The finding M-1: the save before the start is noticed after it.
 #[test]
-fn a_late_notice_of_a_save_before_the_start_goes_on_debugging() {
-    let mut bench = Runs::new();
-    bench.write("A", "2");
-    bench.start("A1");
-    bench.settle();
-    bench.noticed("A");
-    bench.settle();
-    bench.save("A", "2");
-    bench.world.last().publish("2");
-    bench.settle();
-    bench.assert_state("running A.cpp#1");
-    bench.complete(EndKind::Finished);
-    bench.stop();
-}
-
-/// The finding R-1: two saves, of which the second changes the content, come as one notice.
-#[test]
-fn a_notice_for_saves_before_and_after_a_request_never_loses_the_changed_one() {
-    for read_before_the_change in [true, false] {
-        let mut bench = Runs::running();
-        bench.start("B1");
-        if read_before_the_change {
-            bench.settle();
+fn a_late_notice_of_a_save_before_the_start_is_not_told() {
+    for noticed_before_the_build_is_over in [true, false] {
+        let mut bench = Runs::new();
+        bench.write("A", "2");
+        bench.start("A1");
+        if noticed_before_the_build_is_over {
+            bench.noticed("A");
         }
-        bench.save("B", "2");
+        bench.world.last().publish("2");
         bench.settle();
-        let state = if read_before_the_change {
-            "ending A.cpp#1"
-        } else {
-            "ending A.cpp#1 then B.cpp#1"
-        };
-        bench.assert_state(state);
-        bench.complete(EndKind::EndedByCaller);
+        bench.noticed("A");
+        bench.settle();
+        bench.assert_state("running A.cpp#1");
+        bench.complete(EndKind::Finished);
         bench.stop();
     }
 }
 
-/// The finding R-2: the session ends while the source of the next target is compared.
+/// The finding R-1: two saves, of which the second changes the content, come as one notice. The next
+/// target is debugged with what is there when it starts.
 #[test]
-fn a_change_after_a_request_is_never_debugged_as_the_requested_content() {
+fn a_save_of_the_next_target_runs_its_test_and_does_not_end_it() {
+    let mut bench = Runs::running();
+    bench.start("B1");
+    bench.save("B", "2");
+    bench.settle();
+    bench.assert_state("ending A.cpp#1 then B.cpp#1");
+    bench.complete(EndKind::EndedByCaller);
+    bench.assert_state("running B.cpp#1");
+    bench.world.last().publish("2");
+    bench.settle();
+    bench.assert_state("running B.cpp#1");
+    bench.complete(EndKind::Finished);
+    bench.stop();
+}
+
+/// The finding R-2: the source changes while the next target waits, or after it began.
+#[test]
+fn a_change_after_a_request_is_never_debugged_untold() {
     for noticed_before_the_end in [true, false] {
-        let mut bench = Runs::running();
-        bench.start("A1");
-        bench.settle();
-        bench.write("A", "2");
-        if noticed_before_the_end {
-            bench.noticed("A");
-        }
-        bench.complete(EndKind::EndedByCaller);
-        if noticed_before_the_end {
-            bench.assert_state("waiting A.cpp#1");
-            bench.settle();
-        } else {
-            bench.assert_state("running A.cpp#1");
-            bench.noticed("A");
-            bench.settle();
-            bench.assert_state("ending A.cpp#1");
+        for (built, state) in [("1", "running A.cpp#1!"), ("2", "running A.cpp#1")] {
+            let mut bench = Runs::running();
+            bench.start("A1");
+            bench.write("A", "2");
+            if noticed_before_the_end {
+                bench.noticed("A");
+            }
             bench.complete(EndKind::EndedByCaller);
+            bench.assert_state("running A.cpp#1");
+            if !noticed_before_the_end {
+                bench.noticed("A");
+            }
+            bench.world.last().publish(built);
+            bench.settle();
+            bench.assert_state(state);
+            bench.complete(EndKind::Finished);
+            bench.stop();
         }
-        bench.assert_state("nothing");
-        bench.stop();
     }
 }
 

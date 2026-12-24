@@ -177,16 +177,21 @@ pub(super) fn materialize(
         .create_file(SessionDir::INPUT, resolved.input.as_bytes())?;
     check_source(&request.target, &resolved.contest_directory)?;
     let source_sha256 = sha256(&resolved.source)?;
-    let notes = program(request, tools, directory, is_cancelled)?;
-    if sha256(&resolved.source)? != source_sha256 {
-        return Err(DebuggerError::Build {
-            message: "the source changed while it was compiled; run the command again".into(),
-            output: String::new(),
-        });
-    }
-    Ok(Prepared {
-        notes,
-        source_sha256,
+    let notes = program(request, tools, &source_sha256, directory, is_cancelled)?;
+    let failed = match sha256(&resolved.source) {
+        Ok(found) if found == source_sha256 => {
+            return Ok(Prepared {
+                notes,
+                source_sha256,
+            });
+        }
+        Ok(_) => "the source changed while it was compiled; run the command again".into(),
+        Err(error) => DebuggerError::from(error).to_string(),
+    };
+    Err(DebuggerError::Build {
+        message: failed,
+        output: String::new(),
+        source_sha256: source_sha256.into(),
     })
 }
 
@@ -248,11 +253,18 @@ fn sha256(source: &Path) -> io::Result<String> {
 fn program(
     request: &StartRequest,
     tools: &ToolPaths,
+    source_sha256: &str,
     directory: &SessionDir,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<String>, DebuggerError> {
     match request.target.source.language() {
-        Language::Cpp => cpp::build(&request.runner, tools, directory, is_cancelled),
+        Language::Cpp => cpp::build(
+            &request.runner,
+            tools,
+            source_sha256,
+            directory,
+            is_cancelled,
+        ),
         // `adapter::select` already refused the request.
         Language::Python => Err(DebuggerError::Unsupported(
             "Python sources cannot be debugged yet".into(),

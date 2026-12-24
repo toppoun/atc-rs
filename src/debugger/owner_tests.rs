@@ -2533,6 +2533,7 @@ fn a_failed_preparation_removes_what_it_made_or_says_what_is_left() {
     let build = DebuggerError::Build {
         message: "the program could not be built".into(),
         output: "A.cpp:1: error".into(),
+        source_sha256: "0".repeat(64).into(),
     };
     for busy in [false, true] {
         let (to_test, at_test) = mpsc::channel();

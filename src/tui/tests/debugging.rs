@@ -11,6 +11,7 @@ use crate::tui::debug_keys::{DebugInput, HeldKeys};
 use crate::tui::message::TestEvent;
 
 mod details;
+mod saves;
 mod tabs;
 
 /// Long enough between two presses of a key.
@@ -153,6 +154,26 @@ impl Watch {
     fn write(&self, source: &str, content: &str) {
         self.world
             .write(self.destination.path().join(source), content);
+    }
+
+    /// The watcher notices that `source` may have changed.
+    fn saved(&self, source: &str) {
+        let name = SourceName::fixture(&["A", "B", "C", "D", "E"], source);
+        (self.hub.borrow().debugged_source()).changed(CONTEST, &name);
+    }
+
+    /// `content` is saved, and there is time to look at it.
+    fn save(&mut self, source: &str, content: &str) {
+        self.write(source, content);
+        self.saved(source);
+        self.settle();
+    }
+
+    fn settle(&mut self) {
+        for _ in 0..4 {
+            self.now += Duration::from_millis(100);
+            self.turn();
+        }
     }
 
     /// The same in a Cross-Contest Watch.

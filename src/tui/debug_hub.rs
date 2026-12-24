@@ -15,7 +15,7 @@
 //!         start            end asked for           completed
 //! nothing ─────▶ running ───────────────▶ ending ───────────▶ nothing, maybe with a result
 //!                   ▲                       │ with a next target
-//!                   └───────────────────────┴──▶ waits for a comparison of its source, if any
+//!                   └───────────────────────┘
 //! ```
 //!
 //! What the user certainly stopped in the editor is ending as well, though nobody asked for the end:
@@ -29,8 +29,10 @@
 //! A request to debug always starts anew, from the build, whatever is debugged and whatever is in
 //! the source.
 //!
-//! Whether to go on after a save is decided by the content of the source alone, never by the time
-//! or the order of the notices: a notice of a save from before the start can come after it.
+//! A save ends nothing. It only decides what is told about the source: whether it still is what the
+//! program was made from. That is told from the content alone, never from the time or the order of
+//! the notices, because a notice of a save from before the start can come after it. Until the
+//! source was read again, what was told before stays. Nothing ever waits for that.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -41,10 +43,12 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
+use super::debugged_source::DebuggedSource;
 use super::message::{DebugHolds, RunScope, RunTarget};
 use crate::debugger::{
-    self, Completion, DebugCase, EndKind, Event, ExecutionGeneration, OutputChunk, PrepareStep,
-    Reclaim, SessionHandle, SessionSnapshot, SourceContent, StartRequest, Stream,
+    self, Completion, DebugCase, DebuggerError, EndKind, EndReason, Event, ExecutionGeneration,
+    OutputChunk, PrepareStep, Reclaim, SessionHandle, SessionSnapshot, SourceContent, StartRequest,
+    Stream,
 };
 use crate::source_name::SourceName;
 
@@ -65,7 +69,8 @@ const EVENTS_PER_POLL: usize = 32;
 /// save that is half written, and a file that is gone only while it is replaced.
 const SETTLE_GAP: Duration = Duration::from_millis(100);
 
-/// When a source that does not settle counts as unreadable, from the first request to look at it.
+/// When a source that does not settle counts as unreadable, from the last reason to look at it. A
+/// save right before that gets the whole time again.
 const SETTLE_LIMIT: Duration = Duration::from_secs(5);
 
 /// What the hub needs of the debugger. Tests have their own.
@@ -174,31 +179,36 @@ impl Target {
             .contest_directory
             .join(self.source().file_name())
     }
+}
 
-    fn is_source(&self, contest_id: &str, task_id: &str, source: &SourceName) -> bool {
-        self.contest_id() == contest_id
-            && self.task_id() == task_id
-            && self.source().file_name() == source.file_name()
-    }
+/// What the last look at a source told.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SourceState {
+    /// It is what the program was made from, or there is no program to compare it with.
+    #[default]
+    Current,
+    /// It is something else, or it is not there any more.
+    Outdated,
+    /// Nobody knows what is in it.
+    Unverified,
 }
 
 /// A target with what is known about its source. It stays together from the request to the result.
 #[derive(Debug, Clone)]
 struct Subject {
     target: Target,
-    /// The SHA-256 of the source that a save is compared with: the first content that settled after
-    /// the request, or what the program was built from if that was known earlier.
-    baseline: Option<String>,
-    /// The last look at the source after a save did not tell what is in it.
-    unverified: bool,
+    /// The SHA-256 of the source that the program was made from, or could not be. Unknown before the
+    /// end of the build, and then nothing is told about the source.
+    built_from: Option<String>,
+    source: SourceState,
 }
 
 impl Subject {
     fn new(target: Target) -> Self {
         Self {
             target,
-            baseline: None,
-            unverified: false,
+            built_from: None,
+            source: SourceState::default(),
         }
     }
 }
@@ -269,6 +279,16 @@ struct DebugResult {
     outcome: Outcome,
 }
 
+impl DebugResult {
+    /// Its source is not compared with anything: the contest may be another one there by now.
+    fn generation_ended(target: Target) -> Self {
+        Self {
+            subject: Subject::new(target),
+            outcome: Outcome::GenerationEnded,
+        }
+    }
+}
+
 enum Outcome {
     /// The session keeps the input, the expected output, and the output of its runs.
     Ended {
@@ -283,8 +303,7 @@ enum Outcome {
 /// What a request without another target is about, for whoever shows it.
 pub(crate) struct Current<'a> {
     pub(crate) target: &'a Target,
-    /// The last look at its source after a save did not tell what is in it.
-    pub(crate) unverified: bool,
+    pub(crate) source: SourceState,
     pub(crate) state: CurrentState<'a>,
     /// Its session, if there is or was one. That of an earlier target never comes with this one.
     pub(crate) followed: Option<&'a Followed>,
@@ -307,19 +326,9 @@ struct ReclaimWarning {
     detail: String,
 }
 
-/// Why a source is looked at. A later one takes the place of an earlier one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Cause {
-    /// It is to be debugged: only the baseline is wanted.
-    Request,
-    /// It may have been saved or removed.
-    Save,
-}
-
 /// The one look at a source that is in progress. It belongs to what [`DebugHub::compared`] returns.
 struct Check {
     source: PathBuf,
-    cause: Cause,
     deadline: Instant,
     /// The last answer, with the time it was seen.
     last: Option<(SourceContent, Instant)>,
@@ -329,27 +338,6 @@ struct Read {
     answer: Receiver<SourceContent>,
     /// It began after everything that the check has to see.
     wanted: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Verdict {
-    Same,
-    Changed,
-    Missing,
-    Unknown,
-}
-
-/// Whether a comparison ends what it was made for: the debug session, the next target, or the
-/// result that is shown. A normal test is due after every save in any case.
-///
-/// This is the only place that knows it. To let a save without a change end the session as well,
-/// the answer for `Same` is not enough: a notice of a save from before the start can come after it,
-/// and must not end what was just started. The content does not tell the two apart.
-fn ends_debugging(verdict: Verdict) -> bool {
-    match verdict {
-        Verdict::Same | Verdict::Unknown => false,
-        Verdict::Changed | Verdict::Missing => true,
-    }
 }
 
 /// The contest of the target was reloaded, closed, or moved away since the view was made.
@@ -366,6 +354,8 @@ pub(crate) struct DebugHub {
     service: Box<dyn DebugService>,
     /// Only asked which generations of runs have not ended. Nothing is held.
     holds: DebugHolds,
+    /// Shared with the watcher.
+    saves: DebuggedSource,
     session: Option<Active>,
     /// What starts when the session, which is ending then, is over.
     next: Option<Subject>,
@@ -390,6 +380,7 @@ impl DebugHub {
         Self {
             service,
             holds: DebugHolds::default(),
+            saves: DebuggedSource::default(),
             session: None,
             next: None,
             result: None,
@@ -403,6 +394,11 @@ impl DebugHub {
     /// For the run workers of the same runtime.
     pub(crate) fn holds(&self) -> DebugHolds {
         self.holds.clone()
+    }
+
+    /// For the watcher of the same runtime. A mark there has its effect with the next `poll`.
+    pub(crate) fn debugged_source(&self) -> DebuggedSource {
+        self.saves.clone()
     }
 
     /// Whether there is a session whose end has to be waited for before atc ends.
@@ -437,7 +433,7 @@ impl DebugHub {
         };
         Some(Current {
             target: &subject.target,
-            unverified: subject.unverified,
+            source: subject.source,
             state,
             followed,
         })
@@ -464,7 +460,7 @@ impl DebugHub {
 
     /// Debugs `target` from the build on, after the end of what is debugged now, also if that is the
     /// same. It takes the place of everything before it, so of several requests the last one counts.
-    pub(crate) fn start(&mut self, target: Target, now: Instant) -> Result<(), GenerationEnded> {
+    pub(crate) fn start(&mut self, target: Target) -> Result<(), GenerationEnded> {
         if !self.holds.is_registered(&target.run.scope) {
             return Err(GenerationEnded);
         }
@@ -472,32 +468,12 @@ impl DebugHub {
         self.drop_check();
         self.result = None;
         self.next = Some(Subject::new(target));
-        self.look(Cause::Request, now);
         Ok(())
     }
 
     /// Ends what is debugged, and forgets the next target and the result. The warnings stay.
     pub(crate) fn dismiss(&mut self) {
         self.leave(|_| true);
-    }
-
-    /// `source` of a problem may have been saved or removed. Call it after the notices of one save
-    /// were taken together: what is written after the call is seen only with the next one.
-    // The Watch does not tell its saves yet (C2 of DBG4).
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn source_changed(
-        &mut self,
-        contest_id: &str,
-        task_id: &str,
-        source: &SourceName,
-        now: Instant,
-    ) {
-        if self
-            .compared()
-            .is_some_and(|subject| subject.target.is_source(contest_id, task_id, source))
-        {
-            self.look(Cause::Save, now);
-        }
     }
 
     /// Every generation of runs is about to end: Workspace Home. Only asks for the end.
@@ -513,10 +489,7 @@ impl DebugHub {
 
     fn leave(&mut self, ends: impl Fn(&RunScope) -> bool) {
         let ends = |subject: &Subject| ends(&subject.target.run.scope);
-        if self.next.as_ref().is_some_and(&ends) {
-            self.next = None;
-            self.drop_check();
-        }
+        self.next.take_if(|next| ends(next));
         if (self.session.as_ref()).is_some_and(|active| ends(&active.subject)) {
             self.end(None);
         }
@@ -530,9 +503,7 @@ impl DebugHub {
 
     /// atc ends. Call [`Self::poll`] until [`Self::is_active`] is false.
     pub(crate) fn request_exit(&mut self) {
-        if self.next.take().is_some() {
-            self.drop_check();
-        }
+        self.next = None;
         self.end(None);
     }
 
@@ -552,19 +523,32 @@ impl DebugHub {
     /// turn was looked at, and not while input that was read is still waiting.
     pub(crate) fn poll(&mut self, now: Instant) {
         self.notice_ended_generations();
-        // Before the comparison: what already happened to the session decides what a request means.
         for _ in 0..EVENTS_PER_POLL {
             let Some(event) =
                 (self.session.as_ref()).and_then(|it| it.followed.session.next_event())
             else {
                 break;
             };
-            self.apply(event);
+            self.apply(event, now);
         }
-        if let Some((cause, content)) = self.advance_check(now) {
-            self.compare(cause, content);
+        // Taken before the source is read, so a save after that comes with the next mark. One that is
+        // too early to be compared is not missed: the end of the build and each run look as well.
+        if self.saves.take_changed() {
+            self.look(now);
+        }
+        if let Some(content) = self.advance_check(now) {
+            self.compare(content);
         }
         self.begin_next();
+        self.want_saves();
+    }
+
+    /// Asks the watcher for the saves of what is debugged or left.
+    fn want_saves(&self) {
+        let subject = (self.session.as_ref().map(|active| &active.subject))
+            .or(self.result.as_ref().map(|result| &result.subject));
+        let target = subject.map(|subject| &subject.target);
+        (self.saves).want(target.map(|target| (target.contest_id(), target.source())));
     }
 
     /// The session while it is not ending.
@@ -574,15 +558,14 @@ impl DebugHub {
             .filter(|active| active.ending.is_none())
     }
 
-    /// What a save of its source is compared with. An ending session is not: nothing depends on it.
+    /// What its source is compared with. Not an ending session, which nobody sees, and not the next
+    /// target, which takes what is there when it starts.
     fn compared(&mut self) -> Option<&mut Subject> {
-        if let Some(next) = &mut self.next {
-            return Some(next);
-        }
-        match &mut self.session {
+        let subject = match &mut self.session {
             Some(active) => active.ending.is_none().then_some(&mut active.subject),
             None => self.result.as_mut().map(|result| &mut result.subject),
-        }
+        };
+        subject.filter(|subject| subject.built_from.is_some())
     }
 
     /// Asks the session to end, if there is one, once. `leaves` is its result, unless it is ending
@@ -602,28 +585,17 @@ impl DebugHub {
         }
     }
 
-    /// Once the session is over, starts the next target. A comparison with its baseline comes first;
-    /// a read for the baseline alone goes on with the new session.
+    /// Starts the next target as soon as the session is over. Whether its source is there is a
+    /// matter of the debugger, which says what is wrong.
     fn begin_next(&mut self) {
         if self.session.is_some() {
-            return;
-        }
-        let Some(next) = &self.next else {
-            return;
-        };
-        let registered = self.holds.is_registered(&next.target.run.scope);
-        if registered && next.baseline.is_some() && self.check.is_some() {
             return;
         }
         let Some(subject) = self.next.take() else {
             return;
         };
-        if !registered {
-            self.drop_check();
-            self.result = Some(DebugResult {
-                subject,
-                outcome: Outcome::GenerationEnded,
-            });
+        if !self.holds.is_registered(&subject.target.run.scope) {
+            self.result = Some(DebugResult::generation_ended(subject.target));
             return;
         }
         match self.service.start(subject.target.request.clone()) {
@@ -654,24 +626,20 @@ impl DebugHub {
     /// it was, or its worker ended.
     fn notice_ended_generations(&mut self) {
         let ended = |subject: &Subject| !self.holds.is_registered(&subject.target.run.scope);
-        let left = |subject: Subject| DebugResult {
-            subject,
-            outcome: Outcome::GenerationEnded,
-        };
-        if let Some(subject) = self.next.take_if(|next| ended(next)) {
-            self.drop_check();
+        let left = DebugResult::generation_ended;
+        if let Some(next) = self.next.take_if(|next| ended(next)) {
             match self.session.as_mut().and_then(|it| it.ending.as_mut()) {
-                Some(ending) => ending.leaves = Some(left(subject)),
-                None => self.result = Some(left(subject)),
+                Some(ending) => ending.leaves = Some(left(next.target)),
+                None => self.result = Some(left(next.target)),
             }
         } else if let Some(active) = self.running().filter(|active| ended(&active.subject)) {
-            let subject = active.subject.clone();
-            self.end(Some(left(subject)));
+            let target = active.subject.target.clone();
+            self.end(Some(left(target)));
         } else if let Some(result) = self.result.take_if(|result| {
             ended(&result.subject) && !matches!(result.outcome, Outcome::GenerationEnded)
         }) {
             self.drop_check();
-            self.result = Some(left(result.subject));
+            self.result = Some(left(result.subject.target));
         }
         // Stopped in the editor: the user could still restart it there. For any other end this asks
         // for nothing.
@@ -682,7 +650,7 @@ impl DebugHub {
         }
     }
 
-    fn apply(&mut self, event: Event) {
+    fn apply(&mut self, event: Event, now: Instant) {
         if let Some(active) = &mut self.session {
             active.snapshot.apply(&event);
             match &event {
@@ -697,10 +665,17 @@ impl DebugHub {
             Event::Preparing(PrepareStep::Building) => {
                 self.warnings.retain(|warning| warning.directory.is_none());
             }
-            Event::Published => self.compare_built(),
+            Event::Published => self.built(now),
             Event::StoppedInEditor => self.stopped_in_editor(),
-            Event::Launching { .. } => self.restarted_in_editor(),
-            Event::Completed(completion) => self.completed(completion),
+            Event::Launching { .. } => {
+                self.restarted_in_editor();
+                // What was saved while it was stopped was not compared.
+                self.look(now);
+            }
+            Event::Completed(completion) => {
+                self.completed(completion);
+                self.look(now);
+            }
             _ => {}
         }
     }
@@ -726,8 +701,10 @@ impl DebugHub {
     }
 
     fn completed(&mut self, completion: Completion) {
+        // What it was compared with may go, or become known only now.
+        self.drop_check();
         let Some(Active {
-            subject,
+            mut subject,
             followed,
             ending,
             ..
@@ -741,6 +718,11 @@ impl DebugHub {
                 detail: detail.clone(),
             });
         }
+        if let EndReason::NotPrepared(DebuggerError::Build { source_sha256, .. }) =
+            &completion.reason
+        {
+            subject.built_from = Some(source_sha256.to_string());
+        }
         let result = match ending {
             Some(ending) => ending.leaves,
             None => is_result(completion.kind).then_some(DebugResult {
@@ -752,55 +734,29 @@ impl DebugHub {
             }),
         };
         if self.next.is_none() {
-            // A comparison goes on with the result. Without one there is nothing to compare with.
-            if result.is_none() {
-                self.drop_check();
-            }
             self.result = result;
         }
     }
 
-    /// The program was built. If that was from another content than the baseline, it is not what the
-    /// user asked for, even when the source is the same again by now.
-    fn compare_built(&mut self) {
-        let Some(active) = self
-            .session
-            .as_mut()
-            .filter(|active| active.ending.is_none())
-        else {
-            return;
-        };
-        let Some(case) = active.followed.case() else {
-            return;
-        };
-        match &active.subject.baseline {
-            None => {
-                active.subject.baseline = Some(case.source_sha256.clone());
-                // The read for the baseline is now a comparison with it.
-                if let Some(check) = &mut self.check {
-                    check.cause = check.cause.max(Cause::Save);
-                }
-            }
-            Some(baseline) if *baseline != case.source_sha256 => self.end(None),
-            Some(_) => {}
+    /// The program was built. From now on its source is compared with what it was built from.
+    fn built(&mut self, now: Instant) {
+        if let Some(active) = &mut self.session {
+            active.subject.built_from =
+                (active.followed.case()).map(|case| case.source_sha256.clone());
         }
+        self.look(now);
     }
 
-    /// Looks at the source of [`Self::compared`]. A look in progress starts over, but does not get
-    /// more time.
-    fn look(&mut self, cause: Cause, now: Instant) {
+    /// Looks at the source of [`Self::compared`], if that is anything. A look in progress starts
+    /// over, with all of its time.
+    fn look(&mut self, now: Instant) {
         let Some(source) = self.compared().map(|subject| subject.target.path()) else {
             return;
-        };
-        let (cause, deadline) = match &self.check {
-            Some(check) => (check.cause.max(cause), check.deadline),
-            None => (cause, now + SETTLE_LIMIT),
         };
         self.drop_check();
         self.check = Some(Check {
             source,
-            cause,
-            deadline,
+            deadline: now + SETTLE_LIMIT,
             last: None,
         });
         self.read_for_check(now);
@@ -831,7 +787,7 @@ impl DebugHub {
     }
 
     /// Returns what is in the source once two reads agree, or the time is over.
-    fn advance_check(&mut self, now: Instant) -> Option<(Cause, SourceContent)> {
+    fn advance_check(&mut self, now: Instant) -> Option<SourceContent> {
         let mut found = None;
         self.reads.retain(|_, read| {
             let content = match read.answer.try_recv() {
@@ -847,7 +803,6 @@ impl DebugHub {
             false
         });
         let check = self.check.as_mut()?;
-        let cause = check.cause;
         if let Some(content) = found {
             if check
                 .last
@@ -855,44 +810,31 @@ impl DebugHub {
                 .is_some_and(|(last, _)| *last == content)
             {
                 self.drop_check();
-                return Some((cause, content));
+                return Some(content);
             }
             check.last = Some((content, now));
         }
         if now >= check.deadline {
             self.drop_check();
             let reason = "the source did not settle in time".to_owned();
-            return Some((cause, SourceContent::Unreadable(reason)));
+            return Some(SourceContent::Unreadable(reason));
         }
         self.read_for_check(now);
         None
     }
 
     /// The end of a check: `content` is what is in the source of [`Self::compared`].
-    fn compare(&mut self, cause: Cause, content: SourceContent) {
-        let Some(subject) = self.compared() else {
-            return;
-        };
-        let verdict = match (content, &subject.baseline) {
-            (SourceContent::Sha256(found), Some(baseline)) if found != *baseline => {
-                Verdict::Changed
-            }
-            (SourceContent::Sha256(found), _) => {
-                subject.baseline = Some(found);
-                Verdict::Same
-            }
-            // The start itself tells what is wrong with the source.
-            _ if cause == Cause::Request => return,
-            (SourceContent::Missing, _) => Verdict::Missing,
-            (SourceContent::Unreadable(_), _) => Verdict::Unknown,
-        };
-        subject.unverified = verdict == Verdict::Unknown;
-        if ends_debugging(verdict) && self.next.take().is_none() {
-            if self.session.is_some() {
-                self.end(None);
-            } else {
-                self.result = None;
-            }
+    fn compare(&mut self, content: SourceContent) {
+        if let Some(subject) = self.compared() {
+            subject.source = match content {
+                SourceContent::Sha256(found)
+                    if subject.built_from.as_deref() == Some(found.as_str()) =>
+                {
+                    SourceState::Current
+                }
+                SourceContent::Sha256(_) | SourceContent::Missing => SourceState::Outdated,
+                SourceContent::Unreadable(_) => SourceState::Unverified,
+            };
         }
     }
 }

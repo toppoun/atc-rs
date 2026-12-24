@@ -148,6 +148,7 @@ fn a_failure_begins_with_its_reason() {
     let build = |message: &str, output: &str| DebuggerError::Build {
         message: message.into(),
         output: output.into(),
+        source_sha256: BUILT.into(),
     };
     let editor = |error| DebuggerError::Editor(error);
     let contest = Path::new("abc400");
@@ -245,6 +246,7 @@ fn the_details_are_drawn_beside_the_samples() {
     watch.last().fail(DebuggerError::Build {
         message: NOT_COMPILED.into(),
         output: output.into(),
+        source_sha256: BUILT.into(),
     });
     watch.turn();
     assert_eq!(
@@ -269,8 +271,7 @@ fn a_save_that_could_not_be_compared_is_told() {
         watch.destination.path().join("D.cpp"),
         crate::debugger::SourceContent::Unreadable("busy".into()),
     );
-    let (task, source) = (task_id(CONTEST, "D"), SourceName::fixture(&["D"], "D.cpp"));
-    (watch.hub.borrow_mut()).source_changed(CONTEST, &task, &source, watch.now);
+    watch.saved("D.cpp");
     for _ in 0..60 {
         watch.later();
     }

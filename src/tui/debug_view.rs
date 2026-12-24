@@ -10,7 +10,7 @@ use super::app::{CaseSelection, DetailMode, ProblemState, WatchApp};
 use super::debug_hub::{DebugHub, Target};
 #[cfg(any(target_os = "macos", windows))]
 use {
-    super::debug_hub::{Current, CurrentState, Followed, RunKey},
+    super::debug_hub::{Current, CurrentState, Followed, RunKey, SourceState},
     crate::debugger::{
         Completion, DebugCase, DebuggerError, EditorUnavailable, EndKind, EndReason, NOT_COMPILED,
         Phase, PrepareStep, SessionSnapshot,
@@ -61,6 +61,12 @@ impl SampleId {
         })
     }
 
+    /// Whether `app` shows its problem, with whatever source and sample.
+    fn is_of_problem(&self, app: &WatchApp) -> bool {
+        self.contest_id == app.contest_id()
+            && (app.current_problem()).is_some_and(|problem| problem.task_id == self.task_id)
+    }
+
     fn is_of(&self, contest_id: &str, problem: &ProblemState) -> bool {
         self.contest_id == contest_id
             && self.task_id == problem.task_id
@@ -73,8 +79,10 @@ impl SampleId {
 #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))] // Nothing has one there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Tone {
-    /// Something goes on.
+    /// Something goes on that will be over soon, or that needs a look.
     Active,
+    /// The program can be debugged now.
+    Debugging,
     Failed,
     Plain,
     /// It needs nobody.
@@ -85,6 +93,21 @@ pub(super) enum Tone {
 pub(super) struct TitlePart {
     pub(super) text: String,
     pub(super) tone: Tone,
+    /// Stands behind the text with [`MARK_TONE`].
+    pub(super) mark: Option<&'static str>,
+}
+
+/// Of what [`DebugDetail::mark`] tells.
+pub(super) const MARK_TONE: Tone = Tone::Active;
+
+/// How much the top line has room for, from the most to the least.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TitleForm {
+    Full,
+    /// Without what is told about the source.
+    Unmarked,
+    /// What is ending has no name either if something follows it.
+    Short,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -104,7 +127,8 @@ struct TargetView {
     tone: Tone,
     /// Only its result is left.
     over: bool,
-    unverified: bool,
+    /// What is wrong with its source.
+    mark: Option<&'static str>,
     #[cfg(any(target_os = "macos", windows))]
     kept: Kept,
 }
@@ -132,7 +156,8 @@ enum Outcome {
 pub(super) struct DebugDetail<'a> {
     pub(super) state: Cow<'static, str>,
     pub(super) tone: Tone,
-    pub(super) unverified: bool,
+    /// The program is not that of the source any more, or atc could not find out.
+    pub(super) mark: Option<&'static str>,
     pub(super) notes: Vec<&'a str>,
     /// Why it ended, if that is not clear from the state.
     pub(super) reason: Option<String>,
@@ -153,7 +178,11 @@ impl DebugView {
                 state,
                 tone,
                 over,
-                unverified: current.unverified,
+                mark: match current.source {
+                    SourceState::Current => None,
+                    SourceState::Outdated => Some("(outdated)"),
+                    SourceState::Unverified => Some("(source not checked)"),
+                },
                 kept: Kept::of(&current),
             }
         });
@@ -207,30 +236,25 @@ impl DebugView {
         self.target == other.target
     }
 
-    /// The parts that the top line gets. Without debugging there are none. In the short form, what
-    /// is ending has no name if something follows it.
-    pub(super) fn title(&self, short: bool) -> Vec<TitlePart> {
+    /// The parts that the top line gets while `app` shows its problem. Without debugging there are
+    /// none. A result is told only beside its own problem: it is over, and nobody waits for it.
+    pub(super) fn title(&self, app: &WatchApp, form: TitleForm) -> Vec<TitlePart> {
         let stopping = self.stopping.as_ref().map(|name| TitlePart {
-            text: if short && self.target.is_some() {
+            text: if form == TitleForm::Short && self.target.is_some() {
                 "Stopping".into()
             } else {
                 format!("Stopping {name}")
             },
             tone: Tone::Faint,
+            mark: None,
         });
-        let target = self.target.as_ref().map(|target| TitlePart {
-            text: format!(
-                "▶ {} {}{}",
-                target.state,
-                target.name,
-                if target.unverified {
-                    " (source not checked)"
-                } else {
-                    ""
-                }
-            ),
-            tone: target.tone,
-        });
+        let target = (self.target.as_ref())
+            .filter(|target| !target.over || target.sample.is_of_problem(app))
+            .map(|target| TitlePart {
+                text: format!("▶ {} {}", target.state, target.name),
+                tone: target.tone,
+                mark: target.mark.filter(|_| form == TitleForm::Full),
+            });
         stopping.into_iter().chain(target).collect()
     }
 }
@@ -271,7 +295,7 @@ impl TargetView {
         DebugDetail {
             state,
             tone: self.tone,
-            unverified: self.unverified,
+            mark: self.mark,
             notes: self.kept.notes.iter().map(|note| &**note).collect(),
             reason,
             compiler_output,
@@ -284,7 +308,9 @@ impl TargetView {
         &self,
         completion: &'a Completion,
     ) -> (Cow<'static, str>, Option<String>, Option<&'a str>) {
-        if let EndReason::NotPrepared(DebuggerError::Build { message, output }) = &completion.reason
+        if let EndReason::NotPrepared(DebuggerError::Build {
+            message, output, ..
+        }) = &completion.reason
         {
             let output = Some(output.trim_end()).filter(|output| !output.is_empty());
             return match message.as_str() {
@@ -320,7 +346,9 @@ fn reason(reason: &EndReason) -> String {
 
 #[cfg(any(target_os = "macos", windows))]
 fn for_the_watch(reason: &str) -> String {
-    reason.replace("run the command again", "press D again")
+    reason
+        .replace("run the command again", "press D again")
+        .replace("start the debugger again", "press D again")
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -389,7 +417,15 @@ pub(super) fn short_name(target: &Target) -> String {
 fn state(state: &CurrentState<'_>) -> (&'static str, Tone, bool) {
     match state {
         CurrentState::Next => ("Next", Tone::Active, false),
-        CurrentState::Running(snapshot) => (running(snapshot), Tone::Active, false),
+        CurrentState::Running(snapshot) => {
+            let word = running(snapshot);
+            let tone = if word == DEBUGGING {
+                Tone::Debugging
+            } else {
+                Tone::Active
+            };
+            (word, tone, false)
+        }
         CurrentState::Ended(completion) => {
             let (word, tone) = ended(completion);
             (word, tone, true)
@@ -398,6 +434,9 @@ fn state(state: &CurrentState<'_>) -> (&'static str, Tone, bool) {
         CurrentState::GenerationEnded => ("Debug ended", Tone::Plain, true),
     }
 }
+
+#[cfg(any(target_os = "macos", windows))]
+const DEBUGGING: &str = "Debugging";
 
 #[cfg(any(target_os = "macos", windows))]
 fn running(snapshot: &SessionSnapshot) -> &'static str {
@@ -409,7 +448,7 @@ fn running(snapshot: &SessionSnapshot) -> &'static str {
         Phase::StartingDebugger => "Starting",
         // The first run. Before a later one, after a Restart in the editor, it stays as it was.
         Phase::Launching(_) if snapshot.run.is_none() => "Starting",
-        Phase::Launching(_) | Phase::Running(_) | Phase::BetweenRuns => "Debugging",
+        Phase::Launching(_) | Phase::Running(_) | Phase::BetweenRuns => DEBUGGING,
         // Not because atc asked for it: then it is no target any more.
         Phase::Ending { .. } | Phase::Reclaiming { .. } | Phase::Completed => "Finishing",
     }
