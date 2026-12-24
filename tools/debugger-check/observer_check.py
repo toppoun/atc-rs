@@ -9,8 +9,9 @@ as `SessionObserver.of` gives them. The observer itself is driven look by look, 
 reading, and a clock of the test, and once in its own thread. S-R runs through `vscode.main` on
 real places, with stand-ins for VS Code, atc, and the observer, as `keep_check.py` does: how it
 ends, what the report holds, and which places stay, also when a failure or Ctrl+C ends a round
-before atc's end was read. Meanwhile every operation on processes is taken away
-(`no_processes.py`). On Windows, the reading is also
+before atc's end was read. In the same way, the windows of vscode.py: that VS Code gets a home
+directory of its own, and that the run stops when a window did not use it (DBG3_DESIGN.md 18.1).
+Meanwhile every operation on processes is taken away (`no_processes.py`). On Windows, the reading is also
 checked on real files: atc can remove a file while the observer reads it, the handle is closed also
 when the reading fails, and none is left open. Also on Windows, and only with `--processes`, real
 processes with the command lines of atc (cmd.exe that waits, no atc) check which of them vscode.py
@@ -32,6 +33,7 @@ import threading
 import time
 import types
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -994,6 +996,187 @@ class StopRightAfterTheLaunch(unittest.TestCase):
                 self.assertIn("kept until the system restarts: " + root, text)
                 self.assertFalse(os.path.exists(os.path.join(root, "S-R rounds.json")))
                 self.assertEqual(len(report["S-R"][0]), 2)
+
+
+class OwnHome(unittest.TestCase):
+    """A-1 (DBG3_DESIGN.md 18.1): VS Code gets a home directory of its own, and a window that did not use
+    it stops the run. The real `Editor` and `main` on real places, with a stand-in for the process of VS
+    Code, which writes to the home directory that it is given, and for its answers."""
+
+    FIRST, NEXT = "a_window_for_a_test", "the_next_window_for_a_test"
+    # What VS Code makes at its very start, and what it adds once a window is open.
+    MADE = '// NOTE: Changing this file requires a restart of VS Code.\n{\n\t// "disable-hardware-acceleration": true\n}'
+    CHANGED = '{\n\t// Allows to disable crash reporting.\n\t"enable-crash-reporter": false,\n\n\t"crash-reporter-id": "x"\n}'
+
+    def setUp(self):
+        import vscode
+        self.vscode = vscode
+        self.addCleanup(no_processes.take_away())
+        self.temporary = tempfile.mkdtemp(prefix="aoh-")
+        self.addCleanup(shutil.rmtree, self.temporary, ignore_errors=True)
+        self.places, self.started, self.installed = [], [], []
+
+    def patch(self, *arguments, **named):
+        patch = mock.patch.object(*arguments, **named)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_the_environment_on_both_systems(self):
+        user = {"Path": "p", "TEMP": "t", "VSCODE_PORTABLE": "x", "VSCODE_EXTENSIONS": "x", "vscode_dev": "1",
+                "MY_VSCODE_": "kept"}
+        kept = {"Path": "p", "TEMP": "t", "MY_VSCODE_": "kept"}
+        for windows, home, before, after in (
+                (True, r"C:\Temp\adc-1\e\home", {"USERPROFILE": r"D:\Users\u", "HOMEDRIVE": "D:", "HOMEPATH": r"\Users\u"},
+                 {"USERPROFILE": r"C:\Temp\adc-1\e\home", "HOMEDRIVE": "C:", "HOMEPATH": r"\Temp\adc-1\e\home"}),
+                (False, "/tmp/adc-1/e/home", {"HOME": "/Users/u"}, {"HOME": "/tmp/adc-1/e/home"})):
+            with self.subTest(windows=windows), mock.patch.object(self.vscode, "WINDOWS", windows):
+                given = {**user, **before}
+                self.assertEqual(self.vscode.with_home(given, home), {**kept, **after})
+                self.assertEqual(given, {**user, **before})
+
+    def run_checks(self, made=True, changed=0.0, shared=True, answers=True, windows=1, arguments=()):
+        """Runs two checks that open `windows` windows each through `vscode.main`. The stand-in for VS Code makes
+        argv.json (`made`), changes it `changed` seconds later or never (None), makes .vscode-shared
+        (`shared`), and answers or not. Returns (exit code, console, report)."""
+        test, vscode = self, self.vscode
+
+        class Code:
+            """The process of VS Code, as `Popen` gives it."""
+
+            def __init__(self, arguments, env, **options):
+                self.arguments, self.env, self.code = arguments, env, None
+                home = env["USERPROFILE" if common.WINDOWS else "HOME"]
+                if made:
+                    os.makedirs(os.path.join(home, ".vscode"))
+                    self.write(home, test.MADE)
+                if shared:
+                    os.makedirs(os.path.join(home, ".vscode-shared", "sharedStorage"))
+                if changed is not None:
+                    timer = threading.Timer(changed, self.write, (home, test.CHANGED))
+                    timer.start()
+                    test.addCleanup(timer.join)
+
+            @staticmethod
+            def write(home, text):
+                with open(os.path.join(home, ".vscode", "argv.json"), "w", encoding="utf-8") as file:
+                    file.write(text)
+
+            def poll(self):
+                return self.code
+
+            def wait(self, limit=None):
+                return self.code
+
+            def send_signal(self, number):
+                self.code = 0
+
+        class Place(common.Place):
+            def __init__(self, *arguments, **named):
+                super().__init__(*arguments, **named)
+                test.places.append(self)
+                self.watcher.launch = self.launch
+
+            def launch(self, arguments, **options):
+                test.started.append(Code(arguments, **options))
+                return test.started[-1]
+
+        def step(editor, path, name, limit, details):
+            if name == "command":
+                editor.process.code = 0  # The quit of the window.
+            elif not answers:
+                raise common.CheckError("timed out after 90s: the editor to do 'ping'")
+
+        def install(arguments, env, **options):
+            test.installed.append((arguments, env))
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        def window(name):
+            def check(place, options):
+                vscode.note(name, "begun")
+                for _ in range(windows):
+                    vscode.Editor(place, options, registered=False)
+            return check
+
+        self.patch(vscode, "Place", Place)
+        self.patch(vscode, "REPORT", {})
+        self.patch(vscode, "vsix", lambda directory, package: None)
+        self.patch(vscode, "command_line_of", lambda code: "cli.js")
+        self.patch(vscode.Editor, "_step", step)
+        self.patch(vscode.Editor, "HOME_LIMIT", 5 if made and changed is not None and shared else 0.3)
+        self.patch(vscode, "subprocess", types.SimpleNamespace(
+            run=install, PIPE=subprocess.PIPE, STDOUT=subprocess.STDOUT, SubprocessError=subprocess.SubprocessError))
+        if common.WINDOWS:
+            self.patch(vscode.winproc, "join_job", lambda: None)  # The test process joins no job.
+        checks = vscode.WINDOWS_CHECKS if common.WINDOWS else vscode.CHECKS
+        report, out = os.path.join(self.temporary, "report.json"), io.StringIO()
+        with mock.patch.dict(checks, {name: window(name) for name in (self.FIRST, self.NEXT)}), \
+                mock.patch.dict(os.environ, {"VSCODE_PORTABLE": self.temporary, "KEPT_FOR_A_TEST": "kept"}), \
+                mock.patch.object(sys, "argv", ["vscode.py", "--atc", os.path.join(self.temporary, ATC), "--report",
+                                                report, *arguments, self.FIRST, self.NEXT]), \
+                contextlib.redirect_stdout(out):
+            code = vscode.main()
+        with open(report, encoding="utf-8") as file:
+            return code, out.getvalue(), json.load(file)
+
+    def expect_stopped(self, code, text, report, reason):
+        """The first check fails with `reason`, the next one never begins and is named, the place is
+        removed, and the report stays."""
+        self.assertEqual(code, 1, text)
+        self.assertRegex(text, r"(?s)%s +\d+\.\ds  FAILED: .*NotSeparate: .*%s" % (self.FIRST, re.escape(reason)))
+        self.assertIn("stopped here, not run: %s\n" % self.NEXT, text)
+        self.assertIn("0 of 2 checks passed", text)
+        self.assertEqual((len(self.places), len(self.started)), (1, 1))
+        self.assertFalse(os.path.exists(self.places[0].root))
+        self.assertEqual(report, {self.FIRST: ["begun"]})
+
+    def test_every_start_of_vs_code_gets_the_home_directory_of_its_window(self):
+        code, text, _ = self.run_checks(arguments=["--installed"])
+        self.assertEqual(code, 0, text)
+        self.assertIn("2 of 2 checks passed", text)
+        name = "USERPROFILE" if common.WINDOWS else "HOME"
+        homes = [code.env[name] for code in self.started]
+        self.assertEqual(homes, [os.path.join(place.root, "e", "home") for place in self.places])
+        # The extension and the driver are installed for each window, before it is opened.
+        self.assertEqual([env[name] for _, env in self.installed], [homes[0]] * 2 + [homes[1]] * 2)
+        self.assertTrue(all("--install-extension" in arguments for arguments, _ in self.installed))
+        for env in [code.env for code in self.started] + [env for _, env in self.installed]:
+            self.assertEqual([key for key in env if key.upper().startswith("VSCODE_")], [])
+            self.assertEqual(env["KEPT_FOR_A_TEST"], "kept")
+
+    def test_each_window_of_a_place_has_its_own_home_directory(self):
+        code, text, _ = self.run_checks(windows=2)
+        self.assertEqual(code, 0, text)
+        homes = [code.env["USERPROFILE" if common.WINDOWS else "HOME"] for code in self.started]
+        self.assertEqual((len(homes), len(set(homes))), (4, 4))
+
+    def test_vs_code_gets_a_moment_to_write(self):
+        code, text, _ = self.run_checks(changed=0.5)
+        self.assertEqual(code, 0, text)
+        self.assertIn("2 of 2 checks passed", text)
+
+    def test_a_window_that_writes_elsewhere_stops_the_run(self):
+        self.expect_stopped(*self.run_checks(made=False, changed=None, shared=False),
+                            "enable-crash-reporter in .vscode/argv.json, .vscode-shared")
+
+    def test_each_of_the_two_places_is_needed(self):
+        # Made at the start, but the change that reached the user's file did not come here.
+        self.expect_stopped(*self.run_checks(changed=None), "(not there: enable-crash-reporter in .vscode/argv.json)")
+
+    def test_the_shared_storage_is_needed(self):
+        self.expect_stopped(*self.run_checks(shared=False), "(not there: .vscode-shared)")
+
+    def test_no_answer_and_no_file_stops_the_run(self):
+        code, text, report = self.run_checks(made=False, changed=None, shared=False, answers=False)
+        self.expect_stopped(code, text, report, "no argv.json there): timed out after 90s: the editor to do 'ping'")
+
+    def test_no_answer_alone_fails_only_its_check(self):
+        code, text, report = self.run_checks(changed=None, shared=False, answers=False)
+        self.assertEqual(code, 1, text)
+        self.assertEqual(text.count("  FAILED: "), 2)
+        self.assertNotIn("NotSeparate", text)
+        self.assertNotIn("stopped here", text)
+        self.assertEqual(len(self.started), 2)
+        self.assertEqual(report, {self.FIRST: ["begun"], self.NEXT: ["begun"]})
 
 
 @unittest.skipUnless(common.WINDOWS, "Windows only")

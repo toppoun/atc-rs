@@ -2,8 +2,11 @@
 
 Usage: python3 -B tools/debugger-check/vscode.py [--atc PATH] [--code PATH] [--images DIRECTORY] [NAME ...]
 
-Every check starts its own VS Code with a new profile, extension directory, and state
-directories, and ends it again. The user's VS Code, settings, and extensions are not used.
+Every check starts its own VS Code with a new profile, extension directory, home directory, and
+state directories, and ends it again. The home directory keeps it away from two things of the user
+that VS Code writes whatever its profile is: `~/.vscode/argv.json` and `~/.vscode-shared`. Each
+window must have written both in its own home directory, or the whole run stops (`NotSeparate`).
+README.md lists what is separate, what cannot be, and that macOS is not confirmed.
 `--images` keeps pictures of that window.
 
 macOS and Windows have their own checks (`CHECKS`, `WINDOWS_CHECKS`), and their own checks that run
@@ -15,6 +18,7 @@ import argparse
 import contextlib
 import glob
 import json
+import ntpath
 import os
 import re
 import shutil
@@ -108,8 +112,26 @@ def signals_a_descendant(function):
     return function
 
 
+class NotSeparate(CheckError):
+    """A window did not use its own home directory, so it may have written to the user's. The run stops:
+    every further window would do the same."""
+
+
+def with_home(environment, home):
+    """`environment` for a VS Code whose home directory is `home`. VS Code's own variables go: some of
+    them (VSCODE_PORTABLE, VSCODE_EXTENSIONS) name directories that come before the home directory."""
+    kept = {name: value for name, value in environment.items() if not name.upper().startswith("VSCODE_")}
+    if WINDOWS:
+        drive, path = ntpath.splitdrive(home)
+        return {**kept, "USERPROFILE": home, "HOMEDRIVE": drive, "HOMEPATH": path}
+    return {**kept, "HOME": home}
+
+
 class Editor:
     """One isolated VS Code window that shows `folder`."""
+
+    # Seconds that a window which answers gets to write to its home directory (`expect_own_home`).
+    HOME_LIMIT = 10
 
     def __init__(self, place, options, folder=None, atc=None, registered=True, installed=None, **environment):
         self.place = place
@@ -121,6 +143,9 @@ class Editor:
             tempfile.mkdtemp(prefix="e", dir=place.root)
         self.steps = os.path.join(base, "steps")
         os.makedirs(self.steps)
+        # Also for what VS Code starts: atc, the debugger, and the program.
+        self.home = os.path.join(base, "home")
+        os.makedirs(self.home)
         editors = os.path.join(place.state, "editors")
         before = set(os.listdir(editors)) if os.path.isdir(editors) else set()
         place.write(os.path.join(base, "u", "User", "settings.json"), json.dumps({
@@ -141,22 +166,53 @@ class Editor:
                 package = os.path.join(base, name + ".vsix")
                 vsix(directory, package)
                 result = subprocess.run([options.code, cli, *profile, "--install-extension", package],
-                                        env=place.environment(ELECTRON_RUN_AS_NODE="1"), capture_output=True, text=True,
-                                        timeout=120)
+                                        env=with_home(place.environment(ELECTRON_RUN_AS_NODE="1"), self.home),
+                                        capture_output=True, text=True, timeout=120)
                 expect(result.returncode == 0, "the extension was not installed", result.stdout, result.stderr)
         with open(os.path.join(base, "log"), "wb") as log:
             self.process = place.watcher.launch(
                 [options.code, *profile, *extensions, "--new-window", "--skip-welcome",
                  "--skip-release-notes", "--remote-debugging-port=%d" % self.port, self.folder],
-                env=place.environment(ATC_CHECK_DRIVER=self.steps, **environment), stdout=log, stderr=subprocess.STDOUT)
+                env=with_home(place.environment(ATC_CHECK_DRIVER=self.steps, **environment), self.home),
+                stdout=log, stderr=subprocess.STDOUT)
         place.closers.append(self.quit)
         self.next = 0
         self.lock = threading.Lock()
-        self.step("ping", limit=90)
+        try:
+            self.step("ping", limit=90)
+        except CheckError as error:
+            # VS Code makes this file before anything else, so without it this one did not start or has
+            # another home directory. With it, only this check fails.
+            if not os.path.exists(self.argv()):
+                raise NotSeparate("VS Code did not start, or does not use the home directory of its window (no "
+                                  "argv.json there): %s" % error) from error
+            raise
+        self.expect_own_home()
         self.registration = None
         if registered:
             self.registration = os.path.join(editors, until(
                 "the registration", lambda: os.path.isdir(editors) and sorted(set(os.listdir(editors)) - before))[0])
+
+    def argv(self):
+        return os.path.join(self.home, ".vscode", "argv.json")
+
+    def expect_own_home(self):
+        """The window wrote in its own home directory what it would write in the user's otherwise. This
+        sees it only afterwards: it keeps a run from doing it again and again, not from doing it once,
+        when an update of VS Code decides otherwise about these places."""
+        def missing():
+            # The file is made without this setting. VS Code adds it (or changes it, which is what happened
+            # to the user's file) once a window is open, so that it is there shows where that goes.
+            text = text_of(self.argv()) or ""
+            return [name for name, there in (
+                ("enable-crash-reporter in .vscode/argv.json", re.search(r'^\s*"enable-crash-reporter"\s*:', text, re.M)),
+                (".vscode-shared", os.path.isdir(os.path.join(self.home, ".vscode-shared")))) if not there]
+
+        with contextlib.suppress(CheckError):
+            until("VS Code to write to the home directory of its window", lambda: not missing(), self.HOME_LIMIT, 0.1)
+        left = missing()
+        if left:
+            raise NotSeparate("VS Code does not use the home directory of its window (not there: %s)" % ", ".join(left))
 
     def registered(self):
         with open(self.registration, encoding="utf-8") as file:
@@ -1742,7 +1798,7 @@ def main():
         started = time.monotonic()
         # Set before the check, so that `finally` can add to it when Ctrl+C (KeyboardInterrupt)
         # passes through: that ends the run, without the line below and without the next check.
-        result, good = "interrupted", False
+        result, good, separate = "interrupted", False, True
         try:
             checks[name](place, options)
             result, good = "ok", True
@@ -1753,6 +1809,7 @@ def main():
         except (CheckError, OSError, ValueError, KeyError, IndexError, TypeError, AttributeError,
                 StopIteration, subprocess.SubprocessError) as error:
             failures.append(name)
+            separate = not isinstance(error, NotSeparate)
             result = "FAILED: " + "".join(traceback.format_exception(error, limit=-4))
         except NotOwned as error:
             # Nothing was done. What the run takes for its own is not: a person has to look at it.
@@ -1770,9 +1827,10 @@ def main():
                 unwritten.append(name)
                 result += " (the report could not be written)"
         print("%-45s %5.1fs  %s" % (name, time.monotonic() - started, result), flush=True)
-        if place.unended:
+        if place.unended or not separate:
             # Processes of this check may still run, and more of them would only be harder to tell apart.
-            # On Windows the job ends them when this run ends, which is now.
+            # On Windows the job ends them when this run ends, which is now. Or VS Code may have written
+            # to the user's home directory, and every further window would again.
             failures += [name] if name not in failures else []
             inconclusive = [other for other in inconclusive if other != name]
             if names[number:]:

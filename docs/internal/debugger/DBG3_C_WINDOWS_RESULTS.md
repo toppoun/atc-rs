@@ -306,6 +306,8 @@ python -B tools\debugger-check\vscode.py --installed --atc <atc-dev.exe> --repor
 
 **この結果は、普段の VS Code から完全に隔離できていることの証明ではありません**（訂正。15 章）。`~/.vscode/argv.json` の `enable-crash-reporter` は、検証の前から `false` でした。同じ値が書かれても、差は出ません。同じ日の安全対策の実機検証では、隔離した VS Code がこの値を `true` から `false` に変えました（[DBG3_C_PROCESS_SAFETY_DESIGN.md](DBG3_C_PROCESS_SAFETY_DESIGN.md) 6.9）。
 
+**普段の VS Code の共通の保存領域（`~/.vscode-shared`）には、書き込んでいました**（訂正。15 章）。2026-12-24 に、普段の側のデータベースに、この検証で作った場所の名前が残っているのを見つけました [実測]。上の比較は `~/.vscode-shared` を対象に入れていなかったので、違いが 0 になっています。残った名前は、利用者の判断があるまでそのままにします。どちらも、その後の `vscode.py` では分かれています（[DBG3_DESIGN.md](DBG3_DESIGN.md) 18.1）。
+
 ### 8.2 プロセスとファイル [実測]
 
 - 5 章と 6 章のそれぞれの後に、検証に関わるプロセス（atc、GDB、VS Code、プログラム）は残っていない。利用者のプロセスは終わらせていない
@@ -407,3 +409,9 @@ python -B tools\debugger-check\vscode.py --installed --atc <atc-dev.exe> --repor
 | 5.2 | 隙間の「Stop は次の世代の後に効き」 | 最初の Stop は無視され、もう一度押した Stop で終わった |
 | 6.3 | なし | ホスト側の証明がない 8 回と、完全回収と言える理由を加えた |
 | 8.1 | 普段の VS Code に変化なし、だけ | 隔離の証明にならないことと、`argv.json` の問題を加えた |
+
+2026-12-24 に、A-1 の調査で見つかった次の誤りを加えました。合否は変わりません。
+
+| 箇所 | 以前の記述 | 訂正 |
+| --- | --- | --- |
+| 8.1 | 普段の VS Code の状態に変化なし | 比較の対象に `~/.vscode-shared` がなく、そこには書き込んでいた |

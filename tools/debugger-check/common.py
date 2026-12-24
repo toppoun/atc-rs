@@ -1,11 +1,12 @@
 """Shared parts of the debugger checks: an isolated Contest, the `atc` command under test,
 processes, and a stand-in for the editor that speaks the debug protocol.
 
-Everything lives in one new temporary directory. The state and configuration of the user's
-atc and VS Code are not used. A process is only ended, paused, or signalled when the system
-proves that it is of this run: on Windows it is in the job of the run (`winproc.py`), on macOS
-it is a child that the run still holds (`macproc.py`). `Watcher` only chooses among processes.
-Whatever is not proven is refused (`ownership.py`), and the files of the run then stay.
+Everything lives in one new temporary directory. The state and configuration of the user's atc are
+not used. What keeps a VS Code of `vscode.py` apart from the user's, and what does not, is in README.md.
+A process is only ended, paused, or signalled when the system proves that it is of this run: on
+Windows it is in the job of the run (`winproc.py`), on macOS it is a child that the run still holds
+(`macproc.py`). `Watcher` only chooses among processes. Whatever is not proven is refused
+(`ownership.py`), and the files of the run then stay.
 """
 import contextlib
 import json

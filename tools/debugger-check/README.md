@@ -103,10 +103,11 @@ rules in [DBG3_C_WINDOWS_TOOLS.md](../../docs/internal/debugger/DBG3_C_WINDOWS_T
   and never as passed: a check with such a round ends as INCONCLUSIVE, with exit code 1.
 
 atc itself has nothing for the checks. What the files cannot prove is listed in that document.
-`python3 -B tools/debugger-check/observer_check.py` checks the observer and these rules without atc,
-VS Code, or a debugger (about 5 s; on Windows also the reading that lets atc remove a file, and which
-processes `vscode.py` takes for atc). Only with `--processes` (Windows) does it start and end real
-processes, all of them its own; never give it to changed sources that were not reviewed.
+`python3 -B tools/debugger-check/observer_check.py` checks the observer, these rules, and the home
+directory of each window (below) without atc, VS Code, or a debugger (about 5 s; on Windows also the
+reading that lets atc remove a file, and which processes `vscode.py` takes for atc). Only with
+`--processes` (Windows) does it start and end real processes, all of them its own; never give it to
+changed sources that were not reviewed.
 
 **F-1 (DBG3_DESIGN.md 12.6).** If LLDB starts the program only after atc has ended (a third Ctrl+C
 during a slow start, as R-J does), LLDB's `posix_spawn` waits in the kernel for a reader of the
@@ -223,6 +224,49 @@ process (about 10 s): it first takes every operation on processes away from itse
 fails until it is judged. A mutation test of these rules must not be run in the user's environment
 ([AGENTS.md](../../AGENTS.md)).
 
+## What is kept apart from the user's VS Code
+
+Every check of `vscode.py` runs the installed VS Code itself, with directories of its own in the
+temporary directory of the check. The user's VS Code may stay open meanwhile (tried on Windows).
+
+| Own directory | Given with | Keeps apart |
+| --- | --- | --- |
+| Profile, for each window | `--user-data-dir` | Settings, state, and workspaces |
+| Extensions, for each window | `--extensions-dir` | Installed extensions |
+| Home directory, for each window | Windows `USERPROFILE`, `HOMEDRIVE`, `HOMEPATH`; macOS `HOME` | `~/.vscode/argv.json`, `~/.vscode-shared` (recent folders and trusted workspaces of all profiles), `~/.copilot`, and what atc, the debugger, and the program that this VS Code starts look for there |
+| State and configuration of atc | Windows `LOCALAPPDATA`, `APPDATA`; macOS `XDG_*` | The user's sessions, records, and `config.toml` |
+
+VS Code writes `argv.json` and `~/.vscode-shared` whatever its profile is: soon after a window is open,
+it sets `enable-crash-reporter` from the telemetry setting, which is off in these windows. Before the
+home directory was separate, the checks changed the user's value from `true` to `false`, and left
+their folders in the user's shared storage. Variables whose names begin with `VSCODE_` are not passed on,
+since some of them name directories that come before the home directory.
+
+The recent folders in the menu of the taskbar icon (Windows' jump list) stayed as they were in the checks on
+Windows, although VS Code writes that list at every start.
+
+Each window has to show that it uses its home directory: `enable-crash-reporter` must appear in the
+`argv.json` there, and `.vscode-shared` must exist. When one is missing, or VS Code does not answer and
+made no `argv.json` there, the check fails, the run stops, and the checks that were not run are named.
+This sees it only afterwards. It cannot prevent the first writing, for example after an update of VS Code
+that decides otherwise about these places.
+
+What is not kept apart:
+
+- `vscode:` links on Windows. Every start registers the `Code.exe` that runs, which is the same value for
+  the user's own one. Another one given with `--code` changes it.
+- An atc that a check starts as a command, not from VS Code, reads the names in the user's
+  `~/.vscode/extensions` to choose its advice. It writes nothing there.
+- Updates. While an update of the user's VS Code is waiting, the windows of the checks do not start either.
+  The directory of the update (`%TEMP%\vscode-stable-user-x64`) is shared, and a start removes the file
+  `session-ending.flag` in it. The windows of the checks never update VS Code.
+
+A portable VS Code cannot be given with `--code`: its own `data` directory comes before the home
+directory, so the run stops.
+
+What was compared on Windows is in [DBG3_DESIGN.md](../../docs/internal/debugger/DBG3_DESIGN.md) 18.1.
+On macOS none of this was run yet; what has to be looked at there is in the same section.
+
 ## Files
 
 | File | Role |
@@ -230,7 +274,7 @@ fails until it is judged. A mutation test of these rules must not be run in the 
 | `install.py` | Personal install, update, `--status`, and `--uninstall` (above) |
 | `install_check.py` | macOS: `install.py` in isolated directories, with failures made from outside |
 | `keep_check.py` | When S-G and S-H of `vscode.py` keep their directory, and how its runner ends on Ctrl+C, with stand-ins for the dialog, the window, and the session |
-| `observer_check.py` | Both systems: the observer of session files and the rules of `classify_stop` on records made by hand, the tally and the whole flow of S-R with stand-ins for VS Code and atc (how it ends, which places it keeps, also when a failure or Ctrl+C ends a round before atc's end was read, and what a report that cannot be written changes), and on Windows the reading that lets atc remove a file, and which processes `vscode.py` takes for atc (with real processes only with `--processes`) |
+| `observer_check.py` | Both systems: the observer of session files and the rules of `classify_stop` on records made by hand, the tally and the whole flow of S-R with stand-ins for VS Code and atc (how it ends, which places it keeps, also when a failure or Ctrl+C ends a round before atc's end was read, and what a report that cannot be written changes), that every VS Code of `vscode.py` gets a home directory of its own and that a window that does not use it stops the run, and on Windows the reading that lets atc remove a file, and which processes `vscode.py` takes for atc (with real processes only with `--processes`) |
 | `safety_check.py` | Both systems: the rules of `ownership.py`, the gates of `winproc.py` and `macproc.py`, how a place is closed, and how the runners end, with made-up processes only |
 | `no_processes.py` | Takes away every operation on processes, for the checks that need none (`safety_check.py`, `observer_check.py`, `keep_check.py`) |
 | `vsix.py` | Packs `extensions/vscode` (or the driver) as a VSIX, for `install.py` and `vscode.py --installed` |
@@ -245,9 +289,9 @@ fails until it is judged. A mutation test of these rules must not be run in the 
 | `sources/` | The debugged programs (on Windows also `spawn_windows.cpp`, `crash.cpp`, `spin.cpp`, and `stdio_probe.cpp`, a stand-in for atc that records the standard handles that VS Code gives the adapter host) |
 
 Every check uses a new temporary directory for the Contest, the state and configuration of atc,
-and the VS Code profile, and removes it. The user's atc state, VS Code, settings, and extensions
-are not used: on Windows `%LOCALAPPDATA%` and `%APPDATA%` point into that directory for atc and for
-the VS Code that the check starts. Every wait has a time limit, a check fails if a running process
+and the VS Code profile, and removes it. The user's atc state is not used: on Windows `%LOCALAPPDATA%`
+and `%APPDATA%` point into that directory for atc and for the VS Code that the check starts. What this
+covers for VS Code, and what not, is above. Every wait has a time limit, a check fails if a running process
 or a session file is left, and only processes that are proven to be of the run are signalled (above).
 On Windows the run first joins a job of its own that ends everything that it started when the run
 ends.
