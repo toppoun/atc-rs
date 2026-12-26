@@ -108,7 +108,11 @@ const SAMPLES: [&str; 10] = [
 const MARK: &str = "reached-main.txt";
 
 fn line_of(mark: &str) -> u32 {
-    let index = SOURCE
+    line_in(SOURCE, mark)
+}
+
+fn line_in(source: &str, mark: &str) -> u32 {
+    let index = source
         .lines()
         .position(|line| line.ends_with(&format!("// {mark}")))
         .unwrap();
@@ -1778,6 +1782,10 @@ struct Bare {
 
 impl Bare {
     fn new() -> Self {
+        Self::of(SOURCE)
+    }
+
+    fn of(source: &str) -> Self {
         let temp = tempfile::Builder::new()
             .prefix("atc hook ")
             .tempdir()
@@ -1786,7 +1794,7 @@ impl Bare {
         let directory = root.join("session");
         std::fs::create_dir_all(directory.join("gen")).unwrap();
         let owner = FileLock::create(&directory.join("owner.lock")).unwrap();
-        std::fs::write(root.join("A.cpp"), SOURCE).unwrap();
+        std::fs::write(root.join("A.cpp"), source).unwrap();
         std::fs::write(root.join("in.txt"), "plain\n").unwrap();
         let compiled = Command::new("g++")
             .args(["-g", "-O0", "A.cpp", "-o", PROGRAM])
@@ -1856,16 +1864,27 @@ impl Bare {
     /// Asks for the start of the program without waiting for the answers: the numbers of `launch`
     /// and of `configurationDone`.
     fn begin(&self, dap: &mut Dap) -> (i64, i64) {
-        dap.request(
-            "initialize",
-            json!({"clientID": "atc-test", "adapterID": "atc", "pathFormat": "path"}),
-        );
+        let client = json!({"clientID": "atc-test", "adapterID": "atc", "pathFormat": "path"});
+        self.begin_as(dap, client, None)
+    }
+
+    /// As `begin`, for an editor that says of itself what `client` has, with a breakpoint at `line`.
+    fn begin_as(&self, dap: &mut Dap, client: Value, line: Option<u32>) -> (i64, i64) {
+        dap.request("initialize", client);
         dap.event("initialized");
         let launch = dap.send(
             "launch",
             json!({"program": self.root.join(PROGRAM), "args": "< in.txt > out.txt 2> err.txt",
                    "cwd": self.root}),
         );
+        if let Some(line) = line {
+            let set = dap.request(
+                "setBreakpoints",
+                json!({"source": {"path": self.root.join("A.cpp")},
+                       "breakpoints": [{"line": line}]}),
+            );
+            assert_eq!(set["success"], true, "{set}");
+        }
         (launch, dap.send("configurationDone", json!({})))
     }
 
@@ -2218,6 +2237,511 @@ fn gdb_the_hook_lets_no_other_program_of_the_same_gdb_past_main() {
     let _ = gdb.kill();
     let _ = gdb.wait();
 }
+// ---------------------------------------------------------------------------------------------
+// The printers of the hook: what the editor gets of the containers of a program, and how soon.
+
+/// The program. Its input names the function to run; the marks name lines for breakpoints.
+const CONTAINERS: &str = r#"#include <bits/stdc++.h>
+using namespace std;
+
+// Memory full of pointers to itself. Whoever follows them comes to no end.
+uintptr_t ring[128];
+
+// Memory that holds `words`, taken for a T whose constructor did not run. Each `id` has its own.
+template <class T, int id = 0> T &unconstructed(initializer_list<uintptr_t> words) {
+    alignas(T) static uintptr_t memory[(sizeof(T) + 7) / 8];
+    copy(words.begin(), words.end(), memory);
+    return reinterpret_cast<T &>(memory);
+}
+
+void trees() {
+    map<int, int> ordered;
+    set<int> unique;
+    for (int i = 0; i < 200000; ++i) ordered[i] = i, unique.insert(i);
+    int here = 0; // TREES
+    here += ordered.size() + unique.size();
+}
+
+void others() {
+    multimap<int, int> ordered;
+    multiset<int> unique;
+    unordered_map<int, int> table;
+    unordered_set<int> keys;
+    list<int> linked;
+    static bitset<1000001> bits;
+    bits.set();
+    for (int i = 0; i < 200000; ++i) {
+        ordered.insert({i, i}), unique.insert(i), table[i] = i, keys.insert(i), linked.push_back(i);
+    }
+    int here = 0; // OTHERS
+    here += ordered.size() + unique.size() + table.size() + keys.size() + linked.size() + bits.count();
+}
+
+void opened() {
+    static bitset<20000000> ones;
+    ones.set();
+    set<int> middle;
+    for (int i = 0; i < 20000; ++i) middle.insert(i);
+    int here = 0; // OPENED
+    here += ones.count() + middle.size();
+}
+
+void early() {
+    uintptr_t at = (uintptr_t)ring, self;
+    // The end is no whole number of elements after the start.
+    vector<int> &numbers = unconstructed<vector<int>>({at, at + 0x100000002, at + 0x200000000});
+    optional<vector<int>> &maybe =
+        unconstructed<optional<vector<int>>>({at, at + 0x100000002, at + 0x200000000, 1});
+    priority_queue<int> &heap =
+        unconstructed<priority_queue<int>>({at, at + 0x100000002, at + 0x200000000});
+    initializer_list<int> &listed = unconstructed<initializer_list<int>>({at, 0x7ff712345678});
+    map<int, int> &ordered = unconstructed<map<int, int>>({at, at, at, at, at, 5000000});
+    set<int> &unique = unconstructed<set<int>>({at, at, at, at, at, 5000000});
+    multimap<int, int> &ordered_multi = unconstructed<multimap<int, int>>({at, at, at, at, at, 5000000});
+    multiset<int> &unique_multi = unconstructed<multiset<int>>({at, at, at, at, at, 5000000});
+    list<int> &linked = unconstructed<list<int>>({at, at, 5000000});
+    // Its root is the header in itself.
+    map<int, int> &rooted = unconstructed<map<int, int>, 1>({});
+    self = (uintptr_t)&rooted + 8;
+    unconstructed<map<int, int>, 1>({self, self, self, self, self, 5000000});
+    // Tables with one thing wrong each: no buckets, buckets that cannot be read, buckets that lead
+    // elsewhere, and more elements than fit. The words are the buckets, their number, the first
+    // element, the number of elements, and the maximum load factor (1).
+    const uintptr_t one = 0x3f800000;
+    unordered_map<int, int> &bucketless = unconstructed<unordered_map<int, int>, 1>({at, 0, at, 5000, one});
+    unordered_map<int, int> &unreadable = unconstructed<unordered_map<int, int>, 2>({8, 8, at, 5000, one});
+    unordered_map<int, int> &stranger = unconstructed<unordered_map<int, int>, 3>({at, 8, at, 5000, one});
+    static uintptr_t buckets[8];
+    unordered_map<int, int> &crowded = unconstructed<unordered_map<int, int>, 4>({});
+    buckets[3] = (uintptr_t)&crowded + 16;
+    unconstructed<unordered_map<int, int>, 4>({(uintptr_t)buckets, 8, at, 5000000, one});
+    // A list of five elements whose third cannot be read.
+    static struct Node { void *next, *back; int value; } first, second;
+    list<int> &torn = unconstructed<list<int>, 1>({(uintptr_t)&first, (uintptr_t)&second, 5});
+    first = {&second, &torn, 11};
+    second = {(void *)16, &first, 22};
+    // Constructed, but with too many buckets to look through.
+    unordered_map<int, int> reserved, empty;
+    reserved.reserve(40000000);
+    reserved[1] = 2, reserved[3] = 4;
+    int plain = 77;
+    int here = plain; // EARLY
+    here += 1;
+}
+
+list<int> made_list() {
+    list<int> made{1, 2, 3};
+    return made; // MADE_LIST
+}
+map<int, int> made_map() {
+    map<int, int> made{{1, 2}, {3, 4}};
+    return made; // MADE_MAP
+}
+set<int> made_set() {
+    set<int> made{5, 6};
+    return made; // MADE_SET
+}
+unordered_map<int, int> made_table() {
+    unordered_map<int, int> made{{1, 2}};
+    return made; // MADE_TABLE
+}
+
+int ordinary(const map<int, int> &given_map, const vector<int> &given_vector) {
+    vector<int> numbers{1, 2, 3}, none;
+    map<string, int> named{{"a", 1}, {"b", 2}};
+    set<int> unique{5, 6};
+    string word = "text";
+    pair<int, string> both{1, "s"};
+    unordered_map<int, int> table{{1, 10}, {2, 20}};
+    unordered_set<int> keys{7};
+    list<int> linked{1, 2, 3};
+    deque<int> ends{4, 5};
+    bitset<8> bits(5);
+    optional<int> maybe = 3;
+    // Far more elements for each bucket than usual, as the program asked for.
+    unordered_map<int, int> loaded;
+    loaded.max_load_factor(5000);
+    for (int i = 0; i < 20000; ++i) loaded[i] = i;
+    vector<int> long_vector(250);
+    iota(long_vector.begin(), long_vector.end(), 0);
+    deque<int> long_deque(long_vector.begin(), long_vector.end());
+    optional<vector<int>> long_optional(long_vector), was_reset(long_vector);
+    was_reset.reset();
+    // Its elements are in order, so the heap keeps them as they are.
+    priority_queue<int, vector<int>, greater<int>> long_heap(greater<int>(), long_vector);
+    vector<bool> flags(250);
+    for (int i = 0; i < 250; i += 3) flags[i] = true;
+    int here = 0; // ORDINARY
+    here += given_map.size() + given_vector.size();
+    return here;
+}
+
+int main() {
+    for (uintptr_t &word : ring) word = (uintptr_t)ring;
+    string command;
+    cin >> command;
+    int total = 0;
+    if (command == "TREES") trees();
+    if (command == "OTHERS") others();
+    if (command == "OPENED") opened();
+    if (command == "EARLY") early();
+    if (command == "MADE_LIST") total += made_list().size();
+    if (command == "MADE_MAP") total += made_map().size();
+    if (command == "MADE_SET") total += made_set().size();
+    if (command == "MADE_TABLE") total += made_table().size();
+    if (command == "ORDINARY") total += ordinary({{1, 2}, {3, 4}}, {7, 8});
+    return total == 0;
+}
+"#;
+
+/// The one row of a container that the hook does not show.
+const NOT_SHOWN: &str = "too large to show, or not constructed yet";
+/// The most rows that the hook gives a value.
+const MOST_ROWS: i64 = 16_777_216;
+
+/// A program of `CONTAINERS` that stopped at its mark, in a GDB of this test with the hook. Both end
+/// with this value, also when a check fails: a GDB that hangs takes more and more memory.
+struct Stopped {
+    gdb: Child,
+    program: Process,
+    dap: Dap,
+    thread: i64,
+}
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        let _ = self.gdb.kill();
+        let _ = self.gdb.wait();
+        // The system ends the program with its debugger. The next one uses the same files.
+        let _ = self.program.wait(WAIT);
+    }
+}
+
+impl Stopped {
+    /// The function of `bare` that `mark` names, stopped at that mark. The one before has to be gone.
+    fn at(bare: &Bare, mark: &str) -> Self {
+        let generations = bare.directory.join("gen");
+        std::fs::remove_dir_all(&generations).unwrap();
+        std::fs::create_dir(&generations).unwrap();
+        std::fs::write(bare.root.join("in.txt"), mark).unwrap();
+        let (mut gdb, mut dap) = bare.gdb(&adapter::gdb_launch_hook(), &bare.environment());
+        // GDB gives a part of the rows of a value only to an editor that says that it asks for parts.
+        let client = json!({"clientID": "atc-test", "adapterID": "atc", "pathFormat": "path",
+                            "supportsVariablePaging": true});
+        bare.begin_as(&mut dap, client, Some(line_in(CONTAINERS, mark)));
+        let Some(program) = Process::find(bare.launched().process).unwrap() else {
+            let _ = gdb.kill();
+            panic!("the program of {mark} is gone");
+        };
+        let mut stopped = Self {
+            gdb,
+            program,
+            dap,
+            thread: 0,
+        };
+        bare.go(&bare.nonce, true, "");
+        stopped.wait(WAIT);
+        stopped
+    }
+
+    fn wait(&mut self, limit: Duration) {
+        let event = self.dap.event_within("stopped", limit);
+        let event = event.unwrap_or_else(|| panic!("no stop: {:?}", self.dap.events));
+        self.thread = event["body"]["threadId"].as_i64().unwrap();
+    }
+
+    /// Goes on with `command`, and the program stops again.
+    fn step(&mut self, command: &str) {
+        self.dap.send(command, json!({"threadId": self.thread}));
+        self.wait(Duration::from_secs(10));
+    }
+
+    /// What GDB answers when the editor asks for `count` rows from `start` (for all if both are 0),
+    /// and how long it took. Fails without an answer within `limit`.
+    fn ask(
+        &mut self,
+        reference: &Value,
+        (start, count): (i64, i64),
+        limit: Duration,
+    ) -> (Value, Duration) {
+        let asked = Instant::now();
+        let request = self.dap.send(
+            "variables",
+            json!({"variablesReference": reference, "start": start, "count": count}),
+        );
+        let answer = self.dap.response_within(request, limit);
+        let answer = answer.unwrap_or_else(|| panic!("no answer within {limit:?}"));
+        (answer, asked.elapsed())
+    }
+
+    /// The variables of `scope`, which the editor asks for at every stop, and how long GDB took.
+    fn variables(&mut self, scope: &str, limit: Duration) -> (Variables, Duration) {
+        let trace = json!({"threadId": self.thread, "levels": 1});
+        let trace = self.dap.request("stackTrace", trace);
+        let frame = &trace["body"]["stackFrames"][0]["id"];
+        let scopes = self.dap.request("scopes", json!({"frameId": frame}));
+        let scopes = scopes["body"]["scopes"].as_array().unwrap();
+        let found = scopes.iter().find(|found| found["name"] == scope);
+        let reference =
+            &found.unwrap_or_else(|| panic!("no {scope} in {scopes:?}"))["variablesReference"];
+        let (answer, took) = self.ask(reference, (0, 0), limit);
+        assert_eq!(answer["success"], true, "{answer}");
+        let variables = answer["body"]["variables"].as_array().unwrap().clone();
+        (Variables(variables), took)
+    }
+
+    /// The names and values of `part` of the rows of a variable, as the editor shows them.
+    fn rows(
+        &mut self,
+        variable: &Value,
+        part: (i64, i64),
+        limit: Duration,
+    ) -> Vec<(String, String)> {
+        let (answer, _) = self.ask(&variable["variablesReference"], part, limit);
+        assert_eq!(answer["success"], true, "{variable}: {answer}");
+        let rows = answer["body"]["variables"].as_array().unwrap().iter();
+        let text = |row: &Value, name: &str| row[name].as_str().unwrap().to_owned();
+        rows.map(|row| (text(row, "name"), text(row, "value")))
+            .collect()
+    }
+
+    /// The values of all rows of a variable.
+    fn values(&mut self, variable: &Value, limit: Duration) -> Vec<String> {
+        let rows = self.rows(variable, (0, 0), limit);
+        rows.into_iter().map(|(_, value)| value).collect()
+    }
+
+    /// The hook gives one row for this variable, which says why.
+    fn assert_not_shown(&mut self, variable: &Value, limit: Duration) {
+        let values = self.values(variable, limit);
+        assert!(
+            values.len() == 1 && values[0].contains(NOT_SHOWN),
+            "{variable}: {values:?}"
+        );
+    }
+}
+
+struct Variables(Vec<Value>);
+
+impl Variables {
+    fn named(&self, name: &str) -> &Value {
+        let found = self.0.iter().find(|variable| variable["name"] == name);
+        found.unwrap_or_else(|| panic!("no {name} in {:?}", self.0))
+    }
+
+    /// How many rows GDB says that a variable has.
+    fn count(&self, name: &str) -> i64 {
+        let variable = self.named(name);
+        let count = variable["indexedVariables"].as_i64();
+        let count = count.or(variable["namedVariables"].as_i64());
+        count.unwrap_or_else(|| panic!("no number of rows in {variable}"))
+    }
+}
+
+/// GDB lists all elements of a value to count them, at every stop, unless its printer tells their
+/// number. Those of GCC 16.1 do not for a map or a set: 200,000 elements in each took 9 s. Now the
+/// list of variables comes at once, before and after a step, and the number of rows is right.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_large_containers_do_not_slow_down_a_stop() {
+    const SOON: Duration = Duration::from_secs(2);
+    let _quiet = quiet();
+    let bare = Bare::of(CONTAINERS);
+    // A map has a row for the key and one for the value of each element.
+    for (mark, counts) in [
+        ("TREES", &[("ordered", 400_000), ("unique", 200_000)][..]),
+        (
+            "OTHERS",
+            &[
+                ("ordered", 400_000),
+                ("unique", 200_000),
+                ("table", 400_000),
+                ("keys", 200_000),
+                ("linked", 200_000),
+                ("bits", 1_000_001),
+            ],
+        ),
+        ("OPENED", &[("ones", 1), ("middle", 20_000)]),
+    ] {
+        let mut stopped = Stopped::at(&bare, mark);
+        for turn in ["stop", "step"] {
+            let (variables, took) = stopped.variables("Locals", WAIT);
+            eprintln!("{mark}: the variables came {took:?} after the {turn}");
+            assert!(took < SOON, "{mark}: {took:?} after the {turn}");
+            for (name, count) in counts {
+                assert_eq!(variables.count(name), *count, "{mark}: {name}");
+            }
+            if turn == "stop" {
+                stopped.step("next");
+            } else if mark == "OPENED" {
+                // GDB asks for the first row of an argument at every stop, so not even that one may
+                // cost a list of all the others.
+                stopped.assert_not_shown(variables.named("ones"), SOON);
+                // The editor asks for all rows of a set at once. Each is read once.
+                let middle = variables.named("middle");
+                let values = stopped.values(middle, Duration::from_secs(10));
+                let expected = (0..20_000).map(|value: i32| value.to_string());
+                assert_eq!(values, expected.collect::<Vec<_>>());
+            }
+        }
+    }
+}
+
+/// A container before its constructor holds whatever its memory held. The printers of GCC follow
+/// that without an end, at the stop already or once the value is opened, and take more and more
+/// memory. Whatever is in the containers here, GDB answers, the other variables have their values,
+/// and the program goes on. An empty row list is left to a container that is empty.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_containers_before_their_constructors_do_not_hang_gdb() {
+    const LIMIT: Duration = Duration::from_secs(10);
+    let _quiet = quiet();
+    let bare = Bare::of(CONTAINERS);
+    let mut stopped = Stopped::at(&bare, "EARLY");
+    let (variables, _) = stopped.variables("Locals", LIMIT);
+    assert_eq!(variables.named("plain")["value"], "77");
+    assert_eq!(variables.count("numbers"), MOST_ROWS);
+    for name in ["numbers", "maybe", "heap", "listed"] {
+        // What is there may be shown or not; the answer has to come.
+        for part in [(0, 100), (16_000_000, 100)] {
+            let reference = &variables.named(name)["variablesReference"];
+            let (answer, took) = stopped.ask(reference, part, LIMIT);
+            eprintln!("{name} {part:?}: {} after {took:?}", answer["success"]);
+        }
+    }
+    for name in [
+        "ordered",
+        "unique",
+        "ordered_multi",
+        "unique_multi",
+        "linked",
+        "rooted",
+        "bucketless",
+        "stranger",
+        "crowded",
+        "reserved",
+    ] {
+        stopped.assert_not_shown(variables.named(name), LIMIT);
+    }
+    let unreadable = stopped.values(variables.named("unreadable"), LIMIT);
+    assert!(
+        unreadable.len() == 1 && unreadable[0].contains("<error"),
+        "{unreadable:?}"
+    );
+    // What can be read is there, and an error stands for each element after it.
+    let torn = stopped.rows(variables.named("torn"), (0, 0), LIMIT);
+    assert_eq!(torn.len(), 5, "{torn:?}");
+    assert_eq!((torn[0].1.as_str(), torn[1].1.as_str()), ("11", "22"));
+    for (name, value) in &torn[2..] {
+        assert!(
+            name.starts_with("<error>") && value.contains("<error"),
+            "{torn:?}"
+        );
+    }
+    let empty = stopped.values(variables.named("empty"), LIMIT);
+    assert!(empty.is_empty(), "{empty:?}");
+    stopped.step("next");
+    drop(stopped);
+
+    // A value that a function returned is no longer where it was made. It is correct all the same.
+    let mut stopped = Stopped::at(&bare, "MADE_LIST");
+    stopped.step("stepOut");
+    let (returned, _) = stopped.variables("Return", LIMIT);
+    let values = stopped.values(returned.named("(return)"), LIMIT);
+    assert_eq!(values, ["1", "2", "3"]);
+    // The Debug Console lists its elements without asking for their number.
+    let print = json!({"expression": "print $", "context": "repl"});
+    let print = stopped.dap.send("evaluate", print);
+    let printed = stopped.dap.response_within(print, LIMIT).unwrap();
+    let text = printed["body"]["result"].as_str().unwrap_or_default();
+    assert!(
+        text.trim_end().ends_with("= {[0] = 1, [1] = 2, [2] = 3}"),
+        "{printed}"
+    );
+}
+
+/// The elements of ordinary containers, whole and in parts that begin anywhere. This passes with the
+/// hook from before the printers told numbers of their own as well: the same values are shown.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_containers_show_the_same_elements_whole_and_in_parts() {
+    const LIMIT: Duration = Duration::from_secs(30);
+    let _quiet = quiet();
+    let bare = Bare::of(CONTAINERS);
+    let mut stopped = Stopped::at(&bare, "ORDINARY");
+    let (mut variables, _) = stopped.variables("Locals", LIMIT);
+    let (arguments, _) = stopped.variables("Arguments", LIMIT);
+    variables.0.extend(arguments.0);
+    assert_eq!(variables.named("word")["value"], "\"text\"");
+    for (name, expected) in [
+        ("numbers", &["1", "2", "3"][..]),
+        ("none", &[]),
+        ("named", &["\"a\"", "1", "\"b\"", "2"]),
+        ("unique", &["5", "6"]),
+        ("both", &["1", "\"s\""]),
+        ("keys", &["7"]),
+        ("linked", &["1", "2", "3"]),
+        ("ends", &["4", "5"]),
+        // One row for each bit that is set.
+        ("bits", &["1", "1"]),
+        ("maybe", &["3"]),
+        ("was_reset", &[]),
+        ("given_map", &["1", "2", "3", "4"]),
+        ("given_vector", &["7", "8"]),
+    ] {
+        let values = stopped.values(variables.named(name), LIMIT);
+        assert_eq!(values, expected, "{name}");
+        assert_eq!(variables.count(name), values.len() as i64, "{name}");
+    }
+    // The order of an unordered map is not fixed.
+    let mut table = stopped.values(variables.named("table"), LIMIT);
+    table.sort();
+    assert_eq!(table, ["1", "10", "2", "20"]);
+    let loaded = stopped.values(variables.named("loaded"), LIMIT);
+    let mut loaded = loaded
+        .iter()
+        .map(|value| value.parse::<i32>().unwrap())
+        .collect::<Vec<_>>();
+    loaded.sort_unstable();
+    let twice = (0..20_000).flat_map(|value| [value, value]);
+    assert_eq!(loaded, twice.collect::<Vec<_>>());
+
+    // The editor asks for 100 rows of an array at a time, wherever the user looks first.
+    for name in [
+        "long_vector",
+        "long_deque",
+        "long_optional",
+        "long_heap",
+        "flags",
+    ] {
+        assert_eq!(variables.count(name), 250, "{name}");
+        for (start, count) in [(200, 50), (0, 100), (100, 100)] {
+            let rows = stopped.rows(variables.named(name), (start, count), LIMIT);
+            let expected = (start..start + count).map(|index| {
+                let value = match name {
+                    "flags" => (index % 3 == 0).to_string(),
+                    _ => index.to_string(),
+                };
+                (format!("[{index}]"), value)
+            });
+            assert_eq!(rows, expected.collect::<Vec<_>>(), "{name} from {start}");
+        }
+    }
+    drop(stopped);
+
+    for (mark, expected) in [
+        ("MADE_MAP", &["1", "2", "3", "4"][..]),
+        ("MADE_SET", &["5", "6"]),
+        ("MADE_TABLE", &["1", "2"]),
+    ] {
+        let mut stopped = Stopped::at(&bare, mark);
+        stopped.step("stepOut");
+        let (returned, _) = stopped.variables("Return", LIMIT);
+        let values = stopped.values(returned.named("(return)"), LIMIT);
+        assert_eq!(values, expected, "{mark}");
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Measurements.
 

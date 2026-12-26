@@ -5,7 +5,8 @@ wraps it), and every adapter runs one generation of the program. It
 
 1. removes the variables of the hook from the environment of the program,
 2. makes the printers of values safe: one that fails shows an error as its value instead of failing
-   the whole request, and a map shows all of its elements,
+   the whole request, a map shows all of its elements, and a large container, or one that is not
+   constructed yet, does not keep GDB busy (DBG1_WINDOWS_SPEC.md 16.4, and 16.13 for the limits),
 3. records the program in `gen/<n>.launched.json` as soon as it exists, with its number and start
    time, so that the owner can find it in the job of the adapter,
 4. stops it at the start of `main`, in a breakpoint that the editor never sees, and lets it go on
@@ -30,6 +31,7 @@ the mark (`INSTALLED` in `gdb.rs`).
 The host passes the session in ATC_DEBUGGER_* variables.
 """
 import ctypes
+import itertools
 import json
 import msvcrt
 import os
@@ -378,15 +380,169 @@ class Gate(gdb.Breakpoint):
 
 
 # ---------------------------------------------------------------------------------------------
-# Printers. GDB's debug adapter fails a whole request for variables when one printer raises.
+# Printers. GDB's debug adapter fails a whole request for variables when one printer raises. It
+# lists all children of a value to count them, at every stop, unless the printer tells their number
+# (`num_children`), and to show some of them, unless the printer gives them one by one (`child`).
+
+# The most children that a value is said to have. The adapter makes a list of this length when the
+# value is opened, and a container can claim any number before it was constructed.
+MAX_CHILDREN = 1 << 24
+# The most buckets of a table that are looked through at a stop.
+MAX_BUCKETS = 2 * MAX_CHILDREN
+# How many children may be missing for an error to stand for each of them.
+MAX_MISSING = 100
+
+
+class NotShown(Exception):
+    """A container has elements, but one row with this text stands for them."""
+
+    def __init__(self):
+        super().__init__("too large to show, or not constructed yet")
 
 
 def error_text(error):
     return "<error: %s>" % describe(error)
 
 
+def count_nodes(count, header, node, back):
+    """`count`, the number of nodes of a container, if the container was constructed.
+
+    The printer of any other could walk from node to node for ever. In a constructed one, `header`
+    leads to `node`, whose `back` leads to `header` again. A value that a function returned has no
+    address, and it was constructed.
+    """
+    count = int(count)
+    if count and header.address is not None:
+        here = int(header.address)
+        if int(node) == here or int(node[back]) != here:
+            raise NotShown
+    return count
+
+
+def count_tree(printer):
+    tree = printer._val["_M_t"]["_M_impl"]
+    header = tree["_M_header"]
+    return count_nodes(tree["_M_node_count"], header, header["_M_parent"], "_M_parent")
+
+
+def count_list(printer):
+    header = printer._val["_M_impl"]["_M_node"]
+    return count_nodes(header["_M_size"], header, header["_M_next"], "_M_prev")
+
+
+def count_table(printer):
+    """As `count_nodes`. One of the buckets leads back to the header; nothing tells which one."""
+    table = printer._val["_M_h"]
+    count, buckets = int(table["_M_element_count"]), int(table["_M_bucket_count"])
+    load = float(table["_M_rehash_policy"]["_M_max_load_factor"])
+    here = table["_M_before_begin"].address
+    if count and here is not None:
+        size = here.type.sizeof
+        if not 0 < buckets <= MAX_BUCKETS or count > max(1000, load) * buckets:
+            raise NotShown
+        held = gdb.selected_inferior().read_memory(int(table["_M_buckets"]), buckets * size)
+        if int(here).to_bytes(size, "little") not in bytes(held):
+            raise NotShown
+    return count
+
+
+def count_bits(printer):
+    words = printer._val["_M_w"]
+    if words.address is None:
+        held = words.bytes
+    else:  # `bytes` refuses more than max-value-size.
+        held = gdb.selected_inferior().read_memory(int(words.address), words.type.sizeof)
+    return bin(int.from_bytes(bytes(held), "little")).count("1")
+
+
+def count_inside(printer):
+    """The children of an optional and the like are those of what it holds, or that itself."""
+    if printer._contained_value is None:
+        return 0
+    if not hasattr(printer._visualizer, "children"):
+        return 1
+    return printer._visualizer.num_children()
+
+
+# How many children a printer of libstdc++ lists, from what the container itself knows, for those
+# that do not tell it, or not rightly, in GCC 16.1. A map lists a key and a value for each element.
+COUNTS = {
+    "StdMapPrinter": lambda printer: 2 * count_tree(printer),
+    "StdSetPrinter": count_tree,
+    "Tr1UnorderedMapPrinter": lambda printer: 2 * count_table(printer),
+    "Tr1UnorderedSetPrinter": count_table,
+    "StdListPrinter": count_list,
+    "StdBitsetPrinter": count_bits,
+    "StdInitializerListPrinter": lambda printer: int(printer._val["_M_len"]),
+    "StdExpOptionalPrinter": count_inside,
+    "StdVariantPrinter": count_inside,
+    "StdExpAnyPrinter": count_inside,
+}
+
+# The pointer to the first element, for containers that keep their elements side by side.
+FIRSTS = {
+    "StdVectorPrinter": lambda value: value["_M_impl"]["_M_start"],
+    "StdSpanPrinter": lambda value: value["_M_ptr"],
+    "StdInitializerListPrinter": lambda value: value["_M_array"],
+}
+
+
+def counter_of(inner):
+    """What tells how many children `inner` lists, or None if only a list of them does."""
+    known = COUNTS.get(type(inner).__name__)
+    if known is not None or not hasattr(inner, "num_children"):
+        return known
+    try:
+        # One that lists keys and values may count elements only, and the adapter would show half
+        # of them. Without the number, the adapter counts.
+        if inner.display_hint() == "map":
+            return None
+    except Exception:  # noqa: BLE001
+        pass
+    return lambda printer: printer.num_children()
+
+
+def direct_child(inner):
+    """What gives a child of `inner` by its index without those before it, or None."""
+    # The children of an optional, a queue and the like are those of what they hold.
+    held = getattr(inner, "_visualizer", None)
+    if hasattr(held, "child"):
+        return held.child
+    try:
+        first = FIRSTS[type(inner).__name__](inner._val)
+        first.fetch_lazy()
+    except Exception:  # noqa: BLE001
+        return None
+    # That of a vector<bool> is an iterator, whose `+` GDB would call in the program.
+    if first.type.strip_typedefs().code != gdb.TYPE_CODE_PTR:
+        return None
+    return lambda index: ("[%d]" % index, (first + index).dereference())
+
+
 def wrap_printer(inner):
     members = {}
+    count = counter_of(inner)
+
+    def number(self):
+        """How many children are shown, or None if only a list of them tells. Raises if one row
+        with the reason stands for them."""
+        if count is None:
+            return None
+        try:
+            result = count(self._inner)
+        except (NotShown, gdb.MemoryError, ValueError, OverflowError):
+            # Not "unknown": a list of what is no container may have no end.
+            raise
+        except Exception:  # noqa: BLE001 - a version that keeps its elements in another way
+            return None
+        if result is None:
+            return None
+        if result > MAX_CHILDREN:
+            # An editor asks for the rows of an array in parts, and for all others at once.
+            if not hasattr(self, "display_hint") or self.display_hint() != "array":
+                raise NotShown
+            return MAX_CHILDREN
+        return max(0, result)
 
     def to_string(self):
         try:
@@ -405,7 +561,8 @@ def wrap_printer(inner):
     if hasattr(inner, "children"):
         def children(self):
             try:
-                for item in self._inner.children():
+                shown = number(self)  # First: a printer may list all of them at once.
+                for item in itertools.islice(self._inner.children(), shown):
                     yield item
             except Exception as error:  # noqa: BLE001
                 yield ("<error>", error_text(error))
@@ -417,19 +574,28 @@ def wrap_printer(inner):
             except Exception as error:  # noqa: BLE001
                 return ("<error>", error_text(error))
         members["child"] = child
-    try:
-        is_map = hasattr(inner, "num_children") and inner.display_hint() == "map"
-    except Exception:  # noqa: BLE001
-        is_map = False
-    # The printer of std::unordered_map in GCC 16 counts elements, but its children are a key and
-    # a value for each, so the adapter would show half of them. Without the count, GDB counts.
-    if hasattr(inner, "num_children") and not is_map:
+    if count is not None:
         def num_children(self):
             try:
-                return self._inner.num_children()
+                return number(self)
             except Exception:  # noqa: BLE001
-                return None
+                return 1  # `children` gives the reason.
         members["num_children"] = num_children
+    if count is not None and "child" not in members and "children" in members:
+        def child(self, index):
+            """Reads no further than the adapter asks: a value can be opened whatever it holds."""
+            if self._items is None:
+                self._items, self._read = self.children(), []
+                self._direct = direct_child(self._inner)
+            if self._direct is not None:
+                return self._direct(index)
+            self._read += itertools.islice(self._items, max(0, index + 1 - len(self._read)))
+            missing = index + 1 - len(self._read)
+            if missing > MAX_MISSING:
+                raise gdb.GdbError("not all of its elements can be read")
+            return ("<error>", "<error: cannot be read>") if missing > 0 else self._read[index]
+        members["child"] = child
+        members["_items"] = None
     base = gdb.ValuePrinter if isinstance(inner, getattr(gdb, "ValuePrinter", ())) else object
     kind = type("Safe" + type(inner).__name__, (base,), members)
     wrapped = kind.__new__(kind)
