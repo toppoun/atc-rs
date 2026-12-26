@@ -317,15 +317,122 @@ fn v_hides_them_or_shows_them_instead_of_the_details() {
     assert_eq!(shown(&mut watch), (false, true));
     watch.press(char('V'));
     assert_eq!(shown(&mut watch), (true, false));
+}
 
-    // Held down it is one press.
-    watch.now += GAP;
-    for _ in 0..5 {
-        watch.now += ms(30);
-        watch.input([char('V')]);
-        watch.draw();
+/// `V` is as quick as `s`: every press counts, however soon after the last one it comes.
+#[test]
+fn every_v_switches_at_once() {
+    for (size, code) in [(WIDE, 's'), (WIDE, 'V'), (NARROW, 's'), (NARROW, 'V')] {
+        let mut watch = Watch::with_variables(&program());
+        watch.size = size;
+        watch.stops(&program());
+        let is_on = |watch: &mut Watch| {
+            watch.draw();
+            if code == 's' {
+                return watch.app.samples_pane_enabled();
+            }
+            let is_visible = watch.values_area().is_some();
+            assert_eq!(watch.view().is_visible, is_visible);
+            is_visible
+        };
+        let mut expected = is_on(&mut watch);
+        for gap in [0, 1, 30, 33, 33, 500, 699, 700] {
+            watch.now += ms(gap);
+            assert!(watch.input([char(code)]), "{code} after {gap} ms");
+            expected = !expected;
+            assert_eq!(is_on(&mut watch), expected, "{code} after {gap} ms");
+        }
+        // Several that came together, with a drawing after each and without one.
+        for presses in 1..=5 {
+            watch.input(vec![char(code); presses]);
+            expected ^= presses % 2 == 1;
+            assert_eq!(is_on(&mut watch), expected, "{code} {presses} times");
+            watch.undrawn(vec![char(code); presses]);
+            expected ^= presses % 2 == 1;
+            assert_eq!(is_on(&mut watch), expected, "{code} {presses} times");
+        }
+        // A terminal that tells a repeat as such.
+        let repeat = TerminalEvent::Key(key(char(code), KeyEventKind::Repeat));
+        assert!(!watch.events([repeat]), "{code}");
+        assert_eq!(is_on(&mut watch), expected, "{code} held down");
     }
-    assert_eq!(shown(&mut watch), (false, true));
+}
+
+/// Between two quick `V` the program can have gone on. What was there before does not come back, not
+/// even for the moment until GDB answers.
+#[test]
+fn quick_switching_ends_with_the_values_of_now() {
+    let program = |n: i32| Program::main([("n", number(n))]);
+    for size in [WIDE, NARROW] {
+        let mut watch = Watch::with_variables(&program(1));
+        watch.size = size;
+        watch.draw();
+        if watch.values_area().is_none() {
+            watch.input([char('V')]);
+        }
+        watch.stops(&program(1));
+        watch.assert_variables("main\n  n = 1");
+        // It stands there all the time: they are there again at once.
+        for _ in 0..3 {
+            watch.input([char('V')]);
+            watch.draw();
+            assert_eq!(watch.values_area(), None);
+            watch.input([char('V')]);
+            watch.unanswered();
+            watch.assert_variables("main\n  n = 1");
+        }
+
+        for n in 2..6 {
+            watch.now += ms(30);
+            watch.input([char('V')]);
+            watch.draw();
+            assert_eq!(watch.values_area(), None);
+            // As the session tells it while nobody sees them.
+            watch.tell(ValuesStatus::Running, Reading::Nothing, false);
+            watch.draw();
+            let stopped = ValuesStatus::Stopped(watch.now);
+            watch.tell(stopped, Reading::Nothing, false);
+            for _ in 0..3 {
+                watch.now += ms(1);
+                watch.input([char('V')]);
+                let (since, last) = (watch.now, None);
+                watch.tell(stopped, Reading::Awaited { since, last }, false);
+                watch.assert_variables("");
+                // And away and back once more before the answer came.
+                watch.input([char('V')]);
+                watch.tell(stopped, Reading::Nothing, false);
+                watch.draw();
+                assert_eq!(watch.values_area(), None);
+            }
+            watch.input([char('V')]);
+            watch.stops(&program(n));
+            watch.assert_variables(&format!("main\n  n = {n}"));
+        }
+    }
+}
+
+/// The details are where they were, also if they were drawn in between.
+#[test]
+fn quick_switching_leaves_the_details_where_they_were() {
+    for size in [WIDE, NARROW] {
+        let mut watch = Watch::with_variables(&program());
+        watch.size = size;
+        watch.last().write(Stream::Stdout, "7\n".repeat(100));
+        watch.now += GAP;
+        watch.stops(&program());
+        let area = watch.info.detail_area;
+        watch.pointer(PointerKind::ScrollDown, area.x + 3, area.y + 9);
+        let before = watch.pane(size.0, size.1);
+        let scroll = watch.app.detail_scroll();
+        assert!(scroll > 0);
+        for _ in 0..10 {
+            watch.now += ms(30);
+            watch.input([char('V')]);
+            watch.draw();
+        }
+        assert_eq!(watch.app.detail_scroll(), scroll);
+        assert_eq!(watch.pane(size.0, size.1), before);
+    }
 }
 
 /// Nothing is read for a screen without them, and what is there when they come back is what the

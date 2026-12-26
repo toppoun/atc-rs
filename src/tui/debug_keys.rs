@@ -123,12 +123,15 @@ enum Request {
 }
 
 impl Request {
-    /// Whether it also does something while its key is held down. To switch the tabs too often loses
-    /// nothing.
+    /// Whether it does something each time that its key is pressed, however soon after the last time.
+    /// To switch the tabs or the variables too often loses nothing.
     fn repeats(self) -> bool {
         match self {
-            Self::SwitchTab | Self::SelectArray { .. } | Self::MoveArray(_) => true,
-            Self::Start | Self::Stop | Self::ToggleVariables => false,
+            Self::SwitchTab
+            | Self::ToggleVariables
+            | Self::SelectArray { .. }
+            | Self::MoveArray(_) => true,
+            Self::Start | Self::Stop => false,
         }
     }
 }
@@ -144,7 +147,8 @@ pub(super) struct DebugInput<'a> {
 
 impl DebugInput<'_> {
     /// Takes `key` if it is one for the debugging. `used` tells that it already withdrew the
-    /// deletion of a User Input: then, and while it is held down, it does nothing else.
+    /// deletion of a User Input: then it does nothing else, and `D` and Esc neither while they are
+    /// held down.
     ///
     /// Returns whether the screen changes, or `None` for any other key.
     pub(super) fn handle(&mut self, app: &mut WatchApp, key: KeyEvent, used: bool) -> Option<bool> {
@@ -208,7 +212,8 @@ impl DebugInput<'_> {
             return None;
         };
         let request = match character {
-            'V' => Request::ToggleVariables,
+            // As `s`: not for a repeat that the terminal tells as such.
+            'V' if key.kind == KeyEventKind::Press => Request::ToggleVariables,
             '[' => Request::SelectArray { is_forward: false },
             ']' => Request::SelectArray { is_forward: true },
             'H' => Request::MoveArray(Direction::Left),

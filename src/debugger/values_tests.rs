@@ -424,6 +424,36 @@ fn hidden_variables_are_awaited_from_when_they_are_visible_again() {
     assert_eq!(run.reading().0, "nothing");
 }
 
+/// `V` again and again, while the program steps and GDB still answers what was asked for before.
+#[test]
+fn quick_switching_leaves_only_the_answer_for_now() {
+    let run = Fixture::new(visible());
+    run.take(0, json!({"stopped": 1})).unwrap();
+    run.answer(1, 1, 1, 1);
+    assert_eq!(run.reading(), ("current", Some("1".into()), None));
+    let mut view = 1;
+    for stop in 2..20 {
+        let at = stop * 10;
+        run.store.show(ValuesView::default(), run.at(at));
+        run.take(at + 1, json!({"running": stop - 1})).unwrap();
+        run.take(at + 2, json!({"stopped": stop})).unwrap();
+        run.store.show(visible(), run.at(at + 3));
+        run.store.show(ValuesView::default(), run.at(at + 4));
+        run.store.show(visible(), run.at(at + 5));
+        view += 4;
+        // Nothing of the stop before, and since when they are awaited is known.
+        let awaited = ("awaited", None, Some(u128::from(at + 5)));
+        assert_eq!(run.reading(), awaited);
+        // Late answers: for the stop before, and for the view between the two quick presses.
+        run.answer(at + 6, stop - 1, view, 1000);
+        run.answer(at + 6, stop, view - 2, 1000);
+        assert_eq!(run.reading(), awaited);
+        run.answer(at + 7, stop, view, u32::try_from(stop).unwrap());
+        let now = Some(stop.to_string());
+        assert_eq!(run.reading(), ("current", now, None));
+    }
+}
+
 #[test]
 fn stops_whose_numbers_go_back_end_the_variables() {
     for (first, then) in [
