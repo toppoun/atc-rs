@@ -61,6 +61,13 @@ impl SampleId {
         })
     }
 
+    /// Whether both are samples of the same source.
+    pub(super) fn has_source_of(&self, other: &Self) -> bool {
+        self.contest_id == other.contest_id
+            && self.task_id == other.task_id
+            && self.source == other.source
+    }
+
     /// Whether `app` shows its problem, with whatever source and sample.
     fn is_of_problem(&self, app: &WatchApp) -> bool {
         self.contest_id == app.contest_id()

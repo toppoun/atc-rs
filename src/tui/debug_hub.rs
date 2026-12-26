@@ -47,8 +47,8 @@ use super::debugged_source::DebuggedSource;
 use super::message::{RegisteredGenerations, RunScope, RunTarget};
 use crate::debugger::{
     self, Completion, DebugCase, DebuggerError, EndKind, EndReason, Event, ExecutionGeneration,
-    OutputChunk, PrepareStep, Reclaim, SessionHandle, SessionSnapshot, SourceContent, StartRequest,
-    Stream,
+    OutputChunk, Phase, PrepareStep, Reclaim, SessionHandle, SessionSnapshot, SourceContent,
+    StartRequest, Stream, ValuesSnapshot, ValuesView,
 };
 use crate::source_name::SourceName;
 
@@ -81,6 +81,9 @@ pub(crate) trait DebugService {
     /// Returns at once. The answer comes once; a channel that is disconnected without it means that
     /// the source cannot be read.
     fn read_source(&self, source: PathBuf) -> Receiver<SourceContent>;
+
+    /// Whether sessions tell the variables of the program on this system.
+    fn has_values(&self) -> bool;
 }
 
 /// A session, from its start until it is dropped. It is dropped only after [`Event::Completed`],
@@ -97,6 +100,10 @@ pub(crate) trait DebugSession {
         offset: usize,
         max: usize,
     ) -> Option<OutputChunk>;
+    /// The variables, as far as the last [`Self::show_values`] asked for them.
+    fn values(&self) -> Option<ValuesSnapshot>;
+    /// What of the variables is visible from now on. The same as before does nothing.
+    fn show_values(&self, view: ValuesView);
     fn end(&self);
     fn force(&self);
 }
@@ -111,6 +118,11 @@ impl DebugService for Debugger {
 
     fn read_source(&self, source: PathBuf) -> Receiver<SourceContent> {
         debugger::read_source(source)
+    }
+
+    fn has_values(&self) -> bool {
+        // On macOS nothing reads them yet.
+        cfg!(windows)
     }
 }
 
@@ -131,6 +143,14 @@ impl DebugSession for SessionHandle {
         max: usize,
     ) -> Option<OutputChunk> {
         SessionHandle::output(self, generation, stream, offset, max)
+    }
+
+    fn values(&self) -> Option<ValuesSnapshot> {
+        SessionHandle::values(self)
+    }
+
+    fn show_values(&self, view: ValuesView) {
+        SessionHandle::show_values(self, view);
     }
 
     fn end(&self) {
@@ -437,6 +457,34 @@ impl DebugHub {
             state,
             followed,
         })
+    }
+
+    /// Whether there are or will be variables of [`Self::target`]: this system has them, and it is
+    /// not over.
+    pub(crate) fn may_have_values(&self) -> bool {
+        self.service.has_values() && (self.next.is_some() || self.running().is_some())
+    }
+
+    /// The session of [`Self::target`] while it is not over.
+    fn debugged(&self) -> Option<&Active> {
+        self.running().filter(|_| self.next.is_none())
+    }
+
+    /// The variables of [`Self::target`].
+    pub(crate) fn values(&self) -> Option<ValuesSnapshot> {
+        self.debugged()?.followed.session.values()
+    }
+
+    /// What of them is visible from now on.
+    pub(crate) fn show_values(&self, view: ValuesView) {
+        if let Some(active) = self.debugged() {
+            active.followed.session.show_values(view);
+        }
+    }
+
+    /// Whether the program of [`Self::target`] was let run. It may stand in the debugger.
+    pub(crate) fn program_runs(&self) -> bool {
+        (self.debugged()).is_some_and(|active| matches!(active.snapshot.phase, Phase::Running(_)))
     }
 
     /// What is ending now, because of atc or of a Stop in the editor.

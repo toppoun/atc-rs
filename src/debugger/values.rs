@@ -91,6 +91,18 @@ impl ViewSize {
             width,
         }
     }
+
+    pub(crate) fn rows(self) -> u16 {
+        self.rows
+    }
+
+    pub(crate) fn columns(self) -> u16 {
+        self.columns
+    }
+
+    pub(crate) fn width(self) -> u16 {
+        self.width
+    }
 }
 
 /// The variables at one stop, as far as they were visible.

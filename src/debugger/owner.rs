@@ -975,8 +975,6 @@ pub(crate) struct SessionHandle {
     end: EndHandle,
     shared: Arc<Shared>,
     outputs: Arc<Outputs>,
-    // The TUI will ask for them (VIS1, stage 2).
-    #[allow(dead_code)]
     values: Arc<ValueStore>,
     thread: Option<JoinHandle<()>>,
 }
@@ -1059,7 +1057,6 @@ impl SessionHandle {
 
     /// The variables of the program that runs, as far as the last [`Self::show_values`] asked for
     /// them. `None` while there is no run, and always on macOS, where nothing reads them.
-    #[allow(dead_code)] // As the field.
     pub(crate) fn values(&self) -> Option<ValuesSnapshot> {
         self.values.snapshot()
     }
@@ -1067,7 +1064,6 @@ impl SessionHandle {
     /// What of the variables is visible from now on, in this run and in every later one. Nothing
     /// is, and GDB reads nothing, before the first call. Returns at once; [`Self::values`] tells
     /// what came of it.
-    #[allow(dead_code)] // As the field.
     pub(crate) fn show_values(&self, view: ValuesView) {
         self.values.show(view, Instant::now());
     }

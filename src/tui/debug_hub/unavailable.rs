@@ -5,6 +5,7 @@ use std::fmt;
 use std::num::NonZeroUsize;
 use std::time::Instant;
 
+use crate::debugger::{ValuesSnapshot, ValuesView};
 use crate::source_name::SourceName;
 use crate::tui::debugged_source::DebuggedSource;
 use crate::tui::message::RegisteredGenerations;
@@ -62,6 +63,20 @@ impl DebugHub {
 
     pub(crate) fn target(&self) -> Option<&Target> {
         None
+    }
+
+    pub(crate) fn may_have_values(&self) -> bool {
+        false
+    }
+
+    pub(crate) fn values(&self) -> Option<ValuesSnapshot> {
+        None
+    }
+
+    pub(crate) fn show_values(&self, _view: ValuesView) {}
+
+    pub(crate) fn program_runs(&self) -> bool {
+        false
     }
 
     pub(crate) fn ending(&self) -> Option<&Target> {

@@ -10,6 +10,7 @@ mod debug_keys;
 #[cfg(any(target_os = "macos", windows))]
 mod debug_output;
 mod debug_tabs;
+mod debug_values;
 pub(crate) mod debug_view;
 pub(crate) mod debugged_source;
 #[cfg(debug_assertions)]
@@ -95,6 +96,8 @@ pub(crate) struct FrontendPreferences {
     side_pane: app::SidePaneState,
     /// The tab that comes back with the sample that is debugged.
     detail_tab: app::DetailTab,
+    /// Whether the variables are shown beside or instead of the details of that tab.
+    values: debug_values::ValuesPane,
     /// The key that is held down when a view takes the place of another one goes on in that.
     held_keys: debug_keys::HeldKeys,
 }
@@ -106,12 +109,14 @@ impl FrontendPreferences {
         }
         app.set_side_pane_state(self.side_pane);
         app.select_detail_tab(self.detail_tab);
+        app.debug_values_mut().set_pane(self.values);
     }
 
     fn capture(&mut self, app: &WatchApp) {
         self.debug = app.debug_enabled();
         self.side_pane = app.side_pane_state();
         self.detail_tab = app.detail_tab();
+        self.values = app.debug_values().pane();
     }
 }
 
@@ -3794,6 +3799,7 @@ where
         }
 
         if dirty {
+            let mut redraws = false;
             let mut next_render_info = view::RenderInfo::default();
             let render_mouse_mode = terminal.mouse_mode();
             let fold_animation = detail_scrollbar_drag.fold_animation_frame(&app, Instant::now());
@@ -3823,6 +3829,11 @@ where
 
             render_info = next_render_info;
             detail_scrollbar_drag.reconcile_render_info(&render_info);
+            values_drawn(&mut app, &render_info);
+            if let Some(debug) = &debug {
+                // The first drawing and one of another size ask for what fits.
+                redraws |= app.read_debug_values(&debug.borrow(), Instant::now());
+            }
 
             apply_detail_scroll_reconciliation(&mut app, &mut detail_layout);
             let editor_scroll_changed = render_info
@@ -3837,7 +3848,7 @@ where
                 send_detail_analysis_command(detail_analysis_tx, command)?;
             }
 
-            dirty = false;
+            dirty = redraws;
             rendered_submission_animation_phase = submission_animation_visible(
                 app.shortcut_help_visible(),
                 submission_view.history.last().map(|entry| entry.state),
@@ -3946,6 +3957,10 @@ where
     }
 
     preferences.capture(&app);
+    if let Some(debug) = &debug {
+        // Nobody sees them before the next view.
+        debug.borrow().show_values(Default::default());
+    }
     if return_home_requested {
         Ok(SessionExit::ReturnToWorkspaceHome)
     } else if contest_refresh.refresh_requested {
@@ -4370,9 +4385,11 @@ fn handle_terminal_events_with_mouse_mode(
 ) -> io::Result<bool> {
     let mut changed = false;
     let mut scrollbar_geometry_changed_by_drag = false;
+    let values_changes = app.debug_values().changes();
 
     while let Some(terminal_event) = events.front() {
-        if scrollbar_geometry_changed_by_drag
+        // What a click or the wheel is for depends on what was drawn.
+        if (scrollbar_geometry_changed_by_drag || app.debug_values().changes() != values_changes)
             && matches!(
                 terminal_event,
                 TerminalEvent::Pointer(PointerEvent {
@@ -4730,6 +4747,16 @@ fn handle_terminal_event_after_shortcut_help(
                     (input.debug.as_ref()).is_some_and(|debug| debug.tab_clicked(app, target.tab));
                 return Ok(hover_changed | disarmed | switched);
             }
+            if let Some((column, row)) = project_pointer_to_cells(pointer, mouse_mode)
+                && let Some(moved) = (app.debug_values_mut()).pointer(pointer.kind, column, row)
+            {
+                let is_click = matches!(pointer.kind, PointerKind::Down(_));
+                if is_click {
+                    detail_scrollbar_drag.cancel();
+                }
+                let disarmed = is_click && app.disarm_user_input_delete();
+                return Ok(hover_changed | disarmed | moved);
+            }
             let changed = hover_changed
                 | handle_pointer_event_with_mouse_mode(
                     app,
@@ -4895,7 +4922,14 @@ fn show_debugging(
     changed |= app.set_debug_view(debug_view::DebugView::of(hub, app.contest_id()));
     // A section that folds and a scrollbar that is dragged are given up with every change of the
     // details.
-    changed | app.read_debug_output(hub, now, moving.is_moving())
+    changed |= app.read_debug_output(hub, now, moving.is_moving());
+    changed | app.read_debug_values(hub, now)
+}
+
+/// The variables learn from each drawing what of them is on the screen.
+fn values_drawn(app: &mut WatchApp, render_info: &view::RenderInfo) {
+    let width = render_info.detail_area.width;
+    (app.debug_values_mut()).drawn(width, render_info.debug_values.clone());
 }
 
 fn sync_user_inputs_on_problem_entry(

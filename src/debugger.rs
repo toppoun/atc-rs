@@ -66,8 +66,7 @@ pub(crate) use {
     owner::{EndHandle, Wake, read_source},
     types::{DebugCase, EndKind, NOT_COMPILED, Phase, RunStatus, SessionSnapshot, SourceContent},
 };
-// The variables, for the TUI (VIS1, stage 2). Nothing shows them yet.
-#[cfg(any(target_os = "macos", windows))]
+// The variables, for the TUI. What draws them is the same on every system.
 #[allow(unused_imports)]
 pub(crate) use values::{
     Function, HIDDEN, Kind, Position, Reading, Row, RowContent, Rows, Shown, Values,

@@ -74,7 +74,7 @@ pub(super) fn fixed_rows(app: &WatchApp, width: usize, height: usize) -> FixedRo
                     .extend(places.into_iter().map(|place| TabPlace { row, ..place }));
                 line
             }
-            Row::Keys => keys(app.debug_view().is_over(), width),
+            Row::Keys => keys(app, width),
             Row::Blank | Row::BlankBelowState => Line::default(),
             Row::State => detail
                 .as_ref()
@@ -193,10 +193,18 @@ fn tab_row(
 }
 
 /// As many of the keys as there is room for.
-fn keys(over: bool, width: usize) -> Line<'static> {
-    let esc = if over { "Esc Close" } else { "Esc Stop" };
+fn keys(app: &WatchApp, width: usize) -> Line<'static> {
+    let esc = if app.debug_view().is_over() {
+        "Esc Close"
+    } else {
+        "Esc Stop"
+    };
+    let variables = app.debug_values().is_open().then_some("V Variables");
     let mut line = String::new();
-    for key in ["Tab Switch", "D Re-debug", esc] {
+    for key in ["Tab Switch", "D Re-debug", esc]
+        .into_iter()
+        .chain(variables)
+    {
         let gap = if line.is_empty() { "" } else { GAP };
         if line.width() + gap.width() + key.width() > width {
             break;

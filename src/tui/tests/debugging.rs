@@ -13,6 +13,7 @@ use crate::tui::message::TestEvent;
 mod details;
 mod saves;
 mod tabs;
+mod variables;
 
 /// Long enough between two presses of a key.
 const GAP: Duration = Duration::from_millis(1200);
@@ -118,6 +119,8 @@ struct Watch {
     layout: detail_layout::DetailLayout,
     drag: DetailScrollbarDragState,
     info: view::RenderInfo,
+    /// The size of the last [`Self::screen`].
+    size: (u16, u16),
 }
 
 impl Watch {
@@ -144,6 +147,7 @@ impl Watch {
             layout: detail_layout::DetailLayout::default(),
             drag: DetailScrollbarDragState::default(),
             info: view::RenderInfo::default(),
+            size: (78, 24),
         };
         watch.write("D.cpp", BUILT);
         watch.select(D, "D.cpp", 2);
@@ -404,6 +408,10 @@ impl Watch {
             .unwrap();
             if draws && !events.is_empty() {
                 self.look();
+                // The place of the variables is known from the drawing alone.
+                if self.world.has_values.get() {
+                    self.screen(self.size.0, self.size.1);
+                }
             }
         }
         changed
@@ -430,12 +438,15 @@ impl Watch {
 
     fn screen(&mut self, width: u16, height: u16) -> Vec<String> {
         self.look();
+        self.size = (width, height);
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
             .draw(|frame| {
                 self.info = view::render(frame, &self.app, &mut self.layout);
             })
             .unwrap();
+        super::super::values_drawn(&mut self.app, &self.info);
+        (self.app).read_debug_values(&self.hub.borrow(), self.now);
         let buffer = terminal.backend().buffer();
         (0..height)
             .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())

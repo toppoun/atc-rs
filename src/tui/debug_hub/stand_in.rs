@@ -14,7 +14,7 @@ use crate::config::RunnerConfig;
 use crate::debugger::{
     Completion, DebugCase, DebugTarget, DebuggerError, EndKind, EndReason, Event,
     ExecutionGeneration, OutputChunk, Phase, Reclaim, SourceContent, StartRequest, Stream,
-    StreamState,
+    StreamState, ValuesSnapshot, ValuesView,
 };
 use crate::model::Problem;
 use crate::source_name::SourceName;
@@ -66,6 +66,8 @@ pub(crate) struct StandIn {
     /// Sources whose reads are not answered before a test does it.
     stuck: RefCell<HashMap<PathBuf, Vec<SyncSender<SourceContent>>>>,
     pub(crate) reads: Cell<usize>,
+    /// As on Windows. Without a test that asks for it, it is as on macOS.
+    pub(crate) has_values: Cell<bool>,
     over: Rc<Cell<bool>>,
 }
 
@@ -77,6 +79,10 @@ pub(crate) struct StandInSession {
     written: RefCell<Vec<(ExecutionGeneration, [Written; 2])>>,
     /// How often some of it was copied.
     pub(crate) copies: Cell<usize>,
+    /// What the session tells of the variables.
+    pub(crate) values: RefCell<Option<ValuesSnapshot>>,
+    /// What was asked for of them, without what is the same as the one before.
+    pub(crate) views: RefCell<Vec<ValuesView>>,
     reclaims: Cell<bool>,
     pub(crate) ends: Cell<usize>,
     pub(crate) forces: Cell<usize>,
@@ -171,6 +177,8 @@ impl DebugService for Service {
             case: RefCell::default(),
             written: RefCell::default(),
             copies: Cell::default(),
+            values: RefCell::default(),
+            views: RefCell::default(),
             reclaims: Cell::default(),
             ends: Cell::default(),
             forces: Cell::default(),
@@ -196,6 +204,10 @@ impl DebugService for Service {
             .send(content.unwrap_or(SourceContent::Missing))
             .unwrap();
         receiver
+    }
+
+    fn has_values(&self) -> bool {
+        self.0.has_values.get()
     }
 }
 
@@ -239,6 +251,17 @@ impl DebugSession for Handle {
             },
             dropped: written.dropped,
         })
+    }
+
+    fn values(&self) -> Option<ValuesSnapshot> {
+        self.0.values.borrow().clone()
+    }
+
+    fn show_values(&self, view: ValuesView) {
+        let mut views = self.0.views.borrow_mut();
+        if *views.last().unwrap_or(&ValuesView::default()) != view {
+            views.push(view);
+        }
     }
 
     fn end(&self) {

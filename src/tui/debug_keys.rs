@@ -3,6 +3,9 @@
 //!
 //! They get here only after everything else that takes keys. What they do depends on
 //! [`DebugHub::target`] at that moment, not on what was drawn last, and not on the tab.
+//!
+//! The keys of the variables are the only ones that depend on both: `V` works where the variables
+//! are or could be, and `[`, `]`, `H`, `J`, `K`, and `L` while they are visible.
 
 use std::cell::RefCell;
 use std::path::Path;
@@ -10,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use super::app::{CaseSelection, DetailMode, DetailTab, WatchApp};
 use super::debug_hub::{DebugHub, Target};
+use super::debug_values::Direction;
 use super::debug_view::SampleId;
 use super::terminal::{KeyCode, KeyEvent, KeyEventKind};
 use super::{FrontendAction, SavedSource};
@@ -110,6 +114,23 @@ enum Request {
     Start,
     Stop,
     SwitchTab,
+    ToggleVariables,
+    /// The next array, or the one before.
+    SelectArray {
+        is_forward: bool,
+    },
+    MoveArray(Direction),
+}
+
+impl Request {
+    /// Whether it also does something while its key is held down. To switch the tabs too often loses
+    /// nothing.
+    fn repeats(self) -> bool {
+        match self {
+            Self::SwitchTab | Self::SelectArray { .. } | Self::MoveArray(_) => true,
+            Self::Start | Self::Stop | Self::ToggleVariables => false,
+        }
+    }
 }
 
 pub(super) struct DebugInput<'a> {
@@ -128,8 +149,7 @@ impl DebugInput<'_> {
     /// Returns whether the screen changes, or `None` for any other key.
     pub(super) fn handle(&mut self, app: &mut WatchApp, key: KeyEvent, used: bool) -> Option<bool> {
         let request = self.request(app, key)?;
-        // To switch the tabs too often loses nothing.
-        if used || (self.keys.held && request != Request::SwitchTab) {
+        if used || (self.keys.held && !request.repeats()) {
             return Some(false);
         }
         match request {
@@ -137,6 +157,13 @@ impl DebugInput<'_> {
             Request::Stop => self.stop(),
             Request::SwitchTab => {
                 app.select_detail_tab(app.detail_tab().other());
+            }
+            Request::ToggleVariables => app.toggle_debug_values(),
+            Request::SelectArray { is_forward } => {
+                return Some(app.debug_values_mut().select_next(is_forward));
+            }
+            Request::MoveArray(direction) => {
+                return Some(app.debug_values_mut().move_selected(direction));
             }
         }
         Some(true)
@@ -148,6 +175,9 @@ impl DebugInput<'_> {
     }
 
     fn request(&self, app: &WatchApp, key: KeyEvent) -> Option<Request> {
+        if let Some(request) = self.variables_request(app, key) {
+            return Some(request);
+        }
         if key.kind != KeyEventKind::Press {
             return None;
         }
@@ -164,6 +194,34 @@ impl DebugInput<'_> {
             _ => return None,
         };
         self.is_on_target(app).then_some(request)
+    }
+
+    fn variables_request(&self, app: &WatchApp, key: KeyEvent) -> Option<Request> {
+        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+            || key.modifiers.control
+            || key.modifiers.alt
+            || key.modifiers.super_key
+        {
+            return None;
+        }
+        let KeyCode::Char(character) = key.code else {
+            return None;
+        };
+        let request = match character {
+            'V' => Request::ToggleVariables,
+            '[' => Request::SelectArray { is_forward: false },
+            ']' => Request::SelectArray { is_forward: true },
+            'H' => Request::MoveArray(Direction::Left),
+            'J' => Request::MoveArray(Direction::Down),
+            'K' => Request::MoveArray(Direction::Up),
+            'L' => Request::MoveArray(Direction::Right),
+            _ => return None,
+        };
+        let has_variables = app.detail_tab() == DetailTab::Debug
+            && self.is_on_target(app)
+            && self.hub.borrow().may_have_values()
+            && (request == Request::ToggleVariables || app.debug_values().is_visible());
+        has_variables.then_some(request)
     }
 
     fn is_on_target(&self, app: &WatchApp) -> bool {

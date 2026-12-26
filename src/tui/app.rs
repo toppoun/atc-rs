@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use super::debug_hub::DebugHub;
 #[cfg(any(target_os = "macos", windows))]
 use super::debug_output::DebugOutput;
+use super::debug_values::DebugValues;
 use super::debug_view::{DebugDetail, DebugView, SampleId};
 use super::detail::DetailSectionKind;
 use super::message::{
@@ -870,6 +871,8 @@ pub struct WatchApp {
     debug_folds: DetailFoldState,
     /// See [`Self::take_entered`].
     entered: bool,
+    /// The variables beside the details of that tab. What changes in them changes no details.
+    debug_values: DebugValues,
     /// Why a request to debug was refused. The next key takes it away.
     pub(super) debug_notice: Option<String>,
 }
@@ -1484,6 +1487,7 @@ impl WatchApp {
             debug_scroll: 0,
             debug_folds: DetailFoldState::default(),
             entered: true,
+            debug_values: DebugValues::default(),
             debug_notice: None,
         })
     }
@@ -1568,6 +1572,29 @@ impl WatchApp {
     #[cfg(not(any(target_os = "macos", windows)))]
     pub(super) fn read_debug_output(&mut self, _: &DebugHub, _: Instant, _: bool) -> bool {
         false
+    }
+
+    pub(super) fn debug_values(&self) -> &DebugValues {
+        &self.debug_values
+    }
+
+    /// For everything but [`Self::toggle_debug_values`], after which the details have another width.
+    pub(super) fn debug_values_mut(&mut self) -> &mut DebugValues {
+        &mut self.debug_values
+    }
+
+    /// Asks for the variables that are visible, and takes those that are there. Call it after
+    /// [`Self::set_debug_view`]. Returns whether the screen changes.
+    pub(super) fn read_debug_values(&mut self, hub: &DebugHub, now: Instant) -> bool {
+        let sample = (self.debug_view.target())
+            .filter(|_| self.shown_tab == Some(DetailTab::Debug) && hub.may_have_values());
+        self.debug_values.update(sample, hub, now)
+    }
+
+    /// Shows the variables, or no longer.
+    pub(super) fn toggle_debug_values(&mut self) {
+        self.debug_values.toggle();
+        self.invalidate_detail();
     }
 
     /// What the details show in the place of the normal test, on the tab for that.

@@ -11,28 +11,28 @@ const RUNNING: &str = "running abc400/D.cpp#2";
 
 impl Watch {
     #[track_caller]
-    fn assert_tab(&mut self, tab: Option<DetailTab>) {
+    pub(super) fn assert_tab(&mut self, tab: Option<DetailTab>) {
         self.look();
         assert_eq!(self.app.shown_tab(), tab);
     }
 
-    fn click(&mut self, x: u16, y: u16) -> bool {
+    pub(super) fn click(&mut self, x: u16, y: u16) -> bool {
         self.pointer(PointerKind::Down(MouseButton::Left), x, y)
     }
 
-    fn pointer(&mut self, kind: PointerKind, x: u16, y: u16) -> bool {
+    pub(super) fn pointer(&mut self, kind: PointerKind, x: u16, y: u16) -> bool {
         self.events([TerminalEvent::Pointer(pointer(kind, x, y))])
     }
 
     /// Where `tab` was drawn last.
     #[track_caller]
-    fn place(&self, tab: DetailTab) -> Rect {
+    pub(super) fn place(&self, tab: DetailTab) -> Rect {
         let target = self.info.detail_tabs.iter().find(|it| it.tab == tab);
         target.expect("the tab is drawn").area
     }
 
     /// A view takes the place of this one, as in the loop of a Workspace.
-    fn change_view(&mut self, id: Option<&str>) {
+    pub(super) fn change_view(&mut self, id: Option<&str>) {
         let mut preferences = FrontendPreferences::default();
         preferences.capture(&self.app);
         match id {

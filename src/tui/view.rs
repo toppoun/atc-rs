@@ -19,6 +19,7 @@ use super::app::{
     SidePaneMode, StressPhase, StressSetupState, UserInputEditTarget, UserInputSelection, WatchApp,
 };
 use super::debug_tabs;
+use super::debug_values::ValuesDrawn;
 use super::debug_view::{self, MARK_TONE, TitleForm, Tone};
 use super::detail::{
     DetailDocument, DetailFoldAnimationFrame, DetailSectionClip, DetailSectionKind,
@@ -428,6 +429,8 @@ pub struct RenderInfo {
     /// With the rows above the details that do not scroll.
     pub detail_area: Rect,
     pub(super) detail_tabs: Vec<DetailTabTarget>,
+    /// For [`WatchApp::debug_values_mut`], which decides what the pointer does there.
+    pub(super) debug_values: Option<ValuesDrawn>,
     pub(super) detail_scrollbar: Option<DetailScrollbarInteraction>,
     pub(super) detail_section_headers: Vec<DetailSectionHeaderTarget>,
     pub(super) user_input_detail_actions: Vec<UserInputDetailActionTarget>,
@@ -572,6 +575,9 @@ fn footer_hints(app: &WatchApp, workspace_available: bool) -> Vec<FooterHint> {
             },
             Primary,
         ));
+        if app.debug_values().is_open() {
+            hints.push(FooterHint::new("V variables", Primary));
+        }
     }
     push_available_footer_hint(
         &mut hints,
@@ -1332,6 +1338,12 @@ pub(super) fn render_frontend_with_pointer(
         height: detail_area.height - fixed_height,
         ..detail_area
     };
+    let areas = app.debug_values().areas(detail_area);
+    let debug_values = app.debug_values().draw(frame, areas, whole_detail_area);
+    // While the variables are in their place, the details are laid out as ever, so that they come
+    // back as they were, but nothing of them is drawn and nothing can be clicked.
+    let detail_is_drawn = areas.detail.is_some();
+    let detail_area = areas.detail.unwrap_or(detail_area);
 
     let full_detail_document = DetailDocument::from_app(app);
     let mut animation_wrap_width = detail_area.width;
@@ -1388,9 +1400,11 @@ pub(super) fn render_frontend_with_pointer(
     let editor_cursor = editor_cursor_cell(app, &detail_document, &detail_viewport, detail_area);
     let editor_scroll_reconciliation =
         editor_scroll_reconciliation(app, &detail_viewport, viewport_height);
-    let detail = Paragraph::new(detail_viewport.text);
-
-    frame.render_widget(detail, detail_area);
+    if detail_is_drawn {
+        frame.render_widget(Paragraph::new(detail_viewport.text), detail_area);
+    } else {
+        detail_section_headers.clear();
+    }
 
     if let Some((column, row)) = editor_cursor
         && let Some(cell) = frame.buffer_mut().cell_mut((column, row))
@@ -1400,6 +1414,7 @@ pub(super) fn render_frontend_with_pointer(
 
     let mut detail_scrollbar = None;
     if let Some(max_detail_scroll) = detail_viewport.max_scroll
+        && detail_is_drawn
         && max_detail_scroll > 0
         && let Some(geometry) = DetailScrollbarGeometry::new(
             detail_area,
@@ -1455,6 +1470,7 @@ pub(super) fn render_frontend_with_pointer(
         new_input_area,
         detail_area: whole_detail_area,
         detail_tabs,
+        debug_values,
         detail_scrollbar,
         detail_section_headers,
         user_input_detail_actions,

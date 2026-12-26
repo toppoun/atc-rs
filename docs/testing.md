@@ -59,6 +59,8 @@ Debug ビルドでは、通常の `cpp_flags` に `-DLOCAL`、`-D_GLIBCXX_ASSERT
 
 GNU libstdc++ では `std::vector::operator[]` などの範囲外アクセスを検出できます。アサーションで異常終了したケースは `RE` になり、標準エラー出力は CLI の `stderr` 欄や TUI のケース詳細に表示されます。macOS 標準の libc++ では、範囲チェックは使用中のツールチェーンの設定に従います。
 
+`cpp_flags` に `-D_GLIBCXX_DEBUG` を付けると、VS Code でのデバッグ中に、atc の画面で `vector` の中身を見られなくなります（`(unsupported)` と表示されます）。詳しくは [変数と配列を見る](tui.md#変数と配列を見るwindows) を参照してください。
+
 Python では `--debug` は使用できません。
 
 ## 判定方法
