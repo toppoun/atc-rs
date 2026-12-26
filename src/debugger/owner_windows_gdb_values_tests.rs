@@ -258,10 +258,11 @@ int main() {
 }
 "#;
 
-/// What is there of `solve` in `LINES` at every stop, beside its arguments, after the line. `row` and
-/// the inner `v` are gone as soon as they are destroyed, and nothing comes before its declaration.
-/// Counters stay also where the head of their loop comes again. The last stop is on the way out,
-/// where `s` and `g` are gone.
+/// What is there of `solve` in `LINES` at every stop, beside its arguments, after the line. Nothing
+/// comes before its declaration, and what an inner block declares is gone behind it. Counters stay
+/// also where the head of their loop comes again. `?` is a value without a meaning (`agreed`): the
+/// loops on 22 and 25 have not given `row` and `x` their next one, and the last stop is on the way
+/// out, where `s` and `g` are destroyed already.
 const LINES_SHOW: &str = "\
 5
 6 b=2 c=3 s=\"\"
@@ -283,11 +284,11 @@ const LINES_SHOW: &str = "\
 22 b=2 c=20 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7]
 23 b=2 c=20 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7] row={7, 7}
 24 b=2 c=27 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7] row={7, 7}
-22 b=2 c=27 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7]
+22 b=2 c=27 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7] row=?
 23 b=2 c=27 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7] row={7, 7}
 24 b=2 c=34 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7] row={7, 7}
-22 b=2 c=34 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7]
-25 b=2 c=34 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7]
+22 b=2 c=34 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7] row=?
+25 b=2 c=34 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7] x=?
 26 b=2 c=45 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7]
 27 b=2 c=45 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7] q=2 p=1
 26 b=2 c=47 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7] q=2 p=1
@@ -297,11 +298,11 @@ const LINES_SHOW: &str = "\
 32 b=2 c=52 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7]
 34 b=2 c=52 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7]
 35 b=2 c=52 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7] other=2
-40 b=2 c=54 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7]
+40 b=2 c=54 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7] twice=unsupported
 41 b=2 c=54 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7] twice=unsupported
 42 b=2 c=162 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7] twice=unsupported
 43 b=2 c=162 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7] twice=unsupported
-42 b=2 c=162 twice=unsupported
+42 b=2 c=162 s=? g=? twice=unsupported
 ";
 
 /// Loops that begin on one line, as contests have them.
@@ -365,15 +366,15 @@ const ONE_LINE_SHOW: &str = "\
 18 main: r=4 m=unsupported
 19 main: r=4 m=unsupported i=0 s=\"a\" c=1
 20 main: r=5 m=unsupported i=0 s=\"a\" c=1
-18 main: r=5 m=unsupported i=0 c=1
-20 main: r=5 m=unsupported i=0 c=1
-18 main: r=5 m=unsupported i=0 c=1
+18 main: r=5 m=unsupported i=0 s=? c=1
+20 main: r=5 m=unsupported i=0 s=? c=1
+18 main: r=5 m=unsupported i=0 s=? c=1
 21 main: r=5 m=unsupported
 22 main: r=5 m=unsupported
 ";
 
 /// Functions and blocks that end in every way. Every element of every array is 7 for as long as it
-/// is there.
+/// is there: until the `}` was run through, and what the function does not destroy also behind it.
 const ENDS: &str = r#"#include <bits/stdc++.h>
 using namespace std;
 using V = vector<int>;
@@ -438,7 +439,7 @@ const ENDS_SHOW: &str = "\
 6 one: n=1 v={7, 7, 7, 7, 7, 7} p=(7, {7, 7, 7, 7, 7, 7}) q=(7, 7) x=7
 7 one: n=1 v={7, 7, 7, 7, 7, 7} p=(7, {7, 7, 7, 7, 7, 7}) q=(7, 7) x=7 s=8
 8 one: n=1 v={7, 7, 7, 7, 7, 7} p=(7, {7, 7, 7, 7, 7, 7}) q=(7, 7) x=7 s=8
-7 one: n=1 q=(7, 7) s=8
+7 one: n=1 v=? p=? q=(7, 7) x=? s=8
 10 made: n=1
 14 made: n=1 v={7, 7, 7, 7, 7, 7} other={7, 7, 7, 7, 7, 7}
 11 made: n=1 v={7, 7, 7, 7, 7, 7} other={7, 7, 7, 7, 7, 7}
@@ -446,13 +447,13 @@ const ENDS_SHOW: &str = "\
 11 made: n=1 v={7, 7, 7, 7, 7, 7} other={7, 7, 7, 7, 7, 7}
 12 made: n=1 v={7, 7, 7, 7, 7, 7} other={7, 7, 7, 7, 7, 7} g=[2@0,0 0|2:7 7 / 1|1:7]
 14 made: n=1 v={7, 7, 7, 7, 7, 7} other={7, 7, 7, 7, 7, 7} g=[2@0,0 0|2:7 7 / 1|1:7]
-13 made: n=1 v={7, 7, 7, 7, 7, 7}
+13 made: n=1 v={7, 7, 7, 7, 7, 7} other=? g=?
 17 kept: a={7, 7, 7, 7, 7, 7} b={7, 7, 7, 7, 7, 7} always={7, 7, 7, 7, 7, 7}
 18 kept: a={7, 7, 7, 7, 7, 7} b={7, 7, 7, 7, 7, 7} always={7, 7, 7, 7, 7, 7} v={7, 7, 7, 7, 7, 7}
 19 kept: a={7, 7, 7, 7, 7, 7} b={7, 7, 7, 7, 7, 7} always={7, 7, 7, 7, 7, 7} v={7, 7, 7, 7, 7, 7} s=21
 20 kept: a={7, 7, 7, 7, 7, 7} b={7, 7, 7, 7, 7, 7} always={7, 7, 7, 7, 7, 7} v={7, 7, 7, 7, 7, 7} s=21
-19 kept: a={7, 7, 7, 7, 7, 7} b={7, 7, 7, 7, 7, 7} always={7, 7, 7, 7, 7, 7} s=21
-20 kept: a={7, 7, 7, 7, 7, 7} b={7, 7, 7, 7, 7, 7} always={7, 7, 7, 7, 7, 7} s=21
+19 kept: a={7, 7, 7, 7, 7, 7} b={7, 7, 7, 7, 7, 7} always={7, 7, 7, 7, 7, 7} v=? s=21
+20 kept: a={7, 7, 7, 7, 7, 7} b={7, 7, 7, 7, 7, 7} always={7, 7, 7, 7, 7, 7} v=? s=21
 24 inside: n=1 v={7, 7, 7, 7, 7, 7}
 25 inside: n=1 v={7, 7, 7, 7, 7, 7} g=[2@0,0 0|2:7 7 / 1|1:7]
 26 inside: n=8 v={7, 7, 7, 7, 7, 7} g=[2@0,0 0|2:7 7 / 1|1:7]
@@ -464,7 +465,7 @@ const ENDS_SHOW: &str = "\
 24 inside: n=8 v={7, 7, 7, 7, 7, 7}
 25 inside: n=8 v={7, 7, 7, 7, 7, 7} g=[2@0,0 0|2:7 7 / 1|1:7]
 26 inside: n=15 v={7, 7, 7, 7, 7, 7} g=[2@0,0 0|2:7 7 / 1|1:7]
-26 inside: n=15
+26 inside: n=15 v=? g=?
 28 inside: n=15
 30 heads: n=1
 31 heads: n=1 in=unsupported
@@ -480,22 +481,160 @@ const ENDS_SHOW: &str = "\
 34 heads: n=6 in=unsupported m=unsupported
 35 heads: n=6 in=unsupported m=unsupported s=\"77777777777777777777\" c=7
 36 heads: n=13 in=unsupported m=unsupported s=\"77777777777777777777\" c=7
-34 heads: n=13 in=unsupported m=unsupported c=7
-36 heads: n=13 in=unsupported m=unsupported c=7
-34 heads: n=13 in=unsupported m=unsupported c=7
+34 heads: n=13 in=unsupported m=unsupported s=? c=7
+36 heads: n=13 in=unsupported m=unsupported s=? c=7
+34 heads: n=13 in=unsupported m=unsupported s=? c=7
 37 heads: n=13 in=unsupported m=unsupported
 38 heads: n=13 in=unsupported m=unsupported
 37 heads: n=13 in=unsupported m=unsupported
 41 operator: x=1
 41 operator: x=1
 42 operator: x=1 v={7, 7, 7, 7, 7, 7}
-41 operator: x=1
+41 operator: x=1 v=?
 42 operator: x=1
 45 calls: n=9 f=unsupported g=unsupported
-43 operator: x=1
-43 operator: x=1
+43 operator: x=1 v=?
+43 operator: x=1 v=?
 46 calls: n=17 f=unsupported g=unsupported
 47 calls: n=17 f=unsupported g=unsupported
+";
+
+/// References and the names for the parts of a pair, around loops that make and destroy a `vector` or
+/// a `string` of their own each time.
+const AROUND: &str = r#"#include <bits/stdc++.h>
+#define rep(i, n) for (int i = 0; i < (int)(n); ++i)
+using namespace std;
+int main() {
+    vector<vector<int>> dp(3, vector<int>(2, 1));
+    string s = "abc";
+    map<string, int> cnt;
+    rep(i, 2) {
+        auto& cur = dp[i];
+        auto& nxt = dp[i + 1];
+        rep(j, 2) {
+            vector<int> t(2, 7);
+            nxt[j] = cur[j] + t[j];
+        }
+    }
+    queue<pair<int, int>> q({{3, 4}});
+    while (!q.empty()) {
+        auto [x, y] = q.front();
+        q.pop();
+        rep(k, 2) {
+            cnt[s.substr(k, 2)] += x + y;
+        }
+    }
+    return cnt.empty();
+}
+"#;
+
+/// What the loops of `AROUND` have at every stop from the first one on.
+const AROUND_SHOW: &str = "\
+8
+9 i=0
+10 i=0 cur={1, 1}
+11 i=0 cur={1, 1} nxt={1, 1}
+12 i=0 cur={1, 1} nxt={1, 1} j=0
+13 i=0 cur={1, 1} nxt={1, 1} j=0 t={7, 7}
+14 i=0 cur={1, 1} nxt={8, 1} j=0 t={7, 7}
+11 i=0 cur={1, 1} nxt={8, 1} j=0
+12 i=0 cur={1, 1} nxt={8, 1} j=1
+13 i=0 cur={1, 1} nxt={8, 1} j=1 t={7, 7}
+14 i=0 cur={1, 1} nxt={8, 8} j=1 t={7, 7}
+11 i=0 cur={1, 1} nxt={8, 8} j=1
+8 i=0
+9 i=1
+10 i=1 cur={8, 8}
+11 i=1 cur={8, 8} nxt={1, 1}
+12 i=1 cur={8, 8} nxt={1, 1} j=0
+13 i=1 cur={8, 8} nxt={1, 1} j=0 t={7, 7}
+14 i=1 cur={8, 8} nxt={15, 1} j=0 t={7, 7}
+11 i=1 cur={8, 8} nxt={15, 1} j=0
+12 i=1 cur={8, 8} nxt={15, 1} j=1
+13 i=1 cur={8, 8} nxt={15, 1} j=1 t={7, 7}
+14 i=1 cur={8, 8} nxt={15, 15} j=1 t={7, 7}
+11 i=1 cur={8, 8} nxt={15, 15} j=1
+8 i=1
+16
+17
+18
+19 x=3 y=4
+20 x=3 y=4
+21 x=3 y=4 k=0
+20 x=3 y=4 k=0
+21 x=3 y=4 k=1
+20 x=3 y=4 k=1
+17
+24
+25
+";
+
+/// Loops and blocks on one line that call a function, and what is there of `main` in every call.
+const CALLS: &str = r#"#include <bits/stdc++.h>
+#define rep(i, n) for (int i = 0; i < (int)(n); ++i)
+using namespace std;
+int seen = 0;
+void visit(int a, int b) {
+    seen += a + b;  // VISIT
+}
+int main() {
+    int n = 2;
+    vector<int> order = {3, 4};
+    rep(i, n) visit(i, 0);
+    rep(i, n) rep(j, n) if (i != j) visit(i, j);
+    rep(i, n) { int x = i + 5; visit(x, i); }
+    for (int v : {2, 0, 1}) visit(v, 0);
+    for (int v : order) visit(v, 0);
+    for (auto [p, q] : vector<pair<int, int>>{{1, 2}}) visit(p, q);
+    int late = 1;
+    return seen == late;
+}
+"#;
+
+const CALLS_SHOW: [&str; 12] = [
+    "i=0", "i=1", "i=0 j=1", "i=1 j=0", "i=0 x=5", "i=1 x=6", "v=2", "v=0", "v=1", "v=3", "v=4",
+    "q=2 p=1",
+];
+
+/// Variables of a block with the names of those around it.
+const NAMES: &str = r#"#include <bits/stdc++.h>
+using namespace std;
+int main() {
+    int x = 5;
+    vector<int> v = {1, 2, 3};
+    int sum = 0;
+    for (int i = 0; i < 2; ++i) {
+        sum += x;
+        sum += v[i];
+        int x = i + 100;
+        vector<int> v(2, x);
+        sum += x + v[0];
+    }
+    sum += x + v[0];
+    return sum == 0;
+}
+"#;
+
+/// The outer ones are there until the inner ones are declared, each time, and again behind the block.
+const NAMES_SHOW: &str = "\
+7 main: x=5 v={1, 2, 3} sum=0
+8 main: x=5 v={1, 2, 3} sum=0 i=0
+9 main: x=5 v={1, 2, 3} sum=5 i=0
+10 main: x=5 v={1, 2, 3} sum=6 i=0
+11 main: v={1, 2, 3} sum=6 i=0 x=100
+12 main: sum=6 i=0 x=100 v={100, 100}
+13 main: sum=206 i=0 x=100 v={100, 100}
+7 main: x=5 v={1, 2, 3} sum=206 i=0
+8 main: x=5 v={1, 2, 3} sum=206 i=1
+9 main: x=5 v={1, 2, 3} sum=211 i=1
+10 main: x=5 v={1, 2, 3} sum=213 i=1
+11 main: v={1, 2, 3} sum=213 i=1 x=101
+12 main: sum=213 i=1 x=101 v={101, 101}
+13 main: sum=415 i=1 x=101 v={101, 101}
+7 main: x=5 v={1, 2, 3} sum=415 i=1
+14 main: x=5 v={1, 2, 3} sum=415
+15 main: x=5 v={1, 2, 3} sum=421
+16 main: x=5 v={1, 2, 3} sum=421
 ";
 
 /// Functions that GDB calls by the same name.
@@ -603,7 +742,7 @@ fn gdb_values_have_what_is_declared_on_every_line() {
         assert!(watching.step("next"));
         last = watching.next_values(&last);
     }
-    assert_eq!(shown, LINES_SHOW);
+    assert_eq!(agreed(&shown, LINES_SHOW), LINES_SHOW);
     // The two that are called `v` are told apart, and each of them is the same one everywhere.
     let [outer, inner] =
         ["{1, 1, 1}", "{4}"].map(|text| &keys.iter().find(|known| known.0 == text).unwrap().1);
@@ -625,6 +764,32 @@ fn gdb_values_have_what_is_declared_on_every_line() {
         (status(&watching.store) == Some(ValuesStatus::Exited)).then_some(())
     });
     assert_eq!(watching.snapshot().reading, Reading::Nothing);
+}
+
+/// `shown`, with `?` for every value that `wanted` has one for: a value without a meaning, as that of
+/// a variable that was destroyed already, can be anything. Everything else has to be the same.
+fn agreed(shown: &str, wanted: &str) -> String {
+    fn agrees(line: &str, wanted: &str) -> bool {
+        let mut parts = wanted.split("=?").collect::<Vec<_>>();
+        let last = parts.pop().unwrap();
+        let mut rest = line;
+        for (at, part) in parts.iter().enumerate() {
+            match rest.find(&format!("{part}=")) {
+                Some(found) if at > 0 || found == 0 => rest = &rest[found + part.len() + 1..],
+                _ => return false,
+            }
+        }
+        if parts.is_empty() {
+            rest == last
+        } else {
+            rest.ends_with(last)
+        }
+    }
+    let wanted = wanted.lines().chain(std::iter::repeat(""));
+    let lines = shown.lines().zip(wanted);
+    lines
+        .map(|(line, wanted)| format!("{}\n", if agrees(line, wanted) { wanted } else { line }))
+        .collect()
 }
 
 /// Steps through `source` from its line `from` on until the program has ended, with a stop on every
@@ -654,19 +819,65 @@ fn steps(source: &str, from: u32) -> String {
 #[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
 fn gdb_values_have_the_counters_of_loops_on_one_line() {
     let _quiet = quiet();
-    assert_eq!(steps(ONE_LINE, 6), ONE_LINE_SHOW);
+    let shown = steps(ONE_LINE, 6);
+    assert_eq!(agreed(&shown, ONE_LINE_SHOW), ONE_LINE_SHOW);
 }
 
-/// What was destroyed has no value, and what was not still has one: at the `}`, in the head of a
-/// loop, and beside what was destroyed. A function whose code lies on one line is no different.
+/// What is not destroyed keeps its value: at the `}`, in the head of a loop, and beside what is
+/// destroyed already, whose value can be anything.
 #[test]
 #[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
-fn gdb_values_are_gone_once_they_are_destroyed() {
+fn gdb_values_stay_until_they_are_destroyed() {
     let _quiet = quiet();
     let shown = steps(ENDS, line_in(ENDS, "MAIN"));
     let shown = shown.lines().filter(|line| !line.contains(" main: "));
     let shown = shown.map(|line| format!("{line}\n")).collect::<String>();
-    assert_eq!(shown, ENDS_SHOW);
+    assert_eq!(agreed(&shown, ENDS_SHOW), ENDS_SHOW);
+}
+
+/// What an inner loop destroys takes nothing from the block around it, however often its head comes
+/// again.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_stay_while_a_loop_inside_goes_on() {
+    let _quiet = quiet();
+    let around = [" s=\"abc\"", " cnt=unsupported", " q=unsupported"];
+    let mut shown = String::new();
+    for line in steps(AROUND, 8).lines() {
+        let (number, rest) = line.split_once(" main: dp=[").unwrap();
+        let rest = rest.split_once(']').unwrap().1;
+        let rest = (around.iter()).fold(rest.to_owned(), |rest, known| rest.replace(known, ""));
+        writeln!(shown, "{number}{rest}").unwrap();
+    }
+    assert_eq!(shown, AROUND_SHOW);
+}
+
+/// A whole loop on one line is one place for GDB. In the function that it calls, the variables of the
+/// loop are there with the values that the function got.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_of_a_loop_on_one_line_are_there_in_the_functions_it_calls() {
+    let _quiet = quiet();
+    let bare = Bare::of(CALLS);
+    let mut watching = Watching::at(&bare, "", line_in(CALLS, "VISIT"));
+    let mut last = watching.values();
+    for (at, wanted) in CALLS_SHOW.iter().enumerate() {
+        if at > 0 {
+            assert!(watching.step("continue"), "{wanted}");
+            last = watching.next_values(&last);
+        }
+        let wanted = format!("main: n=2 order={{3, 4}} {wanted}");
+        assert_eq!(line_text(&last.functions[1]), wanted);
+    }
+    assert!(!watching.step("continue"));
+}
+
+/// An inner variable hides an outer one of the same name, but not before it is declared.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_of_an_outer_variable_stay_until_an_inner_one_has_its_name() {
+    let _quiet = quiet();
+    assert_eq!(steps(NAMES, 7), NAMES_SHOW);
 }
 
 /// Lambdas and functions of local classes can have the same name. Each has its own variables, and what
