@@ -12,23 +12,25 @@ that part. One line of JSON is one message; `values.rs` has the form of both.
   function of the program is called, so nothing of the program runs for it, and the containers of
   libstdc++ are known by the places of their members (GCC, 64 bits).
 - Every reading has a limit for its time and for what it takes, so that a step and a Stop never wait
-  for a large array. What does not fit is told as not readable, and the array that is selected is
-  read first.
+  for a large array. What does not fit is told apart from what cannot be read, and the array that
+  is selected is read first.
 - Each pipe has a thread of its own, which waits while atc does not read or write. GDB never does.
 - Every reading gives one answer, also if it fails, with the number of the stop and of the view that
   it is for, so that atc never takes an old one for a new one.
 """
 import array
+import bisect
 import collections
 import json
 import os
+import re
 import struct
 import threading
 import time
 
 import gdb
 
-# How long one reading may take. What is not read by then is told as not readable.
+# How long one reading may take. What is not read by then did not fit.
 READ_SECONDS = 0.020
 # How long the search for `main` may take. `MAX_DEPTH` ends it first unless the PC is very busy: a
 # limit by time alone makes `main` come and go at the same depth.
@@ -431,7 +433,7 @@ class Reader:
         found = []
         before = 0  # The rows of the arrays that were passed.
         for indices, count, begins, ends, rows in counted:
-            if before + rows > first and len(found) < most:
+            if rows and before + rows > first and len(found) < most:
                 at, here = self.near(begins, ends, rows, inner.size, first - before)
                 here += before
                 looked = 0
@@ -473,6 +475,8 @@ class Reader:
 # Behind every address.
 NEVER = 1 << 64
 
+REFERENCES = (gdb.TYPE_CODE_REF, gdb.TYPE_CODE_RVALUE_REF)
+
 models = {}
 
 
@@ -500,9 +504,10 @@ def blocks_of(block, body):
 
 
 # From where to where in the code a variable is there. `since`: behind its declaration. `own`: the
-# last place of its declaration; behind it, the variable is there on every other line. `until`: where
-# it is destroyed although its block goes on.
-Span = collections.namedtuple("Span", "since until own")
+# last place of its declaration; behind it, the variable is there on every other line. `until`: behind
+# the place where it is destroyed although its block goes on. `head`: the line on which it is
+# destroyed already, wherever the code of that lies, or 0.
+Span = collections.namedtuple("Span", "since until own head", defaults=(0,))
 ALWAYS = Span(0, NEVER, 0)
 NOWHERE = Span(NEVER, NEVER, NEVER)
 
@@ -511,29 +516,49 @@ class Model:
     """What does not change of a function: its blocks, their variables, and where in the code each
     of them is there."""
 
-    def __init__(self, function):
-        body = gdb.block_for_pc(int(function.value().address))
+    def __init__(self, function, start):
+        body = gdb.block_for_pc(start)
         while body.function is None or body.function.linkage_name != function.linkage_name:
             body = body.superblock
         self.body = body
         places = sorted({
             (entry.pc, entry.line) for entry in function.symtab.linetable()
             if body.start <= entry.pc < body.end and entry.line})
+        # Where the code of each place ends.
+        after = {start: end for (start, _), (end, _) in zip(places, places[1:] + [(body.end, 0)])}
+        closing = max((line for _, line in places), default=0)
         blocks = {}
         for place in places:
             for key, block in blocks_of(gdb.block_for_pc(place[0]), body):
                 blocks.setdefault(key, (block, []))[1].append(place)
-        self.blocks = {key: self.variables(block, places)
-                       for key, (block, places) in blocks.items()}
+        self.blocks = {}
+        for key, (block, inside) in blocks.items():
+            # The start of a block is no place if its line has begun before it, as in the second
+            # loop of `for (..) for (..) {`.
+            before = max(bisect.bisect_left(places, (block.start + 1,)) - 1, 0)
+            start = block.start, places[before][1]
+            self.blocks[key] = self.variables(block, start, inside, after, closing)
 
     @staticmethod
-    def variables(block, places):
+    def variables(block, start, places, after, closing):
+        """`places` are those in the block, and `closing` is the last line of the function."""
         named = [symbol for symbol in block
                  if (symbol.is_variable or symbol.is_argument) and symbol.name]
         # The loop over a container has hidden variables beside the one of the program.
         is_loop = any(symbol.name.startswith("__for_range") for symbol in named)
+        end = NEVER
+        if not is_loop and any(is_lost(symbol.type) for symbol in named if symbol.is_variable):
+            others = {line for _, line in places if line != closing}
+            last = {closing}
+            # The `}` has its line alone, but for `} }` at the end of a function.
+            if block.function is None and others and max(others) not in {
+                    symbol.line for symbol in named}:
+                last.add(max(others))
+            end = end_of(places, last, closing, after)
         return [
-            (symbol, ALWAYS if symbol.is_argument else span_of(places, symbol, is_loop))
+            (symbol, ALWAYS if symbol.is_argument else span_of(
+                [start] + places if places[0][1] != start[1] == symbol.line else places,
+                symbol, is_loop, end))
             for symbol in named
             if not symbol.name.startswith("__")
             # GDB 14 and 15 do not tell what the compiler made.
@@ -546,14 +571,14 @@ class Model:
         for key, _ in blocks_of(frame.block(), self.body):
             for symbol, span in self.blocks.get(key, ()):
                 is_behind = span.since <= address or span.own < address and line != symbol.line
-                is_kept = address < span.until and (span.until == NEVER or line != symbol.line)
-                if is_behind and is_kept:
+                is_kept = address < span.until and line != span.head
+                if is_behind and (is_kept or is_elsewhere(symbol, frame)):
                     found[symbol.name] = (key, symbol)
         return sorted(found.values(), key=lambda known: (
             not known[1].is_argument, known[0][0], known[1].line))
 
 
-def span_of(places, symbol, is_loop):
+def span_of(places, symbol, is_loop, end_of_block):
     """`places` are those of the block of the variable, by their address."""
     is_plain = symbol.type.strip_typedefs().code != gdb.TYPE_CODE_STRUCT
     line = symbol.line
@@ -572,18 +597,98 @@ def span_of(places, symbol, is_loop):
     if end == len(lines):  # Nothing but that line: a loop on one line.
         return Span(places[1][0], NEVER, NEVER) if first == 0 and len(places) > 1 else NOWHERE
     since, own = places[end][0], places[end - 1][0]
-    if is_plain or not is_loop:
-        return Span(since, NEVER, own)
+    if not is_loop:
+        is_ended = end_of_block > since and is_lost(symbol.type)
+        return Span(since, end_of_block if is_ended else NEVER, own)
     # The object of a loop over a container is destroyed before the head of the loop comes again.
+    # `auto [a, b]` has names for the parts of one, and GDB tells them as `&&`.
+    kind = symbol.type.strip_typedefs()
+    is_part = kind.code == gdb.TYPE_CODE_RVALUE_REF and is_lost(kind.target())
     again = next((address for address, found in places[end:] if found == line), NEVER)
-    return Span(since, again, own)
+    if again == NEVER or is_plain and not is_part:
+        return Span(since, NEVER, own)
+    return Span(since, again, own, line)
+
+
+def is_lost(kind):
+    """Whether nothing of a variable can be believed once its block has destroyed its objects: it
+    has memory of its own, or it stands for something else, which may be gone as well."""
+    kind = kind.strip_typedefs()
+    return kind.code in REFERENCES or (
+        kind.code == gdb.TYPE_CODE_STRUCT and has_memory(form_of(kind)))
+
+
+def has_memory(form):
+    if form.form == "pair":
+        return any(has_memory(inner) for _, inner in form.detail)
+    return form.form in ("vector", "bits", "text")
+
+
+def end_of(places, last, closing, after):
+    """Behind which address the block with `places` has destroyed its objects. That happens on one
+    of the lines `last`, the one of its `}`, and `closing` is that of the function. `after` has the
+    end of the code of each place.
+
+    It is mostly the end, but with a single `return`, the program goes back to the line of that one
+    and comes to the `}` again. What `{{1, 2}, {3}}` makes for a moment has places on `closing` too,
+    in the middle of any block, so every other line has to come before."""
+    first = {}
+    for address, line in places:
+        first.setdefault(line, address)
+    others = {line: next((
+        address for other, address in reversed(first.items())
+        if other not in (line, closing) and not only_leaves(address)), 0) for line in last}
+    for at, (address, line) in enumerate(places):
+        if address > others.get(line, NEVER) and calls_destructor(address, after[address]):
+            return next((behind for behind, other in places[at:] if other != line), NEVER)
+    return NEVER
+
+
+def only_leaves(address):
+    """`return v;` is nothing more behind the `}` if `v` was made where the caller wants it."""
+    code = gdb.selected_inferior().architecture().disassemble(address)
+    return code[0]["asm"].startswith(("jmp", "nop"))
+
+
+def calls_destructor(start, end):
+    code = gdb.selected_inferior().architecture().disassemble(start, end - 1)
+    return any(DESTRUCTOR.search(instruction["asm"]) for instruction in code)
+
+
+# As GDB writes it, with the name that the linker uses or with the one of C++.
+DESTRUCTOR = re.compile(r"call.*(D[012]Ev|::~)")
+
+
+def is_elsewhere(symbol, frame):
+    """Whether the function does not destroy the variable when it ends: one that is `static`, or
+    the one that it returns, which is made in the place where the caller wants it."""
+    caller = frame.older()
+    if symbol.type.strip_typedefs().code in REFERENCES or caller is None:
+        return False
+    try:
+        address = int(symbol.value(frame).address)
+    except gdb.error:
+        return False
+    return not int(frame.read_register("sp")) <= address < int(caller.read_register("sp"))
 
 
 def model_of(function):
-    key = function.linkage_name or function.name
-    if key not in models:
-        models[key] = Model(function)
-    return models[key]
+    # Not by its name: the functions of all lambdas with the same arguments have the same one.
+    start = int(function.value().address)
+    if start not in models:
+        models[start] = Model(function, start)
+    return models[start]
+
+
+def name_of(function):
+    """What tells a function from every other one, also in the next run, where the program can lie
+    at another address. A name that the linker does not know can be there several times: that of a
+    lambda, or of a function in a class that a function defines."""
+    name = function.linkage_name or function.name
+    if name.startswith("_Z"):
+        return name
+    main = gdb.lookup_global_symbol("main")
+    return "%s%+d" % (name, int(function.value().address) - int(main.value().address))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -628,23 +733,23 @@ class Function:
         function = self.frame.function()
         # A call returns to the place behind it, which may be on the next line already.
         address = self.frame.pc() - (1 if has_called else 0)
-        name = function.linkage_name or function.name
         line = self.frame.find_sal().line
         self.name, self.is_main = function.name, is_main
         self.variables = [
-            ("%s|%d.%x-%x|%s" % ((name,) + key + (symbol.name,)), symbol)
+            ("%s|%d.%x-%x|%s" % ((name_of(function),) + key + (symbol.name,)), symbol)
             for key, symbol in model_of(function).declared(self.frame, address, line)]
 
     def shown(self, symbol, position, reader):
         try:
             value = symbol.value(self.frame)
-            if value.type.strip_typedefs().code in (
-                    gdb.TYPE_CODE_REF, gdb.TYPE_CODE_RVALUE_REF):
+            if value.type.strip_typedefs().code in REFERENCES:
                 value = value.referenced_value()
             form = form_of(value.type)
             if form.form == "other":
                 return "unsupported"
             return reader.variable(int(value.address), form, position)
+        except TooMuch:
+            return "limitExceeded"
         except Exception:  # noqa: BLE001 - the others are shown all the same
             return "unreadable"
 

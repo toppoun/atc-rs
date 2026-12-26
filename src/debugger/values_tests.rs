@@ -108,6 +108,7 @@ fn every_sort_of_value_is_read() {
     };
     assert_eq!(shown(json!("unsupported")), Ok(Shown::Unsupported));
     assert_eq!(shown(json!("unreadable")), Ok(Shown::Unreadable));
+    assert_eq!(shown(json!("limitExceeded")), Ok(Shown::LimitExceeded));
     assert_eq!(
         shown(json!({"one": {"kind": "pair", "text": "(1, 'c')"}})),
         Ok(Shown::One {

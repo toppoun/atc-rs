@@ -175,6 +175,7 @@ fn text(shown: &Shown) -> String {
         Shown::Board(array) => format!("#{}", rows(array, Clone::clone)),
         Shown::Unsupported => "unsupported".into(),
         Shown::Unreadable => "unreadable".into(),
+        Shown::LimitExceeded => "over the limit".into(),
     }
 }
 
@@ -260,7 +261,7 @@ int main() {
 /// What is there of `solve` in `LINES` at every stop, beside its arguments, after the line. `row` and
 /// the inner `v` are gone as soon as they are destroyed, and nothing comes before its declaration.
 /// Counters stay also where the head of their loop comes again. The last stop is on the way out,
-/// where `g` was destroyed.
+/// where `s` and `g` are gone.
 const LINES_SHOW: &str = "\
 5
 6 b=2 c=3 s=\"\"
@@ -300,8 +301,246 @@ const LINES_SHOW: &str = "\
 41 b=2 c=54 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7] twice=unsupported
 42 b=2 c=162 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7] twice=unsupported
 43 b=2 c=162 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7] twice=unsupported
-42 b=2 c=162 s=\"\" g=[2@0,0 0|? / 1|?] twice=unsupported
+42 b=2 c=162 twice=unsupported
 ";
+
+/// Loops that begin on one line, as contests have them.
+const ONE_LINE: &str = r#"#include <bits/stdc++.h>
+#define rep(i, n) for (int i = 0; i < (int)(n); ++i)
+using namespace std;
+int main() {
+    int r = 0;
+    rep(i, 2) rep(j, 2) {
+        r += i * j;
+    }
+    for (int i = 0; i < 2; ++i) if (i) for (int j = 0; j < 2; ++j)
+        r += i * j;
+    rep(i, 1) rep(j, 2) rep(k, 1) {
+        r += j + k;
+    }
+    rep(i, 2) { vector<int> v(2, i); rep(j, 1) {
+        r += v[j];
+    } }
+    map<string, int> m = {{"a", 1}};
+    rep(i, 1) for (auto [s, c] : m) {
+        r += c;
+    }
+    return r == 0;
+}
+"#;
+
+const ONE_LINE_SHOW: &str = "\
+6 main: r=0
+7 main: r=0 i=0 j=0
+6 main: r=0 i=0 j=0
+7 main: r=0 i=0 j=1
+6 main: r=0 i=0 j=1
+7 main: r=0 i=1 j=0
+6 main: r=0 i=1 j=0
+7 main: r=0 i=1 j=1
+6 main: r=1 i=1 j=1
+9 main: r=1
+10 main: r=1 i=1 j=0
+9 main: r=1 i=1 j=0
+10 main: r=1 i=1 j=1
+9 main: r=2 i=1 j=1
+11 main: r=2
+12 main: r=2 i=0 j=0 k=0
+11 main: r=2 i=0 j=0 k=0
+12 main: r=2 i=0 j=1 k=0
+11 main: r=3 i=0 j=1 k=0
+14 main: r=3
+15 main: r=3 i=0 v={0, 0} j=0
+14 main: r=3 i=0 v={0, 0} j=0
+16 main: r=3 i=0 v={0, 0}
+14 main: r=3 i=0
+15 main: r=3 i=1 v={1, 1} j=0
+14 main: r=4 i=1 v={1, 1} j=0
+16 main: r=4 i=1 v={1, 1}
+14 main: r=4 i=1
+22 main: r=4
+17 main: r=4
+22 main: r=4 m=unsupported
+17 main: r=4 m=unsupported
+18 main: r=4 m=unsupported
+19 main: r=4 m=unsupported i=0 s=\"a\" c=1
+20 main: r=5 m=unsupported i=0 s=\"a\" c=1
+18 main: r=5 m=unsupported i=0 c=1
+20 main: r=5 m=unsupported i=0 c=1
+18 main: r=5 m=unsupported i=0 c=1
+21 main: r=5 m=unsupported
+22 main: r=5 m=unsupported
+";
+
+/// Functions and blocks that end in every way. Every element of every array is 7 for as long as it
+/// is there.
+const ENDS: &str = r#"#include <bits/stdc++.h>
+using namespace std;
+using V = vector<int>;
+int one(int n) {
+    V v(6, 7); pair<int, V> p = {7, v}; pair<int, int> q = {7, 7}; int& x = v[0];  // IN
+    int s = x + n;
+    return s;
+}
+V made(int n) {
+    V v(6, 7), other(6, 7);  // IN
+    vector<V> g = {{7, 7}, {7}};
+    v[0] = other[n] + g[1][0] - 7;
+    return v;
+}
+int kept(const V& a, V b) {
+    static V always(6, 7);
+    V v = always;  // IN
+    int s = a[0] + b[0] + v[0];
+    return s;
+}
+int inside(int n) {
+    do {
+        V v(6, 7);
+        vector<V> g = {{7, 7}, {7}};  // IN
+        n += v[0] + g[0][0] - 7;
+        if (n > 10) return n;
+    } while (true);
+}
+int heads(int n) {
+    istringstream in("77 777");  // IN
+    for (string s; in >> s;)
+        n += s.size();
+    map<string, int> m = {{string(20, '7'), 7}};
+    for (auto [s, c] : m) {
+        n += c;
+    }
+    return n;
+}
+int calls(int n) {
+    auto f = [&](int x) {  // IN
+        V v(6, 7); return v[0] + x;  // IN
+    };
+    auto g = [&](int x) { V v(6, 7); x += v[0]; return x; };  // IN
+    n += f(1);
+    n += g(1);
+    return n;
+}
+int main() {
+    V top(6, 7);  // MAIN
+    int s = one(1);
+    s += made(1)[0];
+    s += kept(top, top);
+    s += inside(1);
+    s += heads(1);
+    s += calls(1);
+    return s == 0;
+}
+"#;
+
+const ENDS_SHOW: &str = "\
+5 one: n=1
+6 one: n=1 v={7, 7, 7, 7, 7, 7} p=(7, {7, 7, 7, 7, 7, 7}) q=(7, 7) x=7
+7 one: n=1 v={7, 7, 7, 7, 7, 7} p=(7, {7, 7, 7, 7, 7, 7}) q=(7, 7) x=7 s=8
+8 one: n=1 v={7, 7, 7, 7, 7, 7} p=(7, {7, 7, 7, 7, 7, 7}) q=(7, 7) x=7 s=8
+7 one: n=1 q=(7, 7) s=8
+10 made: n=1
+14 made: n=1 v={7, 7, 7, 7, 7, 7} other={7, 7, 7, 7, 7, 7}
+11 made: n=1 v={7, 7, 7, 7, 7, 7} other={7, 7, 7, 7, 7, 7}
+14 made: n=1 v={7, 7, 7, 7, 7, 7} other={7, 7, 7, 7, 7, 7}
+11 made: n=1 v={7, 7, 7, 7, 7, 7} other={7, 7, 7, 7, 7, 7}
+12 made: n=1 v={7, 7, 7, 7, 7, 7} other={7, 7, 7, 7, 7, 7} g=[2@0,0 0|2:7 7 / 1|1:7]
+14 made: n=1 v={7, 7, 7, 7, 7, 7} other={7, 7, 7, 7, 7, 7} g=[2@0,0 0|2:7 7 / 1|1:7]
+13 made: n=1 v={7, 7, 7, 7, 7, 7}
+17 kept: a={7, 7, 7, 7, 7, 7} b={7, 7, 7, 7, 7, 7} always={7, 7, 7, 7, 7, 7}
+18 kept: a={7, 7, 7, 7, 7, 7} b={7, 7, 7, 7, 7, 7} always={7, 7, 7, 7, 7, 7} v={7, 7, 7, 7, 7, 7}
+19 kept: a={7, 7, 7, 7, 7, 7} b={7, 7, 7, 7, 7, 7} always={7, 7, 7, 7, 7, 7} v={7, 7, 7, 7, 7, 7} s=21
+20 kept: a={7, 7, 7, 7, 7, 7} b={7, 7, 7, 7, 7, 7} always={7, 7, 7, 7, 7, 7} v={7, 7, 7, 7, 7, 7} s=21
+19 kept: a={7, 7, 7, 7, 7, 7} b={7, 7, 7, 7, 7, 7} always={7, 7, 7, 7, 7, 7} s=21
+20 kept: a={7, 7, 7, 7, 7, 7} b={7, 7, 7, 7, 7, 7} always={7, 7, 7, 7, 7, 7} s=21
+24 inside: n=1 v={7, 7, 7, 7, 7, 7}
+25 inside: n=1 v={7, 7, 7, 7, 7, 7} g=[2@0,0 0|2:7 7 / 1|1:7]
+26 inside: n=8 v={7, 7, 7, 7, 7, 7} g=[2@0,0 0|2:7 7 / 1|1:7]
+27 inside: n=8 v={7, 7, 7, 7, 7, 7} g=[2@0,0 0|2:7 7 / 1|1:7]
+23 inside: n=8
+28 inside: n=8 v={7, 7, 7, 7, 7, 7}
+24 inside: n=8 v={7, 7, 7, 7, 7, 7}
+28 inside: n=8 v={7, 7, 7, 7, 7, 7}
+24 inside: n=8 v={7, 7, 7, 7, 7, 7}
+25 inside: n=8 v={7, 7, 7, 7, 7, 7} g=[2@0,0 0|2:7 7 / 1|1:7]
+26 inside: n=15 v={7, 7, 7, 7, 7, 7} g=[2@0,0 0|2:7 7 / 1|1:7]
+26 inside: n=15
+28 inside: n=15
+30 heads: n=1
+31 heads: n=1 in=unsupported
+32 heads: n=1 in=unsupported s=\"77\"
+31 heads: n=3 in=unsupported s=\"77\"
+32 heads: n=3 in=unsupported s=\"777\"
+31 heads: n=6 in=unsupported s=\"777\"
+32 heads: n=6 in=unsupported s=\"777\"
+38 heads: n=6 in=unsupported
+33 heads: n=6 in=unsupported
+38 heads: n=6 in=unsupported m=unsupported
+33 heads: n=6 in=unsupported m=unsupported
+34 heads: n=6 in=unsupported m=unsupported
+35 heads: n=6 in=unsupported m=unsupported s=\"77777777777777777777\" c=7
+36 heads: n=13 in=unsupported m=unsupported s=\"77777777777777777777\" c=7
+34 heads: n=13 in=unsupported m=unsupported c=7
+36 heads: n=13 in=unsupported m=unsupported c=7
+34 heads: n=13 in=unsupported m=unsupported c=7
+37 heads: n=13 in=unsupported m=unsupported
+38 heads: n=13 in=unsupported m=unsupported
+37 heads: n=13 in=unsupported m=unsupported
+41 operator: x=1
+41 operator: x=1
+42 operator: x=1 v={7, 7, 7, 7, 7, 7}
+41 operator: x=1
+42 operator: x=1
+45 calls: n=9 f=unsupported g=unsupported
+43 operator: x=1
+43 operator: x=1
+46 calls: n=17 f=unsupported g=unsupported
+47 calls: n=17 f=unsupported g=unsupported
+";
+
+/// Functions that GDB calls by the same name.
+const SAME: &str = r#"#include <bits/stdc++.h>
+using namespace std;
+int main() {
+    auto f = [&](int x) {
+        vector<int> v(200, x);
+        return v[0];  // F
+    };
+    auto g = [&](int x) {
+        vector<int> v(200, x);
+        return v[0];  // G
+    };
+    function<int(int)> h = [&](int x) {
+        vector<int> v(200, x);
+        return v[0];  // H
+    };
+    int s = 0;
+    { struct A { int of(int x) { vector<int> v(200, x);
+        return v[0]; } };  // A
+        s += A().of(4); }
+    { struct A { int of(int x) { vector<int> v(200, x);
+        return v[0]; } };  // B
+        s += A().of(5); }
+    for (int i = 0; i < 2; ++i) {
+        s += f(1);
+        s += g(2);
+        s += h(3);
+    }
+    return s == 0;
+}
+"#;
+
+/// Arrays with more than two dimensions, and with nothing in them here and there.
+const EMPTY: &str = r#"#include <bits/stdc++.h>
+using namespace std;
+template <class T> using V = vector<T>;
+int main() {
+    V<V<V<int>>> a = {{}, {{1, 2}, {3, 4}}, {{5, 6}}}, b = {{{}, {1, 2}}}, c = {{}, {}};
+    V<V<V<V<int>>>> d = {{{{1}}}, {}, {{{3}}}}, e = {{}, {{}, {{4}, {}}}, {{}}, {{{5}}}};
+    V<V<V<V<V<int>>>>> f = {{{{{1}}}, {}}, {}, {{}, {{}, {{2}, {3}}}}};
+    return a.size() + b.size() + c.size() + d.size() + e.size() + f.size() == 0;  // EMPTY
+}
+"#;
 
 /// A value of every sort. The modint is the one of ACL where g++ finds it.
 const KINDS: &str = r##"#include <bits/stdc++.h>
@@ -386,6 +625,130 @@ fn gdb_values_have_what_is_declared_on_every_line() {
         (status(&watching.store) == Some(ValuesStatus::Exited)).then_some(())
     });
     assert_eq!(watching.snapshot().reading, Reading::Nothing);
+}
+
+/// Steps through `source` from its line `from` on until the program has ended, with a stop on every
+/// line that says so. What is there at every stop, after its line.
+fn steps(source: &str, from: u32) -> String {
+    let bare = Bare::of(source);
+    let mut watching = Watching::at(&bare, "", from);
+    let lines = (1..)
+        .zip(source.lines())
+        .filter(|(_, line)| line.ends_with("// IN"));
+    let lines = lines.map(|(number, _)| json!({"line": number}));
+    let set = json!({"source": {"path": bare.root.join("A.cpp")},
+                     "breakpoints": lines.collect::<Vec<Value>>()});
+    watching.stopped.dap.request("setBreakpoints", set);
+    let mut last = watching.values();
+    let mut shown = String::new();
+    while let Some(function) = last.functions.first() {
+        writeln!(shown, "{} {}", watching.line(), line_text(function)).unwrap();
+        assert!(watching.step("next"));
+        last = watching.next_values(&last);
+    }
+    shown
+}
+
+/// A loop that begins on the line of another one has its counter as every other loop.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_have_the_counters_of_loops_on_one_line() {
+    let _quiet = quiet();
+    assert_eq!(steps(ONE_LINE, 6), ONE_LINE_SHOW);
+}
+
+/// What was destroyed has no value, and what was not still has one: at the `}`, in the head of a
+/// loop, and beside what was destroyed. A function whose code lies on one line is no different.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_are_gone_once_they_are_destroyed() {
+    let _quiet = quiet();
+    let shown = steps(ENDS, line_in(ENDS, "MAIN"));
+    let shown = shown.lines().filter(|line| !line.contains(" main: "));
+    let shown = shown.map(|line| format!("{line}\n")).collect::<String>();
+    assert_eq!(shown, ENDS_SHOW);
+}
+
+/// Lambdas and functions of local classes can have the same name. Each has its own variables, and what
+/// is selected and where it is shown stay with them, also in the next run.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_of_functions_with_the_same_name_are_told_apart() {
+    let _quiet = quiet();
+    let bare = Bare::of(SAME);
+    let places = ["A", "B", "F", "G", "H"];
+    let lines = places.map(|place| line_in(SAME, place));
+    let mut runs = Vec::new();
+    for _ in 0..2 {
+        let mut watching = Watching::at(&bare, "", lines[0]);
+        let all = lines.map(|line| json!({"line": line}));
+        let set = json!({"source": {"path": bare.root.join("A.cpp")}, "breakpoints": all});
+        watching.stopped.dap.request("setBreakpoints", set);
+        let mut keys = Vec::new();
+        let mut last = watching.values();
+        for (turn, place) in [0, 1, 2, 3, 4, 2, 3, 4].into_iter().enumerate() {
+            assert_eq!(watching.line(), i64::from(lines[place]));
+            let x = [4, 5, 1, 2, 3][place].to_string();
+            assert_eq!(shown(&last, 0, "x"), x, "{last:?}");
+            let known = named(&last, 0, "v");
+            let Shown::Row { first, cells, .. } = &known.value else {
+                panic!("{last:?}");
+            };
+            assert_eq!(cells[0], x);
+            // Nobody has moved it at the first stop in this function, and it stays then.
+            let column = 10 * (place as u64 + 1);
+            assert_eq!(*first, if turn < 5 { 0 } else { column });
+            if turn < 5 {
+                let key = known.key.clone();
+                assert!(!keys.contains(&key), "{key:?} of {place}");
+                keys.push(key.clone());
+                last = watching.show(|view| {
+                    view.positions.insert(key, position(0, column));
+                });
+            } else {
+                assert_eq!(known.key, keys[place]);
+            }
+            if turn < 7 {
+                assert!(watching.step("continue"));
+                last = watching.next_values(&last);
+            }
+        }
+        runs.push(keys);
+    }
+    assert_eq!(runs[0], runs[1]);
+}
+
+/// An array without elements has no rows, and the ones after it keep their numbers.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_keep_their_indices_behind_empty_arrays() {
+    let _quiet = quiet();
+    let bare = Bare::of(EMPTY);
+    let mut watching = Watching::at(&bare, "", line_in(EMPTY, "EMPTY"));
+    let arrays: [(&str, &[&str]); 6] = [
+        ("a", &["1.0|2:1 2", "1.1|2:3 4", "2.0|2:5 6"]),
+        ("b", &["0.0|0:", "0.1|2:1 2"]),
+        ("c", &[]),
+        ("d", &["0.0.0|1:1", "2.0.0|1:3"]),
+        ("e", &["1.1.0|1:4", "1.1.1|0:", "3.0.0|1:5"]),
+        ("f", &["0.0.0.0|1:1", "2.1.1.0|1:2", "2.1.1.1|1:3"]),
+    ];
+    // From every row on. Behind the last one, all of them, as they fit.
+    for first in 0..4 {
+        let values = watching.values();
+        let places = arrays.map(|(name, _)| (named(&values, 0, name).key.clone(), first));
+        let values = watching.show(|view| {
+            view.positions = (places.into_iter())
+                .map(|(key, first)| (key, position(first, 0)))
+                .collect();
+        });
+        for (name, rows) in arrays {
+            let first = usize::try_from(first).unwrap();
+            let first = if first < rows.len() { first } else { 0 };
+            let expected = format!("[{}@{first},0 {}]", rows.len(), rows[first..].join(" / "));
+            assert_eq!(shown(&values, 0, name), expected, "{name}");
+        }
+    }
 }
 
 #[test]
@@ -685,7 +1048,7 @@ fn gdb_values_of_the_selected_array_come_first() {
                     assert_eq!((array.total, array.rows.len()), (12, 10));
                     assert!(array.rows.iter().all(is_whole));
                 }
-                Shown::Unreadable if place >= 2 => {}
+                Shown::LimitExceeded if place >= 2 => {}
                 other => panic!("{} at {place} for {selected}: {other:?}", names[index]),
             }
         }

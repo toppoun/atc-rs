@@ -151,8 +151,11 @@ pub(crate) enum Shown {
     Board(Rows<String>),
     /// A type that is not read at all.
     Unsupported,
-    /// It cannot be read, or not within the limits of one reading.
+    /// It cannot be read.
     Unreadable,
+    /// It did not fit in what one reading takes, for its size or for its time. The array that is
+    /// selected is read first, so mostly it is there once it is selected.
+    LimitExceeded,
 }
 
 /// What a value is, for how it is aligned.
@@ -292,7 +295,7 @@ impl Values {
                             *cells = cells.chars().map(drawn).collect();
                         }
                     }
-                    Shown::Unsupported | Shown::Unreadable => {}
+                    Shown::Unsupported | Shown::Unreadable | Shown::LimitExceeded => {}
                 }
             }
         }
