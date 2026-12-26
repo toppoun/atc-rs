@@ -1785,7 +1785,7 @@ impl Bare {
         Self::of(SOURCE)
     }
 
-    fn of(source: &str) -> Self {
+    fn of(source: impl AsRef<[u8]>) -> Self {
         let temp = tempfile::Builder::new()
             .prefix("atc hook ")
             .tempdir()
@@ -2469,6 +2469,25 @@ impl Stopped {
         self.wait(Duration::from_secs(10));
     }
 
+    /// The line at which the program is, from the stack, which the editor asks for at every stop.
+    fn line(&mut self) -> u32 {
+        let trace = json!({"threadId": self.thread});
+        let trace = self.dap.request("stackTrace", trace);
+        assert_eq!(trace["success"], true, "{trace}");
+        let line = trace["body"]["stackFrames"][0]["line"].as_u64().unwrap();
+        u32::try_from(line).unwrap()
+    }
+
+    /// What the Debug Console shows for a command of GDB, or why the command failed.
+    fn run(&mut self, command: &str) -> Result<String, String> {
+        let asked = json!({"expression": command, "context": "repl"});
+        let answer = self.dap.request("evaluate", asked);
+        match answer["body"]["result"].as_str() {
+            Some(result) if answer["success"] == true => Ok(result.to_owned()),
+            _ => Err(answer.to_string()),
+        }
+    }
+
     /// What GDB answers when the editor asks for `count` rows from `start` (for all if both are 0),
     /// and how long it took. Fails without an answer within `limit`.
     fn ask(
@@ -2753,6 +2772,126 @@ fn gdb_containers_show_the_same_elements_whole_and_in_parts() {
         let values = stopped.values(returned.named("(return)"), LIMIT);
         assert_eq!(values, expected, "{mark}");
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Source lines in any text. GDB reads the output of its commands in the code page of Windows.
+
+/// The word 初期化 in the code page of Japanese (932), which is how some sources are saved.
+const WORD_932: &[u8] = b"\x8f\x89\x8a\xfa\x89\xbb";
+
+/// A program whose lines have text in UTF-8, and in code page 932 where it says `{932}`. At least
+/// one of the two cannot be read in the code pages of a Japanese (932), an English (1252), and a
+/// UTF-8 (65001) Windows.
+const TEXTS: &str = r#"#include <string>
+using namespace std;
+
+int add(int a, int b) { // 関数に入る（初期化）
+    int c = a + b; // {932} 入力
+    return c; // 使う 日本語 // RETURN
+}
+
+int main() {
+    int x = 0; // START
+    x += 1; // 初期化 // WORD
+    x += 2; // {932}
+    x += 3; // 入力
+    x += 4; // 使う 日本語
+    x += 5; // 最大値 答え 距離
+    x += 6; // 全角（記号）：、。「」！？～
+    x += 7; //　全角　スペース　
+    x += 8; // 絵文字 🦀🎉 👨‍👩‍👧
+    x += 9; // 数学 ≤ ≥ → Σ ∞ √ ∈ π × ÷
+    x += 10; // é ü ñ 한국어 中文
+    string s = "日本語の文字列 初期化";
+    string t = "{932}";
+    x = add(x, 1); // 入力 {932} // CALL
+    x += s.size() + t.size(); // 初期化 // AFTER
+    x += 11; // 入力
+    x += 12; // {932} 初期化 // LATER
+    return x == 0; // 使う
+}
+"#;
+
+/// `text` with the word in code page 932 in place of `{932}`.
+fn with_932(text: &str) -> Vec<u8> {
+    let parts = text.split("{932}").map(str::as_bytes);
+    parts.collect::<Vec<_>>().join(WORD_932)
+}
+
+/// GDB's debug adapter selects the thread with a command before it steps and before it gives the
+/// stack. That prints the source line, and where the code page of Windows could not read the line,
+/// the adapter dropped the step. The user goes on from every line, and sees where the program is.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_lines_with_any_text_are_stepped_through() {
+    let _quiet = quiet();
+    let bare = Bare::of(with_932(TEXTS));
+    let line = |mark| line_in(TEXTS, mark);
+    let hook = adapter::gdb_launch_hook();
+    let mut stopped = Stopped::at_line(&bare, &hook, "", line("START"), |_| {});
+    assert_eq!(stopped.line(), line("START"));
+    for next in line("START") + 1..=line("CALL") {
+        stopped.step("next");
+        assert_eq!(stopped.line(), next);
+        if next == line("WORD") {
+            let expected = format!("{next}\t    x += 1; // 初期化 // WORD\n");
+            let frame = stopped.run("frame").unwrap();
+            assert!(frame.ends_with(&expected), "{frame:?}");
+        }
+    }
+    // Into the function, whose lines have such text as well, through it, and out of it.
+    stopped.step("stepIn");
+    assert_eq!(stopped.line(), line("RETURN") - 1);
+    stopped.step("next");
+    assert_eq!(stopped.line(), line("RETURN"));
+    stopped.step("stepOut");
+    assert_eq!(stopped.line(), line("CALL"));
+    stopped.step("next");
+    assert_eq!(stopped.line(), line("AFTER"));
+    // On to a breakpoint, and to the end.
+    let set = stopped.dap.request(
+        "setBreakpoints",
+        json!({"source": {"path": bare.root.join("A.cpp")},
+               "breakpoints": [{"line": line("LATER")}]}),
+    );
+    assert_eq!(set["success"], true, "{set}");
+    stopped.step("continue");
+    assert_eq!(stopped.line(), line("LATER"));
+    let proceed = json!({"threadId": stopped.thread});
+    stopped.dap.request("continue", proceed);
+    let exited = stopped.dap.event("exited");
+    assert_eq!(exited["body"]["exitCode"], 0, "{exited}");
+}
+
+/// The hook reads output that the code page cannot read in another way. It does not run the command
+/// again for that, a command that fails after such output still fails, and other output is as it was.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_a_command_with_any_output_runs_once_and_fails_if_it_fails() {
+    let _quiet = quiet();
+    let bare = Bare::of(with_932(TEXTS));
+    let start = line_in(TEXTS, "START");
+    let mut stopped = Stopped::at_line(&bare, &adapter::gdb_launch_hook(), "", start, |_| {});
+    let counted = "set $runs = $runs + 1\necho 初期化 {932}\\n\n";
+    std::fs::write(bare.root.join("counted.gdb"), with_932(counted)).unwrap();
+    let failing = format!("{counted}print nothing_has_this_name\n");
+    std::fs::write(bare.root.join("failing.gdb"), with_932(&failing)).unwrap();
+
+    stopped.run("set $runs = 0").unwrap();
+    let written = stopped.run("source counted.gdb").unwrap();
+    assert!(
+        written.starts_with("初期化 ") && written.ends_with('\n'),
+        "{written:?}"
+    );
+    assert_eq!(stopped.run("output $runs").unwrap(), "1");
+    let failure = stopped.run("source failing.gdb").unwrap_err();
+    assert!(failure.contains("nothing_has_this_name"), "{failure}");
+    assert_eq!(stopped.run("output $runs").unwrap(), "2");
+    assert_eq!(
+        stopped.run(&format!("list {start},{start}")).unwrap(),
+        format!("{start}\t    int x = 0; // START\n")
+    );
 }
 
 // ---------------------------------------------------------------------------------------------

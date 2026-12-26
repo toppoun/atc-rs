@@ -16,7 +16,9 @@ wraps it), and every adapter runs one generation of the program. It
    runs past the start of `main` without the permission. If that process cannot be identified or
    the system does not take the order to end it, GDB ends at once instead, whether or not the
    record could be written,
-5. starts the part that reads the variables for the screen of atc (`gdb_values.py`). It comes last,
+5. gives the output of a command also when the code page of Windows cannot read it, so that the
+   program can be stepped through lines with any text,
+6. starts the part that reads the variables for the screen of atc (`gdb_values.py`). It comes last,
    and nothing above depends on it: if it cannot start, there are only no variables.
 
 A breakpoint of the user at the same place still stops, and so do breakpoints in constructors,
@@ -640,6 +642,27 @@ def wrap_all(event=None):
 
 
 # ---------------------------------------------------------------------------------------------
+# The output of commands.
+
+
+def read_all_output():
+    """Makes `gdb.execute` give the output of a command also when it is no text in the code page of
+    Windows. GDB's debug adapter selects the thread with a command before it steps and before it
+    gives the stack. That prints the source line, and the adapter dropped the request when it could
+    not read a comment there. By then the command was run, so it is not run again, and one that
+    failed raises another error, which passes."""
+    execute = gdb.execute
+
+    def read(*args, **kwargs):
+        try:
+            return execute(*args, **kwargs)
+        except UnicodeDecodeError as error:
+            return error.object.decode("utf-8", "replace")  # All of the output.
+
+    gdb.execute = read
+
+
+# ---------------------------------------------------------------------------------------------
 # The variables for the screen of atc.
 
 
@@ -669,6 +692,7 @@ def install():
         session = Session(os.environ)
         for name in [name for name in os.environ if name.startswith(PREFIX)]:
             gdb.execute("unset environment %s" % name, to_string=True)
+        read_all_output()
         wrap_all()
         gdb.events.new_objfile.connect(wrap_all)
         launch = Launch(session)
