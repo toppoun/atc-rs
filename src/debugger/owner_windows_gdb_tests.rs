@@ -378,10 +378,16 @@ impl Session<'_> {
 
     /// The host of the next adapter, as VS Code starts it for the extension.
     fn adapter(&mut self) -> Adapter {
+        self.adapter_with(&[])
+    }
+
+    /// As `adapter`, with more variables in the environment of the host.
+    fn adapter_with(&mut self, environment: &[(&str, &Path)]) -> Adapter {
         self.starts += 1;
         let mut child = self
             .machine
             .atc()
+            .envs(environment.iter().copied())
             .args(["debugger", "adapter-host", "--session", self.id.as_str()])
             .args(["--instance", INSTANCE, "--start", &self.starts.to_string()])
             .stdin(Stdio::piped())
@@ -1767,6 +1773,15 @@ fn gdb_the_end_of_the_owner_ends_the_run_and_a_later_atc_removes_it() {
 // The hook alone: GDB, the hook of the product, and the program, with this test as the owner, which
 // answers in one way or another, or not at all.
 
+/// A source file and the lines of its breakpoints.
+type Breakpoints = (PathBuf, Vec<u32>);
+
+/// What an editor asks for to have the breakpoints of a file.
+fn breakpoints((path, lines): &Breakpoints) -> Value {
+    let lines: Vec<_> = lines.iter().map(|line| json!({"line": line})).collect();
+    json!({"source": {"path": path}, "breakpoints": lines})
+}
+
 /// A session as far as the hook sees it, and a program built for debugging.
 struct Bare {
     /// The temporary directory in the form for tools.
@@ -1865,11 +1880,12 @@ impl Bare {
     /// and of `configurationDone`.
     fn begin(&self, dap: &mut Dap) -> (i64, i64) {
         let client = json!({"clientID": "atc-test", "adapterID": "atc", "pathFormat": "path"});
-        self.begin_as(dap, client, None)
+        self.begin_as(dap, client, &[])
     }
 
-    /// As `begin`, for an editor that says of itself what `client` has, with a breakpoint at `line`.
-    fn begin_as(&self, dap: &mut Dap, client: Value, line: Option<u32>) -> (i64, i64) {
+    /// As `begin`, for an editor that says of itself what `client` has, with breakpoints at the lines
+    /// of each file. It asks for those of the next file without waiting, as VS Code does.
+    fn begin_as(&self, dap: &mut Dap, client: Value, files: &[Breakpoints]) -> (i64, i64) {
         dap.request("initialize", client);
         dap.event("initialized");
         let launch = dap.send(
@@ -1877,12 +1893,12 @@ impl Bare {
             json!({"program": self.root.join(PROGRAM), "args": "< in.txt > out.txt 2> err.txt",
                    "cwd": self.root}),
         );
-        if let Some(line) = line {
-            let set = dap.request(
-                "setBreakpoints",
-                json!({"source": {"path": self.root.join("A.cpp")},
-                       "breakpoints": [{"line": line}]}),
-            );
+        let asked: Vec<_> = files
+            .iter()
+            .map(|file| dap.send("setBreakpoints", breakpoints(file)))
+            .collect();
+        for request in asked {
+            let set = dap.response(request);
             assert_eq!(set["success"], true, "{set}");
         }
         (launch, dap.send("configurationDone", json!({})))
@@ -2399,10 +2415,34 @@ const NOT_SHOWN: &str = "too large to show, or not constructed yet";
 /// The most rows that the hook gives a value.
 const MOST_ROWS: i64 = 16_777_216;
 
+/// A GDB of this test. It ends with this value, also when a check fails.
+struct Running(Child);
+
+impl std::ops::Deref for Running {
+    type Target = Child;
+
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Running {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// A program of `CONTAINERS` that stopped at its mark, in a GDB of this test with the hook. Both end
 /// with this value, also when a check fails: a GDB that hangs takes more and more memory.
 struct Stopped {
-    gdb: Child,
+    gdb: Running,
     program: Process,
     dap: Dap,
     thread: i64,
@@ -2432,20 +2472,31 @@ impl Stopped {
         line: u32,
         started: impl FnOnce(&Child),
     ) -> Self {
+        let files = [(bare.root.join("A.cpp"), vec![line])];
+        Self::at_first(bare, hook, input, &files, started)
+    }
+
+    /// As `at_line`, stopped at the first of the breakpoints in `files`.
+    fn at_first(
+        bare: &Bare,
+        hook: &str,
+        input: &str,
+        files: &[Breakpoints],
+        started: impl FnOnce(&Child),
+    ) -> Self {
         let generations = bare.directory.join("gen");
         std::fs::remove_dir_all(&generations).unwrap();
         std::fs::create_dir(&generations).unwrap();
         std::fs::write(bare.root.join("in.txt"), input).unwrap();
-        let (mut gdb, mut dap) = bare.gdb(hook, &bare.environment());
+        let (gdb, mut dap) = bare.gdb(hook, &bare.environment());
+        let gdb = Running(gdb);
         started(&gdb);
         // GDB gives a part of the rows of a value only to an editor that says that it asks for parts.
         let client = json!({"clientID": "atc-test", "adapterID": "atc", "pathFormat": "path",
                             "supportsVariablePaging": true});
-        bare.begin_as(&mut dap, client, Some(line));
-        let Some(program) = Process::find(bare.launched().process).unwrap() else {
-            let _ = gdb.kill();
-            panic!("the program is gone before line {line}");
-        };
+        bare.begin_as(&mut dap, client, files);
+        let program = Process::find(bare.launched().process).unwrap();
+        let program = program.expect("the program is gone before its first breakpoint");
         let mut stopped = Self {
             gdb,
             program,
@@ -2485,6 +2536,36 @@ impl Stopped {
         match answer["body"]["result"].as_str() {
             Some(result) if answer["success"] == true => Ok(result.to_owned()),
             _ => Err(answer.to_string()),
+        }
+    }
+
+    /// Sets the breakpoints of a file while the program stands. Fails if GDB does not answer soon.
+    fn set(&mut self, file: &Breakpoints) -> Value {
+        let asked = self.dap.send("setBreakpoints", breakpoints(file));
+        let answer = self.dap.response_within(asked, Duration::from_secs(20));
+        let answer = answer.unwrap_or_else(|| panic!("GDB hangs: {file:?}"));
+        assert_eq!(answer["success"], true, "{answer}");
+        answer
+    }
+
+    /// Waits until what GDB wrote, which the editor shows in its debug console, has `expected`.
+    fn assert_told(&mut self, expected: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let told: String = self
+                .dap
+                .events
+                .iter()
+                .filter(|event| event["event"] == "output")
+                .filter_map(|event| event["body"]["output"].as_str())
+                .collect();
+            if told.contains(expected) {
+                return;
+            }
+            assert!(
+                self.dap.receive(Duration::from_millis(50)) && Instant::now() < deadline,
+                "GDB did not say {expected:?}: {told}"
+            );
         }
     }
 
@@ -2892,6 +2973,433 @@ fn gdb_a_command_with_any_output_runs_once_and_fails_if_it_fails() {
         stopped.run(&format!("list {start},{start}")).unwrap(),
         format!("{start}\t    int x = 0; // START\n")
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Many breakpoints. GDB writes a line or two for each one into a pipe that nothing empties while it
+// sets those of a request (DBG1_WINDOWS_SPEC.md 16.4). A test sends less than 64 KiB at once: what
+// GDB does not take would keep the test from going on.
+
+/// The line of the first of the many statements of `counting`.
+const FIRST: u32 = 3;
+
+/// A program of `count` statements, one on each line, with a comment that `comment` gives.
+fn counting(count: u32, comment: impl Fn(u32) -> &'static str) -> String {
+    let statements: String = (0..count)
+        .map(|index| format!("    n += 1; // {}\n", comment(index)))
+        .collect();
+    format!("int main() {{\n    int n = 0;\n{statements}    return n == 0;\n}}\n")
+}
+
+/// `count` lines from the first statement on.
+fn first_lines(count: u32) -> Vec<u32> {
+    (FIRST..FIRST + count).collect()
+}
+
+/// The program stands at the first statement, `next` goes on line by line, and GDB told of every
+/// breakpoint up to number `count`.
+fn assert_goes_on(stopped: &mut Stopped, count: usize) {
+    assert_eq!(stopped.line(), FIRST);
+    for next in FIRST + 1..FIRST + 10 {
+        stopped.step("next");
+        assert_eq!(stopped.line(), next);
+    }
+    stopped.assert_told(&format!("Breakpoint {count} "));
+}
+
+/// The breakpoints that are left in older contests: some of the files are gone, some have the name of
+/// the source that runs, and some are in folders whose names the code page of Windows cannot read.
+fn older_contests(root: &Path, files: u32, each: u32) -> Vec<Breakpoints> {
+    let file = |index: u32| {
+        let contest = match index % 5 {
+            0 => format!("第{index}回の日本語のフォルダ"),
+            _ => format!("abc{index:03}"),
+        };
+        let folder = root.join("older").join(contest);
+        let source = folder.join(["A.cpp", "B.cpp", "C.cpp"][index as usize % 3]);
+        if index.is_multiple_of(2) {
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(&source, counting(each, |_| "older")).unwrap();
+        }
+        (source, first_lines(each))
+    };
+    (0..files).map(file).collect()
+}
+
+/// With about 20 breakpoints, in one file or left in others, GDB hung and no program started.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_many_breakpoints_do_not_keep_a_program_from_starting() {
+    let _quiet = quiet();
+    let bare = Bare::of(counting(140, |_| "plain"));
+    let source = bare.root.join("A.cpp");
+    let one_file = vec![(source.clone(), first_lines(40))];
+    let mut ten_files = older_contests(&bare.root, 9, 10);
+    ten_files.push((source.clone(), first_lines(10)));
+    // Only one breakpoint is in the source that runs.
+    let mut a_year = older_contests(&bare.root, 120, 4);
+    a_year.insert(60, (source.clone(), first_lines(1)));
+
+    for (case, files) in [
+        ("one file", one_file),
+        ("ten files", ten_files),
+        ("a year", a_year),
+    ] {
+        let count = files.iter().map(|(_, lines)| lines.len()).sum();
+        let sent: usize = files
+            .iter()
+            .map(|file| 120 + breakpoints(file).to_string().len())
+            .sum();
+        assert!(sent < 60_000, "{case}: {sent} bytes");
+        let hook = adapter::gdb_launch_hook();
+        let mut stopped = Stopped::at_first(&bare, &hook, "", &files, |_| {});
+        assert_goes_on(&mut stopped, count);
+
+        // As many again while the program stands.
+        if case == "one file" {
+            let set = stopped.set(&(source.clone(), first_lines(40 + 120)[40..].to_vec()));
+            let set = set["body"]["breakpoints"].as_array().unwrap();
+            // The program has 140 statements and a last line.
+            assert!(set[..100].iter().all(|set| set["verified"] == true));
+            stopped.assert_told("Breakpoint 160 ");
+            stopped.step("continue");
+            assert_eq!(stopped.line(), FIRST + 40);
+        }
+        eprintln!("{case}: {count} breakpoints in {} files", files.len());
+    }
+}
+
+/// The thread that empties the pipe for the editor ended at the first path that the code page of
+/// Windows cannot read. What GDB wrote never came again, and the pipe was full some time later,
+/// however slowly breakpoints were added.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_a_path_with_any_text_does_not_stop_the_messages_of_gdb() {
+    let _quiet = quiet();
+    let bare = Bare::of(counting(20, |_| "plain"));
+    let files = [
+        (bare.root.join(r"日本語のフォルダ\A.cpp"), first_lines(1)),
+        (bare.root.join("A.cpp"), first_lines(1)),
+    ];
+    let hook = adapter::gdb_launch_hook();
+    let mut stopped = Stopped::at_first(&bare, &hook, "", &files, |_| {});
+    for index in 0..20 {
+        let other = bare.root.join(format!("other{index}.cpp"));
+        stopped.set(&(other, first_lines(5)));
+    }
+    assert_goes_on(&mut stopped, 102);
+}
+
+/// As the usual lines, those with any text take many breakpoints, and the program goes on from them.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_many_breakpoints_on_lines_with_any_text_are_stepped_through() {
+    const COMMENTS: [&str; 7] = [
+        "日本語",
+        "初期化",
+        "入力",
+        "使う",
+        "全角（記号）",
+        "絵文字 🦀",
+        "数学 ≤ → Σ",
+    ];
+    let _quiet = quiet();
+    let bare = Bare::of(counting(60, |index| COMMENTS[index as usize % 7]));
+    let files = [(bare.root.join("A.cpp"), first_lines(40))];
+    let hook = adapter::gdb_launch_hook();
+    let mut stopped = Stopped::at_first(&bare, &hook, "", &files, |_| {});
+    assert_goes_on(&mut stopped, 40);
+    stopped.step("continue");
+    assert_eq!(stopped.line(), FIRST + 10);
+}
+
+/// Python before the hook that makes `os.dup2` fail at the calls in `calls`, counted from the first
+/// call of the hook. `body` is what a call does then, with `real` as the function of the system.
+fn failing_dup2(calls: &str, body: &str) -> String {
+    format!(
+        "import os\nreal = os.dup2\ncalls = []\n\
+         def dup2(old, new, inheritable=True):\n    calls.append(new)\n    \
+         if len(calls) in ({calls},):\n        {body}\n    \
+         return real(old, new, inheritable)\nos.dup2 = dup2\n"
+    )
+}
+
+/// A failure of `os.dup2` that says which call it was, and one that closed the descriptor before.
+const RAISE: &str = "raise OSError('injected %d' % len(calls))";
+const CLOSE: &str = "try: os.close(new)\n        except OSError: pass\n        \
+                     raise OSError('injected %d' % len(calls))";
+
+/// How many descriptors GDB has open.
+const DESCRIPTORS: &str = "python exec(\"import os\\nfor end in range(512):\\n    \
+                           try: os.fstat(end); print('open')\\n    except OSError: pass\")";
+
+/// The parts of GDB that the hook uses to give what GDB writes more room are no interface: another
+/// version may have others. Whatever goes wrong with them, the program starts, stops, and ends as it
+/// did before, the user is told once, and nothing stays open.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_without_more_room_for_its_messages_works_as_before() {
+    let _quiet = quiet();
+    let bare = Bare::of(counting(20, |_| "plain"));
+    let body = adapter::gdb_launch_hook_body();
+    let raising =
+        |what: &str| format!("def no(*all):\n    raise OSError('injected')\n{what} = no\n");
+    let with = |before: &str| format!("{before}{body}");
+    let late = "import _winapi\n".to_owned() + &raising("_winapi.PeekNamedPipe");
+    let second_descriptor = "import msvcrt\nreal = msvcrt.open_osfhandle\ncalls = []\n\
+                             def second(*all):\n    calls.append(1)\n    if len(calls) == 2:\n        \
+                             raise OSError('injected')\n    return real(*all)\n\
+                             msvcrt.open_osfhandle = second\n";
+    // What the hook finds in place of the server of GDB, which itself goes on with its own.
+    let server = "    server = dap.server\n";
+    assert_eq!(body.matches(server).count(), 1);
+    let finding = |other: &str| body.replace(server, &format!("    server = {other}\n"));
+    let mut descriptors = None;
+    // The hook, what the debug console says, and whether the messages of GDB survive a path with any
+    // text.
+    for (case, hook, expected, survives) in [
+        ("as it is", body.to_owned(), "", true),
+        // Other parts.
+        (
+            "no server",
+            finding("None"),
+            "(this GDB has no known pipe for it)",
+            false,
+        ),
+        (
+            "another name",
+            finding("object()"),
+            "(this GDB has no known pipe for it)",
+            false,
+        ),
+        (
+            "another kind",
+            finding("type('Other', (), {'_child_stream': 7})"),
+            "has no attribute 'fileno'",
+            false,
+        ),
+        (
+            "another thread",
+            with(
+                "import threading, time\n\
+                 threading.Thread(target=time.sleep, args=(2,), daemon=True).start()\n",
+            ),
+            "(another thread may read the pipe already)",
+            false,
+        ),
+        (
+            "no pipe",
+            with("import stat\nstat.S_ISFIFO = lambda mode: False\n"),
+            "(GDB does not write to a pipe)",
+            false,
+        ),
+        // Failures on the way.
+        (
+            "no copy",
+            with(&("import os\n".to_owned() + &raising("os.dup"))),
+            "(injected)",
+            true,
+        ),
+        (
+            "no new pipe",
+            with(&("import _winapi\n".to_owned() + &raising("_winapi.CreatePipe"))),
+            "(injected)",
+            true,
+        ),
+        ("no descriptor", with(second_descriptor), "(injected)", true),
+        (
+            "first",
+            with(&failing_dup2("1", RAISE)),
+            "(injected 1)",
+            true,
+        ),
+        (
+            "second",
+            with(&failing_dup2("2", RAISE)),
+            "(injected 2)",
+            true,
+        ),
+        (
+            "third",
+            with(&failing_dup2("3", RAISE)),
+            "(injected 3)",
+            true,
+        ),
+        (
+            "first, closed",
+            with(&failing_dup2("1", CLOSE)),
+            "(injected 1)",
+            true,
+        ),
+        (
+            "second, closed",
+            with(&failing_dup2("2", CLOSE)),
+            "(injected 2)",
+            true,
+        ),
+        (
+            "third, closed",
+            with(&failing_dup2("3", CLOSE)),
+            "(injected 3)",
+            true,
+        ),
+        ("after it was replaced", with(&late), "(injected)", true),
+    ] {
+        // What GDB wrote before the hook is not lost either.
+        let early = "import gdb\ngdb.write('written before\\n', gdb.STDERR)\n";
+        let hook = adapter::gdb_launch_hook_with(&format!("{early}{hook}"));
+        let mut files = vec![(bare.root.join("A.cpp"), first_lines(3))];
+        if survives {
+            let other = bare.root.join(r"日本語のフォルダ\A.cpp");
+            files.insert(0, (other, first_lines(1)));
+        }
+        let mut stopped = Stopped::at_first(&bare, &hook, "", &files, |_| {});
+        assert_goes_on(&mut stopped, if survives { 4 } else { 3 });
+        stopped.assert_told("written before\n");
+        let warning = "GDB may hang with many breakpoints";
+        if expected.is_empty() {
+            let told = format!("{:?}", stopped.dap.events);
+            assert!(!told.contains(warning), "{case}: {told}");
+        } else {
+            stopped.assert_told(warning);
+            stopped.assert_told(expected);
+        }
+        let open = stopped.run(DESCRIPTORS).unwrap().matches("open").count();
+        assert_eq!(*descriptors.get_or_insert(open), open, "{case}");
+        let proceed = json!({"threadId": stopped.thread});
+        stopped.dap.request("continue", proceed);
+        let exited = stopped.dap.event("exited");
+        assert_eq!(exited["body"]["exitCode"], 0, "{case}: {exited}");
+        eprintln!("{case}: {open} descriptors");
+    }
+}
+
+/// Where the pipe of GDB can be neither replaced nor put back, GDB might hang at any time, or its
+/// messages go nowhere. It ends before a program exists, and the reason is recorded.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_whose_messages_were_lost_ends_before_a_program_exists() {
+    let _quiet = quiet();
+    let bare = Bare::of(counting(20, |_| "plain"));
+    let body = adapter::gdb_launch_hook_body();
+    // Closing the copies fails too, which must not hide the reason.
+    let unclosed = failing_dup2("2, 3", CLOSE)
+        + "close = os.close\ndef never(end):\n    close(end)\n    if len(calls) >= 3:\n        \
+           raise OSError('not closed')\nos.close = never\n";
+    let unknown = failing_dup2("2", CLOSE)
+        + "import ctypes\nload = ctypes.WinDLL\ndef none(name, **all):\n    \
+           if name == 'kernelbase':\n        raise OSError('no kernelbase')\n    \
+           return load(name, **all)\nctypes.WinDLL = none\n";
+    for (case, before, first, second) in [
+        (
+            "first",
+            failing_dup2("2, 3", RAISE),
+            "injected 2",
+            "injected 3",
+        ),
+        (
+            "second",
+            failing_dup2("2, 4", CLOSE),
+            "injected 2",
+            "injected 4",
+        ),
+        (
+            "third",
+            failing_dup2("3, 6", CLOSE),
+            "injected 3",
+            "injected 6",
+        ),
+        // It says that it did, but did nothing.
+        (
+            "not put back",
+            failing_dup2(
+                "3, 5",
+                "if len(calls) == 3: raise OSError('injected 3')\n        return new",
+            ),
+            "injected 3",
+            "descriptor 1 is something else",
+        ),
+        ("cannot be compared", unknown, "injected 2", "no kernelbase"),
+        ("not closed", unclosed, "injected 2", "injected 3"),
+    ] {
+        let generations = bare.directory.join("gen");
+        std::fs::remove_dir_all(&generations).unwrap();
+        std::fs::create_dir(&generations).unwrap();
+        let hook = adapter::gdb_launch_hook_with(&format!("{before}{body}"));
+        let (gdb, mut dap) = bare.gdb(&hook, &bare.environment());
+        let mut gdb = Running(gdb);
+        dap.send("initialize", json!({"adapterID": "atc"}));
+        dap.send(
+            "launch",
+            json!({"program": bare.root.join(PROGRAM), "cwd": bare.root}),
+        );
+        let status = until("the end of GDB", WAIT, || gdb.try_wait().unwrap());
+        assert_eq!(status.code(), Some(adapter::HOOK_FAILED), "{case}");
+        let failed = bare.record::<Failed>("failed").expect(case);
+        assert!(
+            failed.message.contains(first) && failed.message.contains(second),
+            "{case}: {failed:?}"
+        );
+        assert!(bare.record::<Launched>("launched").is_none(), "{case}");
+        assert!(dap.closed(WAIT) && dap.responses.is_empty(), "{case}");
+        eprintln!("{case}: {}", failed.message);
+    }
+}
+
+/// The same with the host of the product and an owner: the user sees the reason, the solution does
+/// not run, and nothing is left. The next session works, also one that keeps the pipe of GDB. The
+/// faults come from a file that the Python in GDB runs when it starts.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_a_session_whose_messages_were_lost_fails_with_the_reason_and_the_next_one_runs() {
+    let _quiet = quiet();
+    let machine = Machine::new();
+    let site = machine.temp.path().join("site");
+    std::fs::create_dir(&site).unwrap();
+    // GDB calls it three times itself before the hook.
+    let faults = |calls: &str| {
+        let fault = failing_dup2(calls, CLOSE);
+        std::fs::write(site.join("sitecustomize.py"), fault).unwrap();
+    };
+
+    faults("5, 6");
+    let mut session = machine.start("plain");
+    session.claim();
+    let mut adapter = session.adapter_with(&[("PYTHONPATH", &site)]);
+    adapter.dap.send("initialize", json!({"adapterID": "atc"}));
+    adapter.wait_end();
+    session.ended(adapter.start);
+    let completion = session.completion();
+    let EndReason::LaunchFailed(message) = &completion.reason else {
+        panic!("{completion:?}");
+    };
+    eprintln!("{message}");
+    assert!(
+        message.contains("injected 5") && message.contains("injected 6"),
+        "{message}"
+    );
+    assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+    assert!(!machine.reached_main());
+    session.assert_removed();
+
+    faults("5");
+    for environment in [vec![("PYTHONPATH", site.as_path())], Vec::new()] {
+        let mut session = machine.start("plain");
+        session.claim();
+        let mut adapter = session.adapter_with(&environment);
+        session.launch(&mut adapter, &[]);
+        assert_eq!(session.run_to_end(&mut adapter), 0);
+        let completion = session.completion();
+        assert!(!completion.reason.is_failure(), "{completion:?}");
+        assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+        assert!(machine.reached_main());
+        let told = adapter.dap.events.iter().any(|event| {
+            let output = event["body"]["output"].as_str();
+            output.is_some_and(|output| output.contains("(injected 5)"))
+        });
+        assert_eq!(told, !environment.is_empty(), "{:?}", adapter.dap.events);
+        session.assert_removed();
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

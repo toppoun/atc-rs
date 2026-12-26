@@ -18,7 +18,9 @@ wraps it), and every adapter runs one generation of the program. It
    record could be written,
 5. gives the output of a command also when the code page of Windows cannot read it, so that the
    program can be stepped through lines with any text,
-6. starts the part that reads the variables for the screen of atc (`gdb_values.py`). It comes last,
+6. gives what GDB writes more room, so that many breakpoints do not hang it. Where that cannot be
+   done, GDB is used as it is, with a line in the debug console that says so,
+7. starts the part that reads the variables for the screen of atc (`gdb_values.py`). It comes last,
    and nothing above depends on it: if it cannot start, there are only no variables.
 
 A breakpoint of the user at the same place still stops, and so do breakpoints in constructors,
@@ -663,6 +665,109 @@ def read_all_output():
 
 
 # ---------------------------------------------------------------------------------------------
+# The room for what GDB writes.
+
+# The room for what GDB writes before any of it is read, about 4,700 breakpoints with a path of 78
+# characters. Windows takes the size of a pipe as a wish.
+OUTPUT_BYTES = 1 << 20
+
+
+class OutputLost(HookError):
+    """What GDB writes may go nowhere, or stop GDB."""
+
+
+def put_back(copies, ends, why):
+    """Makes the descriptors `ends` what they were when `copies` were made of them. Raises
+    OutputLost unless each of them is known to be that again."""
+    try:
+        is_same = ctypes.WinDLL("kernelbase").CompareObjectHandles
+        is_same.argtypes, is_same.restype = [HANDLE, HANDLE], wintypes.BOOL
+        for copy, end in zip(copies, ends):
+            os.dup2(copy, end, end != ends[0])
+        for copy, end in zip(copies, ends):
+            if not is_same(msvcrt.get_osfhandle(copy), msvcrt.get_osfhandle(end)):
+                raise HookError("descriptor %d is something else" % end)
+    except BaseException as error:
+        raise OutputLost(
+            "the pipe for what GDB writes could be neither replaced (%s) nor put back (%s)"
+            % (describe(why), describe(error))) from error
+
+
+def widen_output():
+    """Replaces the pipe for what GDB writes by one with more room. When it raises, the pipe is the
+    one that it was, except for OutputLost.
+
+    GDB's debug adapter makes a pipe of 4 KiB of its standard output and error, and a thread of
+    Python reads it for the editor. GDB writes a line for each breakpoint, and while it sets those
+    of a request that thread hardly ever gets to run: with about 20 of them the pipe was full, and
+    GDB waited for ever. So the limit is what GDB writes at once, and beyond this room it can still
+    hang. The objects of GDB stay as they are: only what their descriptors stand for is replaced.
+    """
+    import _winapi
+    import threading
+    from gdb import dap
+
+    server = dap.server
+    # The second name is that of GDB 15 and 16. GDB 14 does not keep it.
+    reader = getattr(server, "_child_stream", None) or getattr(server, "child_stream", None)
+    if reader is None:
+        raise HookError("this GDB has no known pipe for it")
+    if threading.active_count() != 1:
+        raise HookError("another thread may read the pipe already")
+    ends = [reader.fileno(), 1, 2]
+    if not all(stat.S_ISFIFO(os.fstat(end).st_mode) for end in ends):
+        raise HookError("GDB does not write to a pipe")
+    # GDB writes paths as UTF-8, and this reads them in the code page of Windows. One that it could
+    # not read ended the thread, and nothing emptied the pipe any more, whatever its size.
+    reader.reconfigure(errors="backslashreplace")
+    opened = []
+    try:
+        for end in ends:
+            opened.append(os.dup(end))
+        handles = list(_winapi.CreatePipe(None, OUTPUT_BYTES))
+        try:
+            for flags in (os.O_RDONLY, os.O_WRONLY):
+                opened.append(msvcrt.open_osfhandle(handles[0], flags))
+                del handles[0]
+        finally:
+            for handle in handles:
+                _winapi.CloseHandle(handle)
+        read, write = opened[3:]
+        gdb.flush()
+        try:
+            for new, end in zip((read, write, write), ends):
+                os.dup2(new, end, end != ends[0])
+            # What GDB wrote before, without waiting for more. `os.fstat` tells no size of a pipe.
+            waiting = _winapi.PeekNamedPipe(msvcrt.get_osfhandle(opened[0]), 0)[0]
+            if waiting:
+                os.write(1, os.read(opened[0], waiting))
+        except BaseException as error:
+            put_back(opened, ends, error)
+            raise
+    finally:
+        for end in opened:
+            try:
+                os.close(end)
+            except OSError:  # Must not take the place of OutputLost.
+                pass
+
+
+def give_room():
+    """Without more room GDB works as it always did, so only OutputLost keeps the hook from being
+    installed. The user is told: a new version of GDB may keep its pipe in another way."""
+    try:
+        widen_output()
+    except OutputLost:
+        raise
+    except BaseException as error:  # noqa: BLE001 - see above
+        try:
+            gdb.write("atc: GDB may hang with many breakpoints: its messages did not get more room "
+                      "(%s)\n" % describe(error), gdb.STDERR)
+        except BaseException:  # noqa: BLE001
+            pass
+
+
+# ---------------------------------------------------------------------------------------------
 # The variables for the screen of atc.
 
 
@@ -695,6 +800,7 @@ def install():
         read_all_output()
         wrap_all()
         gdb.events.new_objfile.connect(wrap_all)
+        give_room()
         launch = Launch(session)
         # Pending until the debug adapter loads the program.
         launch.gate = Gate(launch)
