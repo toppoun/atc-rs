@@ -188,7 +188,10 @@ pub(super) use gdb::{
 #[cfg(all(test, windows))]
 pub(super) use gdb::{
     HOOK_FAILED,
-    tests::{launch_hook_body as gdb_launch_hook_body, launch_hook_with as gdb_launch_hook_with},
+    tests::{
+        launch_hook_body as gdb_launch_hook_body, launch_hook_with as gdb_launch_hook_with,
+        launch_hook_with_values as gdb_launch_hook_with_values,
+    },
 };
 
 #[cfg(test)]

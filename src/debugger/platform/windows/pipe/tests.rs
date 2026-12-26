@@ -387,7 +387,8 @@ fn a_pipe_takes_one_writer_in_its_life() {
     fixture.wait_for(Stream::Stdout, |state, _| state == StreamState::Ended);
     // Nobody can continue it, and the name stays in use.
     assert!(fixture.open(Stream::Stdout).is_err());
-    assert!(create_pipe(&pipe_name(&fixture.session, Stream::Stdout)).is_err());
+    let name = pipe_name(&fixture.session, Stream::Stdout);
+    assert!(create_pipe(&name, PIPE_ACCESS_INBOUND).is_err());
     assert_eq!(fixture.text(Stream::Stdout), "copy");
     drop(sinks);
 }

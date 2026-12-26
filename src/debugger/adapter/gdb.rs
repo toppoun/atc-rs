@@ -30,7 +30,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::debugger::platform::tool_path;
+use crate::debugger::platform::{tool_path, values_pipe};
 use crate::debugger::types::{
     AdapterInstanceId, DebuggerError, ExecutionGeneration, Nonce, SessionId,
 };
@@ -38,6 +38,10 @@ use crate::runner::{self, ExecutionOutcome};
 
 /// The hook itself; [`launch_hook`] wraps it.
 const BODY: &str = include_str!("gdb_launch.py");
+
+/// What reads the variables for the screen of atc. The hook starts it as its last step, from text:
+/// joined to the hook, a mistake in it would keep the hook from being installed.
+const VALUES: &str = include_str!("gdb_values.py");
 
 /// The exit code of GDB when its launch hook could not be installed, or could not keep a program
 /// that may not run from running past the start of `main` (`gdb_launch.py`).
@@ -410,17 +414,27 @@ pub(in crate::debugger) fn launch_hook() -> String {
 }
 
 fn wrap(body: &str) -> String {
-    let mut hexadecimal = String::with_capacity(2 * body.len());
-    for byte in body.bytes() {
-        write!(hexadecimal, "{byte:02x}").expect("a string can be written to");
-    }
+    wrap_with(body, VALUES)
+}
+
+/// `body` finds `values` as the hexadecimal text VALUES.
+fn wrap_with(body: &str, values: &str) -> String {
+    let hexadecimal = |text: &str| {
+        let mut hexadecimal = String::with_capacity(2 * text.len());
+        for byte in text.bytes() {
+            write!(hexadecimal, "{byte:02x}").expect("a string can be written to");
+        }
+        hexadecimal
+    };
+    let (body, values) = (hexadecimal(body), hexadecimal(values));
     format!(
         "# The launch hook of GDB for an atc debug session (src/debugger/adapter/gdb.rs).\n\
          # If it cannot be installed, GDB ends here: it would run the program without it.\n\
          import os\n\
          try:\n    \
-             exec(compile(bytes.fromhex(\"{hexadecimal}\").decode(\"utf-8\"), \
-             \"atc-launch-hook\", \"exec\"), {{\"__name__\": \"atc_launch_hook\"}})\n\
+             exec(compile(bytes.fromhex(\"{body}\").decode(\"utf-8\"), \
+             \"atc-launch-hook\", \"exec\"), {{\"__name__\": \"atc_launch_hook\", \
+             \"VALUES\": \"{values}\"}})\n\
          except BaseException:\n    \
              os._exit({HOOK_FAILED})\n"
     )
@@ -438,7 +452,8 @@ pub(in crate::debugger) fn arguments(hook: &Path) -> Vec<OsString> {
 }
 
 /// What the hook needs to know. It removes these variables from the environment of the program.
-/// `directory` is the session in the form for tools.
+/// `directory` is the session in the form for tools. The last two are the pipes for the variables,
+/// which the owner made for this run, if it could.
 pub(in crate::debugger) fn hook_environment(
     session: &SessionId,
     directory: &Path,
@@ -446,12 +461,15 @@ pub(in crate::debugger) fn hook_environment(
     generation: ExecutionGeneration,
     nonce: &Nonce,
 ) -> Vec<(OsString, OsString)> {
+    let pipes = values_pipe::Names::new(session, generation);
     [
         ("ATC_DEBUGGER_SESSION", OsString::from(session.as_str())),
         ("ATC_DEBUGGER_SESSION_DIR", directory.as_os_str().to_owned()),
         ("ATC_DEBUGGER_ADAPTER", adapter.to_string().into()),
         ("ATC_DEBUGGER_GENERATION", generation.0.to_string().into()),
         (NONCE, nonce.as_str().into()),
+        ("ATC_DEBUGGER_VIEW_PIPE", pipes.view.into()),
+        ("ATC_DEBUGGER_VALUES_PIPE", pipes.values.into()),
     ]
     .map(|(name, value)| (OsString::from(name), value))
     .to_vec()
@@ -510,6 +528,11 @@ pub(in crate::debugger) mod tests {
     /// The wrapper with another body, for tests of a hook that fails.
     pub(in crate::debugger) fn launch_hook_with(body: &str) -> String {
         wrap(body)
+    }
+
+    /// The hook of the product with another text for the variables.
+    pub(in crate::debugger) fn launch_hook_with_values(values: &str) -> String {
+        wrap_with(BODY, values)
     }
 
     /// The body of the product, for tests that change a part of it.
@@ -689,6 +712,31 @@ pub(in crate::debugger) mod tests {
         assert_eq!(String::from_utf8(bytes).unwrap(), BODY);
     }
 
+    /// The part that reads the variables comes as text of its own, which the hook compiles in a `try`
+    /// of its own: joined to the hook, a mistake in it would keep the hook from being installed. What
+    /// both sides count with is the same.
+    #[test]
+    fn the_text_for_the_variables_is_apart_from_the_hook() {
+        let text = |hook: &str| {
+            let hexadecimal = hook.split("\"VALUES\": \"").nth(1).unwrap();
+            let hexadecimal = hexadecimal.split('"').next().unwrap();
+            let bytes = (0..hexadecimal.len())
+                .step_by(2)
+                .map(|at| u8::from_str_radix(&hexadecimal[at..at + 2], 16).unwrap())
+                .collect::<Vec<_>>();
+            String::from_utf8(bytes).unwrap()
+        };
+        assert_eq!(text(&launch_hook()), VALUES);
+        assert_eq!(text(&launch_hook_with_values("other あ")), "other あ");
+        assert!(
+            !VALUES.contains('\r'),
+            "gdb_values.py was checked out with CR LF; see .gitattributes"
+        );
+        assert_eq!(crate::debugger::values::MAX_LINE, 1024 * 1024);
+        assert!(VALUES.contains("\nMAX_LINE = 1024 * 1024\n"));
+        assert!(BODY.contains("bytes.fromhex(VALUES)"));
+    }
+
     /// The command after the hook ends GDB unless the hook left the mark of this request, which it
     /// does as the last step of its installation (R-1 of DBG1_WD_REVIEW_R1.md). GDB runs it on a
     /// real machine in `owner_windows_gdb_tests.rs`.
@@ -718,6 +766,7 @@ pub(in crate::debugger) mod tests {
             "wrap_all()",
             "Gate(launch)",
             "new_thread.connect",
+            "start_values(launch)",
         ] {
             assert!(install.find(step).unwrap() < marked, "{step}");
         }

@@ -52,6 +52,7 @@ use crate::debugger::bridge::{
 };
 use crate::debugger::platform::host::{self, HostStarted, SessionAccount, Skip};
 use crate::debugger::platform::tool_path;
+use crate::debugger::platform::values_pipe::{Names, ValuesPipes};
 use crate::debugger::platform::{
     Account, Binding, Deadline, EDITOR_LIMIT, END_LIMIT, Earlier, EditorProcess, EditorState,
     EndOfJob, FINISH_LIMIT, FileLock, Grants, Job, Ledger, Output, Process, Proof,
@@ -443,6 +444,8 @@ struct Permitted {
     /// `None` once its end is proved: the ledger lets go of the job and its members then.
     watched: Option<Watched>,
     output: Output,
+    /// Until the run expires. `None` also if they could not be made.
+    values: Option<ValuesPipes>,
     replacement: Replacement,
     /// The first record of the program that was looked at, and whether that program is in the job.
     program: Option<(Launched, Result<(), String>)>,
@@ -514,12 +517,25 @@ impl State {
         })
     }
 
+    /// Finds out who opened the pipes of the variables, once they are open. The answer is about
+    /// the variables alone: a run is permitted, and ends, without a look at it.
+    pub(super) fn look_at_values(&mut self) {
+        if let Some(permitted) = self.permitted.last_mut()
+            && let (Some(values), Some(watched)) = (&mut permitted.values, &permitted.watched)
+        {
+            values.check(|client, at| check_client(client, at, "pipe", watched.job()).is_ok());
+        }
+    }
+
     /// Finishes the readers of `generation`, which expired. What they gave stays for the end of
     /// its job.
     pub(super) fn expire(&mut self, generation: ExecutionGeneration) {
-        if let Some(permitted) = self.of_generation_mut(generation)
-            && let Output::Open(_) = permitted.output
-        {
+        let Some(permitted) = self.of_generation_mut(generation) else {
+            return;
+        };
+        // Its threads are told to end, and nothing waits for them.
+        permitted.values = None;
+        if let Output::Open(_) = permitted.output {
             let Output::Open(sinks) = std::mem::replace(&mut permitted.output, Output::Unknown)
             else {
                 unreachable!("matched above");
@@ -629,35 +645,44 @@ fn check_clients(sinks: &Sinks, job: &Job) -> Result<(), String> {
             Stream::Stdout => "standard output",
             Stream::Stderr => "standard error",
         };
-        let (Some(client), Some(at)) = (sinks.client(stream), sinks.connected_at(stream)) else {
-            return Err(format!(
-                "the process that opened the {name} of the program cannot be told"
-            ));
+        let Some(at) = sinks.connected_at(stream) else {
+            return Err(cannot_be_told(name));
         };
-        let pid = client.id().pid;
-        if !client.started_by(at) {
-            return Err(format!(
-                "process {pid} has the number of the process that opened the {name} of the \
-                 program, but it started after that"
-            ));
-        }
-        match job.contains(client) {
-            Ok(true) => {}
-            Ok(false) => {
-                return Err(format!(
-                    "the {name} of the program was opened by process {pid}, which is not in the \
-                     job of its debug adapter"
-                ));
-            }
-            Err(error) => {
-                return Err(format!(
-                    "whether process {pid}, which opened the {name} of the program, is in the job \
-                     of its debug adapter cannot be told: {error}"
-                ));
-            }
-        }
+        check_client(sinks.client(stream), at, name, job)?;
     }
     Ok(())
+}
+
+fn cannot_be_told(name: &str) -> String {
+    format!("the process that opened the {name} of the program cannot be told")
+}
+
+/// The check of [`check_clients`] for one pipe, which `client` opened at the latest at `at`.
+fn check_client(
+    client: Option<&Process>,
+    at: SystemTime,
+    name: &str,
+    job: &Job,
+) -> Result<(), String> {
+    let client = client.ok_or_else(|| cannot_be_told(name))?;
+    let pid = client.id().pid;
+    if !client.started_by(at) {
+        return Err(format!(
+            "process {pid} has the number of the process that opened the {name} of the program, \
+             but it started after that"
+        ));
+    }
+    match job.contains(client) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!(
+            "the {name} of the program was opened by process {pid}, which is not in the job of \
+             its debug adapter"
+        )),
+        Err(error) => Err(format!(
+            "whether process {pid}, which opened the {name} of the program, is in the job of its \
+             debug adapter cannot be told: {error}"
+        )),
+    }
 }
 
 /// Gives up `next` if its host took the number but did not register, and a later host did (L-4,
@@ -898,6 +923,9 @@ impl Owner {
         let sinks = Sinks::create(&self.id, &output)?;
         let job = Job::create(&binding.job())?;
         let watched = self.windows.ledger.watch(job, binding.clone(), same)?;
+        // Before the host may start GDB, which opens them once. Without them, the run goes on
+        // without variables.
+        let values = self.make_values(generation);
         self.windows
             .grants
             .as_mut()
@@ -909,6 +937,7 @@ impl Owner {
             nonce: request.nonce.clone(),
             watched: Some(watched),
             output: Output::Open(sinks),
+            values,
             replacement: Replacement::NotBegun,
             program: None,
             dismissed: None,
@@ -918,6 +947,16 @@ impl Owner {
         self.answer(number, request, ReadyAnswer::Launch { grant })?;
         self.remember_launch(generation, &["request", "ready"]);
         Ok(())
+    }
+
+    /// The pipes for the variables of `generation`.
+    fn make_values(&self, generation: ExecutionGeneration) -> Option<ValuesPipes> {
+        let feed = self.values.begin(generation, Instant::now());
+        let made = ValuesPipes::create(&Names::new(&self.id, generation), feed);
+        if made.is_err() {
+            self.values.begin_without(generation, Instant::now());
+        }
+        made.ok()
     }
 
     /// Ends the session (C-3): see the module.
@@ -935,6 +974,7 @@ impl Owner {
         let deadline = Deadline::after(END_LIMIT);
         let mut unproven = Vec::new();
         for permitted in &mut self.windows.permitted {
+            permitted.values = None;
             let Some(watched) = permitted.watched.take() else {
                 continue;
             };

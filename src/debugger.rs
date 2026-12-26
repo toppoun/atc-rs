@@ -4,8 +4,9 @@
 //! [`SessionHandle`], which never makes it wait except when it is dropped:
 //!
 //! - commands: `EndHandle::end` and `EndHandle::force`, which also cancel the preparation;
-//! - queries: `SessionHandle::snapshot`, `SessionHandle::request`, `SessionHandle::case`, and
-//!   `SessionHandle::output`;
+//! - queries: `SessionHandle::snapshot`, `SessionHandle::request`, `SessionHandle::case`,
+//!   `SessionHandle::output`, and `SessionHandle::values`, which gives the variables that the front
+//!   end asked for with `SessionHandle::show_values`;
 //! - [`Event`]s, in order, from `SessionHandle::next_event`, with a `Wake` that asks the front
 //!   end to look.
 //!
@@ -33,6 +34,9 @@ mod requests;
 mod session;
 mod store;
 mod types;
+// Only GDB on Windows fills it.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod values;
 mod wording;
 
 // Other systems have no debugger: `atc debugger` says so (`UNAVAILABLE`).
@@ -61,4 +65,11 @@ pub(crate) use {
     output::{OutputChunk, StreamState},
     owner::{EndHandle, Wake, read_source},
     types::{DebugCase, EndKind, NOT_COMPILED, Phase, RunStatus, SessionSnapshot, SourceContent},
+};
+// The variables, for the TUI (VIS1, stage 2). Nothing shows them yet.
+#[cfg(any(target_os = "macos", windows))]
+#[allow(unused_imports)]
+pub(crate) use values::{
+    Function, HIDDEN, Kind, Position, Reading, Row, RowContent, Rows, Shown, Values,
+    ValuesSnapshot, ValuesStatus, ValuesView, Variable, VariableKey, ViewSize,
 };

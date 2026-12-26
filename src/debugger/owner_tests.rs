@@ -3184,8 +3184,9 @@ impl Driven {
         };
         let (_, commands) = mpsc::channel();
         let outputs = Arc::new(Outputs::default());
+        let values = Arc::new(ValueStore::default());
         Self {
-            owner: Owner::new(prepared, events, commands, outputs, limits()),
+            owner: Owner::new(prepared, events, commands, outputs, values, limits()),
             shared,
             files,
             id,

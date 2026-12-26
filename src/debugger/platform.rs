@@ -79,7 +79,7 @@ pub(super) use macos::process::identify;
 mod windows;
 
 #[cfg(windows)]
-pub(super) use windows::{access, tool_path};
+pub(super) use windows::{access, tool_path, values_pipe};
 
 // For the owner of a session and the command of its host.
 #[cfg(windows)]

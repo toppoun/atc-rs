@@ -15,7 +15,9 @@ wraps it), and every adapter runs one generation of the program. It
    in `gen/<n>.failed.json`, ends that process, and keeps it stopped where it is: the program never
    runs past the start of `main` without the permission. If that process cannot be identified or
    the system does not take the order to end it, GDB ends at once instead, whether or not the
-   record could be written.
+   record could be written,
+5. starts the part that reads the variables for the screen of atc (`gdb_values.py`). It comes last,
+   and nothing above depends on it: if it cannot start, there are only no variables.
 
 A breakpoint of the user at the same place still stops, and so do breakpoints in constructors,
 which run before `main`. The answer is looked for only once `main` is reached, so a long stop
@@ -638,6 +640,27 @@ def wrap_all(event=None):
 
 
 # ---------------------------------------------------------------------------------------------
+# The variables for the screen of atc.
+
+
+def start_values(launch):
+    """Starts `gdb_values.py`, which gets the variables of the program to atc. Its text comes as
+    VALUES from the wrapper (`wrap` in `gdb.rs`), and it runs in a space of its own: whatever is
+    wrong with it, the check above is installed and the program is debugged without it."""
+    try:
+        space = {"__name__": "atc_values"}
+        exec(compile(bytes.fromhex(VALUES).decode("utf-8"), "atc-values", "exec"), space)
+        space["start"](
+            os.environ[PREFIX + "VIEW_PIPE"], os.environ[PREFIX + "VALUES_PIPE"],
+            lambda: launch.passed)
+    except BaseException as error:  # noqa: BLE001 - see above
+        try:
+            gdb.write("atc: no variables are shown: %s\n" % describe(error), gdb.STDERR)
+        except BaseException:  # noqa: BLE001
+            pass
+
+
+# ---------------------------------------------------------------------------------------------
 
 
 def install():
@@ -652,6 +675,7 @@ def install():
         # Pending until the debug adapter loads the program.
         launch.gate = Gate(launch)
         gdb.events.new_thread.connect(launch.created)
+        start_values(launch)
         # The very last step. GDB goes on when it cannot read this file at all, so the command after
         # it ends GDB unless it finds this mark of the request (`INSTALLED` in `gdb.rs`).
         setattr(gdb, MARK, session.nonce)

@@ -25,6 +25,7 @@ use crate::debugger::platform::{
 };
 use crate::debugger::session::Limits;
 use crate::debugger::types::{EndKind, EndReason, SourceContent};
+use crate::debugger::values::{ValueStore, ValuesStatus, ValuesView, ViewSize};
 use serde::Serialize;
 use serde_json::json;
 use std::collections::VecDeque;
@@ -539,6 +540,7 @@ impl Program {
 fn program_helper() {
     let variable = |name| std::env::var(name).ok();
     let mut pipes: Option<(File, File)> = None;
+    let mut values: Option<(File, File)> = None;
     let open = |session: &SessionId| {
         let open = |stream| {
             OpenOptions::new()
@@ -592,6 +594,21 @@ fn program_helper() {
             // A stream whose reader is gone takes nothing any more.
             "out" => drop(writeln!(pipes.as_mut().unwrap().0, "{rest}")),
             "err" => drop(writeln!(pipes.as_mut().unwrap().1, "{rest}")),
+            // The pipes of the variables of a run, which GDB opens.
+            "values" => {
+                let (session, generation) = rest.split_once(' ').unwrap();
+                let generation = ExecutionGeneration(generation.parse().unwrap());
+                let names = Names::new(&session.parse().unwrap(), generation);
+                let writer = OpenOptions::new().write(true).open(names.values).unwrap();
+                values = Some((File::open(names.view).unwrap(), writer));
+            }
+            "view" => {
+                let mut line = String::new();
+                let view = &values.as_ref().unwrap().0;
+                BufReader::new(view).read_line(&mut line).unwrap();
+                println!("program view {line}");
+            }
+            "tell" => writeln!(values.as_mut().unwrap().1, "{rest}").unwrap(),
             "exit" => std::process::exit(rest.parse().unwrap()),
             other => panic!("{other}"),
         }
@@ -635,6 +652,7 @@ fn what_was_found_out_about_a_program_belongs_to_its_record_alone() {
         nonce: request.clone(),
         watched: Some(watched),
         output: Output::Unknown,
+        values: None,
         replacement: Replacement::NotBegun,
         program: None,
         dismissed: None,
@@ -734,6 +752,7 @@ impl Runs {
             nonce: nonce.clone(),
             watched: Some(watched),
             output: Output::Unknown,
+            values: None,
             replacement: Replacement::NotBegun,
             program: None,
             dismissed: None,
@@ -1252,6 +1271,7 @@ fn a_failed_start_is_told_from_a_stop_only_if_the_order_is_known() {
                 },
                 commands,
                 Arc::new(Outputs::default()),
+                Arc::new(ValueStore::default()),
                 limits(),
             );
 
@@ -1683,6 +1703,99 @@ fn a_stream_counts_only_for_a_known_member_that_had_started_when_it_connected() 
             fixture.assert_everything_is_removed();
         }
     }
+}
+
+/// The pipes of the variables: somebody else had their names before the run, opened them first, wrote
+/// what GDB never writes, or nobody opened them. Whatever becomes of them, every run is permitted,
+/// is followed by the next one, and is proved to have ended as without them. In the last run the program
+/// of the job opens them, as GDB does, and gets what the front end showed before.
+#[test]
+fn what_becomes_of_the_variables_changes_nothing_of_a_run() {
+    let _quiet = quiet();
+    let mut fixture = Fixture::new(limits());
+    let id = fixture.id.clone();
+    let names = |number| Names::new(&id, ExecutionGeneration(number));
+    let open = |number| {
+        let names = names(number);
+        let values = OpenOptions::new().write(true).open(names.values);
+        (File::open(names.view).unwrap(), values.unwrap())
+    };
+    let status = |fixture: &Fixture, number| {
+        let snapshot = fixture.handle.values()?;
+        (snapshot.generation == ExecutionGeneration(number)).then_some(snapshot.status)
+    };
+    let unavailable = |fixture: &Fixture, number| {
+        until("the end of the variables", || {
+            (status(fixture, number)? == ValuesStatus::Unavailable).then_some(())
+        });
+    };
+    let view = ValuesView {
+        is_visible: true,
+        size: ViewSize::of_area(60),
+        ..ValuesView::default()
+    };
+    fixture.handle.show_values(view);
+    assert!(fixture.handle.values().is_none());
+    // The names of the first run are taken.
+    let elsewhere = Arc::new(ValueStore::default());
+    let feed = elsewhere.begin(ExecutionGeneration(1), Instant::now());
+    let taken = ValuesPipes::create(&names(1), feed).unwrap();
+    fixture.claim();
+
+    let mut earlier: Option<(Host, Program)> = None;
+    let mut held = Vec::new();
+    for number in 1..=5 {
+        if let Some((host, program)) = earlier.take() {
+            fixture.notice(number - 1, EditorEvent::RestartRequested { restarts: 0 });
+            host.end(&fixture, AdapterEnd::Exited { code: 0 });
+            held.push(program);
+        }
+        let mut host = fixture.host(number);
+        let mut program = fixture.run(&mut host, number);
+        assert!(held.iter().all(Program::has_ended), "run {number}");
+        match number {
+            1 => unavailable(&fixture, 1),
+            // This test is not in the job.
+            2 => {
+                let (mut view, _values) = open(2);
+                unavailable(&fixture, 2);
+                let mut heard = Vec::new();
+                let _ = view.read_to_end(&mut heard);
+                assert_eq!(heard, b"");
+            }
+            3 => {
+                program.tell(&format!("values {id} 3"));
+                program.tell("tell nothing");
+                unavailable(&fixture, 3);
+            }
+            4 => assert_eq!(status(&fixture, 4), Some(ValuesStatus::Connecting)),
+            _ => {
+                program.tell(&format!("values {id} 5"));
+                program.member.tell("view");
+                let view = program.member.expect("program view");
+                assert!(view.contains("\"visible\":true"), "{view}");
+                program.member.expect("program done");
+                program.tell("tell {\"stopped\":1}");
+                until("the stop", || {
+                    matches!(status(&fixture, 5)?, ValuesStatus::Stopped(_)).then_some(())
+                });
+            }
+        }
+        // The streams of the program are as ever.
+        program.write(Stream::Stdout, "still there");
+        fixture.wait_for_output(number, Stream::Stdout, b"still there\n");
+        earlier = Some((host, program));
+    }
+    let (host, program) = earlier.unwrap();
+    fixture.notice(5, EditorEvent::Disconnecting);
+    host.end(&fixture, AdapterEnd::Exited { code: 0 });
+    let completion = fixture.completion();
+    assert_eq!(completion.reason, EndReason::Finished);
+    assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+    assert!(program.has_ended());
+    assert!(fixture.handle.values().is_none());
+    fixture.assert_everything_is_removed();
+    drop(taken);
 }
 
 /// S-9: only the ordinary rights of a user take part, and the editor must run like atc. An

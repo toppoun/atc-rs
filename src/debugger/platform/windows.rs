@@ -1,4 +1,5 @@
-//! Windows: access lists, `LockFileEx`, process handles, job objects, and named pipes; the accounts
+//! Windows: access lists, `LockFileEx`, process handles, job objects, and named pipes (`pipe` for
+//! the output of a run, `values_pipe` for the variables that GDB reads); the accounts
 //! that processes run with, the ledgers that prove that every process of a job has ended, the
 //! adapter host, and what the owner and a later atc conclude about what is left of a session
 //! (`reclaim`). The debug adapter, GDB, is in `adapter`.
@@ -14,6 +15,7 @@ pub(in crate::debugger) mod process;
 pub(in crate::debugger) mod reclaim;
 pub(in crate::debugger) mod spawn;
 pub(in crate::debugger) mod tool_path;
+pub(in crate::debugger) mod values_pipe;
 
 #[cfg(test)]
 pub(in crate::debugger) mod test_support {

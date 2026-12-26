@@ -1,3 +1,4 @@
 assets/templates/stress_*.py text eol=lf
 # Embedded in atc, whose tests read it line by line: the same bytes on every checkout.
 src/debugger/adapter/gdb_launch.py text eol=lf
+src/debugger/adapter/gdb_values.py text eol=lf

@@ -38,6 +38,7 @@ use super::types::{
     EndKind, EndReason, Event, ExecutionGeneration, Nonce, PrepareStep, Reclaim, RequestNumber,
     SessionId, SessionSnapshot, SourceContent, StartRequest, Stream,
 };
+use super::values::{ValueStore, ValuesSnapshot, ValuesView};
 #[cfg(target_os = "macos")]
 use super::wording::SYSTEM;
 use super::{adapter, editor};
@@ -974,6 +975,9 @@ pub(crate) struct SessionHandle {
     end: EndHandle,
     shared: Arc<Shared>,
     outputs: Arc<Outputs>,
+    // The TUI will ask for them (VIS1, stage 2).
+    #[allow(dead_code)]
+    values: Arc<ValueStore>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -1051,6 +1055,21 @@ impl SessionHandle {
                 .stream(stream)
                 .read_from(offset, max),
         )
+    }
+
+    /// The variables of the program that runs, as far as the last [`Self::show_values`] asked for
+    /// them. `None` while there is no run, and always on macOS, where nothing reads them.
+    #[allow(dead_code)] // As the field.
+    pub(crate) fn values(&self) -> Option<ValuesSnapshot> {
+        self.values.snapshot()
+    }
+
+    /// What of the variables is visible from now on, in this run and in every later one. Nothing
+    /// is, and GDB reads nothing, before the first call. Returns at once; [`Self::values`] tells
+    /// what came of it.
+    #[allow(dead_code)] // As the field.
+    pub(crate) fn show_values(&self, view: ValuesView) {
+        self.values.show(view, Instant::now());
     }
 
     /// The session thread completes even when it panics. Should it have ended without that, the
@@ -1262,6 +1281,7 @@ fn spawn(
     let cancelled = Arc::new(AtomicBool::new(false));
     let shared = Arc::new(Shared::default());
     let outputs = Arc::new(Outputs::default());
+    let values = Arc::new(ValueStore::default());
     let publisher = Publisher {
         shared: Arc::clone(&shared),
         wake: wake.map(waker).transpose()?,
@@ -1270,6 +1290,7 @@ fn spawn(
         let request = request.clone();
         let cancelled = Arc::clone(&cancelled);
         let outputs = Arc::clone(&outputs);
+        let values = Arc::clone(&values);
         std::thread::Builder::new()
             .name("debugger-session".into())
             .spawn(move || {
@@ -1284,7 +1305,7 @@ fn spawn(
                         // Whoever sees the event finds it.
                         let _ = publisher.shared.case.set(Arc::clone(&prepared.case));
                         publisher.send(Event::Published);
-                        Owner::new(prepared, publisher, received, outputs, limits).run();
+                        Owner::new(prepared, publisher, received, outputs, values, limits).run();
                     }
                     Err(Unprepared { error, reclaim }) => {
                         publisher.send(Event::Completed(Completion::not_prepared(error, reclaim)));
@@ -1300,6 +1321,7 @@ fn spawn(
         },
         shared,
         outputs,
+        values,
         thread: Some(thread),
     })
 }
@@ -1314,6 +1336,9 @@ struct Owner {
     commands: Receiver<Command>,
     events: Publisher,
     outputs: Arc<Outputs>,
+    /// Filled by the pipes of the run that goes on (`owner_windows.rs`), and never read here.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    values: Arc<ValueStore>,
     /// The run whose output the front end is told about, and how far its streams were when it
     /// was told last ([`Event::Output`]). From its start until it expires.
     watched: Option<(ExecutionGeneration, [Progress; 2])>,
@@ -1363,6 +1388,7 @@ impl Owner {
         events: Publisher,
         commands: Receiver<Command>,
         outputs: Arc<Outputs>,
+        values: Arc<ValueStore>,
         limits: Limits,
     ) -> Self {
         let Prepared {
@@ -1385,6 +1411,7 @@ impl Owner {
             commands,
             events,
             outputs,
+            values,
             watched: None,
             unpermitted: None,
             #[cfg(target_os = "macos")]
@@ -1469,6 +1496,8 @@ impl Owner {
             }
         }
         self.look_at_output();
+        #[cfg(windows)]
+        self.windows.look_at_values();
         None
     }
 

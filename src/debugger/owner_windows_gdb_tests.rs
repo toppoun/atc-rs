@@ -2420,18 +2420,31 @@ impl Drop for Stopped {
 impl Stopped {
     /// The function of `bare` that `mark` names, stopped at that mark. The one before has to be gone.
     fn at(bare: &Bare, mark: &str) -> Self {
+        let line = line_in(CONTAINERS, mark);
+        Self::at_line(bare, &adapter::gdb_launch_hook(), mark, line, |_| {})
+    }
+
+    /// As `at`, for any program, which reads `input`, and with `hook`. `started` gets GDB.
+    fn at_line(
+        bare: &Bare,
+        hook: &str,
+        input: &str,
+        line: u32,
+        started: impl FnOnce(&Child),
+    ) -> Self {
         let generations = bare.directory.join("gen");
         std::fs::remove_dir_all(&generations).unwrap();
         std::fs::create_dir(&generations).unwrap();
-        std::fs::write(bare.root.join("in.txt"), mark).unwrap();
-        let (mut gdb, mut dap) = bare.gdb(&adapter::gdb_launch_hook(), &bare.environment());
+        std::fs::write(bare.root.join("in.txt"), input).unwrap();
+        let (mut gdb, mut dap) = bare.gdb(hook, &bare.environment());
+        started(&gdb);
         // GDB gives a part of the rows of a value only to an editor that says that it asks for parts.
         let client = json!({"clientID": "atc-test", "adapterID": "atc", "pathFormat": "path",
                             "supportsVariablePaging": true});
-        bare.begin_as(&mut dap, client, Some(line_in(CONTAINERS, mark)));
+        bare.begin_as(&mut dap, client, Some(line));
         let Some(program) = Process::find(bare.launched().process).unwrap() else {
             let _ = gdb.kill();
-            panic!("the program of {mark} is gone");
+            panic!("the program is gone before line {line}");
         };
         let mut stopped = Self {
             gdb,
@@ -3184,3 +3197,9 @@ fn gdb_a_state_directory_that_the_tools_cannot_use_stops_the_start_before_a_sess
     assert!(store.sessions.names().unwrap().is_empty());
     assert!(store.requests.names().unwrap().is_empty());
 }
+
+// ---------------------------------------------------------------------------------------------
+// The variables that GDB reads for the screen of atc.
+
+#[path = "owner_windows_gdb_values_tests.rs"]
+mod values;

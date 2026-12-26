@@ -1,0 +1,1026 @@
+//! The variables that GDB reads for the screen of atc (`adapter/gdb_values.py`), in the hook of the
+//! product, with this test as the owner of the pipes and as the editor. What is shown where is
+//! checked for programs that a contest could have, one line after the other.
+
+use super::*;
+use crate::debugger::platform::values_pipe::{Names, ValuesPipes};
+use crate::debugger::values::{
+    Function, Position, Reading, Row, Rows, Shown, ValueStore, Values, ValuesSnapshot,
+    ValuesStatus, ValuesView, Variable, VariableKey, ViewSize,
+};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+/// How long atc lets the last values stand while it waits for the next ones. Everything here takes
+/// a part of that.
+const SOON: Duration = Duration::from_secs(10);
+
+/// A program that stopped, with the pipes of its variables.
+struct Watching {
+    stopped: Stopped,
+    store: Arc<ValueStore>,
+    pipes: Option<ValuesPipes>,
+    view: ValuesView,
+}
+
+impl Watching {
+    /// `bare` with `input` until `line`, and everything in an area of 60 columns visible.
+    fn at(bare: &Bare, input: &str, line: u32) -> Self {
+        Self::with(bare, &adapter::gdb_launch_hook(), input, line)
+    }
+
+    fn with(bare: &Bare, hook: &str, input: &str, line: u32) -> Self {
+        let store = Arc::new(ValueStore::default());
+        let generation = ExecutionGeneration(1);
+        // The pipes of the program before are closed by their own threads.
+        let mut pipes = until("the names of the pipes", SOON, || {
+            let feed = store.begin(generation, Instant::now());
+            ValuesPipes::create(&Names::new(&bare.id, generation), feed).ok()
+        });
+        let view = ValuesView {
+            is_visible: true,
+            size: ViewSize::of_area(60),
+            ..ValuesView::default()
+        };
+        store.show(view.clone(), Instant::now());
+        let stopped = Stopped::at_line(bare, hook, input, line, |gdb| {
+            let gdb = i32::try_from(gdb.id()).unwrap();
+            let deadline = Instant::now() + SOON;
+            while status(&store) == Some(ValuesStatus::Connecting) && Instant::now() < deadline {
+                pipes.check(|client, at| {
+                    client.is_some_and(|client| client.id().pid == gdb && client.started_by(at))
+                });
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        Self {
+            stopped,
+            store,
+            pipes: Some(pipes),
+            view,
+        }
+    }
+
+    fn snapshot(&self) -> ValuesSnapshot {
+        self.store.snapshot().unwrap()
+    }
+
+    /// The answer for the newest view at this stop.
+    fn answer(&self) -> Reading {
+        until("the values", SOON, || {
+            let snapshot = self.snapshot();
+            assert_ne!(snapshot.status, ValuesStatus::Unavailable);
+            snapshot.is_answered.then_some(snapshot.reading)
+        })
+    }
+
+    fn values(&self) -> Arc<Values> {
+        match self.answer() {
+            Reading::Current(values) => values,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The answer for a view that `change` makes.
+    fn show(&mut self, change: impl FnOnce(&mut ValuesView)) -> Arc<Values> {
+        change(&mut self.view);
+        self.store.show(self.view.clone(), Instant::now());
+        self.values()
+    }
+
+    /// Goes on with `command`. `false` if the program ends instead of stopping again. The values
+    /// are never those of the stop before once GDB has told of the next one to the editor and atc.
+    fn step(&mut self, command: &str) -> bool {
+        let Stopped { dap, thread, .. } = &mut self.stopped;
+        dap.send(command, json!({"threadId": *thread}));
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(event) = dap.event_within("stopped", Duration::from_millis(5)) {
+                *thread = event["body"]["threadId"].as_i64().unwrap();
+                return true;
+            }
+            if dap.events.iter().any(|event| event["event"] == "exited") {
+                return false;
+            }
+            assert!(Instant::now() < deadline, "neither a stop nor an end");
+        }
+    }
+
+    /// The answer for the stop after the one with `last`, which GDB may not have told atc of yet.
+    fn next_values(&self, last: &Arc<Values>) -> Arc<Values> {
+        until("the values of the next stop", SOON, || {
+            let values = self.values();
+            (!Arc::ptr_eq(&values, last)).then_some(values)
+        })
+    }
+
+    /// Lets the editor look at the variable `name` or change it, as with a watch expression.
+    fn evaluate(&mut self, expression: &str) -> Value {
+        let trace = json!({"threadId": self.stopped.thread, "levels": 1});
+        let trace = self.stopped.dap.request("stackTrace", trace);
+        let frame = &trace["body"]["stackFrames"][0]["id"];
+        let expression = json!({"expression": expression, "frameId": frame, "context": "watch"});
+        let answer = self.stopped.dap.request("evaluate", expression);
+        assert_eq!(answer["success"], true, "{answer}");
+        answer["body"]["result"].clone()
+    }
+
+    fn line(&mut self) -> i64 {
+        let trace = json!({"threadId": self.stopped.thread, "levels": 1});
+        let trace = self.stopped.dap.request("stackTrace", trace);
+        trace["body"]["stackFrames"][0]["line"].as_i64().unwrap()
+    }
+}
+
+fn status(store: &ValueStore) -> Option<ValuesStatus> {
+    store.snapshot().map(|snapshot| snapshot.status)
+}
+
+/// A value on one line, with what is not in it: `{1, 2 ..7}` has 7 elements.
+fn text(shown: &Shown) -> String {
+    fn rows<Cells>(array: &Rows<Cells>, text: impl Fn(&Cells) -> String) -> String {
+        let rows = array.rows.iter().map(|row| {
+            let indices = row.indices.iter().map(u64::to_string).collect::<Vec<_>>();
+            let content = match &row.content {
+                None => "?".into(),
+                Some(content) => format!("{}:{}", content.length, text(&content.cells)),
+            };
+            format!("{}|{content}", indices.join("."))
+        });
+        let rows = rows.collect::<Vec<_>>().join(" / ");
+        let more = if array.is_whole { "" } else { "+" };
+        format!(
+            "[{}{more}@{},{} {rows}]",
+            array.total, array.first, array.column
+        )
+    }
+    match shown {
+        Shown::One { text, .. } => text.clone(),
+        Shown::Row {
+            length,
+            first,
+            cells,
+            ..
+        } => {
+            let whole = *first == 0 && cells.len() as u64 == *length;
+            let part = if whole {
+                String::new()
+            } else {
+                format!("@{first} of {length}")
+            };
+            format!("{{{}}}{part}", cells.join(", "))
+        }
+        Shown::Table { array, .. } => rows(array, |cells| cells.join(" ")),
+        Shown::Board(array) => format!("#{}", rows(array, Clone::clone)),
+        Shown::Unsupported => "unsupported".into(),
+        Shown::Unreadable => "unreadable".into(),
+    }
+}
+
+/// The variable `name` of the function with the place `function`.
+fn named<'a>(values: &'a Values, function: usize, name: &str) -> &'a Variable {
+    let variables = &values.functions[function].variables;
+    let found = variables.iter().find(|known| known.name == name);
+    found.unwrap_or_else(|| panic!("no {name} in {variables:?}"))
+}
+
+fn shown(values: &Values, function: usize, name: &str) -> String {
+    text_of(named(values, function, name))
+}
+
+fn text_of(variable: &Variable) -> String {
+    text(&variable.value)
+}
+
+fn line_text(function: &Function) -> String {
+    let variables = function.variables.iter();
+    let variables = variables.map(|known| format!("{}={}", known.name, text(&known.value)));
+    let name = function.name.split('(').next().unwrap();
+    format!("{name}: {}", variables.collect::<Vec<_>>().join(" "))
+}
+
+fn all_text(values: &Values) -> String {
+    let functions = values.functions.iter().map(line_text);
+    functions.collect::<Vec<_>>().join(" || ")
+}
+
+/// Loops, blocks, and declarations of every sort, with the same names again and again.
+const LINES: &str = r#"#include <bits/stdc++.h>
+using namespace std;
+int one(int v) { return v; }
+int solve(int n, const vector<int>& a) {
+    int b, c = 3; string s;
+    b = 2;
+    for (int i = 0; i < 2; ++i) {
+        int x = a[i];
+        c += x;
+    }
+    vector<vector<int>> g(n,
+        vector<int>(one(2), 7));
+    {
+        vector<int> v(3, 1);
+        c += v[0];
+        {
+            vector<int> v(1, 4);
+            c += v[0];
+        }
+        c += v[1];
+    }
+    for (auto row : g) {
+        c += row[0];
+    }
+    for (int x : a) c += x;
+    for (auto [p, q] : vector<pair<int, int>>{{1, 2}}) {
+        c += p * q;
+    }
+    if (int w = one(5); w > 2) {
+        c += w;
+    }
+    switch (n) {
+        case 1: { int only = 1; c += only; break; }
+        default: { int other = 2;
+            c += other; }
+    }
+    auto twice = [&](int k) {
+        int r = 2 * k;
+        return r + c;
+    };
+    c = twice(c);
+    return b + c;
+}
+int main() {
+    int n = 2;
+    vector<int> a = {5, 6};
+    int s = solve(n, a);
+    return s == 0;
+}
+"#;
+
+/// What is there of `solve` in `LINES` at every stop, beside its arguments, after the line. `row` and
+/// the inner `v` are gone as soon as they are destroyed, and nothing comes before its declaration.
+/// Counters stay also where the head of their loop comes again. The last stop is on the way out,
+/// where `g` was destroyed.
+const LINES_SHOW: &str = "\
+5
+6 b=2 c=3 s=\"\"
+7 b=2 c=3 s=\"\"
+8 b=2 c=3 s=\"\" i=0
+9 b=2 c=3 s=\"\" i=0 x=5
+7 b=2 c=8 s=\"\" i=0
+8 b=2 c=8 s=\"\" i=1
+9 b=2 c=8 s=\"\" i=1 x=6
+7 b=2 c=14 s=\"\" i=1
+12 b=2 c=14 s=\"\"
+14 b=2 c=14 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7]
+15 b=2 c=14 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7] v={1, 1, 1}
+17 b=2 c=15 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7] v={1, 1, 1}
+18 b=2 c=15 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7] v={4}
+19 b=2 c=19 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7] v={4}
+20 b=2 c=19 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7] v={1, 1, 1}
+21 b=2 c=20 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7] v={1, 1, 1}
+22 b=2 c=20 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7]
+23 b=2 c=20 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7] row={7, 7}
+24 b=2 c=27 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7] row={7, 7}
+22 b=2 c=27 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7]
+23 b=2 c=27 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7] row={7, 7}
+24 b=2 c=34 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7] row={7, 7}
+22 b=2 c=34 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7]
+25 b=2 c=34 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7]
+26 b=2 c=45 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7]
+27 b=2 c=45 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7] q=2 p=1
+26 b=2 c=47 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7] q=2 p=1
+28 b=2 c=47 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7] q=2 p=1
+29 b=2 c=47 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7]
+30 b=2 c=47 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7] w=5
+32 b=2 c=52 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7]
+34 b=2 c=52 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7]
+35 b=2 c=52 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7] other=2
+40 b=2 c=54 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7]
+41 b=2 c=54 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7] twice=unsupported
+42 b=2 c=162 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7] twice=unsupported
+43 b=2 c=162 s=\"\" g=[2@0,0 0|2:7 7 / 1|2:7 7] twice=unsupported
+42 b=2 c=162 s=\"\" g=[2@0,0 0|? / 1|?] twice=unsupported
+";
+
+/// A value of every sort. The modint is the one of ACL where g++ finds it.
+const KINDS: &str = r##"#include <bits/stdc++.h>
+#if __has_include(<atcoder/modint>)
+#include <atcoder/modint>
+#else
+namespace atcoder {
+template <int M, void* = nullptr> struct static_modint { static_modint(int v = 0) : _v(v) {} unsigned int _v; };
+template <int I> struct dynamic_modint { dynamic_modint(int v = 0) : _v(v) {} static void set_mod(int) {} unsigned int _v; };
+using modint998244353 = static_modint<998244353>;
+using modint = dynamic_modint<-1>;
+}
+#endif
+using namespace std;
+struct Edge { int to; long long cost; };
+enum Color { RED };
+int main() {
+    short h = -3; unsigned u = 4000000000; long long l = LLONG_MIN; unsigned long long m = ULLONG_MAX; __int128 w = (__int128)LLONG_MAX * 4;
+    double d = 0.1, big = 1e18, none = NAN; float f = 2.5f; long double e = 1.0L / 3;
+    bool ok = true; char c = 'x', q = '\'', esc = '\x1b'; string s = "a\"b\\\n\x1b[31m\xe3\x81\x82"; string far(500, 'y');
+    pair<int, string> p = {1, "z"}; pair<int, pair<long long, char>> pp = {1, {2, 'c'}};
+    atcoder::modint998244353 mint = 5; atcoder::modint::set_mod(7); atcoder::modint dyn = 5;
+    vector<atcoder::modint998244353> ms = {1, 2}; vector<vector<atcoder::modint>> mt(2, vector<atcoder::modint>(1, 3));
+    vector<int> empty; vector<double> ds = {1e9, -0.5}; vector<char> cs = {'a', '\n'}; vector<pair<int, int>> ps = {{1, 2}, {3, 4}};
+    vector<bool> bits(70); bits[1] = bits[69] = true; vector<vector<bool>> seen(2, vector<bool>(3)); seen[1][2] = true;
+    vector<string> board = {"..#", "", "\t#\xe3"}; vector<vector<char>> grid(2, vector<char>(3, '.')); grid[1][1] = 0;
+    vector<vector<int>> g = {{1, 2, 3}, {}, {4}}, no; vector<vector<string>> words = {{"ab", "c"}};
+    vector<vector<vector<int>>> d3(2, vector<vector<int>>(2, vector<int>(2, 7))); d3[0].clear(); d3[1][0] = {1};
+    vector<vector<vector<vector<int>>>> d4(1, d3); vector<pair<int, vector<int>>> nested = {{1, {2, 3}}};
+    int raw[3] = {}; array<int, 2> arr = {}; Edge edge{1, 2}; int* ptr = raw; map<int, int> mp; set<int> st; vector<Edge> edges; Color color = RED;
+    auto [x, y] = p; int& ref = raw[0]; auto call = [&] { return x + ref; };
+    return ok + call() + y.size() + arr[0] + edge.to + *ptr + color == 0;  // KINDS
+}
+"##;
+
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_have_what_is_declared_on_every_line() {
+    let _quiet = quiet();
+    let bare = Bare::of(LINES);
+    let mut watching = Watching::at(&bare, "", 5);
+    let mut last = watching.values();
+    let mut shown = String::new();
+    let mut keys = Vec::new();
+    while last.functions.len() == 2 {
+        let line = watching.line();
+        let [solve, main] = last.functions.as_slice() else {
+            unreachable!("two");
+        };
+        assert!(main.is_main && !solve.is_main);
+        assert_eq!(line_text(main), "main: n=2 a={5, 6}");
+        let text = line_text(solve);
+        let text = text.strip_prefix("solve: n=2 a={5, 6}").unwrap();
+        writeln!(shown, "{line}{text}").unwrap();
+        keys.extend(
+            (solve.variables.iter())
+                .filter(|known| known.name == "v")
+                .map(|known| (text_of(known), known.key.clone())),
+        );
+        assert!(watching.step("next"));
+        last = watching.next_values(&last);
+    }
+    assert_eq!(shown, LINES_SHOW);
+    // The two that are called `v` are told apart, and each of them is the same one everywhere.
+    let [outer, inner] =
+        ["{1, 1, 1}", "{4}"].map(|text| &keys.iter().find(|known| known.0 == text).unwrap().1);
+    assert_ne!(outer, inner);
+    for (text, key) in &keys {
+        assert_eq!(key, if text == "{4}" { inner } else { outer });
+    }
+
+    // After the end of `main`, nothing of the program is there. That is no failure.
+    for line in [48, 49] {
+        assert_eq!(watching.line(), line);
+        assert_eq!(all_text(&last), "main: n=2 a={5, 6} s=164");
+        assert!(watching.step("next"));
+        last = watching.next_values(&last);
+    }
+    assert!(last.functions.is_empty() && !last.is_too_deep, "{last:?}");
+    while watching.step("next") {}
+    until("the end", SOON, || {
+        (status(&watching.store) == Some(ValuesStatus::Exited)).then_some(())
+    });
+    assert_eq!(watching.snapshot().reading, Reading::Nothing);
+}
+
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_have_the_form_of_the_debug_header() {
+    let _quiet = quiet();
+    let bare = Bare::of(KINDS);
+    let watching = Watching::at(&bare, "", line_in(KINDS, "KINDS"));
+    let values = watching.values();
+    let [main] = values.functions.as_slice() else {
+        panic!("{values:?}");
+    };
+    assert!(main.is_main);
+    let far = format!("\"{}…", "y".repeat(58));
+    let bits = format!("{{0, 1{}}}@0 of 70", ", 0".repeat(19));
+    let expected = [
+        ("h", "-3"),
+        ("u", "4000000000"),
+        ("l", "-9223372036854775808"),
+        ("m", "18446744073709551615"),
+        ("w", "36893488147419103228"),
+        ("d", "0.1"),
+        ("big", "1e+18"),
+        ("none", "nan"),
+        ("f", "2.5"),
+        ("e", "0.333333"),
+        ("ok", "true"),
+        ("c", "'x'"),
+        ("q", r"'\''"),
+        ("esc", r"'\x1b'"),
+        ("s", r#""a\"b\\\n\x1b[31mあ""#),
+        ("far", &far),
+        ("p", r#"(1, "z")"#),
+        ("pp", "(1, (2, 'c'))"),
+        ("mint", "5"),
+        ("dyn", "5"),
+        ("ms", "{1, 2}"),
+        ("mt", "[2@0,0 0|1:3 / 1|1:3]"),
+        ("empty", "{}"),
+        ("ds", "{1e+09, -0.5}"),
+        ("cs", r"{'a', '\n'}"),
+        ("ps", "{(1, 2), (3, 4)}"),
+        ("bits", &bits),
+        ("seen", "[2@0,0 0|3:0 0 0 / 1|3:0 0 1]"),
+        ("board", "#[3@0,0 0|3:..# / 1|0: / 2|3:·#·]"),
+        ("grid", "#[2@0,0 0|3:... / 1|3:.·.]"),
+        ("g", "[3@0,0 0|3:1 2 3 / 1|0: / 2|1:4]"),
+        ("no", "[0@0,0 ]"),
+        ("words", r#"[1@0,0 0|2:"ab" "c"]"#),
+        ("d3", "[2@0,0 1.0|1:1 / 1.1|2:7 7]"),
+        ("d4", "[2@0,0 0.1.0|1:1 / 0.1.1|2:7 7]"),
+        ("nested", "{(1, {2, 3})}"),
+        ("raw", "unsupported"),
+        ("arr", "unsupported"),
+        ("edge", "unsupported"),
+        ("ptr", "unsupported"),
+        ("mp", "unsupported"),
+        ("st", "unsupported"),
+        ("edges", "unsupported"),
+        ("color", "unsupported"),
+        ("x", "1"),
+        ("y", "\"z\""),
+        ("ref", "0"),
+        ("call", "unsupported"),
+    ];
+    let shown = (main.variables.iter()).map(|known| (known.name.as_str(), text_of(known)));
+    let shown = shown.collect::<Vec<_>>();
+    let shown = shown.iter().map(|(name, text)| (*name, text.as_str()));
+    assert_eq!(shown.collect::<Vec<_>>(), expected);
+}
+
+/// Large arrays, and a loop.
+const LARGE: &str = r#"#include <bits/stdc++.h>
+using namespace std;
+int main() {
+    vector<int> a(200000); iota(a.begin(), a.end(), 0);
+    vector<vector<int>> grid(1000, vector<int>(1000));
+    for (int r = 0; r < 1000; ++r) iota(grid[r].begin(), grid[r].end(), r * 1000);
+    vector<vector<vector<int>>> deep(100000, vector<vector<int>>(2, vector<int>(2, 7)));
+    vector<string> board(300, string(300, '.')); board[299][299] = '#';
+    map<int, int> counts; for (int r = 0; r < 1000; ++r) counts[r] = r;
+    long long sum = 0;
+    for (int i = 0; i < 1000; ++i) {
+        sum += a[i];  // LOOP
+    }
+    return sum == 0;
+}
+"#;
+
+/// The program stands while atc asks for other parts of its arrays, many times. The answer is always
+/// for the last question, and the limits are those of one reading.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_of_large_arrays_follow_the_view_at_one_stop() {
+    let _quiet = quiet();
+    let bare = Bare::of(LARGE);
+    let mut watching = Watching::at(&bare, "", line_in(LARGE, "LOOP"));
+    let values = watching.values();
+    assert_eq!(shown(&values, 0, "counts"), "unsupported");
+    let key = |name| named(&values, 0, name).key.clone();
+    let [a, grid, deep, board] = ["a", "grid", "deep", "board"].map(key);
+    let place = |at: u64| {
+        BTreeMap::from([
+            (a.clone(), position(0, at * 997 % 200_000)),
+            (grid.clone(), position(at * 7 % 990, at * 3 % 979)),
+            (deep.clone(), position(at * 991, 0)),
+            (board.clone(), position(at % 290, at % 240)),
+        ])
+    };
+    let check = |values: &Values, at: u64| {
+        let column = (at * 997 % 200_000).min(200_000 - 21);
+        let Shown::Row { first, cells, .. } = &named(values, 0, "a").value else {
+            panic!("{values:?}");
+        };
+        assert_eq!(
+            (*first, cells.len(), &cells[0]),
+            (column, 21, &column.to_string())
+        );
+        let Shown::Table { array, .. } = &named(values, 0, "grid").value else {
+            panic!("{values:?}");
+        };
+        let (row, column) = (at * 7 % 990, at * 3 % 979);
+        assert_eq!((array.first, array.column), (row, column));
+        assert_eq!((array.total, array.rows.len()), (1000, 10));
+        let content = array.rows[9].content.as_ref().unwrap();
+        assert_eq!(
+            content.cells[20],
+            ((row + 9) * 1000 + column + 20).to_string()
+        );
+        let Shown::Table { array, .. } = &named(values, 0, "deep").value else {
+            panic!("{values:?}");
+        };
+        assert_eq!((array.total, array.is_whole), (200_000, true));
+        let first = (at * 991).min(200_000 - 10);
+        assert_eq!(array.first, first);
+        assert_eq!(array.rows[0].indices, [first / 2, first % 2]);
+    };
+
+    // One after the other. Each reading begins its time anew: together they take many times 20 ms.
+    for at in 0..200 {
+        let values = watching.show(|view| view.positions = place(at));
+        check(&values, at);
+    }
+    // Without waiting for the answers.
+    for at in 0..500 {
+        watching.view.positions = place(at);
+        watching.store.show(watching.view.clone(), Instant::now());
+    }
+    check(&watching.values(), 499);
+
+    // Beyond the end, the last ones.
+    let end = position(u64::MAX, u64::MAX);
+    let values = watching.show(|view| {
+        view.positions = [&a, &grid, &deep, &board]
+            .map(|key| (key.clone(), end))
+            .into();
+    });
+    let last = (199_979..200_000).map(|number: u64| number.to_string());
+    let last = last.collect::<Vec<_>>().join(", ");
+    assert_eq!(
+        shown(&values, 0, "a"),
+        format!("{{{last}}}@199979 of 200000")
+    );
+    assert!(shown(&values, 0, "grid").starts_with("[1000@990,979 990|1000:990979 "));
+    assert!(shown(&values, 0, "deep").ends_with("/ 99999.1|2:7 7]"));
+    assert!(shown(&values, 0, "board").ends_with(&format!("/ 299|300:{}#]", ".".repeat(59))));
+
+    // Nothing is read while nothing is visible, and at once when it is again.
+    watching.view.is_visible = false;
+    watching.store.show(watching.view.clone(), Instant::now());
+    assert!(watching.step("next"));
+    until("the stop", SOON, || {
+        let snapshot = watching.snapshot();
+        assert!(!snapshot.is_answered || snapshot.reading != Reading::Nothing);
+        (matches!(snapshot.status, ValuesStatus::Stopped(_))
+            && snapshot.reading == Reading::Nothing)
+            .then_some(())
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(watching.snapshot().reading, Reading::Nothing);
+    let values = watching.show(|view| view.is_visible = true);
+    assert_eq!(shown(&values, 0, "i"), "0");
+}
+
+fn position(row: u64, column: u64) -> Position {
+    Position { row, column }
+}
+
+/// Steps while the view changes all the time: no value of an earlier stop comes after one of a later
+/// stop, and no stop waits for a reading. A Stop in the middle of that ends GDB as ever.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_never_go_back_while_the_program_steps_and_the_view_moves() {
+    let _quiet = quiet();
+    let bare = Bare::of(LARGE);
+    let mut watching = Watching::at(&bare, "", line_in(LARGE, "LOOP"));
+    let grid = named(&watching.values(), 0, "grid").key.clone();
+    let (over, is_over) = mpsc::channel::<()>();
+    let store = Arc::clone(&watching.store);
+    let mut view = watching.view.clone();
+    std::thread::scope(|scope| {
+        let looks = scope.spawn(move || {
+            let (mut last, mut seen) = (0, 0);
+            // Faster than any key repeats, but slower than GDB answers: only the answer to the last
+            // question counts. Until `over` is gone, also after a failure below.
+            let pause = Duration::from_millis(5);
+            while is_over.recv_timeout(pause) == Err(mpsc::RecvTimeoutError::Timeout) {
+                seen += 1;
+                view.positions = [(grid.clone(), position(seen % 900, seen % 700))].into();
+                store.show(view.clone(), Instant::now());
+                if let Some(ValuesSnapshot {
+                    reading: Reading::Current(values),
+                    ..
+                }) = store.snapshot()
+                {
+                    let i = shown(&values, 0, "i").parse::<u32>().unwrap();
+                    assert!(i >= last, "{i} after {last}");
+                    last = i;
+                }
+            }
+        });
+        let over = over;
+        let mut slowest = Duration::ZERO;
+        for turn in 1..=100 {
+            let asked = Instant::now();
+            assert!(watching.step("continue"));
+            slowest = slowest.max(asked.elapsed());
+            until("the values of this turn", SOON, || {
+                let Reading::Current(values) = watching.snapshot().reading else {
+                    return None;
+                };
+                (shown(&values, 0, "i") == turn.to_string()).then_some(())
+            });
+        }
+        eprintln!("the slowest step took {slowest:?}");
+        assert!(slowest < Duration::from_secs(2), "{slowest:?}");
+
+        let Stopped { dap, gdb, .. } = &mut watching.stopped;
+        let asked = Instant::now();
+        dap.send("disconnect", json!({"terminateDebuggee": true}));
+        until("the end of GDB", SOON, || gdb.try_wait().unwrap());
+        eprintln!("the end took {:?}", asked.elapsed());
+        drop(over);
+        looks.join().unwrap();
+    });
+    // GDB closed the pipes, and nothing of what they gave is left.
+    until("the end of the pipes", SOON, || {
+        let snapshot = watching.snapshot();
+        let is_over = matches!(
+            snapshot.status,
+            ValuesStatus::Exited | ValuesStatus::Unavailable
+        );
+        (is_over && snapshot.reading == Reading::Nothing).then_some(())
+    });
+}
+
+/// More than one reading gives, in both functions.
+const MANY: &str = r#"#include <bits/stdc++.h>
+using namespace std;
+int work(int n) {
+    vector<vector<int>> f0(n, vector<int>(300, 1)), f1 = f0, f2 = f0, f3 = f0; vector<int> small(3, 4);
+    return f3[0][0] + small[0];  // WORK
+}
+int main() {
+    int n = 12;
+    vector<vector<int>> m0(n, vector<int>(300, 2)), m1 = m0, m2 = m0, m3 = m0;
+    vector<string> b0(n, string(300, '0')), b1 = b0, b2 = b0, b3 = b0, b4 = b0;
+    return work(n) + m3[0][0] + b4.size() == 0;
+}
+"#;
+
+/// The array that is selected is there whatever stands before it, in both functions. What does not
+/// fit takes nothing away from what is smaller, and boards do not count.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_of_the_selected_array_come_first() {
+    let _quiet = quiet();
+    let bare = Bare::of(MANY);
+    let mut watching = Watching::at(&bare, "", line_in(MANY, "WORK"));
+    watching.show(|view| view.size = ViewSize::of_area(600));
+    let names = ["f0", "f1", "f2", "f3", "m0", "m1", "m2", "m3"];
+    let function = |name: &str| usize::from(name.starts_with('m'));
+    let keys = |values: &Values| names.map(|name| named(values, function(name), name).key.clone());
+    let keys = keys(&watching.values());
+    for selected in 0..=names.len() {
+        let values = watching.show(|view| view.selected = keys.get(selected).cloned());
+        // Two of them fit in one reading: the one that is selected, and then the first ones.
+        let mut order = (0..names.len()).collect::<Vec<_>>();
+        order.sort_by_key(|index| *index != selected);
+        for (place, index) in order.into_iter().enumerate() {
+            let value = &named(&values, function(names[index]), names[index]).value;
+            match value {
+                Shown::Table { array, .. } if place < 2 => {
+                    let is_whole = |row: &Row<Vec<String>>| {
+                        (row.content.as_ref()).is_some_and(|content| content.cells.len() == 200)
+                    };
+                    assert_eq!((array.total, array.rows.len()), (12, 10));
+                    assert!(array.rows.iter().all(is_whole));
+                }
+                Shown::Unreadable if place >= 2 => {}
+                other => panic!("{} at {place} for {selected}: {other:?}", names[index]),
+            }
+        }
+        assert_eq!(shown(&values, 0, "small"), "{4, 4, 4}");
+        assert_eq!(shown(&values, 1, "n"), "12");
+        for board in ["b0", "b1", "b2", "b3", "b4"] {
+            let Shown::Board(array) = &named(&values, 1, board).value else {
+                panic!("{board}: {values:?}");
+            };
+            assert_eq!((array.total, array.rows.len()), (12, 10));
+            for row in &array.rows {
+                let content = row.content.as_ref().unwrap();
+                assert_eq!((content.length, &content.cells), (300, &"0".repeat(300)));
+            }
+        }
+    }
+}
+
+/// Memory that was used before, and vectors on it whose declaration goes on over several lines.
+const GARBAGE: &str = r#"#include <bits/stdc++.h>
+using namespace std;
+__attribute__((noinline)) int fill(int k) {
+    volatile unsigned long long junk[400];
+    for (int i = 0; i < 400; ++i) junk[i] = k == 0 ? 0x10000ull * i : k == 1 ? (unsigned long long)&junk[i & ~7] + 24 * (i % 5) : k == 2 ? 0x7ff000000000ull + i * 4096 : (unsigned long long)&junk[0];
+    return (int)junk[7];
+}
+int one(int v) { return v; }
+__attribute__((noinline)) int made(int k) {
+    int r = k;
+    vector<vector<vector<int>>> c(
+        one(2),
+        vector<vector<int>>(one(2), vector<int>(3, k))
+    );
+    vector<string> d(
+        one(2),
+        string(3, 'x')
+    );
+    vector<pair<int, string>> f(
+        one(1),
+        make_pair(1, string(2, 'y'))
+    );
+    vector<bool> g(
+        one(9),
+        one(1)
+    );
+    r += c.size() + d.size() + f.size() + g.size();  // MADE
+    return r;
+}
+// Memory that holds `words`, taken for a T whose constructor did not run. Each `id` has its own.
+template <class T, int id> T &early(initializer_list<uintptr_t> words) {
+    alignas(T) static uintptr_t memory[(sizeof(T) + 7) / 8];
+    copy(words.begin(), words.end(), memory);
+    return reinterpret_cast<T &>(memory);
+}
+using Text = string; using Row = vector<int>; using Grid = vector<Row>; using Cube = vector<Grid>;
+__attribute__((noinline)) int torn() {
+    static uintptr_t words[600];
+    for (int i = 0; i < 600; ++i) words[i] = i % 3 ? 8 * i : 1;
+    uintptr_t at = (uintptr_t)words, nowhere = 1ull << 40, most = 1ull << 32;
+    static Row whole = {1, 2, 3};
+    static array<array<uintptr_t, 3>, 3> rows;
+    memcpy(&rows[0], &whole, 24); rows[1] = {nowhere, nowhere + 40, nowhere + 40}; rows[2] = {at + 8, at, at};
+    uintptr_t begin = (uintptr_t)&rows;
+    Row &backward = early<Row, 0>({at + 8, at, at}), &uneven = early<Row, 1>({at, at + 6, at + 8});
+    Row &endless = early<Row, 2>({at, at + 2 * most, at + 2 * most}), &missing = early<Row, 3>({nowhere, nowhere + most, nowhere + most});
+    Row &null = early<Row, 4>({0, 0, 64}), &odd = early<Row, 5>({at + 1, at + 5, at + 5});
+    Grid &grid = early<Grid, 6>({at, at + 4800, at + 4800}), &partly = early<Grid, 7>({begin, begin + 72, begin + 72});
+    Grid &wide = early<Grid, 8>({nowhere, nowhere + most, nowhere + most});
+    Cube &cube = early<Cube, 9>({at, at + 4800, at + 4800}), &deep = early<Cube, 10>({nowhere, nowhere + most, nowhere + most});
+    Text &text = early<Text, 11>({at, ~0ull}), &long_text = early<Text, 12>({at, most}), &no_text = early<Text, 13>({0, 5});
+    vector<Text> &texts = early<vector<Text>, 14>({at, at + 4800, at + 4800});
+    vector<bool> &bits = early<vector<bool>, 15>({at + 8, 0, at, 0, at}), &many = early<vector<bool>, 16>({nowhere, 0, nowhere + most, 63, 0});
+    bool &flag = early<bool, 17>({77});
+    int s = flag + (&backward != &uneven) + (&endless != &missing) + (&null != &odd) + (&grid != &partly) + (&wide != &grid);
+    return s + (&cube != &deep) + (&text != &long_text) + (&no_text != &text) + texts.empty() + (&bits != &many);  // TORN
+}
+int main() {
+    int s = torn();
+    for (int k = 0; k < 4; ++k) {
+        s += fill(k);  // FILL
+        s += made(k);
+    }
+    return s == 1;
+}
+"#;
+
+/// A vector that was not constructed yet has what the memory had before. Whatever that is, every
+/// stop has an answer soon, and the value is right once the declaration is over.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_of_what_is_not_constructed_yet_do_no_harm() {
+    let _quiet = quiet();
+    let bare = Bare::of(GARBAGE);
+    let mut watching = Watching::at(&bare, "", line_in(GARBAGE, "FILL"));
+    let mut last = watching.values();
+    let (mut unreadable, mut made) = (0, 0);
+    loop {
+        // Into `made`, but not into `fill` or the library.
+        let line = watching.line();
+        let is_call = line == i64::from(line_in(GARBAGE, "FILL")) + 1;
+        if !watching.step(if is_call { "stepIn" } else { "next" }) {
+            break;
+        }
+        if !last.functions.is_empty() && watching.line() == i64::from(line_in(GARBAGE, "MADE")) {
+            last = watching.next_values(&last);
+            let k = made;
+            assert_eq!(
+                line_text(&last.functions[0]),
+                format!(
+                    "made: k={k} r={k} c=[4@0,0 0.0|3:{k} {k} {k} / 0.1|3:{k} {k} {k} / \
+                     1.0|3:{k} {k} {k} / 1.1|3:{k} {k} {k}] d=#[2@0,0 0|3:xxx / 1|3:xxx] \
+                     f={{(1, \"yy\")}} g={{1, 1, 1, 1, 1, 1, 1, 1, 1}}"
+                )
+            );
+            made += 1;
+            continue;
+        }
+        last = watching.next_values(&last);
+        unreadable += usize::from(all_text(&last).contains("unreadable"));
+    }
+    assert_eq!(made, 4);
+    eprintln!("{unreadable} stops had something that could not be read");
+    drop(watching);
+
+    // Every kind of memory that was never a container, all of it at one stop.
+    let mut watching = Watching::at(&bare, "", line_in(GARBAGE, "TORN"));
+    let values = watching.values();
+    for name in [
+        "backward", "uneven", "endless", "missing", "null", "odd", "wide", "cube", "deep", "text",
+        "no_text", "bits", "many",
+    ] {
+        assert_eq!(shown(&values, 0, name), "unreadable", "{name}");
+    }
+    // What can be read of them is there, and never more than is visible.
+    let long = shown(&values, 0, "long_text");
+    assert!(long.ends_with('…') && long.chars().count() == 60, "{long}");
+    let partly = "[3@0,0 0|3:1 2 3 / 1|? / 2|?]";
+    assert_eq!(shown(&values, 0, "partly"), partly);
+    assert_eq!(shown(&values, 0, "whole"), "{1, 2, 3}");
+    assert_eq!(shown(&values, 0, "flag"), "77");
+    for name in ["grid", "texts"] {
+        let text = shown(&values, 0, name);
+        assert!(text.contains("|?"), "{name}: {text}");
+    }
+    // Again and again, also far behind the start.
+    for at in 1..100 {
+        let far = (values.functions[0].variables.iter())
+            .map(|known| (known.key.clone(), position(at * at * at, at * at * at)))
+            .collect();
+        let values = watching.show(|view| view.positions = far);
+        assert_eq!(shown(&values, 0, "cube"), "unreadable");
+    }
+}
+
+/// Calls below calls, a thread beside the one that stops, and a constructor before `main`.
+const PLACES: &str = r#"#include <bits/stdc++.h>
+using namespace std;
+struct Early { vector<int> held; Early() : held(2, 1) {
+    int early = 1;
+    held[0] = early; } } earlier;  // EARLY
+int down(int d, vector<int>& a) {
+    if (d == 0)
+        return a[0];  // BOTTOM
+    int x = d;
+    return down(d - 1, a) + x;
+}
+int twice(int k) { return 2 * k; }
+int main() {
+    atomic<bool> done = false;
+    thread other([&] { while (!done) this_thread::sleep_for(chrono::milliseconds(1)); });
+    vector<int> a = {1, 2, 3};
+    int s = twice(1);
+    for (int d : {1, 100, 127, 200, 5000}) s += down(d, a);
+    done = true;
+    other.join();
+    return s == 0;
+}
+"#;
+
+/// `main` is found below 127 calls, and below more atc hears that it was not looked for any further.
+/// The editor may look at another thread, change a variable, or have a function called: the
+/// variables are those of the thread that stopped, and they are read again.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_are_those_of_the_thread_that_stopped() {
+    let _quiet = quiet();
+    let bare = Bare::of(PLACES);
+    // Before `main`, the program may not run yet, and nothing of it is read.
+    let mut watching = Watching::at(&bare, "", line_in(PLACES, "EARLY"));
+    assert_eq!(watching.answer(), Reading::Failed);
+    let set = json!({"source": {"path": bare.root.join("A.cpp")},
+                     "breakpoints": [{"line": line_in(PLACES, "BOTTOM")}]});
+    watching.stopped.dap.request("setBreakpoints", set);
+    assert!(watching.step("continue"));
+    let mut last = until("the first values", SOON, || match watching.answer() {
+        Reading::Current(values) => Some(values),
+        _ => None, // The stop before.
+    });
+
+    let near = "down: d=0 a={1, 2, 3} || main: ";
+    assert!(all_text(&last).starts_with(near), "{}", all_text(&last));
+    let text = all_text(&last);
+    let threads = watching.stopped.dap.request("threads", json!({}));
+    let threads = threads["body"]["threads"].as_array().unwrap().clone();
+    let others = threads.iter().map(|thread| thread["id"].as_i64().unwrap());
+    let others = others
+        .filter(|id| *id != watching.stopped.thread)
+        .collect::<Vec<_>>();
+    assert!(!others.is_empty());
+    for (turn, other) in others.into_iter().enumerate() {
+        let trace = json!({"threadId": other});
+        watching.stopped.dap.request("stackTrace", trace);
+        let values = watching.show(|view| {
+            view.positions = [(VariableKey::of("none"), position(turn as u64 + 1, 0))].into();
+        });
+        assert_eq!(all_text(&values), text);
+    }
+
+    // The editor changes a variable and calls a function.
+    let values = watching.values();
+    watching.evaluate("d = 0");
+    let values = watching.next_values(&values);
+    assert_eq!(all_text(&values), text);
+    assert_eq!(watching.evaluate("twice(21)"), "42");
+    let values = watching.next_values(&values);
+    assert_eq!(all_text(&values), text);
+    assert!(matches!(
+        watching.snapshot().status,
+        ValuesStatus::Stopped(_)
+    ));
+
+    last = values;
+    for is_found in [true, true, false, false] {
+        assert!(watching.step("continue"));
+        last = watching.next_values(&last);
+        assert_eq!(last.is_too_deep, !is_found);
+        assert_eq!(last.functions.len(), if is_found { 2 } else { 1 });
+        assert_eq!(line_text(&last.functions[0]), "down: d=0 a={1, 2, 3}");
+    }
+}
+
+/// Whatever is wrong with the text that reads the variables, the hook leaves its mark, and the program
+/// is checked, stops, and runs to its end.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_that_cannot_be_read_change_nothing_else() {
+    let _quiet = quiet();
+    let bare = Bare::new();
+    let broken = [
+        "def start(",
+        "raise SystemExit(3)",
+        "start = None",
+        "def start(*_):\n    raise KeyboardInterrupt",
+        "import gdb\ndef start(*_):\n    gdb.events.nothing.connect(start)",
+        // The pipes were never made.
+        include_str!("adapter/gdb_values.py"),
+    ];
+    for values in broken {
+        let hook = adapter::gdb_launch_hook_with_values(values);
+        let mut stopped = Stopped::at_line(&bare, &hook, "plain\n", line_of("BREAK"), |_| {});
+        stopped.dap.request("setBreakpoints", {
+            json!({"source": {"path": bare.root.join("A.cpp")}, "breakpoints": []})
+        });
+        stopped.step("next");
+        stopped
+            .dap
+            .send("continue", json!({"threadId": stopped.thread}));
+        let exited = stopped.dap.event("exited");
+        assert_eq!(exited["body"]["exitCode"], 0, "{values}: {exited}");
+        drop(stopped);
+        assert_eq!(bare.file("out.txt"), "out plain 6\n");
+        assert!(bare.record::<Failed>("failed").is_none(), "{values}");
+    }
+
+    // One that opens the pipes and then says something else ends the variables, and nothing more.
+    let hook = adapter::gdb_launch_hook_with_values(
+        "import os\ndef start(view, values, _):\n    global held\n    held = [os.open(view, os.O_RDONLY), \
+         os.open(values, os.O_WRONLY)]\n    os.write(held[1], b'{\"stopped\": \"many\"}\\n')",
+    );
+    let mut watching = Watching::with(&bare, &hook, "plain\n", line_of("BREAK"));
+    until("the end of the variables", SOON, || {
+        (status(&watching.store) == Some(ValuesStatus::Unavailable)).then_some(())
+    });
+    assert_eq!(watching.snapshot().reading, Reading::Nothing);
+    while watching.step("continue") {}
+    let exited = watching.stopped.dap.event("exited");
+    assert_eq!(exited["body"]["exitCode"], 0, "{exited}");
+}
+
+/// The whole way in a session of the product: its owner makes the pipes and looks at who opened them,
+/// what the front end shows reaches GDB in every run, also after a Restart, and nothing is left at
+/// the end.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_come_in_every_run_of_a_session() {
+    let _quiet = quiet();
+    let machine = Machine::new();
+    let mut session = machine.start("exit7");
+    assert!(session.handle().values().is_none());
+    session.handle().show_values(ValuesView {
+        is_visible: true,
+        size: ViewSize::of_area(60),
+        ..ValuesView::default()
+    });
+    session.claim();
+    let values = |session: &Session<'_>, generation| {
+        until("the values", SOON, || {
+            let snapshot = session.handle().values()?;
+            assert_eq!(snapshot.generation, ExecutionGeneration(generation));
+            match snapshot.reading {
+                Reading::Current(values) => Some(values),
+                _ => None,
+            }
+        })
+    };
+    let mut first = session.adapter();
+    session.launch(&mut first, &[line_of("BREAK")]);
+    first.stopped_at(line_of("BREAK"));
+    let of_first = values(&session, 1);
+    assert!(all_text(&of_first).starts_with("main: command=\"exit7\" numbers={1, 2, 3} "));
+    session.restart(&mut first);
+
+    let mut second = session.adapter();
+    session.launch(&mut second, &[line_of("BREAK")]);
+    let stopped = second.stopped_at(line_of("BREAK"));
+    let of_second = values(&session, 2);
+    // The same variables, with the same keys.
+    assert_eq!(of_second, of_first);
+    second.set_breakpoints(&machine.tool_contest(), &[]);
+    second.proceed(stopped["body"]["threadId"].as_i64().unwrap());
+    assert_eq!(session.run_to_end(&mut second), 7);
+    let completion = session.completion();
+    assert_eq!(completion.reason, EndReason::Finished, "{completion:?}");
+    assert_eq!(completion.kind, EndKind::RuntimeError { exit_code: 7 });
+    assert_eq!(completion.reclaim, Reclaim::Reclaimed);
+    assert!(session.handle().values().is_none());
+    session.assert_removed();
+}
