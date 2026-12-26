@@ -18,7 +18,7 @@ use super::app::{
     CaseSelection, CaseState, CaseVerdict, DetailMode, DetailTab, ProblemState, RunPhase,
     SidePaneMode, StressPhase, StressSetupState, UserInputEditTarget, UserInputSelection, WatchApp,
 };
-use super::debug_tabs;
+use super::debug_tabs::{self, KEYS_GAP, Needed};
 use super::debug_values::ValuesDrawn;
 use super::debug_view::{self, MARK_TONE, TitleForm, Tone};
 use super::detail::{
@@ -50,6 +50,9 @@ const MIN_SIDE_PANE_LAYOUT_WIDTH: u16 = SIDE_PANE_WIDTH + MIN_DETAIL_WIDTH;
 const COMMANDS_HINT: &str = ": commands";
 const FOOTER_HINT_GAP: &str = "   ";
 const RECEIPT_SEPARATOR: &str = " │ ";
+/// Between the index of a problem and its title.
+const TITLE_GAP: &str = " - ";
+const NO_SUBMISSIONS: &str = "No submissions yet";
 const TITLE_SEPARATOR: &str = " │ ";
 /// With less than this, the top line shows only what is debugged: not even a contest ID fits.
 const MIN_TITLE_LEFT_WIDTH: usize = 8;
@@ -845,7 +848,7 @@ fn receipt_problem_label(current_contest_id: &str, entry: &SubmissionHistoryEntr
         .as_deref()
         .filter(|title| !title.is_empty())
     {
-        Some(title) => format!("{} - {title}", entry.problem_index),
+        Some(title) => format!("{}{TITLE_GAP}{title}", entry.problem_index),
         None if entry.key.contest_id == current_contest_id => entry.problem_index.clone(),
         None => format!("{}/{}", entry.key.contest_id, entry.problem_index),
     }
@@ -862,6 +865,21 @@ fn empty_receipt_line(width: usize) -> Line<'static> {
         .find(|candidate| UnicodeWidthStr::width(*candidate) <= width)
         .unwrap_or("");
     Line::styled(text, submission_tone_style(SubmissionTone::None))
+}
+
+fn receipt_metric_labels(state: UserVisibleSubmissionState) -> (Option<String>, Option<String>) {
+    let UserVisibleSubmissionState::Current(TuiSubmissionState::Status(
+        SubmissionStatus::Finished(result),
+    )) = state
+    else {
+        return (None, None);
+    };
+    let runtime = result.execution_time_ms;
+    let memory = result.memory_kib;
+    (
+        runtime.map(|milliseconds| format!("{milliseconds} ms")),
+        memory.map(|kibibytes| format!("{kibibytes} KiB")),
+    )
 }
 
 fn submission_receipt_line(
@@ -914,18 +932,7 @@ fn submission_receipt_line(
         submission_datetime_labels(entry);
     let short_time_width = UnicodeWidthStr::width(short_time_label.as_str());
     let short_language_width = UnicodeWidthStr::width(entry.language_label.as_str());
-    let result = match state {
-        UserVisibleSubmissionState::Current(super::submission::TuiSubmissionState::Status(
-            crate::atcoder::submission_tracking::SubmissionStatus::Finished(result),
-        )) => Some(result),
-        _ => None,
-    };
-    let runtime_label = result
-        .and_then(|result| result.execution_time_ms)
-        .map(|milliseconds| format!("{milliseconds} ms"));
-    let memory_label = result
-        .and_then(|result| result.memory_kib)
-        .map(|kibibytes| format!("{kibibytes} KiB"));
+    let (runtime_label, memory_label) = receipt_metric_labels(state);
 
     let mandatory_width = separator_width
         .saturating_add(status_width)
@@ -1057,7 +1064,92 @@ fn submission_receipt_line(
     clip_styled_row(spans, width)
 }
 
-fn render_footer(
+/// A receipt beside the keys of the debugging. It gives up the title of the problem first, and then
+/// what every receipt does.
+struct ReceiptBesideKeys {
+    entry: SubmissionHistoryEntry,
+    /// Its short form. A date, a time zone, and the official name of the language are only for room
+    /// that is left.
+    needed: Needed,
+}
+
+impl ReceiptBesideKeys {
+    fn new(
+        current_contest_id: &str,
+        entry: &SubmissionHistoryEntry,
+        state: UserVisibleSubmissionState,
+    ) -> Self {
+        let mut entry = entry.clone();
+        // Without a title, an index alone would be taken for one of the contest that is shown.
+        if entry.key.contest_id != current_contest_id {
+            entry.problem_index = format!("{}/{}", entry.key.contest_id, entry.problem_index);
+        }
+        let mut status = Line::from(submission_status_spans(state)).width();
+        if submission_state_is_unfinished(state) {
+            status += SUBMISSION_ANIMATION_SUFFIX_WIDTH;
+        }
+        let least = entry.problem_index.width() + RECEIPT_SEPARATOR.width() + status;
+        let (time, _, _) = submission_datetime_labels(&entry);
+        let (runtime, memory) = receipt_metric_labels(state);
+        let fields = [
+            Some(time),
+            Some(entry.language_label.clone()).filter(|label| !label.is_empty()),
+            runtime,
+            memory,
+        ];
+        let fields = fields.iter().flatten();
+        let fields = fields.map(|field| RECEIPT_SEPARATOR.width() + field.width());
+        let title = entry.problem_title.as_deref().unwrap_or_default();
+        let title = match title.width() {
+            0 => 0,
+            width => TITLE_GAP.width() + width,
+        };
+        let needed = Needed {
+            all: least + title + fields.sum::<usize>(),
+            least,
+        };
+        Self { entry, needed }
+    }
+
+    fn line(mut self, width: usize, phase: SubmissionAnimationPhase) -> Line<'static> {
+        let missing = self.needed.all.saturating_sub(width);
+        if missing > 0
+            && let Some(title) = &mut self.entry.problem_title
+        {
+            let clipped = clip_text_with_ellipsis(title, title.width().saturating_sub(missing));
+            // The sign that there is more tells nothing without a letter before it.
+            *title = if clipped.width() > 1 {
+                clipped
+            } else {
+                String::new()
+            };
+        }
+        // The index has the contest already.
+        let contest_id = self.entry.key.contest_id.clone();
+        submission_receipt_line(&contest_id, Some(&self.entry), width, phase)
+    }
+}
+
+/// What is more urgent than the submissions, for the bottom line.
+fn footer_notice(app: &WatchApp) -> Option<(&str, Style)> {
+    let warning = Style::default().fg(Color::Yellow);
+    if let Some(notice) = &app.debug_notice {
+        return Some((notice, warning));
+    }
+    if app.debug_view().warning {
+        return Some((debug_view::WARNING, warning));
+    }
+    if let Some(status) = &app.saved_view_status {
+        return Some((status, Style::default()));
+    }
+    app.selected_problem()
+        .and_then(|problem| app.problems()[problem].run_rejection.as_ref())
+        .map(|(_, error)| error)
+        .or(app.workspace_watch_warning.as_ref())
+        .map(|text| (&**text, warning))
+}
+
+pub(super) fn render_footer(
     frame: &mut Frame<'_>,
     area: Rect,
     app: &WatchApp,
@@ -1066,44 +1158,52 @@ fn render_footer(
     submission_animation_phase: SubmissionAnimationPhase,
 ) {
     let block = Block::default().borders(Borders::TOP);
-    let content_width = usize::from(block.inner(area).width);
-    let line = if app.shortcut_help_visible() {
-        Line::raw(responsive_footer_hint_text(
-            app,
-            workspace_available,
-            content_width,
-        ))
-    } else if let Some(notice) = &app.debug_notice {
-        Line::styled(
-            fit_command_palette_row(notice, content_width),
-            Style::default().fg(Color::Yellow),
-        )
-    } else if app.debug_view().warning {
-        Line::styled(
-            fit_command_palette_row(debug_view::WARNING, content_width),
-            Style::default().fg(Color::Yellow),
-        )
-    } else if let Some(status) = &app.saved_view_status {
-        Line::raw(fit_command_palette_row(status, content_width))
-    } else if let Some(warning) = app
-        .selected_problem()
-        .and_then(|problem| app.problems()[problem].run_rejection.as_ref())
-        .map(|(_, error)| error)
-        .or(app.workspace_watch_warning.as_ref())
-    {
-        Line::styled(
-            fit_command_palette_row(warning, content_width),
-            Style::default().fg(Color::Yellow),
-        )
-    } else {
-        submission_receipt_line(
-            app.contest_id(),
-            submission_view.and_then(|view| view.history.last()),
-            content_width,
-            submission_animation_phase,
-        )
+    let content = block.inner(area);
+    frame.render_widget(block, area);
+    let width = usize::from(content.width);
+    if app.shortcut_help_visible() {
+        let hints = responsive_footer_hint_text(app, workspace_available, width);
+        frame.render_widget(Paragraph::new(hints), content);
+        return;
+    }
+
+    let notice = footer_notice(app);
+    let entry = submission_view.and_then(|view| view.history.last());
+    let receipt = entry.and_then(|entry| {
+        let state = entry.state.effective()?;
+        Some(ReceiptBesideKeys::new(app.contest_id(), entry, state))
+    });
+    let needed = match (&notice, &receipt) {
+        (Some((text, _)), _) => Needed::whole(text),
+        (None, Some(receipt)) => receipt.needed,
+        (None, None) => Needed::whole(NO_SUBMISSIONS),
     };
-    frame.render_widget(Paragraph::new(line).block(block), area);
+    let keys = debug_tabs::keys(app, width, needed);
+    let is_beside_keys = keys.is_some();
+    // At the right edge, and the rest has what is left.
+    let mut left = content;
+    if let Some(keys) = keys {
+        let taken = keys.width() as u16;
+        let right = Rect {
+            x: content.right() - taken,
+            width: taken,
+            ..content
+        };
+        frame.render_widget(Paragraph::new(keys), right);
+        left.width = right.x - KEYS_GAP - content.x;
+    }
+    let width = usize::from(left.width);
+    let line = match (notice, receipt) {
+        (Some((text, style)), _) => Line::styled(fit_command_palette_row(text, width), style),
+        (None, Some(receipt)) if is_beside_keys => receipt.line(width, submission_animation_phase),
+        (None, None) if is_beside_keys => {
+            Line::styled(NO_SUBMISSIONS, submission_tone_style(SubmissionTone::None))
+        }
+        (None, _) => {
+            submission_receipt_line(app.contest_id(), entry, width, submission_animation_phase)
+        }
+    };
+    frame.render_widget(Paragraph::new(line), left);
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -1308,25 +1408,28 @@ pub(super) fn render_frontend_with_pointer(
     }
 
     let whole_detail_area = detail_area;
+    // The variables beside the details are beside the rows above them as well.
+    let mut areas = app.debug_values().areas(whole_detail_area);
+    let fixed_area = areas.detail.unwrap_or(whole_detail_area);
     let fixed = debug_tabs::fixed_rows(
         app,
-        usize::from(detail_area.width),
-        usize::from(detail_area.height),
+        usize::from(fixed_area.width),
+        usize::from(fixed_area.height),
     );
     let fixed_height = fixed.lines.len() as u16;
     frame.render_widget(
         Paragraph::new(fixed.lines),
         Rect {
             height: fixed_height,
-            ..detail_area
+            ..fixed_area
         },
     );
     let detail_tabs = (fixed.tabs.iter())
         .map(|place| DetailTabTarget {
             tab: place.tab,
             area: Rect::new(
-                detail_area.x + place.column as u16,
-                detail_area.y + place.row as u16,
+                fixed_area.x + place.column as u16,
+                fixed_area.y + place.row as u16,
                 place.width as u16,
                 1,
             ),
@@ -1334,16 +1437,17 @@ pub(super) fn render_frontend_with_pointer(
         })
         .collect();
     let detail_area = Rect {
-        y: detail_area.y + fixed_height,
-        height: detail_area.height - fixed_height,
-        ..detail_area
+        y: fixed_area.y + fixed_height,
+        height: fixed_area.height - fixed_height,
+        ..fixed_area
     };
-    let areas = app.debug_values().areas(detail_area);
-    let debug_values = app.debug_values().draw(frame, areas, whole_detail_area);
     // While the variables are in their place, the details are laid out as ever, so that they come
     // back as they were, but nothing of them is drawn and nothing can be clicked.
     let detail_is_drawn = areas.detail.is_some();
-    let detail_area = areas.detail.unwrap_or(detail_area);
+    if !detail_is_drawn {
+        areas.values = Some(detail_area);
+    }
+    let debug_values = app.debug_values().draw(frame, areas, whole_detail_area);
 
     let full_detail_document = DetailDocument::from_app(app);
     let mut animation_wrap_width = detail_area.width;

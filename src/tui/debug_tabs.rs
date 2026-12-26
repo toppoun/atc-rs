@@ -1,5 +1,6 @@
-//! The rows above the details of the sample that is debugged: its problem, the tabs, the keys, and
-//! on the Debug tab the state. They stay where they are while the details below them scroll.
+//! The rows above the details of the sample that is debugged: its problem, the tabs, and on the
+//! Debug tab the state. They stay where they are while the details below them scroll. The keys for
+//! it are in the bottom line, beside what that tells.
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -35,7 +36,6 @@ pub(super) struct TabPlace {
 enum Row {
     Problem,
     Tabs,
-    Keys,
     Blank,
     State,
     BlankBelowState,
@@ -47,11 +47,11 @@ pub(super) fn fixed_rows(app: &WatchApp, width: usize, height: usize) -> FixedRo
         return FixedRows::default();
     };
     let detail = app.debug_detail();
-    let mut rows = vec![Row::Problem, Row::Tabs, Row::Keys, Row::Blank];
+    let mut rows = vec![Row::Problem, Row::Tabs, Row::Blank];
     if detail.is_some() {
         rows.extend([Row::State, Row::BlankBelowState]);
     }
-    for row in [Row::Keys, Row::Problem, Row::Blank, Row::BlankBelowState] {
+    for row in [Row::Problem, Row::Blank, Row::BlankBelowState] {
         if rows.len() + MIN_DETAIL_ROWS <= height {
             break;
         }
@@ -74,7 +74,6 @@ pub(super) fn fixed_rows(app: &WatchApp, width: usize, height: usize) -> FixedRo
                     .extend(places.into_iter().map(|place| TabPlace { row, ..place }));
                 line
             }
-            Row::Keys => keys(app, width),
             Row::Blank | Row::BlankBelowState => Line::default(),
             Row::State => detail
                 .as_ref()
@@ -192,27 +191,54 @@ fn tab_row(
     (Line::from(spans), places)
 }
 
-/// As many of the keys as there is room for.
-fn keys(app: &WatchApp, width: usize) -> Line<'static> {
+/// How much of the bottom line is for what stands before the keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Needed {
+    /// With everything that it tells.
+    pub(super) all: usize,
+    /// Without what is worth less than a key. `D` is worth less than all of it.
+    pub(super) least: usize,
+}
+
+impl Needed {
+    /// Every letter of `text` is worth more than the keys.
+    pub(super) fn whole(text: &str) -> Self {
+        Self {
+            all: text.width(),
+            least: text.width(),
+        }
+    }
+}
+
+/// The least room between the keys and what stands before them.
+pub(super) const KEYS_GAP: u16 = GAP.len() as u16;
+
+/// The keys for the bottom line, which has `width` columns for them and for what stands before
+/// them. A narrow one loses `D` first, then `V`, and `Esc` at last. `None` if nothing is debugged
+/// here, or if there is no room for any.
+pub(super) fn keys(app: &WatchApp, width: usize, needed: Needed) -> Option<String> {
+    app.shown_tab()?;
     let esc = if app.debug_view().is_over() {
         "Esc Close"
     } else {
         "Esc Stop"
     };
-    let variables = app.debug_values().is_open().then_some("V Variables");
-    let mut line = String::new();
-    for key in ["Tab Switch", "D Re-debug", esc]
-        .into_iter()
-        .chain(variables)
-    {
-        let gap = if line.is_empty() { "" } else { GAP };
-        if line.width() + gap.width() + key.width() > width {
-            break;
-        }
-        line.push_str(gap);
-        line.push_str(key);
+    // In the order of the screen, with the place at which each of them is left out.
+    let mut keys = vec![(3, "Tab Switch"), (1, "D Re-debug"), (4, esc)];
+    if app.debug_values().is_open() {
+        keys.push((2, "V Variables"));
     }
-    Line::raw(line)
+    (0..4).find_map(|left_out| {
+        keys.retain(|(place, _)| *place > left_out);
+        let line = keys.iter().map(|(_, key)| *key).collect::<Vec<_>>();
+        let line = line.join(GAP);
+        let before = if left_out == 0 {
+            needed.all
+        } else {
+            needed.least
+        };
+        (before + GAP.width() + line.width() <= width).then_some(line)
+    })
 }
 
 /// `sample 2 / 3   Debugging`. A narrow line loses the number, which the Samples have as well.

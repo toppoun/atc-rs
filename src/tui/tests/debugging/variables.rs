@@ -213,11 +213,7 @@ fn the_variables_are_beside_the_details() {
     let mut watch = Watch::with_variables(&small);
     watch.assert_variables("main\n  n = 4\n\n▶ a = {1, 2, 3}");
     let pane = watch.pane(WIDE.0, WIDE.1);
-    assert_eq!(pane[1], "  Test -    [ Debug ]");
-    let keys = "Tab Switch   D Re-debug   Esc Stop   V Variables";
-    assert_eq!(pane[2], keys);
-    assert_eq!(pane[4], "sample 2 / 3   Debugging");
-    // Half of the width for both, below the rows that belong to both.
+    // Half of the width for both, from the name of the problem down to the bottom line.
     assert_eq!(watch.info.detail_area.width, 100);
     let details = |line: &str| {
         line.chars()
@@ -226,19 +222,35 @@ fn the_variables_are_beside_the_details() {
             .trim_end()
             .to_owned()
     };
-    assert_eq!(details(&pane[6]), "▼ Input");
-    assert_eq!(details(&pane[7]), "input 2");
+    for (row, text) in [
+        "D - Distance",
+        "  Test -    [ Debug ]",
+        "",
+        "sample 2 / 3   Debugging",
+        "",
+        "▼ Input",
+        "input 2",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(details(&pane[row]), text, "{row}");
+    }
     let right = |line: &String| line.chars().skip(50).collect::<String>();
-    assert_eq!(right(&pane[5]), "");
-    assert_eq!(right(&pane[6]), "│main");
-    assert_eq!(right(&pane[7]), "│  n = 4");
-    assert!(pane[8..].iter().all(|line| right(line).starts_with('│')));
+    assert_eq!(right(&pane[0]), "│main");
+    assert_eq!(right(&pane[1]), "│  n = 4");
+    assert!(pane.iter().all(|line| right(line).starts_with('│')));
+    let area = watch.info.detail_area;
+    assert_eq!(pane.len(), usize::from(area.height));
+    assert_eq!(area.bottom(), WIDE.1 - 3, "the frame and the bottom line");
+    let keys = "Tab Switch   D Re-debug   Esc Stop   V Variables";
+    assert_eq!(watch.keys_in(WIDE.0), keys);
 
-    // The mark of a source that changed is above both.
+    // The mark of a source that changed is above the details.
     watch.save("D.cpp", "2");
     let pane = watch.pane(WIDE.0, WIDE.1);
-    assert_eq!(pane[4], "sample 2 / 3   Debugging (outdated)");
-    assert_eq!(right(&pane[7]), "│  n = 4");
+    assert_eq!(details(&pane[3]), "sample 2 / 3   Debugging (outdated)");
+    assert_eq!(right(&pane[1]), "│  n = 4");
     watch.app.show_shortcut_help();
     let footer = watch.footer(160);
     assert!(
@@ -299,8 +311,10 @@ fn v_hides_them_or_shows_them_instead_of_the_details() {
     watch.press(char('V'));
     assert_eq!(shown(&mut watch), (false, true));
     let pane = watch.pane(NARROW.0, NARROW.1);
-    assert_eq!(pane[4], "sample 2 / 3   Debugging");
-    assert_eq!(pane[6], "main");
+    // The rows above stay, with the tabs and the state.
+    assert_eq!(pane[1], "  Test -    [ Debug ]");
+    assert_eq!(pane[3], "sample 2 / 3   Debugging");
+    assert_eq!(pane[5], "main");
     watch.size = WIDE;
     assert_eq!(shown(&mut watch), (true, false));
 
@@ -500,9 +514,10 @@ fn the_area_is_there_from_the_request_to_the_end() {
     is_empty(&mut watch);
     watch.last().complete(EndKind::Finished);
     watch.turn();
-    let pane = watch.pane(WIDE.0, WIDE.1);
+    watch.draw();
     assert_eq!(watch.values_area(), None);
-    assert_eq!(pane[2], "Tab Switch   D Re-debug   Esc Close");
+    let keys = "Tab Switch   D Re-debug   Esc Close";
+    assert_eq!(watch.keys_in(WIDE.0), keys);
     // There is nothing to hide then, and nothing changes for the next one.
     assert!(!watch.press(char('V')));
     watch.press(char('D'));
@@ -522,7 +537,8 @@ fn without_variables_there_is_no_area_and_no_key() {
         is_answered: false,
     }));
     let before = watch.pane(WIDE.0, WIDE.1);
-    assert_eq!(before[2], "Tab Switch   D Re-debug   Esc Stop");
+    let keys = "Tab Switch   D Re-debug   Esc Stop";
+    assert_eq!(watch.keys_in(WIDE.0), keys);
     for code in ['V', '[', ']', 'H', 'J', 'K', 'L'] {
         assert!(!watch.press(char(code)), "{code}");
     }
@@ -1018,26 +1034,34 @@ fn the_wheel_turns_the_side_on_which_it_is() {
     let details = watch.info.detail_area;
     let revision = watch.app.detail_revision();
 
-    // On the variables, on the line beside them, and on their scrollbar.
-    for (turns, x) in [values.x + 3, values.x - 1, values.right()]
-        .into_iter()
-        .enumerate()
+    // On the variables, on the line beside them, on their scrollbar, and beside the tabs.
+    for (turns, (x, y)) in [
+        (values.x + 3, values.y + 5),
+        (values.x - 1, values.y + 5),
+        (values.right(), values.y + 5),
+        (values.x + 3, details.y + 1),
+    ]
+    .into_iter()
+    .enumerate()
     {
-        assert!(watch.pointer(PointerKind::ScrollDown, x, values.y + 5));
+        assert!(watch.pointer(PointerKind::ScrollDown, x, y));
         let scrolled = watch.variables();
         assert_eq!(scrolled[..10], all[3 * (turns + 1)..][..10]);
     }
     assert_eq!(watch.app.detail_scroll(), 0);
     assert_eq!(watch.app.detail_revision(), revision, "the details stay");
-    for _ in 0..3 {
+    for _ in 0..4 {
         watch.pointer(PointerKind::ScrollUp, values.x, values.y);
         watch.draw();
     }
     assert_eq!(watch.variables(), first);
     assert!(!watch.pointer(PointerKind::ScrollUp, values.x, values.y));
 
-    // On the details, and on the rows above both.
-    for (x, y) in [(details.x + 3, values.y + 5), (values.x + 3, details.y + 1)] {
+    // On the details, and on the rows above them.
+    for (x, y) in [
+        (details.x + 3, values.y + 5),
+        (details.x + 3, details.y + 1),
+    ] {
         let before = watch.app.detail_scroll();
         assert!(watch.pointer(PointerKind::ScrollDown, x, y));
         assert!(watch.app.detail_scroll() > before);

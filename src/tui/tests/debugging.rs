@@ -11,6 +11,7 @@ use crate::tui::debug_keys::{DebugInput, HeldKeys};
 use crate::tui::message::TestEvent;
 
 mod details;
+mod footer;
 mod saves;
 mod tabs;
 mod variables;
@@ -473,6 +474,16 @@ impl Watch {
     fn footer(&mut self, width: u16) -> String {
         let line = self.screen(width, 12).remove(10);
         line.trim_matches(['│', ' ']).to_owned()
+    }
+
+    /// The keys at the right of the bottom line, as they are drawn in `width` columns.
+    fn keys_in(&mut self, width: u16) -> String {
+        let size = self.size;
+        let footer = self.footer(width);
+        self.size = size;
+        let starts = ["Tab Switch", "Esc "].map(|key| footer.find(key));
+        let start = starts.into_iter().flatten().min();
+        start.map_or(String::new(), |start| footer[start..].to_owned())
     }
 
     /// The lines of the samples, without the frame.
@@ -1346,7 +1357,10 @@ fn the_bottom_line_shows_the_most_urgent_thing() {
         },
     );
     watch.turn();
-    assert_eq!(watch.footer(100), WARNING);
+    // All of it, and the keys have the rest.
+    let footer = watch.footer(100);
+    let keys = footer.strip_prefix(WARNING).unwrap().trim_start();
+    assert_eq!(keys, "Tab Switch   Esc Close");
     // It outlives the result.
     watch.press(KeyCode::Escape);
     watch.assert_after_turn("nothing");

@@ -32,16 +32,18 @@ impl Watch {
             .collect()
     }
 
-    /// The details of the Debug tab, below the rows that tell `state` and what Esc does.
+    /// The details of the Debug tab, below the rows that tell `state`. The bottom line tells what Esc
+    /// does.
     #[track_caller]
     fn below(&mut self, state: &str, esc: &str) -> String {
         let fixed = self.fixed();
-        let [problem, tabs, keys, blank, sample, end] = &fixed[..] else {
+        let [problem, tabs, blank, sample, end] = &fixed[..] else {
             panic!("{fixed:?}");
         };
         assert_eq!(problem, "D - Distance");
         assert!(tabs.ends_with("    [ Debug ]"), "{tabs}");
-        assert_eq!(*keys, format!("Tab Switch   D Re-debug   Esc {esc}"));
+        let keys = format!("Tab Switch   D Re-debug   Esc {esc}");
+        assert_eq!(self.keys_in(200), keys);
         assert_eq!(*sample, format!("sample 2 / 3   {state}"));
         assert!(blank.is_empty() && end.is_empty());
         self.details()
@@ -271,11 +273,10 @@ fn the_details_are_drawn_beside_the_samples() {
     });
     watch.turn();
     assert_eq!(
-        watch.pane(78, 20)[..8],
+        watch.pane(78, 20)[..7],
         [
             "D - Distance",
             "  Test -    [ Debug ]",
-            "Tab Switch   D Re-debug   Esc Close",
             "",
             "sample 2 / 3   Compile Error",
             "",
@@ -283,6 +284,7 @@ fn the_details_are_drawn_beside_the_samples() {
             output,
         ]
     );
+    assert_eq!(watch.keys_in(78), "Tab Switch   D Re-debug   Esc Close");
 }
 
 #[test]
@@ -338,7 +340,7 @@ fn nothing_of_an_earlier_run_is_shown() {
     watch.press(char('D'));
     watch.ended();
     watch.turn();
-    assert_eq!(watch.fixed()[4], "sample 3 / 3   Checking");
+    assert_eq!(watch.fixed()[3], "sample 3 / 3   Checking");
     assert_eq!(watch.details(), "");
 }
 

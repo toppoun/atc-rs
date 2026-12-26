@@ -195,12 +195,19 @@ VS Code と、atc-rs の VS Code 拡張機能が必要です。拡張機能は�
 
 ```text
   Test WA 3.4ms    [ Debug ]
-Tab Switch   D Re-debug   Esc Stop   V Variables
 
 sample 2 / 3   Debugging
 ```
 
-`V Variables` が出るのは Windows だけです（[変数と配列を見る](#変数と配列を見るwindows)）。
+このとき使えるキーは、画面の一番下の右側に出ます。左側は、いつもどおり提出の結果や警告です。
+
+```text
+No submissions yet             Tab Switch   D Re-debug   Esc Stop   V Variables
+```
+
+- 画面の幅が足りないときは、`D Re-debug`、`V Variables`、`Tab Switch` の順に省きます。省いてもキーは使えます。`?` でも確かめられます。
+- 提出の結果と並べて入りきらないときは、問題の名前を短くします。問題番号と結果は残ります。詳しい結果は `v` の `Submissions` で見られます。
+- `V Variables` が出るのは Windows だけです（[変数と配列を見る](#変数と配列を見るwindows)）。
 
 - `Test`: 通常のテストの詳細。タブの名前の横に、一番新しいテストの状態か結果が出ます。まだないときと、同じ問題の別のソースのテストが動いている間は `-` です。
 - `Debug`: デバッグの状態と、`Input`・`Expected`・`Stdout`・`Stderr`。準備の途中で失敗した理由（コンパイルエラーや、Contest を開いている VS Code が見つからないときなど）もここに出ます。出力が多いときは最後の部分だけを出し、先頭に `(earlier output is not shown)` と表示します。
@@ -249,7 +256,7 @@ header の主な表示は次のとおりです。
 
 #### 変数と配列を見る（Windows）
 
-Windows では、VS Code でプログラムが止まるたびに、変数と `vector` の中身が `Debug` タブの右側に出ます。見たい変数の登録や、ソースへの書き足しは要りません。macOS ではまだ使えません。
+Windows では、VS Code でプログラムが止まるたびに、変数と `vector` の中身が `Debug` タブの右側に、問題名の高さから画面の下まで出ます。見たい変数の登録や、ソースへの書き足しは要りません。macOS ではまだ使えません。
 
 ```text
 main

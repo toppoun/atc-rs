@@ -92,7 +92,7 @@ impl ValuesPane {
     }
 }
 
-/// The details and the variables, below the rows that both have.
+/// The details with the rows above them, and the variables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Areas {
     /// `None` while the variables are in its place.
@@ -373,7 +373,7 @@ impl DebugValues {
     // -----------------------------------------------------------------------------------------
     // The drawing.
 
-    /// Divides `area`.
+    /// Divides `area`. The rows above the details stay also while the variables are in their place.
     pub(super) fn areas(&self, area: Rect) -> Areas {
         match self.place(area.width) {
             Place::Nowhere => Areas {
@@ -402,8 +402,7 @@ impl DebugValues {
         }
     }
 
-    /// Draws the variables in the part that [`Self::areas`] gave them. `whole` has the rows above as
-    /// well.
+    /// Draws the variables in their part of `areas`. `whole` is what [`Self::areas`] divided.
     pub(super) fn draw(&self, frame: &mut Frame, areas: Areas, whole: Rect) -> Option<ValuesDrawn> {
         let mut area = areas.values?;
         let inner = if areas.detail.is_some() {

@@ -225,22 +225,22 @@ fn the_rows_above_the_details_stay_while_they_scroll() {
     let head = [
         "D - Distance",
         "  Test WA 4.0ms    [ Debug ]",
-        "Tab Switch   D Re-debug   Esc Stop",
         "",
         "sample 2 / 3   Building",
         "",
     ];
-    assert_eq!(watch.pane(78, 24)[..6], head);
+    assert_eq!(watch.pane(78, 24)[..5], head);
+    assert_eq!(watch.keys_in(78), "Tab Switch   D Re-debug   Esc Stop");
     watch.runs();
     watch.last().write(Stream::Stdout, "7\n".repeat(50));
     watch.now += GAP;
     let pane = watch.pane(78, 24);
-    assert_eq!(pane[..4], head[..4]);
-    assert_eq!(pane[4], "sample 2 / 3   Debugging");
-    assert!(pane[6].starts_with("▼ Input"), "{}", pane[6]);
+    assert_eq!(pane[..3], head[..3]);
+    assert_eq!(pane[3], "sample 2 / 3   Debugging");
+    assert!(pane[5].starts_with("▼ Input"), "{}", pane[5]);
     // The scrollbar is that of the details.
     let gutter = watch.info.detail_scrollbar.as_ref().unwrap();
-    assert_eq!(gutter.geometry.gutter.y, watch.info.detail_area.y + 6);
+    assert_eq!(gutter.geometry.gutter.y, watch.info.detail_area.y + 5);
 
     // The wheel turns them also when it is above.
     let area = watch.info.detail_area;
@@ -249,8 +249,8 @@ fn the_rows_above_the_details_stay_while_they_scroll() {
         watch.pointer(PointerKind::ScrollDown, area.x + 1, y);
         assert!(watch.app.detail_scroll() > before);
         let pane = watch.pane(78, 24);
-        assert_eq!(pane[..4], head[..4]);
-        assert!(!pane[6].contains("Input"));
+        assert_eq!(pane[..3], head[..3]);
+        assert!(!pane[5].contains("Input"));
     }
 
     // The normal test is what it is without debugging, but for the name of the problem.
@@ -266,18 +266,19 @@ fn the_rows_above_the_details_stay_while_they_scroll() {
     let pane = watch.pane(78, 24);
     assert_eq!(pane[0], usual[0]);
     assert_eq!(pane[1], "[ Test WA 4.0ms ]    Debug");
-    assert_eq!(pane[2..4], head[2..4]);
-    assert_eq!(pane[4..], usual[2..usual.len() - 2]);
+    assert_eq!(pane[2], head[2]);
+    assert_eq!(pane[3..], usual[2..usual.len() - 1]);
+    assert_eq!(watch.keys_in(78), "Tab Switch   D Re-debug   Esc Stop");
 
     // The result, and what is next.
     watch.last().complete(EndKind::Finished);
     watch.turn();
     watch.press(KeyCode::Tab);
     let pane = watch.pane(78, 24);
-    assert_eq!(pane[2], "Tab Switch   D Re-debug   Esc Close");
-    assert_eq!(pane[4], "sample 2 / 3   Exited (exit code 0)");
+    assert_eq!(pane[3], "sample 2 / 3   Exited (exit code 0)");
+    assert_eq!(watch.keys_in(78), "Tab Switch   D Re-debug   Esc Close");
     let mut watch = Watch::next();
-    assert_eq!(watch.pane(78, 24)[4], "sample 1 / 3   Next");
+    assert_eq!(watch.pane(78, 24)[3], "sample 1 / 3   Next");
 }
 
 /// The rows as they are drawn, with their colours.
@@ -448,30 +449,23 @@ fn a_narrow_or_low_screen_keeps_the_selected_tab() {
     let bold: String = bold.map(|span| &*span.content).collect();
     assert_eq!(bold, "[ Debug ]");
 
-    // The whole line, or none of the last keys.
-    for (width, keys, state) in [
-        (
-            38,
-            "Tab Switch   D Re-debug   Esc Stop",
-            "sample 2 / 3   Debugging",
-        ),
-        (33, "Tab Switch   D Re-debug", "sample 2 / 3   Debugging"),
-        (24, "Tab Switch   D Re-debug", "sample 2 / 3   Debugging"),
-        (18, "Tab Switch", "Debugging"),
-        (8, "", "Debuggi…"),
+    // The number of the sample is the first to go. The keys are in the bottom line (`footer`).
+    for (width, state) in [
+        (38, "sample 2 / 3   Debugging"),
+        (33, "sample 2 / 3   Debugging"),
+        (24, "sample 2 / 3   Debugging"),
+        (18, "Debugging"),
+        (8, "Debuggi…"),
     ] {
-        let lines = rows(&mut watch, width, 100).lines;
-        let text = |index: usize| lines[index].to_string().trim_end().to_owned();
-        assert_eq!((text(2), text(4)), (keys.into(), state.into()), "{width}");
+        let line = rows(&mut watch, width, 100).lines[3].to_string();
+        assert_eq!(line.trim_end(), state, "{width}");
     }
 
     const NAME: &str = "D - Distance";
     const TABS: &str = "  Test WA 4.0ms    [ Debug ]";
-    const KEYS: &str = "Tab Switch   D Re-debug   Esc Stop";
     const STATE: &str = "sample 2 / 3   Debugging";
     for (height, expected) in [
-        (100, &[NAME, TABS, KEYS, "", STATE, ""][..]),
-        (9, &[NAME, TABS, KEYS, "", STATE, ""]),
+        (100, &[NAME, TABS, "", STATE, ""][..]),
         (8, &[NAME, TABS, "", STATE, ""]),
         (7, &[TABS, "", STATE, ""]),
         (6, &[TABS, STATE, ""]),

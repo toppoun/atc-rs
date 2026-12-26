@@ -126,7 +126,7 @@ impl Watch {
     fn told(&mut self) -> String {
         self.look();
         assert_eq!(self.app.shown_tab(), Some(DetailTab::Debug));
-        let line = debug_tabs::fixed_rows(&self.app, 78, 100).lines.remove(4);
+        let line = debug_tabs::fixed_rows(&self.app, 78, 100).lines.remove(3);
         let line = line.to_string();
         (line.trim_end().strip_prefix("sample 2 / 3   "))
             .unwrap()
