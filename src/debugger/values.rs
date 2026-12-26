@@ -121,7 +121,7 @@ pub(crate) struct Values {
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Function {
-    /// As GDB calls it, with its parameters.
+    /// As GDB calls it, with its parameters. A long one is cut off.
     pub(crate) name: String,
     #[serde(rename = "main")]
     pub(crate) is_main: bool,

@@ -695,20 +695,28 @@ fn title(function: &Function) -> String {
     if function.is_main {
         return "main".into();
     }
-    let name = function.name.trim_end_matches(" const");
-    let mut depth = 0;
-    let start = name.char_indices().rev().find(|&(_, character)| {
+    // GCC marks a function that returns a string.
+    let name = function.name.replace("[abi:cxx11]", "");
+    // The last parenthesis that is in no other one. A long name is cut off, often in the middle of
+    // its parameters, so their end cannot be looked for.
+    let mut depth = 0_usize;
+    let mut parameters = 0;
+    for (at, character) in name.char_indices() {
         match character {
-            ')' => depth += 1,
-            '(' => depth -= 1,
+            '(' => {
+                if depth == 0 {
+                    parameters = at;
+                }
+                depth += 1;
+            }
+            ')' => depth = depth.saturating_sub(1),
             _ => {}
         }
-        depth == 0
-    });
-    let name = match start {
-        // Without parameters at the end the first character is found already.
-        Some((at, '(')) if at > 0 => &name[..at],
-        _ => name,
+    }
+    let name = if parameters > 0 {
+        &name[..parameters]
+    } else {
+        &name
     };
     // That of a class has the class before it. GDB tells nothing else of a lambda.
     if name == "operator()" || name.starts_with("operator()<") {

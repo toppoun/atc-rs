@@ -575,6 +575,74 @@ fn a_function_is_told_without_its_parameters() {
     assert_eq!(super::title(&main), "main");
 }
 
+/// The names that GDB 17.2 has for functions with the arguments of many solutions. The hook cuts them
+/// off after 200 characters (`cut` in `gdb_values.py`), so that the parameters have no end.
+#[test]
+fn a_function_with_long_parameters_is_told_by_its_name_alone() {
+    const STRING: &str =
+        "std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >";
+    let vector = |of: &str| format!("std::vector<{of}, std::allocator<{of} > >");
+    let strings = vector(STRING);
+    let table = vector("std::vector<int, std::allocator<int> >");
+    for (name, expected) in [
+        (format!("solve(int, int, {strings})"), "solve"),
+        (format!("bfs({strings}&, int, int)"), "bfs"),
+        (format!("two({table}&, {table}&)"), "two"),
+        (
+            format!("Solver::dfs({strings} const&, {table} const&, int) const"),
+            "Solver::dfs",
+        ),
+        (
+            format!("(anonymous namespace)::hidden({strings}, int)"),
+            "(anonymous namespace)::hidden",
+        ),
+        (format!("text<int>(int const&, {strings})"), "text<int>"),
+        // A function among the parameters.
+        (
+            format!("raw(int (*)({strings}&, int, int), {strings}&)"),
+            "raw",
+        ),
+        (
+            format!("call(std::function<int ({strings}, int)>, {strings})"),
+            "call",
+        ),
+        (format!("operator+(Edge const&, {strings})"), "operator+"),
+        (
+            format!("Less::operator()({strings} const&, {strings} const&) const"),
+            "Less::operator()",
+        ),
+        (format!("operator()({strings}, int) const"), "lambda"),
+        (
+            format!(
+                "operator()<main()::<lambda(auto:6, {strings}, int)> >\
+                 (struct {{...}}, {strings}, int) const"
+            ),
+            "lambda",
+        ),
+        // One that returns a string and has none among its parameters.
+        ("tag[abi:cxx11](int)".into(), "tag"),
+        (format!("tag[abi:cxx11]({table}, {table})"), "tag"),
+        ("Solver::tag[abi:cxx11](int) const".into(), "Solver::tag"),
+        // One of a class in a function.
+        (
+            format!("Local::wide[abi:cxx11]({table}, {table})"),
+            "Local::wide",
+        ),
+    ] {
+        let sent = if name.len() <= 200 {
+            name
+        } else {
+            format!("{}…", &name[..199])
+        };
+        let title = super::title(&Function {
+            name: sent.clone(),
+            is_main: false,
+            variables: Vec::new(),
+        });
+        assert_eq!(title, expected, "{sent}");
+    }
+}
+
 /// What has to be read so that the end of an array is at the edge.
 #[test]
 fn a_part_tells_what_was_not_read_for_it() {
