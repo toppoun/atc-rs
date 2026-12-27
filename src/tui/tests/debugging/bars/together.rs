@@ -860,7 +860,7 @@ fn a_slip_is_small_and_soon() {
 
 /// The bar of the page is right beside the rails, and a rail ends one line above what is for the page. A
 /// mouse that went there from a bar that the wheel moved is for that bar for a second, which shows that
-/// it does not stand out. Then it is for what is there.
+/// it does not stand out. Then it is for what is there, also if the wheel turned there meanwhile.
 #[test]
 fn what_is_right_beside_a_bar_waits_for_a_second() {
     let program = many_tables();
@@ -903,6 +903,16 @@ fn what_is_right_beside_a_bar_waits_for_a_second() {
             watch.draw();
             assert_eq!(watch.bright(), None, "{name}, {waits} ms");
             assert_eq!(watch.turn_at(to, &program), [what], "{name}, {waits} ms");
+            watch.waits(300, &program);
+            assert_eq!(watch.turn_at(to, &program), [what], "{name}, {waits} ms");
+            watch.waits(999, &program);
+            watch.draw();
+            assert_eq!(watch.bright(), None, "{name}, {waits} ms");
+            watch.now += ms(1);
+            watch.look();
+            watch.draw();
+            assert_eq!(watch.bright().as_deref(), page, "{name}, {waits} ms");
+            assert_eq!(watch.turn_at(to, &program), ["the page"], "{name}");
         }
         // It does not.
         let (mut watch, _, to) = start(name);
@@ -915,6 +925,87 @@ fn what_is_right_beside_a_bar_waits_for_a_second() {
         assert_eq!(watch.bright().as_deref(), page, "{name}");
         assert_eq!(watch.turn_at(to, &program), ["the page"], "{name}");
         assert_eq!(watch.bright().as_deref(), page, "{name}");
+    }
+}
+
+/// Small slips along the bar of an array do not add up: a slip off its end is still a small one.
+#[test]
+fn a_hand_that_drifts_along_a_bar_keeps_the_array() {
+    let program = many_tables();
+    for pause in [300, 600, 990] {
+        for bar in ["b rows", "b columns"] {
+            let mut watch = Watch::with_variables(&program);
+            let area = watch.values_area().unwrap();
+            let entry = watch.entry("b");
+            // Each place, and whether the bar is there.
+            let places = if bar == "b rows" {
+                let (x, first) = (area.right() - 2, area.y + entry.rail.start as u16);
+                let line = |line: u16| ((x, first + line), line < 5);
+                // The last one is the line below the rail.
+                [1, 2, 3, 4, 5, 5].map(line)
+            } else {
+                let (x, y) = (
+                    area.x + entry.bar.start as u16 + 5,
+                    area.y + entry.head.unwrap() as u16,
+                );
+                let at = |(right, line): (u16, u16)| ((x + right, y + line), line == 0);
+                [(0, 0), (3, 0), (6, 0), (9, 0), (12, 1), (12, 1)].map(at)
+            };
+            for (turn, (at, is_there)) in places.into_iter().enumerate() {
+                let context = format!("{bar}, {pause} ms, turn {turn}");
+                watch.mouse(PointerKind::Move, at);
+                let there = watch.app.debug_values().bar_at(at);
+                assert_eq!(there.as_deref() == Some(bar), is_there, "{context}");
+                assert_eq!(watch.turn_at(at, &program), [bar], "{context}");
+                watch.waits(pause, &program);
+            }
+        }
+    }
+}
+
+/// Whoever reads for a while and did not move the mouse goes on with the page, whatever array came to
+/// the mouse, also at a place to which the mouse slipped before the last turn. The same is true for an
+/// array.
+#[test]
+fn a_long_pause_changes_nothing_at_the_same_place() {
+    let program = many_tables();
+    let mut passed = 0;
+    for slips in [false, true] {
+        for line in 0..12 {
+            let mut watch = Watch::with_variables(&program);
+            let area = watch.values_area().unwrap();
+            let mut at = (area.right() - 2, area.y + line);
+            watch.mouse(PointerKind::Move, at);
+            if watch.turn_at(at, &program) != ["the page"] {
+                continue;
+            }
+            if slips {
+                watch.waits(300, &program);
+                at.1 += 1;
+                watch.mouse(PointerKind::Move, at);
+                assert_eq!(watch.turn_at(at, &program), ["the page"]);
+            }
+            for pause in [1000, 1500, 3000] {
+                watch.waits(pause, &program);
+                watch.draw();
+                passed += usize::from(watch.app.debug_values().bar_at(at).is_some());
+                assert_eq!(watch.bright(), None, "{slips}, line {line}");
+                assert_eq!(
+                    watch.turn_at(at, &program),
+                    ["the page"],
+                    "{slips}, line {line}"
+                );
+            }
+        }
+    }
+    assert!(passed > 10, "{passed}");
+    let mut watch = Watch::with_variables(&program);
+    let at = watch.thumb(Bar::Rows, "b");
+    watch.mouse(PointerKind::Move, at);
+    for pause in [0, 1000, 3000] {
+        watch.waits(pause, &program);
+        assert_eq!(watch.bright().as_deref(), Some("b rows"));
+        assert_eq!(watch.turn_at(at, &program), ["b rows"]);
     }
 }
 

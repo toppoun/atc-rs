@@ -1211,8 +1211,18 @@ impl DebugValues {
             return is_ours;
         }
         let same = last.filter(|it| it.goes_on(is_sideways, at.cell, now));
-        let (start, since) =
-            (same.as_ref()).map_or((at.cell, now), |turn| turn.place(at.cell, now));
+        let (start, since) = match &same {
+            None => (at.cell, now),
+            // Beside the bar of the array that it moves: a slip for a moment, or the user went away. Only
+            // while the page moves other bars come to the mouse by themselves.
+            Some(turn)
+                if turn.target.array().is_some()
+                    && self.target(is_sideways, at.cell, self.drawn.as_ref()) != turn.target =>
+            {
+                (turn.start, turn.since)
+            }
+            Some(turn) => turn.place(at.cell, now),
+        };
         let target = match same.map(|turn| turn.target) {
             // It is gone. What is in its place now does not begin to move instead.
             Some(Target::Rows(array)) if !self.is_open_now(&array) => Target::Page,
