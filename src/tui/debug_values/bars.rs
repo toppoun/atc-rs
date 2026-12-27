@@ -280,6 +280,8 @@ struct Turn {
     /// is for the same for as long as it stays there.
     start: (u16, u16),
     since: Instant,
+    /// What that place is once the wheel stands still.
+    rest: (u16, u16),
     /// Where the mouse was at the last report, and when.
     at: (u16, u16),
     last: Instant,
@@ -298,18 +300,6 @@ impl Turn {
         let is_near =
             self.start.0.abs_diff(at.0) <= SLIP.0 && self.start.1.abs_diff(at.1) <= SLIP.1;
         self.start == at || is_near && now.saturating_duration_since(self.last) < SLIP_PAUSE
-    }
-
-    /// Where the mouse is from now on for the wheel, with a report at `at`. A slip counts from the new
-    /// place, so that many small ones are none of them another place. But a mouse that goes away while
-    /// the wheel sends many reports is only a little farther with each of them, so that is not looked
-    /// at more often than the wheel would have stood still in between.
-    fn place(&self, at: (u16, u16), now: Instant) -> ((u16, u16), Instant) {
-        if self.is_there(at, now) && now.saturating_duration_since(self.since) >= PAUSE {
-            (at, now)
-        } else {
-            (self.start, self.since)
-        }
     }
 
     fn is_turning(&self, now: Instant) -> bool {
@@ -1211,10 +1201,18 @@ impl DebugValues {
             return is_ours;
         }
         let same = last.filter(|it| it.goes_on(is_sideways, at.cell, now));
-        let (start, since) = match &same {
-            None => (at.cell, now),
-            Some(turn) if self.is_beside(turn, at.cell) => (turn.start, turn.since),
-            Some(turn) => turn.place(at.cell, now),
+        let (start, since, rest) = match &same {
+            None => (at.cell, now, at.cell),
+            Some(turn) if !turn.is_there(at.cell, now) || self.is_beside(turn, at.cell) => {
+                (turn.start, turn.since, turn.start)
+            }
+            // A slip counts from the new place, so that many small ones are none of them another place.
+            // But a mouse that goes away while the wheel sends many reports is only a little farther
+            // with each of them, so meanwhile the place does not follow it more often than this.
+            Some(turn) if now.saturating_duration_since(turn.since) < PAUSE => {
+                (turn.start, turn.since, at.cell)
+            }
+            Some(_) => (at.cell, now, at.cell),
         };
         let target = match same.map(|turn| turn.target) {
             // It is gone. What is in its place now does not begin to move instead.
@@ -1266,6 +1264,7 @@ impl DebugValues {
             is_sideways,
             start,
             since,
+            rest,
             at: at.cell,
             last: now,
             is_past: false,
@@ -1284,9 +1283,10 @@ impl DebugValues {
     /// The wheel stood still for so long that it is for what is at the mouse now, if that is not
     /// where it was. Returns whether something else stands out for that.
     pub(super) fn end_turn(&mut self, now: Instant) -> bool {
-        let Some(turn) = self.mouse.turn.as_ref().filter(|it| !it.is_turning(now)) else {
+        let Some(turn) = self.mouse.turn.as_mut().filter(|it| !it.is_turning(now)) else {
             return false;
         };
+        turn.start = turn.rest;
         let is_elsewhere = !(self.mouse.at).is_some_and(|at| turn.is_there(at.cell, now));
         if !is_elsewhere && (!turn.is_sideways || turn.is_past) {
             return false;

@@ -1077,6 +1077,133 @@ fn a_long_pause_changes_nothing_at_the_same_place() {
     }
 }
 
+/// So many that no turn reaches the end of the page.
+fn a_long_page() -> Program {
+    let names = [
+        "f", "g", "h", "i", "j", "k", "l", "m", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x",
+    ];
+    Program::main(names.map(|name| (name, cells(300, 100))))
+}
+
+/// The wheel turns for long without a pause, and the hand drifts by some lines meanwhile. None of that
+/// is another place when it stands still.
+#[test]
+fn a_hand_that_drifts_during_a_long_turn_does_not_stop_the_page() {
+    let program = a_long_page();
+    let mut passed = 0;
+    for line in [3, 4, 8, 9, 14] {
+        for pause in [300, 3000] {
+            let mut watch = Watch::with_variables(&program);
+            let area = watch.values_area().unwrap();
+            let mut at = (area.right() - 2, area.y + line);
+            watch.mouse(PointerKind::Move, at);
+            if watch.app.debug_values().bar_at(at).is_some() {
+                continue;
+            }
+            for report in 0..23 {
+                if report > 0 {
+                    watch.waits(60, &program);
+                }
+                if [5, 10, 15, 20].contains(&report) {
+                    at.1 += 1;
+                    watch.mouse(PointerKind::Move, at);
+                }
+                assert_eq!(watch.turn_at(at, &program), ["the page"], "line {line}");
+            }
+            watch.waits(pause, &program);
+            watch.draw();
+            passed += usize::from(watch.app.debug_values().bar_at(at).is_some());
+            assert_eq!(watch.bright(), None, "line {line}, {pause} ms");
+            let moved = watch.turn_at(at, &program);
+            assert_eq!(moved, ["the page"], "line {line}, {pause} ms");
+        }
+    }
+    assert!(passed > 0);
+}
+
+/// The hand slips right before the wheel stands still, and the mouse stays there. Whoever reads for a
+/// while then goes on with the page, whatever array came to the mouse.
+#[test]
+fn a_slip_at_the_end_of_a_turn_does_not_stop_the_page() {
+    let program = a_long_page();
+    let mut passed = 0;
+    // How many reports, how fast they come, and with which one from the end the mouse slips.
+    for (reports, gap, from_end) in [
+        (2, 60, 0),
+        (3, 60, 0),
+        (3, 60, 1),
+        (12, 60, 0),
+        (20, 16, 0),
+        (20, 16, 6),
+        (2, 249, 0),
+    ] {
+        for slip in [(-1, 0), (0, 1), (-3, 1)] {
+            for line in [3, 4, 8, 9, 14] {
+                let context = format!("{reports}, {gap} ms, {from_end}, {slip:?}, line {line}");
+                let mut watch = Watch::with_variables(&program);
+                let area = watch.values_area().unwrap();
+                let mut at = (area.right() - 2, area.y + line);
+                watch.mouse(PointerKind::Move, at);
+                if watch.app.debug_values().bar_at(at).is_some() {
+                    continue;
+                }
+                for report in 0..reports {
+                    if report > 0 {
+                        watch.waits(gap, &program);
+                    }
+                    if report + from_end + 1 == reports {
+                        at = (
+                            at.0.saturating_add_signed(slip.0),
+                            at.1.saturating_add_signed(slip.1),
+                        );
+                        watch.mouse(PointerKind::Move, at);
+                    }
+                    assert_eq!(watch.turn_at(at, &program), ["the page"], "{context}");
+                }
+                // The first pause has to be long: a turn after a short one is at that place as well.
+                for pause in [1000, 3000] {
+                    watch.waits(pause, &program);
+                    watch.draw();
+                    if pause == 1000 {
+                        passed += usize::from(watch.app.debug_values().bar_at(at).is_some());
+                    }
+                    assert_eq!(watch.bright(), None, "{context}, {pause} ms");
+                    let moved = watch.turn_at(at, &program);
+                    assert_eq!(moved, ["the page"], "{context}, {pause} ms");
+                }
+            }
+        }
+    }
+    assert!(passed > 20, "{passed}");
+}
+
+/// The same with a slip along the bar of an array. A step that comes at once brings another array to the
+/// mouse, and it does not begin to move.
+#[test]
+fn a_slip_at_the_end_of_a_turn_does_not_leave_the_array() {
+    let (before, after) = (beside(&[]), beside(&["e"]));
+    for step in [0, 100, 300, 1500] {
+        let mut watch = Watch::with_variables(&before);
+        let mut at = watch.thumb(Bar::Rows, "c");
+        watch.mouse(PointerKind::Move, at);
+        assert_eq!(watch.turn_at(at, &before), ["c rows"]);
+        watch.waits(60, &before);
+        at.1 += 1;
+        watch.mouse(PointerKind::Move, at);
+        let bar = watch.app.debug_values().bar_at(at);
+        assert_eq!(bar.as_deref(), Some("c rows"));
+        assert_eq!(watch.turn_at(at, &before), ["c rows"]);
+        watch.waits(step, &before);
+        watch.step(&after);
+        watch.waits(3000, &after);
+        watch.draw();
+        let bar = watch.app.debug_values().bar_at(at);
+        assert_eq!(bar.as_deref(), Some("b rows"), "{step} ms");
+        assert_eq!(watch.bright(), None, "{step} ms");
+        assert_eq!(watch.turn_at(at, &after), ["c rows"], "{step} ms");
+    }
+}
+
 /// A slip keeps what the wheel is for, and does not keep the columns wide for longer: they get narrow
 /// once, 0.4 seconds after the last turn.
 #[test]
