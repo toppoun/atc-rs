@@ -38,6 +38,10 @@ use crate::tui::terminal::{PointerButton, PointerKind};
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 /// The wheel goes on with the same thing if the pauses are shorter than this.
 const PAUSE: Duration = Duration::from_millis(250);
+/// A hand on the wheel is not quite still. A mouse that is no farther away than this, in columns and
+/// lines, did not go to another place, if the wheel turns again within this time.
+const SLIP: (u16, u16) = (3, 1);
+const SLIP_PAUSE: Duration = Duration::from_millis(1000);
 /// How many rows or elements the wheel moves.
 const WHEEL: u64 = 3;
 /// The lines that stay above the lower edge while it is pulled above the screen.
@@ -272,8 +276,10 @@ impl Target {
 struct Turn {
     target: Target,
     is_sideways: bool,
-    /// Where the mouse was when it began. The wheel is for the same for as long as it stays there.
+    /// Where the mouse was when it began, or where it slipped to since then, and since when. The wheel
+    /// is for the same for as long as it stays there.
     start: (u16, u16),
+    since: Instant,
     /// Where the mouse was at the last report, and when.
     at: (u16, u16),
     last: Instant,
@@ -284,7 +290,26 @@ struct Turn {
 impl Turn {
     /// Another report at `at` is for the same.
     fn goes_on(&self, is_sideways: bool, at: (u16, u16), now: Instant) -> bool {
-        self.is_sideways == is_sideways && (self.start == at || self.is_turning(now))
+        self.is_sideways == is_sideways && (self.is_there(at, now) || self.is_turning(now))
+    }
+
+    /// The mouse is where it was, or slipped only a little since the last report.
+    fn is_there(&self, at: (u16, u16), now: Instant) -> bool {
+        let is_near =
+            self.start.0.abs_diff(at.0) <= SLIP.0 && self.start.1.abs_diff(at.1) <= SLIP.1;
+        self.start == at || is_near && now.saturating_duration_since(self.last) < SLIP_PAUSE
+    }
+
+    /// Where the mouse is from now on for the wheel, with a report at `at`. A slip counts from the new
+    /// place, so that many small ones are none of them another place. But a mouse that goes away while
+    /// the wheel sends many reports is only a little farther with each of them, so that is not looked
+    /// at more often than the wheel would have stood still in between.
+    fn place(&self, at: (u16, u16), now: Instant) -> ((u16, u16), Instant) {
+        if self.is_there(at, now) && now.saturating_duration_since(self.since) >= PAUSE {
+            (at, now)
+        } else {
+            (self.start, self.since)
+        }
     }
 
     fn is_turning(&self, now: Instant) -> bool {
@@ -1186,7 +1211,8 @@ impl DebugValues {
             return is_ours;
         }
         let same = last.filter(|it| it.goes_on(is_sideways, at.cell, now));
-        let start = same.as_ref().map_or(at.cell, |turn| turn.start);
+        let (start, since) =
+            (same.as_ref()).map_or((at.cell, now), |turn| turn.place(at.cell, now));
         let target = match same.map(|turn| turn.target) {
             // It is gone. What is in its place now does not begin to move instead.
             Some(Target::Rows(array)) if !self.is_open_now(&array) => Target::Page,
@@ -1236,6 +1262,7 @@ impl DebugValues {
             target,
             is_sideways,
             start,
+            since,
             at: at.cell,
             last: now,
             is_past: false,
@@ -1244,12 +1271,12 @@ impl DebugValues {
     }
 
     /// The wheel stood still for so long that it is for what is at the mouse now, if that is not
-    /// where it began. Returns whether something else stands out for that.
+    /// where it was. Returns whether something else stands out for that.
     pub(super) fn end_turn(&mut self, now: Instant) -> bool {
         let Some(turn) = self.mouse.turn.as_ref().filter(|it| !it.is_turning(now)) else {
             return false;
         };
-        let is_elsewhere = Some(turn.start) != self.mouse.at.map(|at| at.cell);
+        let is_elsewhere = !(self.mouse.at).is_some_and(|at| turn.is_there(at.cell, now));
         if !is_elsewhere && (!turn.is_sideways || turn.is_past) {
             return false;
         }
