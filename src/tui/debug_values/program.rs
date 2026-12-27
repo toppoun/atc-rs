@@ -17,6 +17,11 @@ pub(in crate::tui) enum Whole {
     Unreadable,
     /// It is read only while it is selected, as if there was too much before it.
     Late(Box<Whole>),
+    /// It is read only while no more columns than this are asked for, as if there was too much
+    /// before it otherwise.
+    #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+    // Nothing is debugged.
+    Narrow(u16, Box<Whole>),
 }
 
 /// The functions that are shown, with their variables: the key is the name behind that of the
@@ -150,7 +155,8 @@ fn read(value: &Whole, view: &ValuesView, at: Position, is_selected: bool) -> Sh
         Whole::Unsupported => Shown::Unsupported,
         Whole::Unreadable => Shown::Unreadable,
         Whole::Late(value) if is_selected => read(value, view, at, true),
-        Whole::Late(_) => Shown::LimitExceeded,
+        Whole::Narrow(most, value) if size.columns() <= *most => read(value, view, at, is_selected),
+        Whole::Late(_) | Whole::Narrow(..) => Shown::LimitExceeded,
     }
 }
 

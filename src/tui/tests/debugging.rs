@@ -11,6 +11,7 @@ use crate::tui::debug_keys::{DebugInput, HeldKeys};
 use crate::tui::message::TestEvent;
 
 mod details;
+mod divider;
 mod footer;
 mod saves;
 mod tabs;
@@ -122,6 +123,7 @@ struct Watch {
     info: view::RenderInfo,
     /// The size of the last [`Self::screen`].
     size: (u16, u16),
+    mouse: MouseMode,
 }
 
 impl Watch {
@@ -149,6 +151,7 @@ impl Watch {
             drag: DetailScrollbarDragState::default(),
             info: view::RenderInfo::default(),
             size: (78, 24),
+            mouse: MouseMode::Cells,
         };
         watch.write("D.cpp", BUILT);
         watch.select(D, "D.cpp", 2);
@@ -372,7 +375,7 @@ impl Watch {
                 &mut self.drag,
                 &self.info,
                 &mut events,
-                MouseMode::Cells,
+                self.mouse,
                 FrontendInputContext {
                     terminal: TerminalInputContext::new(
                         &self.run_tx,

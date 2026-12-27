@@ -1024,6 +1024,10 @@ pub(super) struct DetailLayout {
     // non-empty viewport for this document. Empty/zero-height viewports keep
     // the last known value; a document identity change clears it.
     last_top_anchor: Option<ContentAnchor>,
+    /// What was at the top before the width changed for the first time since the last scroll. Each
+    /// width puts the start of a row there, which can be before this: without it, many changes in a
+    /// row would move the text up again and again.
+    kept_top_anchor: Option<ContentAnchor>,
     pending_width_anchor: Option<PendingWidthAnchor>,
     pending_scroll_reconciliation: Option<ScrollReconciliation>,
     document_generation: DetailDocumentGeneration,
@@ -1160,7 +1164,13 @@ impl DetailLayout {
             .map(|reconciliation| reconciliation.absolute_row)
     }
 
+    /// The details were scrolled: the next width starts from what is at the top then.
+    pub(super) fn forget_kept_top(&mut self) {
+        self.kept_top_anchor = None;
+    }
+
     pub(super) fn cancel_pending_scroll_reconciliation_for_user_input(&mut self) {
+        self.forget_kept_top();
         self.pending_width_anchor = None;
         self.pending_scroll_reconciliation = None;
     }
@@ -1351,7 +1361,7 @@ impl DetailLayout {
         }
 
         let width_anchor = (!document_changed && width_changed)
-            .then_some(self.last_top_anchor)
+            .then_some(self.kept_top_anchor.or(self.last_top_anchor))
             .flatten();
 
         let previous_mode = self.mode;
@@ -1362,6 +1372,7 @@ impl DetailLayout {
             );
         if document_changed {
             self.last_top_anchor = None;
+            self.kept_top_anchor = None;
             self.pending_width_anchor = None;
             self.pending_scroll_reconciliation = None;
             let raw_bytes = segment_lengths
@@ -1410,6 +1421,7 @@ impl DetailLayout {
         self.layout_generation = self.layout_generation.wrapping_add(1);
         if width_changed && !document_changed {
             self.pending_scroll_reconciliation = None;
+            self.kept_top_anchor = width_anchor;
             self.pending_width_anchor = width_anchor.map(|anchor| PendingWidthAnchor {
                 anchor,
                 baseline_requested_scroll: requested_scroll,
@@ -5383,6 +5395,72 @@ mod tests {
                 raw_position: exact_raw_start,
             })
         );
+    }
+
+    /// As while the line beside the details is moved, or while a terminal is resized.
+    #[test]
+    fn many_widths_in_a_row_keep_the_place_until_the_next_scroll() {
+        // What the loop of the screen does with a new width. Returns the scroll after it.
+        fn at_width(
+            layout: &mut DetailLayout,
+            document: &DetailDocument<'_>,
+            width: u16,
+            scroll: usize,
+        ) -> usize {
+            let viewport = layout.viewport(document, 1, width, 20, scroll);
+            if viewport.max_scroll.is_none() {
+                let result = count_result(take_count_request(layout, document));
+                assert!(layout.apply_count_result(result));
+            }
+            let scroll = layout.take_scroll_reconciliation().unwrap_or(scroll);
+            let viewport = layout.viewport(document, 1, width, 20, scroll);
+            scroll.min(viewport.max_scroll.unwrap())
+        }
+
+        // One long line, and so many that they are counted in the background.
+        let words = (0..4_000)
+            .map(|word| format!("{word} "))
+            .collect::<String>();
+        let lines = format!("{}\n", "seven words on each of these lines ".repeat(3)).repeat(700);
+        for (raw, mode) in [(words, LayoutMode::Eager), (lines, LayoutMode::Lazy)] {
+            let segments = [raw.as_str()];
+            let document = make_document(&segments);
+            let mut layout = DetailLayout::default();
+            layout.viewport(&document, 1, 80, 20, 0);
+            if mode == LayoutMode::Lazy {
+                complete_structure_via_foreground(&mut layout, &document);
+            }
+            assert_eq!(layout.mode, Some(mode));
+            at_width(&mut layout, &document, 80, 0);
+            let start = 101;
+            layout.forget_kept_top();
+            at_width(&mut layout, &document, 80, start);
+            let top = layout.last_top_anchor;
+
+            let mut scroll = start;
+            let widths = (40..80).rev().chain(41..=80);
+            for width in widths.chain([79, 80].repeat(20)) {
+                scroll = at_width(&mut layout, &document, width, scroll);
+            }
+            assert_eq!((scroll, layout.last_top_anchor), (start, top));
+
+            // After a scroll it is the place of the scroll that stays.
+            scroll = at_width(&mut layout, &document, 47, scroll);
+            layout.forget_kept_top();
+            let start = scroll - 10;
+            at_width(&mut layout, &document, 47, start);
+            let top = layout.last_top_anchor;
+            scroll = start;
+            for width in [80, 63, 47] {
+                scroll = at_width(&mut layout, &document, width, scroll);
+            }
+            assert_eq!((scroll, layout.last_top_anchor), (start, top));
+
+            // Nothing of it is left for other details.
+            let segments = ["other"];
+            layout.viewport(&make_document(&segments), 2, 47, 20, 0);
+            assert_eq!(layout.kept_top_anchor, None);
+        }
     }
 
     #[test]

@@ -55,8 +55,9 @@ pub(crate) struct Position {
     pub(crate) column: u64,
 }
 
-/// What the front end shows of the variables at the moment. GDB reads nothing while they are not
-/// visible, and never more than this.
+/// What the front end shows of the variables at the moment, or can show in a moment while the user
+/// changes the size of the area. GDB reads nothing while they are not visible, and never more than
+/// this.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ValuesView {
     pub(crate) is_visible: bool,

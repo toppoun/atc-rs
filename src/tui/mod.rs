@@ -3839,6 +3839,9 @@ where
             let editor_scroll_changed = render_info
                 .editor_scroll_reconciliation
                 .is_some_and(|target| app.reconcile_detail_scroll(target));
+            if editor_scroll_changed {
+                detail_layout.forget_kept_top();
+            }
 
             if let Some(max_detail_scroll) = render_info.max_detail_scroll {
                 app.clamp_detail_scroll(max_detail_scroll);
@@ -4704,6 +4707,8 @@ fn handle_terminal_event_after_shortcut_help(
             .as_ref()
             .is_some_and(|targets| targets.modal_active());
     if frontend_interaction_active && matches!(terminal_event, TerminalEvent::Pointer(_)) {
+        // The release of the button can be among what a dialog takes.
+        app.debug_values_mut().release_divider();
         return Ok(false);
     }
 
@@ -4731,12 +4736,26 @@ fn handle_terminal_event_after_shortcut_help(
         }
 
         TerminalEvent::Pointer(pointer) => {
-            let hover_changed = detail_scrollbar_drag.update_hover(
-                pointer,
-                render_info,
-                mouse_mode,
-                app.detail_revision(),
-            );
+            let now = (input.debug.as_ref()).map_or_else(Instant::now, |debug| debug.now);
+            let cell = project_pointer_to_cells(pointer, mouse_mode);
+            let divider = (app.debug_values_mut()).move_divider(pointer.kind, cell, now);
+            if divider.is_taken {
+                // Nothing else is under the pointer meanwhile, and nothing else is dragged.
+                detail_scrollbar_drag.clear_hover();
+                let is_press = matches!(pointer.kind, PointerKind::Down(_));
+                if is_press {
+                    detail_scrollbar_drag.cancel();
+                }
+                let disarmed = is_press && app.disarm_user_input_delete();
+                return Ok(divider.redraws | disarmed);
+            }
+            let hover_changed = divider.redraws
+                | detail_scrollbar_drag.update_hover(
+                    pointer,
+                    render_info,
+                    mouse_mode,
+                    app.detail_revision(),
+                );
             if pointer.kind == PointerKind::Down(PointerButton::Left)
                 && let Some((column, row)) = project_pointer_to_cells(pointer, mouse_mode)
                 && let Some(target) = render_info.detail_tab_at(app.detail_revision(), column, row)

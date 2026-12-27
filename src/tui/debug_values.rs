@@ -14,7 +14,13 @@
 //! indices, and the range. So there are two places of an array, the one that the user wants
 //! (`wanted`) and the one that the screen shows (`shown_at`). What GDB is asked for (`asked`) can
 //! begin before the wanted place, so that the end of an array is at the edge and not in the middle.
+//!
+//! **Moving the line beside the details asks for nothing.** While it is dragged, the widest area that
+//! it can give the variables is asked for, and the drawing takes what fits. So a drag asks twice,
+//! when it begins and when it ends, and never for each column. How much is asked for and from where
+//! on always change together ([`DebugValues::fit`]).
 
+mod divider;
 mod layout;
 #[cfg(test)]
 pub(super) mod program;
@@ -28,7 +34,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::Text;
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
 use super::debug_hub::DebugHub;
 use super::debug_view::SampleId;
@@ -37,6 +43,7 @@ use super::terminal::{PointerButton, PointerKind};
 use crate::debugger::{
     Position, Reading, Values, ValuesSnapshot, ValuesStatus, ValuesView, VariableKey, ViewSize,
 };
+use divider::{Divider, Look, MIN_SIDE, Split};
 use layout::{ArrayPlace, Layout, layout};
 
 /// How long the values of the stop before stay when there are no newer ones, and how long the ones
@@ -56,13 +63,14 @@ const SCROLL_LINES: usize = super::DETAIL_SCROLL_LINES;
 const RUNNING: &str = "Running...";
 const NOT_AVAILABLE: &str = "Variables are not available";
 
-/// What `V` changed, for each of the two forms. It stays until atc ends.
+/// What `V` changed, for each of the two forms, and where the line is. It stays until atc ends.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ValuesPane {
     /// The variables are not beside the details, though there is room.
     is_closed: bool,
     /// The variables take the place of the details where there is no room for both.
     is_in_front: bool,
+    split: Split,
 }
 
 /// Where the variables are.
@@ -90,6 +98,24 @@ impl ValuesPane {
             self.is_in_front = !self.is_in_front;
         }
     }
+
+    /// The width of the lines of the variables, of `width` columns for them and the details. The
+    /// scrollbar has a column of its own, so that they stay where they are when it comes.
+    fn line_width(self, place: Place, width: u16, is_dragged: bool) -> u16 {
+        match place {
+            Place::Nowhere => 0,
+            Place::Instead => width.saturating_sub(1),
+            Place::Beside => {
+                // The most that the line can give them.
+                let before = if is_dragged {
+                    MIN_SIDE
+                } else {
+                    self.split.before(width)
+                };
+                width - before - 2
+            }
+        }
+    }
 }
 
 /// The details with the rows above them, and the variables.
@@ -98,17 +124,6 @@ pub(super) struct Areas {
     /// `None` while the variables are in its place.
     pub(super) detail: Option<Rect>,
     pub(super) values: Option<Rect>,
-}
-
-/// The width of the lines in an area of `width` columns beside or instead of the details. The
-/// scrollbar has a column of its own, so that they stay where they are when it comes.
-fn line_width(place: Place, width: u16) -> u16 {
-    match place {
-        Place::Nowhere => 0,
-        // The line between the two.
-        Place::Beside => (width / 2).saturating_sub(2),
-        Place::Instead => width.saturating_sub(1),
-    }
 }
 
 /// What the area has in it.
@@ -143,6 +158,8 @@ impl Direction {
 pub(crate) struct ValuesDrawn {
     /// Where a click and the wheel are for the variables.
     area: Rect,
+    /// What the line divides, if they are beside the details.
+    both: Option<Rect>,
     /// Where the lines are.
     lines: Rect,
     /// The first line that is visible, and the last that can be.
@@ -179,9 +196,59 @@ impl Moved {
     }
 }
 
+/// An array as it was drawn last, also while it is not there or cannot be read.
+#[derive(Debug, Default, Clone, Copy)]
+struct Seen {
+    rows: u64,
+    columns: u64,
+    is_board: bool,
+}
+
+impl Seen {
+    fn see(&mut self, array: &ArrayPlace) {
+        self.rows = array.rows.total;
+        self.columns = array.columns.total;
+        // One that could not be read tells nothing of its form.
+        if self.columns > 0 {
+            self.is_board = array.is_board;
+        }
+    }
+
+    /// From where on as many elements as `size` has are asked for, so that the ones from `wanted` on
+    /// are shown, or the last ones if there are not that many.
+    ///
+    /// An array can end before that place for a moment. What is asked for behind its end are its
+    /// last elements, whatever its length is by then, and the place is right again once the array is
+    /// as long as before.
+    fn start(self, wanted: Position, size: ViewSize) -> Position {
+        let start = |length: u64, wanted: u64, most: u16| {
+            if wanted < length {
+                wanted.min(length.saturating_sub(most.into()))
+            } else {
+                wanted
+            }
+        };
+        let columns = columns_of(self.is_board, size);
+        Position {
+            row: start(self.rows, wanted.row, size.rows()),
+            column: start(self.columns, wanted.column, columns),
+        }
+    }
+}
+
+/// What the mouse did with the line beside the details.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DividerMoved {
+    /// It was for nothing else.
+    pub(super) is_taken: bool,
+    /// The screen changes.
+    pub(super) redraws: bool,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct DebugValues {
     pane: ValuesPane,
+    divider: Divider,
     /// The program that everything below is about. That of the next session of the same source is
     /// the same one for this.
     program: Option<SampleId>,
@@ -193,6 +260,9 @@ pub(super) struct DebugValues {
     wanted: BTreeMap<VariableKey, Position>,
     asked: BTreeMap<VariableKey, Position>,
     shown_at: BTreeMap<VariableKey, Position>,
+    /// The size that `asked` was made for.
+    asked_size: ViewSize,
+    seen: BTreeMap<VariableKey, Seen>,
     moved: Option<Moved>,
     /// The first visible line that the user wants. There can be fewer lines.
     scroll: usize,
@@ -250,6 +320,7 @@ impl DebugValues {
     /// `V`
     pub(super) fn toggle(&mut self) {
         self.pane.toggle(self.width.unwrap_or(MIN_WIDTH_FOR_BOTH));
+        self.release_divider();
         self.changes += 1;
     }
 
@@ -268,6 +339,7 @@ impl DebugValues {
             self.forget();
             self.program = Some(sample.clone());
         }
+        self.fit();
         hub.show_values(self.view());
         let snapshot = hub.values().filter(|_| self.is_visible());
         let was_answered = std::mem::replace(
@@ -307,6 +379,7 @@ impl DebugValues {
         } = *self;
         *self = Self {
             pane,
+            divider: std::mem::take(&mut self.divider),
             is_open,
             width,
             changes: changes + 1,
@@ -316,7 +389,23 @@ impl DebugValues {
 
     fn size(&self) -> ViewSize {
         let width = self.width.unwrap_or_default();
-        ViewSize::of_area(line_width(self.place(width), width))
+        let is_dragged = self.divider.is_dragged();
+        let lines = self.pane.line_width(self.place(width), width, is_dragged);
+        ViewSize::of_area(lines)
+    }
+
+    /// Another size needs other places: with more room, the end of an array begins earlier. Whatever
+    /// changed the size, this comes before anything is asked for with it.
+    fn fit(&mut self) {
+        let size = self.size();
+        if !self.is_visible() || std::mem::replace(&mut self.asked_size, size) == size {
+            return;
+        }
+        for (key, wanted) in &self.wanted {
+            if let Some(seen) = self.seen.get(key) {
+                set(&mut self.asked, key, seen.start(*wanted, size));
+            }
+        }
     }
 
     /// What of the variables is visible.
@@ -385,16 +474,15 @@ impl DebugValues {
                 values: Some(area),
             },
             Place::Beside => {
-                let width = area.width / 2;
                 let detail = Rect {
-                    width: area.width - width,
+                    width: self.pane.split.before(area.width),
                     ..area
                 };
                 Areas {
                     detail: Some(detail),
                     values: Some(Rect {
                         x: detail.right(),
-                        width,
+                        width: area.width - detail.width,
                         ..area
                     }),
                 }
@@ -402,11 +490,28 @@ impl DebugValues {
         }
     }
 
-    /// Draws the variables in their part of `areas`. `whole` is what [`Self::areas`] divided.
-    pub(super) fn draw(&self, frame: &mut Frame, areas: Areas, whole: Rect) -> Option<ValuesDrawn> {
+    /// Draws the variables in their part of `areas`. `whole` is what [`Self::areas`] divided. The
+    /// mouse is for them, or for a dialog that is over them (`is_covered`).
+    pub(super) fn draw(
+        &self,
+        frame: &mut Frame,
+        areas: Areas,
+        whole: Rect,
+        is_covered: bool,
+    ) -> Option<ValuesDrawn> {
         let mut area = areas.values?;
-        let inner = if areas.detail.is_some() {
-            let line = Block::default().borders(Borders::LEFT);
+        let both = areas.detail.is_some().then_some(whole);
+        let inner = if let Some(both) = both {
+            // Never wider or narrower, so that nothing beside it moves.
+            let (border, color) = match self.divider.look(self.pane.split.line(both)) {
+                Look::Held if !is_covered => (BorderType::Thick, Color::Cyan),
+                Look::Hovered if !is_covered => (BorderType::Plain, Color::Cyan),
+                _ => (BorderType::Plain, Color::DarkGray),
+            };
+            let line = Block::default()
+                .borders(Borders::LEFT)
+                .border_type(border)
+                .border_style(Style::default().fg(color));
             let inner = line.inner(area);
             frame.render_widget(line, area);
             inner
@@ -449,6 +554,7 @@ impl DebugValues {
         frame.render_widget(Paragraph::new(Text::from_iter(visible)), lines);
         Some(ValuesDrawn {
             area,
+            both,
             lines,
             scroll,
             max_scroll,
@@ -461,11 +567,21 @@ impl DebugValues {
     /// variables together.
     pub(super) fn drawn(&mut self, width: u16, drawn: Option<ValuesDrawn>) {
         self.width = Some(width);
+        let divided = |drawn: &Option<ValuesDrawn>| drawn.as_ref().and_then(|drawn| drawn.both);
+        let is_same = divided(&self.drawn) == divided(&drawn);
         self.drawn = drawn;
+        if !is_same {
+            // Another size of the screen, or no line any more.
+            self.release_divider();
+        }
         let size = self.size();
         let Some(drawn) = &self.drawn else {
             return;
         };
+        for array in &drawn.arrays {
+            let seen = self.seen.entry(array.key.clone()).or_default();
+            seen.see(array);
+        }
         if self.reveals && drawn.selected.is_some() {
             self.scroll = drawn.scroll;
             self.reveals = !self.is_answered;
@@ -480,15 +596,13 @@ impl DebugValues {
             let Some(wanted) = self.wanted.get(key).copied() else {
                 continue;
             };
+            let most = columns_of(array.is_board, size);
             let missing_rows = rows.missing(wanted.row, size.rows());
-            let missing_columns = columns.missing(wanted.column, columns_of(array, size));
+            let missing_columns = columns.missing(wanted.column, most);
             if missing_rows.is_some() || missing_columns.is_some() {
-                let asked = self.asked.get(key).copied().unwrap_or_default();
-                let asked = Position {
-                    row: missing_rows.unwrap_or(asked.row),
-                    column: missing_columns.unwrap_or(asked.column),
-                };
-                set(&mut self.asked, key, asked);
+                if let Some(seen) = self.seen.get(key) {
+                    set(&mut self.asked, key, seen.start(wanted, size));
+                }
                 continue;
             }
             // The place at which it stopped, which is before the wanted one at the end.
@@ -577,7 +691,7 @@ impl DebugValues {
         if is_vertical {
             asked.row = part.start(to, size.rows());
         } else {
-            asked.column = part.start(to, columns_of(&array, size));
+            asked.column = part.start(to, columns_of(array.is_board, size));
         }
         set(&mut self.wanted, &array.key, wanted);
         set(&mut self.asked, &array.key, asked);
@@ -585,6 +699,38 @@ impl DebugValues {
         self.chosen = Some(array.key);
         self.changes += 1;
         true
+    }
+
+    /// The mouse, before anything else learns of it: a press anywhere ends what was done with the
+    /// line. `at` is the cell, if it is known.
+    pub(super) fn move_divider(
+        &mut self,
+        kind: PointerKind,
+        at: Option<(u16, u16)>,
+        now: Instant,
+    ) -> DividerMoved {
+        let Some(both) = self.drawn.as_ref().and_then(|drawn| drawn.both) else {
+            return DividerMoved::default();
+        };
+        // Several events can come between two drawings, so the line is where the last one put it.
+        let visible = |it: &Self| {
+            let line = it.pane.split.line(both);
+            (line, it.divider.look(line))
+        };
+        let (before, split) = (visible(self), self.pane.split);
+        let is_taken = (self.divider).pointer(kind, at, both, &mut self.pane.split, now);
+        if self.pane.split != split {
+            self.changes += 1;
+        }
+        DividerMoved {
+            is_taken,
+            redraws: visible(self) != before,
+        }
+    }
+
+    /// Nobody holds the line any more. It stays where it is.
+    pub(super) fn release_divider(&mut self) {
+        self.divider = Divider::default();
     }
 
     /// A click or the wheel at this cell. `None` if it is not for the variables.
@@ -630,9 +776,9 @@ impl DebugValues {
     }
 }
 
-/// How many elements of a row of `array` are asked for.
-fn columns_of(array: &ArrayPlace, size: ViewSize) -> u16 {
-    if array.is_board {
+/// How many elements of a row of an array are asked for.
+fn columns_of(is_board: bool, size: ViewSize) -> u16 {
+    if is_board {
         size.width()
     } else {
         size.columns()

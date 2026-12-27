@@ -1447,7 +1447,13 @@ pub(super) fn render_frontend_with_pointer(
     if !detail_is_drawn {
         areas.values = Some(detail_area);
     }
-    let debug_values = app.debug_values().draw(frame, areas, whole_detail_area);
+    let overlay_active = overlays.switch_modal.is_some()
+        || overlays.refresh_modal.is_some()
+        || overlays.source_modal.is_some()
+        || overlays.submit_modal.is_some()
+        || overlays.editor_target_modal.is_some()
+        || overlays.command_palette.is_some();
+    let debug_values = (app.debug_values()).draw(frame, areas, whole_detail_area, overlay_active);
 
     let full_detail_document = DetailDocument::from_app(app);
     let mut animation_wrap_width = detail_area.width;
@@ -1581,12 +1587,6 @@ pub(super) fn render_frontend_with_pointer(
         editor_cursor,
         editor_scroll_reconciliation,
     };
-    let overlay_active = overlays.switch_modal.is_some()
-        || overlays.refresh_modal.is_some()
-        || overlays.source_modal.is_some()
-        || overlays.submit_modal.is_some()
-        || overlays.editor_target_modal.is_some()
-        || overlays.command_palette.is_some();
     if !overlay_active
         && !matches!(mouse_mode, MouseMode::Disabled)
         && let Some((column, row)) = detail_pointer

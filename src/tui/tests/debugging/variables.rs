@@ -22,14 +22,14 @@ fn ms(milliseconds: u64) -> Duration {
 impl Watch {
     /// `D #2` is debugged on a system that has variables, and its program stands for the first
     /// time. GDB tells them as soon as they are asked for.
-    fn with_variables(program: &Program) -> Self {
+    pub(super) fn with_variables(program: &Program) -> Self {
         let mut watch = Self::with_values();
         watch.stops(program);
         watch
     }
 
     /// The same before the first stop.
-    fn with_values() -> Self {
+    pub(super) fn with_values() -> Self {
         let mut watch = Self::new();
         watch.world.has_values.set(true);
         (watch.size.0, watch.size.1) = WIDE;
@@ -41,7 +41,7 @@ impl Watch {
         watch
     }
 
-    fn draw(&mut self) -> Vec<String> {
+    pub(super) fn draw(&mut self) -> Vec<String> {
         self.screen(self.size.0, self.size.1)
     }
 
@@ -78,17 +78,17 @@ impl Watch {
         }
     }
 
-    fn goes_on(&self) {
+    pub(super) fn goes_on(&self) {
         self.tell(ValuesStatus::Running, self.awaited(), false);
     }
 
     /// It stands, and the variables are on their way.
-    fn stops_without_values(&self) {
+    pub(super) fn stops_without_values(&self) {
         self.tell(ValuesStatus::Stopped(self.now), self.awaited(), false);
     }
 
     /// It stands there, and everything that is asked for is told at once.
-    fn stops(&mut self, program: &Program) {
+    pub(super) fn stops(&mut self, program: &Program) {
         self.answers(program);
         for _ in 0..3 {
             let view = self.view();
@@ -102,14 +102,14 @@ impl Watch {
     }
 
     /// GDB answers the newest view, and nothing is drawn yet.
-    fn answers(&self, program: &Program) {
+    pub(super) fn answers(&self, program: &Program) {
         let values = Arc::new(program.read(&self.view()));
         let status = ValuesStatus::Stopped(self.now);
         self.tell(status, Reading::Current(values), true);
     }
 
     /// The user did something, and what they see then was asked for but is not there yet.
-    fn unanswered(&self) {
+    pub(super) fn unanswered(&self) {
         let session = self.last();
         if let Some(snapshot) = &mut *session.values.borrow_mut() {
             snapshot.is_answered = false;
@@ -117,7 +117,7 @@ impl Watch {
     }
 
     /// What was asked for last.
-    fn view(&self) -> ValuesView {
+    pub(super) fn view(&self) -> ValuesView {
         self.last()
             .views
             .borrow()
@@ -127,18 +127,18 @@ impl Watch {
     }
 
     /// `code` is pressed while the program stands there.
-    fn press_at(&mut self, code: char, program: &Program) {
+    pub(super) fn press_at(&mut self, code: char, program: &Program) {
         self.press(char(code));
         self.stops(program);
     }
 
-    fn values_area(&self) -> Option<Rect> {
+    pub(super) fn values_area(&self) -> Option<Rect> {
         Some(self.app.debug_values().last_drawn()?.lines())
     }
 
     /// The lines of the variables as they are drawn, without the empty ones at the end.
     #[track_caller]
-    fn variables(&mut self) -> Vec<String> {
+    pub(super) fn variables(&mut self) -> Vec<String> {
         let screen = self.draw();
         let area = self.values_area().expect("the variables are drawn");
         let mut lines: Vec<_> = screen[usize::from(area.y)..usize::from(area.bottom())]
@@ -163,7 +163,7 @@ impl Watch {
 
     /// The array that has the mark, by its name.
     #[track_caller]
-    fn mark(&mut self) -> String {
+    pub(super) fn mark(&mut self) -> String {
         let marked = (self.variables().into_iter())
             .filter_map(|line| line.strip_prefix("▶ ").map(str::to_owned))
             .collect::<Vec<_>>();
@@ -173,7 +173,7 @@ impl Watch {
         line.split(' ').next().unwrap().to_owned()
     }
 
-    fn at(&self, x: u16, y: u16, kind: PointerKind) -> TerminalEvent {
+    pub(super) fn at(&self, x: u16, y: u16, kind: PointerKind) -> TerminalEvent {
         TerminalEvent::Pointer(pointer(kind, x, y))
     }
 }
@@ -1103,7 +1103,6 @@ fn a_click_on_an_array_selects_it() {
         (left, area.x + 3, area.y + 1),
         (left, area.x + 3, area.y + 4),
         (left, area.x + 3, area.bottom() - 1),
-        (left, area.x - 1, area.y + 5),
         (left, area.right(), area.y + 5),
         (
             PointerKind::Down(MouseButton::Right),
@@ -1114,6 +1113,10 @@ fn a_click_on_an_array_selects_it() {
         assert!(!watch.pointer(kind, x, y), "{x} {y}");
         assert_eq!(watch.mark(), "a");
     }
+    // The line beside them is held and changes its colour, and no array is selected.
+    assert!(watch.pointer(left, area.x - 1, area.y + 5));
+    assert_eq!(watch.mark(), "a");
+    watch.pointer(PointerKind::Up(MouseButton::Left), area.x - 1, area.y + 5);
     assert_eq!(watch.app.detail_revision(), revision);
 
     // The sections of the details can still be clicked, but not where the variables are.
