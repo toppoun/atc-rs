@@ -928,6 +928,74 @@ fn what_is_right_beside_a_bar_waits_for_a_second() {
     }
 }
 
+/// The same is true where something else than bars is side by side: the details and the variables, and a
+/// line without anything that moves to the side and an array. None of them comes to the mouse by
+/// itself, so the wheel does not stay with the first one because it turned beside it.
+#[test]
+fn what_is_right_beside_something_else_waits_for_a_second() {
+    use PointerKind::{ScrollDown, ScrollRight};
+    let arrays = ["b", "c", "d", "p", "q", "r", "s", "t"].map(|name| (name, cells(300, 100)));
+    let program = Program::main([("n", number(0))].into_iter().chain(arrays));
+    let start = |kind: PointerKind, from: &str, to: &str| {
+        let mut watch = Watch::with_variables(&program);
+        (watch.last()).write(crate::debugger::Stream::Stdout, "7\n".repeat(2000));
+        watch.waits(600, &program);
+        let area = watch.values_area().unwrap();
+        let entry = watch.entry("b");
+        let head = area.y + entry.head.unwrap() as u16;
+        let place = |name: &str| match name {
+            "the details" => (area.x - 2, head),
+            "the page" => (area.x + 1, head),
+            "b columns" if from == "the details" => (area.x + 1, head),
+            "b columns" => (area.x + entry.bar.start as u16 + 5, head),
+            _ => (area.x + entry.bar.start as u16 + 5, head - 1),
+        };
+        let (from, to) = (place(from), place(to));
+        watch.mouse(PointerKind::Move, from);
+        for _ in 0..2 {
+            watch.wheel(kind, from, &program);
+            watch.waits(60, &program);
+        }
+        watch.mouse(PointerKind::Move, to);
+        (watch, to)
+    };
+    for (kind, from, to) in [
+        (ScrollDown, "the details", "the page"),
+        (ScrollDown, "the page", "the details"),
+        (ScrollRight, "the line above b", "b columns"),
+        (ScrollRight, "b columns", "the line above b"),
+        (ScrollRight, "the details", "b columns"),
+    ] {
+        let turn = |watch: &mut Watch, at| {
+            let before = Places::of(watch);
+            watch.wheel(kind, at, &program);
+            before.moved_to(&Places::of(watch))
+        };
+        // The details and the line above do not move to the side.
+        let moved = |name: &str| match (kind, name) {
+            (ScrollRight, "the details" | "the line above b") => Vec::new(),
+            _ => vec![name.to_owned()],
+        };
+        // It turns again within the second.
+        for waits in [100, 300, 900] {
+            let context = format!("{kind:?}, {from} -> {to}, {waits} ms");
+            let (mut watch, at) = start(kind, from, to);
+            for waits in [waits, 300, 999] {
+                watch.waits(waits, &program);
+                assert_eq!(turn(&mut watch, at), moved(from), "{context}");
+            }
+            for _ in 0..2 {
+                watch.waits(1000, &program);
+                assert_eq!(turn(&mut watch, at), moved(to), "{context}");
+            }
+        }
+        // It does not.
+        let (mut watch, at) = start(kind, from, to);
+        watch.waits(940, &program);
+        assert_eq!(turn(&mut watch, at), moved(to), "{from} -> {to}");
+    }
+}
+
 /// Small slips along the bar of an array do not add up: a slip off its end is still a small one.
 #[test]
 fn a_hand_that_drifts_along_a_bar_keeps_the_array() {

@@ -1213,14 +1213,7 @@ impl DebugValues {
         let same = last.filter(|it| it.goes_on(is_sideways, at.cell, now));
         let (start, since) = match &same {
             None => (at.cell, now),
-            // Beside the bar of the array that it moves: a slip for a moment, or the user went away. Only
-            // while the page moves other bars come to the mouse by themselves.
-            Some(turn)
-                if turn.target.array().is_some()
-                    && self.target(is_sideways, at.cell, self.drawn.as_ref()) != turn.target =>
-            {
-                (turn.start, turn.since)
-            }
+            Some(turn) if self.is_beside(turn, at.cell) => (turn.start, turn.since),
             Some(turn) => turn.place(at.cell, now),
         };
         let target = match same.map(|turn| turn.target) {
@@ -1278,6 +1271,14 @@ impl DebugValues {
             is_past: false,
         });
         is_ours
+    }
+
+    /// Something else than what the wheel moves is at the mouse: it slipped there for a moment, or the
+    /// user went away. The bar of an array does not count while the page moves, as it comes to the mouse
+    /// by itself then. Nothing else does that.
+    fn is_beside(&self, turn: &Turn, at: (u16, u16)) -> bool {
+        let there = self.target(turn.is_sideways, at, self.drawn.as_ref());
+        there != turn.target && (turn.target != Target::Page || there == Target::Elsewhere)
     }
 
     /// The wheel stood still for so long that it is for what is at the mouse now, if that is not
