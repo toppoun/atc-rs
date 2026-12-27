@@ -10,6 +10,7 @@ use crate::tui::debug_hub::stand_in::{StandIn, StandInSession, task_id};
 use crate::tui::debug_keys::{DebugInput, HeldKeys};
 use crate::tui::message::TestEvent;
 
+mod bars;
 mod details;
 mod divider;
 mod footer;

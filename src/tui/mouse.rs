@@ -160,6 +160,48 @@ pub(super) fn normalize_absolute_pixels(
     ))
 }
 
+/// Where the mouse is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct PointerPlace {
+    pub(super) cell: (u16, u16),
+    /// The same in cells. Some terminals tell the part of the cell as well.
+    pub(super) x: f32,
+    pub(super) y: f32,
+    pub(super) is_fine: bool,
+}
+
+impl PointerPlace {
+    pub(super) fn of_cell(column: u16, row: u16) -> Self {
+        Self {
+            cell: (column, row),
+            x: column.into(),
+            y: row.into(),
+            is_fine: false,
+        }
+    }
+
+    pub(super) fn of_absolute_pixels(
+        metrics: TerminalPixelMetrics,
+        origin: PixelCoordinateOrigin,
+        raw_x: u32,
+        raw_y: u32,
+    ) -> Option<Self> {
+        let (x, y) = normalize_absolute_pixels(metrics, origin, raw_x, raw_y)?;
+        Some(Self {
+            cell: project_absolute_pixels_to_cells(metrics, origin, raw_x, raw_y)?,
+            x: x as f32 / metrics.cell_width_px as f32,
+            y: y as f32 / metrics.cell_height_px as f32,
+            is_fine: true,
+        })
+    }
+}
+
+/// Only this one is known to show the colour of an underline on Windows. Others drop the underline
+/// together with its colour.
+pub(super) fn shows_underline_colors(term_program: Option<&str>) -> bool {
+    term_program.is_some_and(|program| program.eq_ignore_ascii_case("vscode"))
+}
+
 pub(super) fn project_absolute_pixels_to_cells(
     metrics: TerminalPixelMetrics,
     origin: PixelCoordinateOrigin,
@@ -326,5 +368,33 @@ mod tests {
         retry.observe_resize_boundary();
         assert_eq!(retry, HighResRetry::None);
         assert!(!retry.take_after_redraw(false));
+    }
+
+    #[test]
+    fn a_place_is_finer_than_the_cell_in_which_it_is() {
+        let metrics = TerminalPixelMetrics::validated(100, 40, 1_000, 800, 10, 20).unwrap();
+        for (origin, one) in [
+            (PixelCoordinateOrigin::ZeroBased, 0),
+            (PixelCoordinateOrigin::OneBased, 1),
+        ] {
+            let place = |x: u32, y: u32| {
+                PointerPlace::of_absolute_pixels(metrics, origin, x + one, y + one)
+            };
+            let at = place(37, 115).unwrap();
+            assert_eq!((at.cell, at.x, at.y, at.is_fine), ((3, 5), 3.7, 5.75, true));
+            assert_eq!(place(0, 0).unwrap().cell, (0, 0));
+            assert_eq!(place(999, 799).unwrap().cell, (99, 39));
+            assert_eq!(place(1_000, 799), None);
+        }
+        let at = PointerPlace::of_cell(3, 5);
+        assert_eq!((at.cell, at.x, at.y, at.is_fine), ((3, 5), 3.0, 5.0, false));
+    }
+
+    #[test]
+    fn underlines_have_a_colour_only_where_that_is_known_to_work() {
+        assert!(shows_underline_colors(Some("vscode")));
+        for program in [None, Some(""), Some("WezTerm"), Some("Windows_Terminal")] {
+            assert!(!shows_underline_colors(program), "{program:?}");
+        }
     }
 }

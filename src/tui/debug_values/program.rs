@@ -49,6 +49,8 @@ pub(in crate::tui) struct Program {
     /// The function in which it stopped, and then `main`.
     pub(in crate::tui) functions: Vec<(&'static str, Vec<(&'static str, Whole)>)>,
     pub(in crate::tui) is_too_deep: bool,
+    /// Tells the `{ }` in which the variables are declared from another one.
+    pub(in crate::tui) block: &'static str,
 }
 
 pub(in crate::tui) fn number(value: impl ToString) -> Whole {
@@ -104,7 +106,7 @@ impl Program {
             };
             Variable {
                 key,
-                block: "0-10".into(),
+                block: self.block.into(),
                 name: name.into(),
                 value,
             }

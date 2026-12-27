@@ -20,7 +20,7 @@ const NARROW: (u16, u16) = (78, 30);
 
 const NOT_AVAILABLE: &str = "Variables are not available";
 
-fn ms(milliseconds: u64) -> Duration {
+pub(super) fn ms(milliseconds: u64) -> Duration {
     Duration::from_millis(milliseconds)
 }
 
@@ -143,7 +143,7 @@ impl Watch {
     }
 
     /// GDB answers the view with this number, which can be an earlier one, and the program is there.
-    fn answers_to(&self, view: u64, program: &Program) {
+    pub(super) fn answers_to(&self, view: u64, program: &Program) {
         let asked = self.last().views.borrow()[view as usize - 1].clone();
         let is_newest = view == self.last().views.borrow().len() as u64;
         let values = Reading::Current(Arc::new(program.read(&asked)));
@@ -228,6 +228,11 @@ impl Watch {
         let entry = drawn.entry(&variable(function, name));
         let entry = entry.unwrap_or_else(|| panic!("{name} is not on the screen"));
         [&entry.rows, &entry.columns].map(|part| part.shown.clone())
+    }
+
+    /// To a place where nothing lights up.
+    pub(super) fn mouse_leaves(&mut self) {
+        self.pointer(PointerKind::Move, 0, 0);
     }
 
     pub(super) fn at(&self, x: u16, y: u16, kind: PointerKind) -> TerminalEvent {
@@ -1189,7 +1194,8 @@ fn the_wheel_turns_the_side_on_which_it_is() {
     assert_eq!(watch.variables(), first);
     assert!(!watch.pointer(PointerKind::ScrollUp, values.x, values.y));
 
-    // On the details, and on the rows above them.
+    // On the details, and on the rows above them. As long as it turns it goes on with the variables.
+    watch.now += ms(250);
     for (x, y) in [
         (details.x + 3, values.y + 5),
         (details.x + 3, details.y + 1),
@@ -1201,6 +1207,7 @@ fn the_wheel_turns_the_side_on_which_it_is() {
     }
 
     // At the end the last line is the last one, and the place stays while there is less.
+    watch.now += ms(250);
     for _ in 0..100 {
         watch.pointer(PointerKind::ScrollDown, values.x, values.y);
         watch.draw();
@@ -1225,22 +1232,22 @@ fn a_click_on_an_array_selects_it() {
     let revision = watch.app.detail_revision();
     let left = PointerKind::Down(MouseButton::Left);
     // A value, and behind the last one.
-    for x in [area.x + 7, area.right() - 1] {
-        for (y, name) in [(5, "dp"), (3, "a"), (8, "dp"), (3, "a")] {
+    for x in [area.x + 7, area.right() - 4] {
+        for (y, name) in [(6, "dp"), (3, "a"), (8, "dp"), (3, "a")] {
             assert!(watch.pointer(left, x, area.y + y));
             assert_eq!(watch.mark(), name);
         }
     }
+    watch.mouse_leaves();
     let open = watch.variables();
     // Before a row, too.
     watch.pointer(left, area.x, area.y + 8);
     assert_eq!(watch.mark(), "dp");
     watch.pointer(left, area.x + 7, area.y + 3);
-    // Not an array, nothing, the edges, the empty line below the rows, and another button.
+    // Not an array, nothing, the edges, and another button.
     for (kind, x, y) in [
         (left, area.x + 3, area.y + 1),
         (left, area.x + 3, area.y + 4),
-        (left, area.x + 3, area.y + 11),
         (left, area.x + 3, area.bottom() - 1),
         (left, area.right(), area.y + 5),
         (
@@ -1249,7 +1256,10 @@ fn a_click_on_an_array_selects_it() {
             area.y + 5,
         ),
     ] {
+        // The mouse comes there first, and what is below it can light up.
+        watch.pointer(PointerKind::Move, x, y);
         assert!(!watch.pointer(kind, x, y), "{x} {y}");
+        watch.mouse_leaves();
         assert_eq!(watch.mark(), "a");
     }
     // The line beside them is held and changes its colour, and no array is selected.
@@ -1262,6 +1272,7 @@ fn a_click_on_an_array_selects_it() {
         // Only GDB can tell how long all of its rows are.
         let before = watch.variables();
         assert!(watch.pointer(left, x, area.y + 5));
+        watch.mouse_leaves();
         watch.unanswered();
         assert_eq!(watch.variables(), before);
         watch.stops(&program);
@@ -1274,6 +1285,7 @@ fn a_click_on_an_array_selects_it() {
             assert!(!watch.press(char(code)), "{code}");
         }
         watch.pointer(left, area.x + 1, area.y + 5);
+        watch.mouse_leaves();
         watch.stops(&program);
         assert_eq!(words(&watch.variables()[6]), words(&open[6]));
         assert_eq!(watch.variables().len(), open.len());
@@ -1292,6 +1304,7 @@ fn a_click_on_an_array_selects_it() {
         watch.stops(&program);
         assert_eq!(watch.variables()[3], "▶ a  200");
     }
+    watch.mouse_leaves();
     assert!(!watch.pointer(left, area.x + 4, area.y));
     assert_eq!(watch.app.detail_revision(), revision);
 
@@ -1513,13 +1526,15 @@ fn moment(n: u64, random: &mut Random) -> Program {
 /// Everything on the screen is of one moment, and every value is where the numbers beside it say.
 /// Returns that moment, if there is any.
 #[track_caller]
-fn assert_one_moment(watch: &mut Watch) -> Option<u64> {
+pub(super) fn assert_one_moment(watch: &mut Watch) -> Option<u64> {
     let lines = watch.variables();
     let context = lines.join("\n");
     let drawn = watch.app.debug_values().last_drawn()?.clone();
     let mut moments = Vec::new();
     for line in &lines {
         if let Some(n) = line.strip_prefix("  n = ") {
+            // The bar of an array that is held is as long as the screen is high.
+            let n = n.split(' ').next().unwrap();
             moments.push(n.parse::<u64>().unwrap());
         }
     }
@@ -1534,8 +1549,9 @@ fn assert_one_moment(watch: &mut Watch) -> Option<u64> {
         }
     };
     for name in ["a", "b", "c", "d", "e", "g"] {
-        let function = if name == "g" { "solve" } else { "main" };
-        let Some(entry) = drawn.entry(&variable(function, name)) else {
+        let functions = ["main", "solve", "other"];
+        let mut entries = functions.iter().map(|it| drawn.entry(&variable(it, name)));
+        let Some(entry) = entries.find_map(|entry| entry) else {
             continue;
         };
         if entry.is_folded || entry.lines.is_empty() {
@@ -1557,14 +1573,21 @@ fn assert_one_moment(watch: &mut Watch) -> Option<u64> {
             assert!(range.starts_with(&rows.range(false)), "{context}");
         }
         if let Some((_, range)) = head.and_then(|head| head.split_once("cols ")) {
+            let range = range.trim_end_matches([' ', '│', '┃']);
             assert_eq!(range, columns.range(false), "{context}");
         }
         let first = entry.lines.start + usize::from(entry.head.is_some());
         for (at, line) in (first..entry.lines.end).enumerate() {
             let line = lines.get(line).map_or("", String::as_str);
-            let (index, cells) = line.split_at(line.find(['│', '↑', '↓', '↕']).unwrap());
+            let edge = line.find(['│', '↑', '↓', '↕']);
+            let edge = edge.unwrap_or_else(|| panic!("{line:?} of {entry:?}:\n{context}"));
+            let (index, cells) = line.split_at(edge);
             let row = rows.shown.start + at as u64;
-            assert_eq!(index.trim().parse(), Ok(row), "{context}");
+            assert_eq!(
+                index.trim().parse(),
+                Ok(row),
+                "{line:?} of {entry:?}:\n{context}"
+            );
             check(cells, row * 100 + columns.shown.start, name);
         }
     }
@@ -1576,13 +1599,13 @@ fn assert_one_moment(watch: &mut Watch) -> Option<u64> {
     moment
 }
 
-/// The user moves and folds things while the program stands, goes on, and changes its values, and
-/// answers come early, late, or never, also those to earlier questions. No screen has anything of two
+/// The user moves and folds things, and makes them higher and lower, while the program stands, goes
+/// on, and changes its values, and answers come early, late, or never, also those to earlier questions. No screen has anything of two
 /// moments, nothing goes back to an earlier one, and what was there before the program went on is
 /// gone after 0.2 seconds. In the end there is what the user wants to see.
 #[test]
 fn late_answers_mix_nothing_and_bring_nothing_back() {
-    for seed in 0..15 {
+    for seed in 0..25 {
         let mut random = Random(seed);
         let mut n = 1;
         let mut program = moment(n, &mut random);
@@ -1593,7 +1616,11 @@ fn late_answers_mix_nothing_and_bring_nothing_back() {
         for step in 0..50 {
             watch.now += ms([0, 1, 5, 30, 90][random.below(5) as usize]);
             let area = watch.values_area().unwrap();
-            match random.below(12) {
+            let anywhere = |random: &mut Random| {
+                let x = area.x + random.below(u64::from(area.width) + 1) as u16;
+                (x, area.y + random.below(area.height.into()) as u16)
+            };
+            match random.below(16) {
                 0 | 1 => {
                     let key = [']', '['][random.below(2) as usize];
                     watch.input([char(key)]);
@@ -1613,6 +1640,22 @@ fn late_answers_mix_nothing_and_bring_nothing_back() {
                     let line = random.below(area.height.into()) as u16;
                     let left = PointerKind::Down(MouseButton::Left);
                     watch.pointer(left, area.x + 2, area.y + line);
+                }
+                // Whatever is there: a bar, an edge, a button, or nothing.
+                12 | 13 => {
+                    let (x, y) = anywhere(&mut random);
+                    watch.pointer(PointerKind::Down(MouseButton::Left), x, y);
+                }
+                14 => {
+                    for _ in 0..random.below(5) {
+                        let (x, y) = anywhere(&mut random);
+                        let event = watch.at(x, y, PointerKind::Drag(MouseButton::Left));
+                        watch.handle([event], random.is_one_of(2));
+                    }
+                }
+                15 => {
+                    let (x, y) = anywhere(&mut random);
+                    watch.pointer(PointerKind::Up(MouseButton::Left), x, y);
                 }
                 // The user changes a variable in VS Code.
                 8 => {
@@ -1654,6 +1697,7 @@ fn late_answers_mix_nothing_and_bring_nothing_back() {
                 look(&mut watch);
             }
         }
+        watch.mouse_leaves();
         watch.stops(&program);
         watch.now += ms(1000);
         assert_eq!(assert_one_moment(&mut watch), Some(n), "seed {seed}");
@@ -1691,6 +1735,7 @@ fn an_answer_for_a_place_that_was_left_changes_nothing() {
                 go(&mut watch);
             } else {
                 name_of_dp(&mut watch);
+                watch.mouse_leaves();
             }
             watch.unanswered();
             watch.now += ms(5);

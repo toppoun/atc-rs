@@ -1,6 +1,9 @@
-use super::super::page::ArrayState;
+use super::super::page::{ArrayState, Column};
 use super::super::program::{Program, Whole, key, row, table};
 use super::*;
+
+/// Nothing moves.
+static STEADY: Steady = Steady::new();
 
 fn grid(rows: u64, columns: u64) -> Whole {
     table((0..rows).map(|row| vec![row; columns as usize]))
@@ -16,6 +19,7 @@ fn wanted<'a>(values: Option<&'a Values>, state: &'a State, room: Room) -> Wante
         values,
         state,
         room,
+        steady: &STEADY,
         size: ViewSize::of_area(room.width as u16),
     }
 }
@@ -24,8 +28,8 @@ fn wanted<'a>(values: Option<&'a Values>, state: &'a State, room: Room) -> Wante
 /// and the margins of all of these questions. Nothing else is asked for while nobody does anything.
 fn scrolled(program: &Program, room: Room, lines: usize) -> (usize, Vec<usize>) {
     let mut state = State::default();
-    let mut values = program.read(&Asked::new(wanted(None, &state, room)).view);
-    let mut asked = Asked::new(wanted(Some(&values), &state, room));
+    let mut values = program.read(&Asked::new(wanted(None, &state, room), None).view);
+    let mut asked = Asked::new(wanted(Some(&values), &state, room), None);
     values = program.read(&asked.view);
     let mut margins = vec![asked.margin];
     let max = Plan::new(&values, &state, room).max_scroll();
@@ -33,7 +37,7 @@ fn scrolled(program: &Program, room: Room, lines: usize) -> (usize, Vec<usize>) 
         let plan = Plan::new(&values, &state, room);
         state.scroll_to(&plan, line);
         if !asked.is_enough(wanted(Some(&values), &state, room)) {
-            asked = Asked::new(wanted(Some(&values), &state, room));
+            asked = Asked::new(wanted(Some(&values), &state, room), None);
             margins.push(asked.margin);
             // With the old values as with the new ones.
             assert!(asked.is_enough(wanted(Some(&values), &state, room)));
@@ -42,9 +46,9 @@ fn scrolled(program: &Program, room: Room, lines: usize) -> (usize, Vec<usize>) 
         for _ in 0..3 {
             let now = wanted(Some(&values), &state, room);
             assert!(asked.is_enough(now), "line {line} of {room:?}");
-            assert_eq!(Asked::new(now).view, Asked::new(now).view);
+            assert_eq!(Asked::new(now, None).view, Asked::new(now, None).view);
         }
-        assert!(super::super::layout::covers(&values, &state, room));
+        assert!(super::super::layout::covers(&values, &state, room, &STEADY));
     }
     (max, margins)
 }
@@ -100,14 +104,14 @@ fn a_length_that_changes_asks_for_nothing() {
         for name in ["a", "dp", "G"] {
             let array = ArrayState {
                 row: place,
-                column,
+                column: Column::From(column),
                 ..ArrayState::default()
             };
             state.set_array(&key("main", name), array);
         }
         let program = of(100, 100, 200);
-        let values = program.read(&Asked::new(wanted(None, &state, room)).view);
-        let mut asked = Asked::new(wanted(Some(&values), &state, room));
+        let values = program.read(&Asked::new(wanted(None, &state, room), None).view);
+        let mut asked = Asked::new(wanted(Some(&values), &state, room), None);
         let mut asks = 0;
         for (rows, columns, length) in [
             (100, 100, 200),
@@ -123,11 +127,11 @@ fn a_length_that_changes_asks_for_nothing() {
             let program = of(rows, columns, length);
             for _ in 0..2 {
                 let values = program.read(&asked.view);
-                let covers = super::super::layout::covers(&values, &state, room);
+                let covers = super::super::layout::covers(&values, &state, room, &STEADY);
                 assert!(covers, "{rows} × {columns}, {length} at {place}");
                 let now = wanted(Some(&values), &state, room);
                 if !asked.is_enough(now) {
-                    asked = Asked::new(now);
+                    asked = Asked::new(now, None);
                     asks += 1;
                 }
             }
@@ -149,7 +153,7 @@ fn the_screen_comes_before_what_is_near_it() {
     let plan = Plan::new(&values, &state, room);
     state.scroll_to(&plan, plan.blocks[5].start);
     let order = |state: &State| {
-        let asked = Asked::new(wanted(Some(&values), state, room));
+        let asked = Asked::new(wanted(Some(&values), state, room), None);
         let names = |keys: &[VariableKey]| {
             let name = |it: &VariableKey| NAMES.iter().position(|name| key("main", name) == *it);
             keys.iter().map(name).collect::<Option<Vec<_>>>().unwrap()
@@ -167,11 +171,11 @@ fn the_screen_comes_before_what_is_near_it() {
     // What was moved and is not there is asked for as well, for when its function is there again.
     let array = ArrayState {
         row: 40,
-        column: 3,
+        column: Column::From(3),
         ..ArrayState::default()
     };
     state.set_array(&key("solve", "a"), array);
-    let asked = Asked::new(wanted(Some(&values), &state, room));
+    let asked = Asked::new(wanted(Some(&values), &state, room), None);
     let part = asked.view.parts[&key("solve", "a")];
     assert_eq!((part.row, part.rows, part.column), (40, 5, 3));
     let folded = ArrayState {
@@ -179,7 +183,7 @@ fn the_screen_comes_before_what_is_near_it() {
         ..array
     };
     state.set_array(&key("solve", "a"), folded);
-    let asked = Asked::new(wanted(Some(&values), &state, room));
+    let asked = Asked::new(wanted(Some(&values), &state, room), None);
     assert!(!asked.view.parts.contains_key(&key("solve", "a")));
     assert_eq!(asked.view.folded, [key("solve", "a")].into());
 }

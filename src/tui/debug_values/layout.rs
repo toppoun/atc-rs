@@ -26,7 +26,11 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
-use super::page::{Block, BlockKey, Content, GAP, INDENT, Plan, Room, State, UNSUPPORTED};
+use super::page::{
+    Block, BlockKey, Column, Content, GAP, Height, INDENT, Plan, Room, Screen, Start, State,
+    UNSUPPORTED,
+};
+use super::steady::{Steady, Widths};
 use crate::debugger::{
     Function, HIDDEN, Kind, Rows, Shown, Values, Variable, VariableKey, ViewSize,
 };
@@ -34,8 +38,19 @@ use crate::tui::view::{clip_text_with_ellipsis, fit_styled_row};
 
 /// Before the name of what is folded.
 pub(super) const FOLDED: &str = "▶ ";
-/// Always free at the right of the arrays, so that a scrollbar there moves nothing.
-const RIGHT: usize = 2;
+/// Before the name of an array that is open, while the mouse is there.
+const OPEN: &str = "▼ ";
+/// Always free at the right of the arrays, for the scrollbar of their rows and a gap before that of
+/// the page. So the bars move nothing.
+pub(super) const RIGHT: usize = 2;
+/// Behind the name of a table: the two buttons with room to hit them. It is there also without them,
+/// so that the bar does not move.
+const BUTTONS: usize = 7;
+/// How far behind the name they are.
+const EXPAND: usize = 2;
+const RESET: usize = 5;
+/// The least room for the bar beside the name if the range is there, too.
+const LEAST_BAR: usize = 10;
 /// What stands for the elements that are not shown.
 const MORE: &str = "…";
 const RANGE_GAP: &str = "   ";
@@ -50,10 +65,21 @@ pub(super) struct Input<'a> {
     pub(super) values: &'a Values,
     pub(super) state: &'a State,
     pub(super) room: Room,
+    /// How wide the columns are at least.
+    pub(super) steady: &'a Steady,
     /// What is not there says so. Otherwise its place is empty: it comes in a moment.
     pub(super) is_late: bool,
+    /// What the mouse is at, or holds.
+    pub(super) active: Option<Active<'a>>,
     /// An array with one dimension that tells for a moment what is shown of it.
     pub(super) told: Option<&'a VariableKey>,
+}
+
+/// Something with a name that stands out.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Active<'a> {
+    pub(super) block: &'a BlockKey,
+    pub(super) is_held: bool,
 }
 
 /// What is on the screen.
@@ -73,14 +99,41 @@ pub(in crate::tui) struct Entry {
     /// The line with its name, and all of its lines without the empty one behind them, on the screen.
     pub(in crate::tui) head: Option<usize>,
     pub(in crate::tui) lines: Range<usize>,
-    /// The columns before this one are its name.
+    /// The columns before this one are its name, with what stands around it if it is folded.
     pub(in crate::tui) name_end: usize,
     pub(in crate::tui) is_array: bool,
     pub(in crate::tui) is_folded: bool,
     /// Without any for an array with one dimension, and for one that was not read.
     pub(in crate::tui) rows: Part,
+    /// There are others that were not counted.
+    pub(in crate::tui) has_more: bool,
     /// The elements of a row, or its characters. A row can end before others.
     pub(in crate::tui) columns: Part,
+    /// Where it is moved to the side: the values of an array with one dimension, or what is beside
+    /// the name of another one. Without any if nothing is there.
+    pub(in crate::tui) bar: Range<usize>,
+    /// The range of the rows and columns has a place of its own behind the bar.
+    pub(in crate::tui) has_range: bool,
+    /// Those of the lines that have a row each.
+    pub(in crate::tui) rail: Range<usize>,
+    /// The empty line below the rows, if the mouse can move it, and how many rows are on the page.
+    pub(in crate::tui) edge: Option<usize>,
+    pub(in crate::tui) height: u64,
+    /// The buttons for all rows, and for as many as in the beginning.
+    pub(in crate::tui) expand: Option<usize>,
+    pub(in crate::tui) reset: Option<usize>,
+    pub(in crate::tui) widths: Widths,
+}
+
+impl Entry {
+    /// An open array with elements, which can be moved.
+    pub(super) fn is_open(&self) -> bool {
+        self.is_array && !self.is_folded && (self.columns.total > 0 || self.is_table())
+    }
+
+    pub(super) fn is_table(&self) -> bool {
+        self.rows.total > 0
+    }
 }
 
 /// Which elements of an array are visible, in one direction.
@@ -91,7 +144,11 @@ pub(in crate::tui) struct Part {
 }
 
 impl Part {
-    fn is_whole(&self) -> bool {
+    pub(super) fn count(&self) -> u64 {
+        self.shown.end - self.shown.start
+    }
+
+    pub(super) fn is_whole(&self) -> bool {
         self.shown.end - self.shown.start >= self.total
     }
 
@@ -103,21 +160,29 @@ impl Part {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often the lines were made.
+    pub(in crate::tui) static PAGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The lines on the screen, from the first one on.
 pub(super) fn page(input: Input<'_>) -> Page {
+    #[cfg(test)]
+    PAGES.set(PAGES.get() + 1);
     let plan = Plan::new(input.values, input.state, input.room);
-    let scroll = input.state.scroll(&plan);
+    let screen = plan.screen(input.state);
+    let scroll = screen.lines.start;
     let mut page = Page {
         lines: vec![Line::default(); input.room.height.min(plan.lines.saturating_sub(scroll))],
         entries: Vec::new(),
         scroll,
         total: plan.lines,
     };
-    let screen = scroll..scroll + input.room.height;
-    for block in plan.blocks.iter().filter(|block| block.is_in(&screen)) {
+    for block in plan.blocks.iter().filter(|block| screen.has(block)) {
         Drawing {
             input,
-            screen: screen.clone(),
+            screen: &screen,
             block,
             page: &mut page,
         }
@@ -127,22 +192,21 @@ pub(super) fn page(input: Input<'_>) -> Page {
 }
 
 /// Whether everything that would be on the screen was read.
-pub(super) fn covers(values: &Values, state: &State, room: Room) -> bool {
+pub(super) fn covers(values: &Values, state: &State, room: Room, steady: &Steady) -> bool {
     if room.width == 0 {
         return true;
     }
     let plan = Plan::new(values, state, room);
-    let scroll = state.scroll(&plan);
-    let screen = scroll..scroll + room.height;
+    let screen = plan.screen(state);
     (plan.blocks.iter())
-        .filter(|block| block.is_in(&screen))
+        .filter(|block| screen.has(block))
         .all(|block| match &block.content {
             Content::Title(function) => block.is_folded || function.folded.is_none(),
             Content::Variable(variable) if block.is_folded => {
                 !matches!(size(&variable.value), Some(Size::Rough(_)))
             }
             Content::Variable(variable) => {
-                measure(block, variable, state, room, &screen).is_none_or(|it| it.is_there)
+                measure(block, variable, state, room, &screen, steady).is_none_or(|it| it.is_there)
             }
             Content::TooDeep | Content::Short(..) | Content::Unsupported(..) => true,
         })
@@ -166,15 +230,23 @@ pub(super) struct Measured {
     pub(super) has_columns: bool,
 }
 
-/// `None` for what is no array, or was not read as one. `screen` are lines of the page.
+/// `None` for what is no array, or was not read as one.
 pub(super) fn measure(
     block: &Block<'_>,
     variable: &Variable,
     state: &State,
     room: Room,
-    screen: &Range<usize>,
+    screen: &Screen,
+    steady: &Steady,
 ) -> Option<Measured> {
-    let wanted = state.array(&variable.key).column;
+    let start = |length: u64| state.array(&variable.key).start(length, room.width);
+    let table = Table {
+        block,
+        room,
+        seen: screen.rows(block),
+        least: steady.widths(&variable.key),
+        is_held: steady.held.as_ref() == Some(&variable.key),
+    };
     match &variable.value {
         Shown::Row {
             length,
@@ -190,8 +262,8 @@ pub(super) fn measure(
                 form: Form::ROW,
             };
             let used = INDENT + name_of(variable, room.width).width() + 3;
-            let (columns, has_columns) =
-                strip.shown(wanted, room.width.saturating_sub(used + RIGHT));
+            let room = room.width.saturating_sub(used + RIGHT);
+            let (columns, has_columns) = strip.shown(start(*length), room);
             Some(Measured {
                 seen: 0..0,
                 deciding: 0..0,
@@ -203,22 +275,12 @@ pub(super) fn measure(
                 has_columns,
             })
         }
-        Shown::Table { kind, array } if array.total > 0 => Some(measure_rows(
-            block,
-            array,
-            Form::of(*kind),
-            wanted,
-            room,
-            screen,
-        )),
-        Shown::Board(array) if array.total > 0 => Some(measure_rows(
-            block,
-            array,
-            Form::BOARD,
-            wanted,
-            room,
-            screen,
-        )),
+        Shown::Table { kind, array } if array.total > 0 => {
+            Some(table.measure(array, Form::of(*kind), start(array.longest)))
+        }
+        Shown::Board(array) if array.total > 0 => {
+            Some(table.measure(array, Form::BOARD, start(array.longest)))
+        }
         // It was folded when it was read.
         Shown::Folded(_) => Some(Measured {
             seen: 0..0,
@@ -234,70 +296,109 @@ pub(super) fn measure(
     }
 }
 
-fn measure_rows<T: Cells>(
-    block: &Block<'_>,
-    array: &Rows<T>,
-    form: Form,
-    wanted: u64,
+/// The rows of an array on the screen.
+struct Table<'a> {
+    block: &'a Block<'a>,
     room: Room,
-    screen: &Range<usize>,
-) -> Measured {
-    let seen = block.rows_in(screen);
-    // Rows that come and go at the edge of the screen move nothing to the side: as long as all rows
-    // of the array fit on the screen, all of them count.
-    let count = (block.rows.end - block.rows.start) as usize;
-    let deciding = if count <= room.height {
-        block.rows.clone()
-    } else {
-        seen.clone()
-    };
-    let read = array.first..array.first + array.rows.len() as u64;
-    let has_rows = deciding.is_empty() || read.start <= deciding.start && deciding.end <= read.end;
-    let known = deciding.start.max(read.start)..deciding.end.min(read.end);
-    let rows = if known.is_empty() {
-        &array.rows[..0]
-    } else {
-        &array.rows[(known.start - read.start) as usize..(known.end - read.start) as usize]
-    };
+    seen: Range<u64>,
+    /// How wide the columns are at least.
+    least: Option<&'a Widths>,
+    /// The mouse moves its lower edge.
+    is_held: bool,
+}
 
-    let mut widths = vec![1; array.columns as usize];
-    let depth = array.rows[0].indices.len();
-    let mut indices = vec![1; depth];
-    if depth == 1 {
-        // Wide enough for every row, so that nothing moves when others come.
-        indices[0] = digits(array.total - 1);
-    }
-    for row in rows {
-        for (width, index) in indices.iter_mut().zip(&row.indices) {
-            *width = digits(*index).max(*width);
+impl Table<'_> {
+    fn measure<T: Cells>(self, array: &Rows<T>, form: Form, start: Start) -> Measured {
+        let Self {
+            block, room, seen, ..
+        } = self;
+        // Rows that come and go at the edge of the screen move nothing to the side: as long as all
+        // rows of the array fit on the screen, all of them count.
+        let count = (block.rows.end - block.rows.start) as usize;
+        let deciding = if count <= room.height {
+            block.rows.clone()
+        } else {
+            seen.clone()
+        };
+        let read = array.first..array.first + array.rows.len() as u64;
+        let has_rows =
+            deciding.is_empty() || read.start <= deciding.start && deciding.end <= read.end;
+        // While the lower edge moves, all rows that can come to the screen by that count, as far as
+        // they are there.
+        let end = if self.is_held {
+            deciding.end.max(seen.start + room.height as u64)
+        } else {
+            deciding.end
+        };
+        let known = deciding.start.max(read.start)..end.min(read.end);
+        let rows = if known.is_empty() {
+            &array.rows[..0]
+        } else {
+            &array.rows[(known.start - read.start) as usize..(known.end - read.start) as usize]
+        };
+
+        let mut widths = vec![1; array.columns as usize];
+        let depth = array.rows[0].indices.len();
+        let mut indices = vec![1; depth];
+        if depth == 1 {
+            // Wide enough for every row, so that nothing moves when others come.
+            indices[0] = digits(array.total - 1);
         }
-        if let Some(content) = &row.content {
-            content.cells.widen(&mut widths);
+        for row in rows {
+            for (width, index) in indices.iter_mut().zip(&row.indices) {
+                *width = digits(*index).max(*width);
+            }
+            if let Some(content) = &row.content {
+                content.cells.widen(&mut widths);
+            }
         }
-    }
-    let strip = Strip {
-        first: array.column,
-        length: array.longest,
-        widths: &widths,
-        form,
-    };
-    let gutter = gutter(&indices);
-    let (columns, has_columns) = strip.shown(wanted, room.width.saturating_sub(gutter + RIGHT));
-    Measured {
-        seen,
-        deciding,
-        columns,
-        first: array.column,
-        widths,
-        indices,
-        is_there: has_rows && has_columns,
-        has_columns,
+        if let Some(least) = self.least {
+            for (width, least) in indices.iter_mut().zip(&least.indices) {
+                *width = (*least).max(*width);
+            }
+            let read = array.column..array.column + array.columns;
+            for (column, least) in least.columns.range(read) {
+                let width = &mut widths[(column - array.column) as usize];
+                *width = (*least).max(*width);
+            }
+        }
+        let strip = Strip {
+            first: array.column,
+            length: array.longest,
+            widths: &widths,
+            form,
+        };
+        let gutter = gutter(&indices);
+        let (columns, has_columns) = strip.shown(start, room.width.saturating_sub(gutter + RIGHT));
+        Measured {
+            seen,
+            deciding,
+            columns,
+            first: array.column,
+            widths,
+            indices,
+            is_there: has_rows && has_columns,
+            has_columns,
+        }
     }
 }
 
 /// How wide everything before the first element of a row is.
 fn gutter(indices: &[usize]) -> usize {
     INDENT + indices.iter().sum::<usize>() + indices.len() - 1 + 3
+}
+
+/// `rows 3–7 / 1000   cols 0–9 / 1000`, without what is visible as a whole. `more` tells that not all
+/// rows were counted.
+pub(super) fn range(rows: &Part, columns: &Part, more: bool) -> String {
+    let mut ranges = Vec::new();
+    if !rows.shown.is_empty() && (more || !rows.is_whole()) {
+        ranges.push(format!("rows {}", rows.range(more)));
+    }
+    if !columns.is_whole() && !columns.shown.is_empty() {
+        ranges.push(format!("cols {}", columns.range(false)));
+    }
+    ranges.join(RANGE_GAP)
 }
 
 /// The name of a variable that has a line of its own.
@@ -352,8 +453,7 @@ fn size(value: &Shown) -> Option<Size> {
 /// One block that is on the screen.
 struct Drawing<'a, 'p> {
     input: Input<'a>,
-    /// The lines of the page that are on the screen.
-    screen: Range<usize>,
+    screen: &'a Screen,
     block: &'a Block<'a>,
     page: &'p mut Page,
 }
@@ -361,13 +461,19 @@ struct Drawing<'a, 'p> {
 impl<'a> Drawing<'a, '_> {
     /// `line` is counted from the first one of the block. A line never is wider than the room.
     fn put(&mut self, line: usize, spans: Vec<Span<'static>>) {
-        let line = self.block.start + line;
-        if !self.screen.contains(&line) {
+        let first = self.screen.lines.start;
+        // The name of an array is on the first line of the screen while its rows are there.
+        let line = if line == 0 && self.screen.is_stuck(self.block) {
+            first
+        } else {
+            self.block.start + line
+        };
+        if !self.screen.lines.contains(&line) {
             return;
         }
         let width = self.input.room.width;
         let spans = Line::from(spans);
-        self.page.lines[line - self.screen.start] = if spans.width() > width {
+        self.page.lines[line - first] = if spans.width() > width {
             fit_styled_row(spans.spans, width)
         } else {
             spans
@@ -411,23 +517,45 @@ impl<'a> Drawing<'a, '_> {
         }
     }
 
-    fn entry(&mut self, name_end: usize, rows: Part, columns: Part) {
+    fn entry(&mut self, name_end: usize) {
         let Self { block, screen, .. } = &*self;
-        let on = |line: usize| line.clamp(screen.start, screen.end) - screen.start;
+        let lines = &screen.lines;
+        let on = |line: usize| line.clamp(lines.start, lines.end) - lines.start;
+        let is_visible = lines.contains(&block.start) || screen.is_stuck(block);
         self.page.entries.push(Entry {
             block: block.key(),
-            head: screen.contains(&block.start).then(|| on(block.start)),
+            head: is_visible.then(|| on(block.start)),
             lines: on(block.start)..on(block.end() - usize::from(!block.rows.is_empty())),
             name_end,
             is_array: block.array().is_some(),
             is_folded: block.is_folded,
-            rows,
-            columns,
+            rows: Part::default(),
+            has_more: false,
+            columns: Part::default(),
+            bar: 0..0,
+            has_range: false,
+            rail: 0..0,
+            edge: None,
+            height: 0,
+            expand: None,
+            reset: None,
+            widths: Widths::default(),
         });
     }
 
+    /// The mouse is at this, or holds it.
+    fn active(&self) -> Option<Active<'a>> {
+        let active = self.input.active;
+        active.filter(|active| *active.block == self.block.key())
+    }
+
     fn title(&mut self, function: &Function) {
-        let mut spans = vec![Span::raw(title(function))];
+        let style = if self.active().is_some() {
+            SELECTED
+        } else {
+            Style::new()
+        };
+        let mut spans = vec![Span::styled(title(function), style)];
         if self.block.is_folded {
             let count = function.folded.unwrap_or(function.variables.len() as u64);
             let noun = if count == 1 { "variable" } else { "variables" };
@@ -438,13 +566,18 @@ impl<'a> Drawing<'a, '_> {
         }
         let name_end = spans.iter().map(Span::width).sum();
         self.put(0, spans);
-        self.entry(name_end, Part::default(), Part::default());
+        self.entry(name_end);
     }
 
     /// A variable with lines of its own.
     fn variable(&mut self, variable: &Variable) {
         let is_selected = self.input.state.selected.as_ref() == Some(&variable.key);
-        let style = if is_selected { SELECTED } else { Style::new() };
+        let active = self.active().filter(|_| self.block.array().is_some());
+        let style = if is_selected || active.is_some() {
+            SELECTED
+        } else {
+            Style::new()
+        };
         let name = name_of(variable, self.input.room.width);
         let mut head = vec![Span::raw(indent()), Span::styled(name, style)];
         let mut name_end = head.iter().map(Span::width).sum();
@@ -457,12 +590,20 @@ impl<'a> Drawing<'a, '_> {
             head.push(Span::styled(size, GRAY));
             name_end = head.iter().map(Span::width).sum();
             self.put(0, head);
-            self.entry(name_end, Part::default(), Part::default());
+            self.entry(name_end);
             return;
         }
-        let Input { state, room, .. } = self.input;
-        let measured = measure(self.block, variable, state, room, &self.screen);
-        let (mut rows, mut columns) = Default::default();
+        if active.is_some() {
+            head[0] = Span::styled(OPEN, GRAY);
+        }
+        let Input {
+            state,
+            room,
+            steady,
+            ..
+        } = self.input;
+        let measured = measure(self.block, variable, state, room, self.screen, steady);
+        self.entry(name_end);
         match (&variable.value, measured) {
             (Shown::One { text, .. }, _) => {
                 head.push(Span::raw(format!(" = {text}")));
@@ -470,15 +611,12 @@ impl<'a> Drawing<'a, '_> {
             }
             (Shown::Row { cells, .. }, Some(measured)) => {
                 self.row(head, variable, cells, &measured);
-                columns = measured.columns;
             }
             (Shown::Table { kind, array }, Some(measured)) => {
-                rows = self.table(head, is_selected, array, Form::of(*kind), &measured);
-                columns = measured.columns;
+                self.table(head, is_selected, array, Form::of(*kind), &measured);
             }
             (Shown::Board(array), Some(measured)) => {
-                rows = self.table(head, is_selected, array, Form::BOARD, &measured);
-                columns = measured.columns;
+                self.table(head, is_selected, array, Form::BOARD, &measured);
             }
             (Shown::Table { .. } | Shown::Board(_), None) => {
                 head.push(Span::raw(" = {}"));
@@ -493,7 +631,12 @@ impl<'a> Drawing<'a, '_> {
                 self.put(0, head);
             }
         }
-        self.entry(name_end, rows, columns);
+    }
+
+    /// The one of the array that is drawn now.
+    fn last(&mut self) -> &mut Entry {
+        let last = self.page.entries.len() - 1;
+        &mut self.page.entries[last]
     }
 
     /// `a = {…, 37, 38, …}`
@@ -506,6 +649,10 @@ impl<'a> Drawing<'a, '_> {
     ) {
         let columns = &measured.columns;
         head.push(Span::raw(" = "));
+        let edge = self.input.room.width.saturating_sub(RIGHT);
+        let entry = self.last();
+        entry.columns = columns.clone();
+        entry.bar = (entry.name_end + 3).min(edge)..edge;
         if columns.shown.is_empty() && columns.total > 0 {
             if self.input.is_late {
                 head.push(Span::styled(LOADING, GRAY));
@@ -524,18 +671,21 @@ impl<'a> Drawing<'a, '_> {
             head.push(Span::styled(MORE, GRAY));
         }
         head.push(Span::raw("}"));
-        if self.input.told == Some(&variable.key) && !columns.is_whole() {
-            // Over the last elements for that moment, so that none of them moves.
+        let active = self.active();
+        let is_told = self.input.told == Some(&variable.key);
+        if (is_told || active.is_some()) && !columns.is_whole() {
+            // Over the last elements for that time, so that none of them moves.
             let range = format!("  {}", columns.range(false));
-            let room = self.input.room.width.saturating_sub(RIGHT + range.width());
-            let line = fit_styled_row(head, room);
+            let line = fit_styled_row(head, edge.saturating_sub(range.width()));
             head = line.spans;
-            head.push(Span::styled(range, SELECTED));
+            let is_held = active.is_some_and(|active| active.is_held);
+            let style = if is_told || is_held { SELECTED } else { GRAY };
+            head.push(Span::styled(range, style));
         }
         self.put(0, head);
     }
 
-    /// The name, and one line for each row below it. Returns the rows that are visible.
+    /// The name, and one line for each row below it.
     fn table<T: Cells>(
         &mut self,
         head: Vec<Span<'static>>,
@@ -543,22 +693,23 @@ impl<'a> Drawing<'a, '_> {
         array: &Rows<T>,
         form: Form,
         measured: &Measured,
-    ) -> Part {
+    ) {
         let Measured { seen, columns, .. } = measured;
         let rows = Part {
             shown: seen.clone(),
             total: array.total,
         };
-        let mut ranges = Vec::new();
-        if is_selected {
-            if !seen.is_empty() && (!rows.is_whole() || !array.is_whole) {
-                ranges.push(format!("rows {}", rows.range(!array.is_whole)));
-            }
-            if !columns.is_whole() && !columns.shown.is_empty() {
-                ranges.push(format!("cols {}", columns.range(false)));
-            }
-        }
-        self.put_with_range(head, ranges.join(RANGE_GAP));
+        self.places(array, measured, &rows);
+        // While the bar needs that place, the range is over it only as long as the mouse holds it.
+        let (is_active, has_range) = (self.active().is_some(), self.last().has_range);
+        let is_stuck = self.screen.is_stuck(self.block);
+        let tells = is_selected || is_stuck || is_active;
+        let range = if tells && (has_range || !is_active) {
+            range(&rows, columns, !array.is_whole)
+        } else {
+            String::new()
+        };
+        self.put_with_range(head, range);
 
         let block = self.block;
         for row in seen.clone() {
@@ -610,7 +761,58 @@ impl<'a> Drawing<'a, '_> {
             }
             self.put(line, spans);
         }
-        rows
+    }
+
+    /// Where the bars and the buttons are, whether they are visible or not.
+    fn places<T>(&mut self, array: &Rows<T>, measured: &Measured, rows: &Part) {
+        let Self { block, screen, .. } = &*self;
+        let array_state = match block.array() {
+            Some(variable) => self.input.state.array(&variable.key),
+            None => return,
+        };
+        let lines = &screen.lines;
+        let on = |line: usize| line.clamp(lines.start, lines.end) - lines.start;
+        let first_row = block.start + 1 + (rows.shown.start - block.rows.start) as usize;
+        let rail = on(first_row)..on(first_row + rows.count() as usize);
+        let first_height = Height::First.of(array.total);
+        let height = block.rows.end - block.rows.start;
+        let can_change = array.total > first_height || height < array.total;
+        let below = block.end() - 1;
+        let edge = (can_change && lines.contains(&below)).then(|| on(below));
+        let is_set = matches!(array_state.height, Height::Set(_)) && array.total > first_height;
+        let right = self.input.room.width.saturating_sub(RIGHT);
+        let columns = measured.columns.clone();
+
+        // As much as the range takes at most, so that the bar is as long at every place.
+        let widest = |total: u64| 2 * digits(total.saturating_sub(1)) + 4 + digits(total);
+        let widest = 13 + widest(array.total) + widest(columns.total);
+        let mut widths = Widths {
+            indices: measured.indices.clone(),
+            ..Widths::default()
+        };
+        if !columns.shown.is_empty() {
+            let shown = (columns.shown.clone()).zip(&measured.widths[measured.shown()]);
+            widths.columns = shown.map(|(column, width)| (column, *width)).collect();
+        }
+
+        let entry = self.last();
+        let from = (entry.name_end + 1 + BUTTONS).min(right);
+        entry.has_range = right >= from + LEAST_BAR + 2 + widest;
+        entry.bar = if columns.is_whole() {
+            0..0
+        } else if entry.has_range {
+            from..right - widest - 2
+        } else {
+            from..right
+        };
+        let name_end = entry.name_end;
+        let button =
+            |at: usize, is_there: bool| Some(name_end + at).filter(|at| is_there && at + 1 < right);
+        entry.expand = button(EXPAND, height < array.total || is_set);
+        entry.reset = button(RESET, height != first_height);
+        (entry.rail, entry.edge, entry.height) = (rail, edge, height);
+        (entry.rows, entry.columns, entry.widths) = (rows.clone(), columns, widths);
+        entry.has_more = !array.is_whole;
     }
 
     /// `head`, and at the right edge what part of the array is visible.
@@ -748,12 +950,12 @@ struct Strip<'a> {
 }
 
 impl Strip<'_> {
-    /// Which elements are visible in `room` columns, with the element `wanted` at the start. If less
-    /// than that is left, the last one is at the end. At least one is visible, if any was read.
+    /// Which elements are visible in `room` columns, as `start` tells. If the user wants to see more
+    /// than what is left, the last one is at the end. At least one is visible, if any was read.
     ///
     /// Also whether that is all: with what was not read there would not be more of them, and no
     /// others.
-    fn shown(&self, wanted: u64, room: usize) -> (Part, bool) {
+    fn shown(&self, start: Start, room: usize) -> (Part, bool) {
         let part = |shown: Range<u64>| Part {
             shown,
             total: self.length,
@@ -763,9 +965,12 @@ impl Strip<'_> {
         }
         let count = self.widths.len();
         let end = self.first + count as u64;
-        let wanted = wanted.min(self.length - 1);
-        if !(self.first..end).contains(&wanted) {
-            return (part(wanted..wanted), false);
+        let known = match start {
+            Start::Wanted(Column::From(first)) | Start::Kept(first) => first.min(self.length - 1),
+            Start::Wanted(Column::Until(end)) => end.clamp(1, self.length) - 1,
+        };
+        if !(self.first..end).contains(&known) {
+            return (part(known..known), false);
         }
         let mut sums = vec![0];
         sums.extend(self.widths.iter().scan(0, |sum, width| {
@@ -782,10 +987,17 @@ impl Strip<'_> {
                 + if after { self.form.after } else { 0 }
         };
         let fits = |start, end| needed(start, end, has_before(start), has_after(end)) <= room;
-        let mut start = (wanted - self.first) as usize;
-        if !has_after(count) {
-            // Back as far as the rest still fits.
-            while start > 0 && fits(start - 1, count) {
+        // What has to be visible up to here lets others in before it, as far as it still fits.
+        let end = match start {
+            Start::Wanted(Column::Until(end)) if end < self.length => {
+                Some((end.max(1) - self.first) as usize)
+            }
+            Start::Wanted(_) if !has_after(count) => Some(count),
+            _ => None,
+        };
+        let mut start = (known - self.first) as usize;
+        if let Some(end) = end {
+            while start > 0 && fits(start - 1, end) {
                 start -= 1;
             }
         }
@@ -793,19 +1005,23 @@ impl Strip<'_> {
         let last = last.unwrap_or(start + 1);
         // One more takes this at least.
         let least = self.form.gap + 1;
-        let is_all = match (has_after(count), start) {
-            // It can be the last one, and then nothing is said of others behind it.
-            (true, _) => {
-                last < count
-                    || needed(start, count, has_before(start), false) + least > room
-                    // There are never more of them, however wide the screen is.
-                    || start == 0 && self.form.gap > 0 && count >= ViewSize::MAX_COLUMNS.into()
-            }
-            (false, 0) if has_before(0) => needed(0, count, false, false) + least > room,
-            (false, _) => true,
-        };
+        // There are never more of them, however wide the screen is.
+        let is_most = start == 0 && self.form.gap > 0 && count >= ViewSize::MAX_COLUMNS.into();
+        let has_start = end.is_none_or(|end| {
+            start > 0
+                || !has_before(0)
+                || needed(0, end, false, has_after(end)) + least > room
+                || is_most
+        });
+        // It can be the last one, and then nothing is said of others behind it. Whoever wants to see
+        // what is before an element has all of that, and the rest is asked for once it is drawn.
+        let has_end = !has_after(count)
+            || last < count
+            || end.is_some_and(|end| last >= end)
+            || needed(start, count, has_before(start), false) + least > room
+            || is_most;
         let shown = self.first + start as u64..self.first + last as u64;
-        (part(shown), is_all)
+        (part(shown), has_start && has_end)
     }
 }
 

@@ -1,7 +1,11 @@
 use super::super::asked::{Asked, Wanted};
 use super::super::program::{Program, Whole, key, number, row, table, texts};
+use super::super::steady::Steady;
 use super::*;
 use crate::debugger::{FunctionKey, ViewSize};
+
+/// Nothing moves.
+static STEADY: Steady = Steady::new();
 
 /// A program on the screen, where the user moved, folded, and selected arrays.
 struct Screen {
@@ -27,7 +31,15 @@ impl Screen {
     fn at(mut self, name: &str, row: u64, column: u64) -> Self {
         let key = key("main", name);
         let mut array = self.state.array(&key);
-        (array.row, array.column) = (row, column);
+        (array.row, array.column) = (row, Column::From(column));
+        self.state.set_array(&key, array);
+        self
+    }
+
+    fn high(mut self, name: &str, height: Height) -> Self {
+        let key = key("main", name);
+        let mut array = self.state.array(&key);
+        array.height = height;
         self.state.set_array(&key, array);
         self
     }
@@ -47,27 +59,35 @@ impl Screen {
                 values,
                 state: &screen.state,
                 room: screen.room,
+                steady: &STEADY,
                 size: ViewSize::of_area(screen.room.width as u16),
             }
         }
-        let mut asked = Asked::new(wanted(self, None));
+        let mut asked = Asked::new(wanted(self, None), None);
         let mut values = self.program.read(&asked.view);
         for _ in 0..3 {
             if asked.is_enough(wanted(self, Some(&values))) {
                 return values;
             }
-            asked = Asked::new(wanted(self, Some(&values)));
+            asked = Asked::new(wanted(self, Some(&values)), None);
             values = self.program.read(&asked.view);
         }
         panic!("something is always missing");
     }
 
     fn page_of(&self, values: &Values, is_late: bool) -> Page {
+        self.page_with(values, is_late, None)
+    }
+
+    /// The same while the mouse is there.
+    fn page_with(&self, values: &Values, is_late: bool, active: Option<Active<'_>>) -> Page {
         page(Input {
             values,
             state: &self.state,
             room: self.room,
+            steady: &STEADY,
             is_late,
+            active,
             told: None,
         })
     }
@@ -75,7 +95,7 @@ impl Screen {
     fn page(&self) -> Page {
         let values = self.values();
         assert!(
-            covers(&values, &self.state, self.room),
+            covers(&values, &self.state, self.room, &STEADY),
             "something is missing"
         );
         self.page_of(&values, false)
@@ -287,6 +307,8 @@ fn a_row_is_as_wide_as_its_values_and_tells_where_it_goes_on() {
             state: &screen.state,
             room: screen.room,
             is_late: false,
+            steady: &STEADY,
+            active: None,
             told: Some(&a),
         });
         text(&page)[1].clone()
@@ -528,29 +550,58 @@ fn no_room_is_too_small() {
         for height in [0, 1, 7, 30] {
             for place in [0, 1, 4, 8, 15, 29, 1000] {
                 for name in ["a", "g", "b"] {
-                    for is_folded in [false, true] {
+                    // Folded, and with each kind of height.
+                    for rows in [
+                        None,
+                        Some(Height::First),
+                        Some(Height::Set(12)),
+                        Some(Height::All),
+                    ] {
                         let mut screen = Screen::new(program.clone(), width).choose(name);
                         screen = screen.at(name, place, place);
-                        if is_folded {
+                        if let Some(height) = rows {
+                            screen = screen.high(name, height);
+                        } else {
                             screen = screen.fold(name);
                         }
                         screen.room.height = height;
                         let context = format!("{name} at {place} in {width} x {height}");
                         let values = screen.values();
-                        assert!(covers(&values, &screen.state, screen.room), "{context}");
+                        assert!(
+                            covers(&values, &screen.state, screen.room, &STEADY),
+                            "{context}"
+                        );
                         // As it is, scrolled to its end, and with what was read for the start.
                         let first = screen.program.read(&Default::default());
-                        for (values, scroll) in [(&values, 0), (&values, 1000), (&first, 0)] {
+                        for (values, scroll) in
+                            [(&values, 0), (&values, 14), (&values, 1000), (&first, 0)]
+                        {
                             let plan = Plan::new(values, &screen.state, screen.room);
                             screen.state.scroll_to(&plan, scroll);
-                            for is_late in [false, true] {
-                                let page = screen.page_of(values, is_late);
+                            let block = BlockKey::Variable(key("main", name));
+                            let at = |is_held| Active {
+                                block: &block,
+                                is_held,
+                            };
+                            for (is_late, active) in [
+                                (false, None),
+                                (true, None),
+                                (false, Some(at(false))),
+                                (true, Some(at(true))),
+                            ] {
+                                let page = screen.page_with(values, is_late, active);
                                 assert!(page.lines.len() <= height, "{context}");
                                 for line in &page.lines {
                                     assert!(line.width() <= width, "{context}: {line}");
                                 }
                                 for entry in &page.entries {
                                     assert!(entry.lines.end <= height, "{context}");
+                                    assert!(entry.rail.end <= height, "{context}");
+                                    assert!(entry.bar.end <= width, "{context}");
+                                    let marks = [entry.expand, entry.reset];
+                                    assert!(marks.iter().flatten().all(|at| *at < width));
+                                    let heads = [entry.head, entry.edge];
+                                    assert!(heads.iter().flatten().all(|at| *at < height));
                                     for part in [&entry.rows, &entry.columns] {
                                         assert!(part.shown.end <= part.total, "{context}");
                                     }
@@ -660,7 +711,7 @@ solve
         text(&folded.page_of(&values, false)),
         ["▶ main  1 variable"]
     );
-    assert!(covers(&values, &folded.state, folded.room));
+    assert!(covers(&values, &folded.state, folded.room, &STEADY));
 }
 
 /// What was not read yet, what is empty, and what cannot be read all look different.
@@ -671,7 +722,7 @@ fn what_is_missing_says_why() {
     let mut screen = Screen::new(program, 40);
     let first = screen.values();
     screen = screen.at("dp", 50, 0).at("a", 0, 100);
-    assert!(!covers(&first, &screen.state, screen.room));
+    assert!(!covers(&first, &screen.state, screen.room, &STEADY));
     let lines = |values: &Values, is_late| text(&screen.page_of(values, is_late));
     assert_eq!(
         lines(&first, false),
@@ -697,7 +748,7 @@ fn what_is_missing_says_why() {
     let folded = screen.fold("dp").fold("a");
     let values = folded.values();
     let open = folded.fold("dp").fold("a");
-    assert!(!covers(&values, &open.state, open.room));
+    assert!(!covers(&values, &open.state, open.room, &STEADY));
     assert_eq!(
         text(&open.page_of(&values, true)),
         ["main", "  dp  Loading…", "", "  a  Loading…"]

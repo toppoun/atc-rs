@@ -91,7 +91,7 @@ impl Watch {
     }
 
     /// How often anything was asked for.
-    fn asked(&self) -> usize {
+    pub(super) fn asked(&self) -> usize {
         self.last().views.borrow().len()
     }
 

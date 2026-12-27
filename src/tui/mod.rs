@@ -3636,6 +3636,9 @@ where
     }
     app.attach_run_view(run_view)?;
     preferences.apply(&mut app);
+    let term_program = std::env::var("TERM_PROGRAM").ok();
+    (app.debug_values_mut())
+        .set_underline_colors(mouse::shows_underline_colors(term_program.as_deref()));
     let initial_refresh_error = refresh_frontend_state
         .as_ref()
         .and_then(|state| state.error.clone());
@@ -4394,13 +4397,7 @@ fn handle_terminal_events_with_mouse_mode(
     while let Some(terminal_event) = events.front() {
         // What a click or the wheel is for depends on what was drawn.
         if (scrollbar_geometry_changed_by_drag || app.debug_values().changes() != values_changes)
-            && matches!(
-                terminal_event,
-                TerminalEvent::Pointer(PointerEvent {
-                    kind: PointerKind::Down(_) | PointerKind::ScrollUp | PointerKind::ScrollDown,
-                    ..
-                })
-            )
+            && waits_for_drawing(app, terminal_event, mouse_mode, &input)
         {
             break;
         }
@@ -4491,6 +4488,38 @@ fn handle_terminal_events_with_mouse_mode(
     }
 
     Ok(changed)
+}
+
+/// Whether the drawing before this event decides what it is for. A wheel that goes on turning moves
+/// what it moved before.
+fn waits_for_drawing(
+    app: &WatchApp,
+    event: &TerminalEvent,
+    mouse_mode: MouseMode,
+    input: &FrontendInputContext<'_, '_, '_, '_, '_>,
+) -> bool {
+    let TerminalEvent::Pointer(pointer) = event else {
+        return false;
+    };
+    match pointer.kind {
+        PointerKind::Down(_) => true,
+        PointerKind::ScrollUp
+        | PointerKind::ScrollDown
+        | PointerKind::ScrollLeft
+        | PointerKind::ScrollRight => {
+            let cell = project_pointer_to_cells(*pointer, mouse_mode);
+            let goes_on = (input.debug.as_ref()).is_some_and(|it| {
+                app.debug_values().goes_on_turning(
+                    pointer.kind,
+                    pointer.modifiers.alt,
+                    cell,
+                    it.now,
+                )
+            });
+            !goes_on
+        }
+        PointerKind::Up(_) | PointerKind::Drag(_) | PointerKind::Move => false,
+    }
 }
 
 fn handle_terminal_event_with_mouse_mode(
@@ -4709,7 +4738,7 @@ fn handle_terminal_event_after_shortcut_help(
             .is_some_and(|targets| targets.modal_active());
     if frontend_interaction_active && matches!(terminal_event, TerminalEvent::Pointer(_)) {
         // The release of the button can be among what a dialog takes.
-        app.debug_values_mut().release_divider();
+        app.debug_values_mut().release_mouse();
         return Ok(false);
     }
 
@@ -4750,33 +4779,37 @@ fn handle_terminal_event_after_shortcut_help(
                 let disarmed = is_press && app.disarm_user_input_delete();
                 return Ok(divider.redraws | disarmed);
             }
+            if pointer.kind == PointerKind::Down(PointerButton::Left)
+                && let Some((column, row)) = cell
+                && let Some(target) = render_info.detail_tab_at(app.detail_revision(), column, row)
+            {
+                detail_scrollbar_drag.cancel();
+                app.debug_values_mut().release_mouse();
+                let disarmed = app.disarm_user_input_delete();
+                let switched =
+                    (input.debug.as_ref()).is_some_and(|debug| debug.tab_clicked(app, target.tab));
+                return Ok(divider.redraws | disarmed | switched);
+            }
+            let place = place_of_pointer(pointer, mouse_mode);
+            let is_alt = pointer.modifiers.alt;
+            let values = (app.debug_values_mut()).pointer(pointer.kind, is_alt, place, now);
+            if values.is_taken {
+                detail_scrollbar_drag.clear_hover();
+                let is_press = matches!(pointer.kind, PointerKind::Down(_));
+                if is_press {
+                    detail_scrollbar_drag.cancel();
+                }
+                let disarmed = is_press && app.disarm_user_input_delete();
+                return Ok(divider.redraws | values.redraws | disarmed);
+            }
             let hover_changed = divider.redraws
+                | values.redraws
                 | detail_scrollbar_drag.update_hover(
                     pointer,
                     render_info,
                     mouse_mode,
                     app.detail_revision(),
                 );
-            if pointer.kind == PointerKind::Down(PointerButton::Left)
-                && let Some((column, row)) = project_pointer_to_cells(pointer, mouse_mode)
-                && let Some(target) = render_info.detail_tab_at(app.detail_revision(), column, row)
-            {
-                detail_scrollbar_drag.cancel();
-                let disarmed = app.disarm_user_input_delete();
-                let switched =
-                    (input.debug.as_ref()).is_some_and(|debug| debug.tab_clicked(app, target.tab));
-                return Ok(hover_changed | disarmed | switched);
-            }
-            if let Some((column, row)) = project_pointer_to_cells(pointer, mouse_mode)
-                && let Some(moved) = (app.debug_values_mut()).pointer(pointer.kind, column, row)
-            {
-                let is_click = matches!(pointer.kind, PointerKind::Down(_));
-                if is_click {
-                    detail_scrollbar_drag.cancel();
-                }
-                let disarmed = is_click && app.disarm_user_input_delete();
-                return Ok(hover_changed | disarmed | moved);
-            }
             let changed = hover_changed
                 | handle_pointer_event_with_mouse_mode(
                     app,
@@ -5532,6 +5565,26 @@ fn project_pointer_to_cells(pointer: PointerEvent, mouse_mode: MouseMode) -> Opt
             },
         ) if pointer.pixel_generation == Some(generation) => {
             project_absolute_pixels_to_cells(metrics, origin, x, y)
+        }
+        _ => None,
+    }
+}
+
+/// The same, as fine as the terminal tells it.
+fn place_of_pointer(pointer: PointerEvent, mouse_mode: MouseMode) -> Option<mouse::PointerPlace> {
+    match (pointer.position, mouse_mode) {
+        (terminal::PointerPosition::Cells { column, row }, MouseMode::Cells) => {
+            Some(mouse::PointerPlace::of_cell(column, row))
+        }
+        (
+            terminal::PointerPosition::AbsolutePixels { x, y },
+            MouseMode::Pixels {
+                metrics,
+                origin,
+                generation,
+            },
+        ) if pointer.pixel_generation == Some(generation) => {
+            mouse::PointerPlace::of_absolute_pixels(metrics, origin, x, y)
         }
         _ => None,
     }

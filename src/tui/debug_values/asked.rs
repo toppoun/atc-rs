@@ -11,7 +11,8 @@
 use std::ops::Range;
 
 use super::layout::measure;
-use super::page::{Block, Plan, Room, State, total_rows};
+use super::page::{Block, Plan, Room, State};
+use super::steady::Steady;
 use crate::debugger::{ArrayPart, Shown, Values, ValuesView, VariableKey, ViewSize, start_of};
 
 /// How many elements are asked for, in all arrays together. What is on the screen is always asked
@@ -33,6 +34,7 @@ pub(super) struct Wanted<'a> {
     pub(super) values: Option<&'a Values>,
     pub(super) state: &'a State,
     pub(super) room: Room,
+    pub(super) steady: &'a Steady,
     pub(super) size: ViewSize,
 }
 
@@ -50,11 +52,12 @@ struct Needed {
     /// The rows, of how many. None for an array with one dimension.
     rows: Range<u64>,
     total: u64,
-    /// The first row that GDB is asked for. It can be behind the last one if the user wants to see
-    /// a place that the array does not have at the moment.
+    /// The first row that GDB is asked for, and how many. It can be behind the last one if the user
+    /// wants to see a place that the array does not have at the moment.
     first: u64,
-    /// The first column that the user wants, and those that are visible, of how many. `None` while
-    /// it is not known how wide they are.
+    count: u64,
+    /// The first column that is asked for, and those that are visible, of how many. `None` while it
+    /// is not known how wide they are.
     column: u64,
     columns: Option<Range<u64>>,
     longest: u64,
@@ -66,12 +69,15 @@ struct Needed {
 
 impl Asked {
     /// Everything on the screen, with half a screen above and below it, or less if that is too much.
-    pub(super) fn new(wanted: Wanted<'_>) -> Self {
+    /// Arrays that are not there at the moment are asked for as in `before`, so that nothing is
+    /// missing when the program comes back to their function.
+    pub(super) fn new(wanted: Wanted<'_>, before: Option<&Self>) -> Self {
         let Wanted {
             values,
             state,
             room,
             size,
+            ..
         } = wanted;
         let plan = values.map(|values| Plan::new(values, state, room));
         let mut margin = room.height / 2;
@@ -104,19 +110,29 @@ impl Asked {
             }
         }
         // Whoever comes back to another function finds the arrays where they were.
-        for (key, array) in state.arrays().filter(|(_, array)| !array.is_folded) {
+        let is_there =
+            |key: &VariableKey| (plan.as_ref()).is_some_and(|plan| plan.find_array(key).is_some());
+        let last = (before.into_iter())
+            .flat_map(|before| &before.view.parts)
+            .filter(|(key, _)| !is_there(key) && !view.folded.contains(key))
+            .map(|(key, part)| (key, *part));
+        let moved = (state.arrays()).filter(|(_, array)| !array.is_folded);
+        let moved = moved.map(|(key, array)| {
+            let part = ArrayPart {
+                row: array.row,
+                rows: array.height.most().min(room.height.max(1) as u64) as u16,
+                column: array.start(u64::MAX, room.width).first(size.columns()),
+            };
+            (key, part)
+        });
+        for (key, part) in last.chain(moved) {
             if view.parts.contains_key(key) {
                 continue;
             }
-            elements += u64::from(ViewSize::ROWS) * u64::from(size.columns());
+            elements += u64::from(part.rows) * u64::from(size.columns());
             if elements > MAX_ELEMENTS {
                 break;
             }
-            let part = ArrayPart {
-                row: array.row,
-                column: array.column,
-                ..ArrayPart::default()
-            };
             view.parts.insert(key.clone(), part);
         }
         (view.parts).retain(|_, part| *part != ArrayPart::default());
@@ -157,20 +173,16 @@ impl Near<'_> {
             if needed.is_board {
                 return 0;
             }
-            let rows = needed.part().rows;
-            u64::from(needed.most) * needed.total.min(rows.into()).max(1)
+            u64::from(needed.most) * needed.total.min(needed.count).max(1)
         })
     }
 }
 
 impl Needed {
     fn part(&self) -> ArrayPart {
-        // An array that gets more rows has them at once as long as nobody made it higher.
-        let rows = (self.rows.end - self.rows.start).max(ViewSize::ROWS.into());
-        let rows = rows.min(ArrayPart::MAX_ROWS.into());
         ArrayPart {
             row: self.first,
-            rows: rows as u16,
+            rows: self.count.min(ArrayPart::MAX_ROWS.into()) as u16,
             column: self.column,
         }
     }
@@ -191,39 +203,61 @@ impl Needed {
 /// The open arrays that are on the screen or not more than `margin` lines away.
 fn near<'a>(plan: &'a Plan<'_>, wanted: Wanted<'_>, margin: usize) -> Vec<Near<'a>> {
     let Wanted {
-        state, room, size, ..
+        state,
+        room,
+        steady,
+        size,
+        ..
     } = wanted;
-    let scroll = state.scroll(plan);
-    let screen = scroll..scroll + room.height;
-    let lines = scroll.saturating_sub(margin)..screen.end + margin;
+    let screen = plan.screen(state);
+    let lines = screen.lines.start.saturating_sub(margin)..screen.lines.end + margin;
     let needed = |block: &Block<'_>| {
         let array = block.array()?;
-        let measured = measure(block, array, state, room, &screen)?;
+        let measured = measure(block, array, state, room, &screen, steady)?;
         let is_board = matches!(array.value, Shown::Board(_));
         let near = block.rows_in(&lines);
         let deciding = &measured.deciding;
-        let rows = match (near.is_empty(), deciding.is_empty()) {
+        let mut rows = match (near.is_empty(), deciding.is_empty()) {
             (_, true) => near,
             (true, false) => deciding.clone(),
             _ => near.start.min(deciding.start)..near.end.max(deciding.end),
         };
+        if steady.held.as_ref() == Some(&array.key) && !rows.is_empty() {
+            // The lower edge can go to the end of the screen at any moment, and move the page then.
+            let end = measured.seen.start + (room.height + margin) as u64;
+            rows.end = rows.end.max(end.min(block.total));
+        }
         let wanted = state.array(&array.key);
+        // Rows that come to its end are there at once, as far as they would be near the screen.
+        let below = (lines.end.saturating_sub(block.start + 1) as u64).max(ViewSize::ROWS.into());
+        let most = block
+            .rows
+            .start
+            .saturating_add(wanted.height.most().min(below));
+        let end = if rows.end >= block.rows.end {
+            rows.end.max(most)
+        } else {
+            rows.end
+        };
+        let longest = measured.columns.total;
+        let most = if is_board {
+            size.width()
+        } else {
+            size.columns()
+        };
         Some(Needed {
             first: if rows == block.rows {
                 wanted.row.max(rows.start)
             } else {
                 rows.start
             },
+            count: (end - rows.start).max(1),
             rows,
-            total: total_rows(&array.value).unwrap_or(0),
-            column: wanted.column,
+            total: block.total,
+            column: wanted.start(longest, room.width).first(most),
             columns: measured.has_columns.then(|| measured.columns.shown.clone()),
-            longest: measured.columns.total,
-            most: if is_board {
-                size.width()
-            } else {
-                size.columns()
-            },
+            longest,
+            most,
             is_board,
         })
     };
@@ -233,7 +267,7 @@ fn near<'a>(plan: &'a Plan<'_>, wanted: Wanted<'_>, margin: usize) -> Vec<Near<'
             let array = block.array()?;
             Some(Near {
                 key: &array.key,
-                is_visible: block.is_in(&screen),
+                is_visible: screen.has(block),
                 did_not_fit: array.value == Shown::LimitExceeded,
                 needed: needed(block),
             })
