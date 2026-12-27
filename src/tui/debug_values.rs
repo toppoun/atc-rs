@@ -237,6 +237,8 @@ pub(super) struct DebugValues {
     /// The terminal shows underlines that have a colour.
     has_underline_colors: bool,
     mouse: Mouse,
+    /// A window is over the variables.
+    is_covered: bool,
     steady: Steady,
     /// The source whose variables everything below is about. The next session of it goes on with
     /// what the user chose.
@@ -358,7 +360,8 @@ impl DebugValues {
         if let Some(sample) = sample {
             self.show_source(sample);
         }
-        let moves = self.steady.settle(now) | self.pull(now);
+        let moves = self.steady.settle(now) | self.pull(now) | self.end_turn(now);
+        let shown = self.shown_values();
         let mut asks = self.ask(hub);
         let snapshot = hub.values().filter(|_| self.is_visible());
         // Nothing is on its way if this is the answer to what was asked for last.
@@ -400,6 +403,13 @@ impl DebugValues {
                     self.choose(answer, left, true, now);
                 }
             }
+        }
+        // What came before can be on the screen only now, in the place of the stop before.
+        if let Some(picture) = &self.picture
+            && !shown.is_some_and(|shown| Arc::ptr_eq(&shown, &picture.answer.values))
+        {
+            let answer = picture.answer.clone();
+            self.check_held(Some(&answer));
         }
         (self.told).take_if(|(_, since)| now.saturating_duration_since(*since) >= TOLD);
         look(self) != before || moves
@@ -705,7 +715,7 @@ impl DebugValues {
             // The page can end above the bottom: what is at the top stays there when it gets shorter.
             max_scroll: page.total.saturating_sub(height).max(page.scroll),
         };
-        let lit = |drawn: &ValuesDrawn| self.mouse.lit(drawn).filter(|_| !is_covered);
+        let lit = |drawn: &ValuesDrawn| self.lit(drawn).filter(|_| !is_covered);
         let before = self.drawn.as_ref().and_then(lit);
         let mut page_now = page(before.as_ref());
         let mut drawn_now = drawn(&mut page_now);
@@ -960,14 +970,20 @@ impl DebugValues {
         let mut redraws = visible(self) != before;
         if is_taken {
             // Something that stood out does not any more.
-            redraws |= self
-                .drawn
-                .as_ref()
-                .is_some_and(|it| self.mouse.lit(it).is_some());
+            redraws |= self.drawn.as_ref().is_some_and(|it| self.lit(it).is_some());
             self.mouse.release();
             self.steady.release();
         }
         Pointed { is_taken, redraws }
+    }
+
+    /// Whether a window is over the variables from now on. When it opens, what was held stays where it
+    /// is: nothing goes on by itself behind it.
+    pub(super) fn set_covered(&mut self, is_covered: bool) {
+        if is_covered && !self.is_covered {
+            self.lose();
+        }
+        self.is_covered = is_covered;
     }
 
     /// Something else took the mouse. What was held stays where it is.

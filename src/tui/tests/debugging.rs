@@ -104,6 +104,22 @@ impl Dialogs {
             creator: RecordingSourceCreator::new(""),
         }
     }
+
+    fn has_window(&self) -> bool {
+        super::super::has_window(
+            &self.switch,
+            &self.refresh,
+            &self.submit,
+            &self.source,
+            &self.templates,
+            &self.palette,
+        )
+    }
+
+    /// Any of them, or the help about the keys.
+    fn is_open(&self, app: &WatchApp) -> bool {
+        self.has_window() || app.shortcut_help_visible()
+    }
 }
 
 /// The Watch as one contest session has it, with the keys and the drawings of its loop.
@@ -325,6 +341,7 @@ impl Watch {
             &self.hub.borrow(),
             self.destination.path(),
             &self.drag,
+            self.dialogs.has_window(),
             self.now,
         )
     }

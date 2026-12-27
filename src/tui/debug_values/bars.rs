@@ -10,6 +10,9 @@
 //! whatever is below the mouse then. The wheel goes on with what it moved first for as long as it
 //! turns, so that no array on the way of the page begins to move.
 //!
+//! **What stands out is what the wheel moves.** While it is for something else than what is at the
+//! mouse, that does not stand out ([`DebugValues::lit`]).
+//!
 //! Terminals do not always tell that a button was released. As for the line beside the details, a
 //! press is also over once the mouse moves without a button, or once another button is pressed.
 
@@ -208,6 +211,8 @@ enum Drag {
     Edge {
         array: Held,
         at: (u16, u16),
+        /// The line of the mouse when the height was changed last.
+        line: u16,
         /// The first row on the page.
         row: u64,
         is_drag: bool,
@@ -254,18 +259,32 @@ enum Target {
     Elsewhere,
 }
 
+impl Target {
+    fn array(&self) -> Option<&Held> {
+        match self {
+            Self::Rows(array) | Self::Columns(array) => Some(array),
+            Self::Page | Self::Nothing | Self::Elsewhere => None,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Turn {
     target: Target,
     is_sideways: bool,
+    /// Where the mouse was when it began. The wheel is for the same for as long as it stays there.
+    start: (u16, u16),
+    /// Where the mouse was at the last report, and when.
     at: (u16, u16),
     last: Instant,
+    /// It was to the side, and stood still since. What stands out tells of a turn up or down again.
+    is_past: bool,
 }
 
 impl Turn {
     /// Another report at `at` is for the same.
     fn goes_on(&self, is_sideways: bool, at: (u16, u16), now: Instant) -> bool {
-        self.is_sideways == is_sideways && (self.at == at || self.is_turning(now))
+        self.is_sideways == is_sideways && (self.start == at || self.is_turning(now))
     }
 
     fn is_turning(&self, now: Instant) -> bool {
@@ -324,8 +343,8 @@ impl Mouse {
         *self = Self::default();
     }
 
-    /// What stands out of what was drawn.
-    pub(super) fn lit(&self, drawn: &ValuesDrawn) -> Option<Lit> {
+    /// What is held or at the mouse, of what was drawn.
+    fn lit(&self, drawn: &ValuesDrawn) -> Option<Lit> {
         if let Some(drag) = &self.drag {
             let (array, zone) = (drag.array()?, drag.zone()?);
             return Some(Lit {
@@ -343,13 +362,14 @@ impl Mouse {
         })
     }
 
-    /// How the bar of the page stands out.
+    /// How the bar of the page stands out if it is held or at the mouse.
     fn page_bar(&self, drawn: &ValuesDrawn) -> Option<Color> {
         match &self.drag {
             Some(Drag::Page { .. }) => Some(Color::Cyan),
             Some(_) => None,
+            // It stays where it is when the page moves.
             None => (self.at)
-                .filter(|at| !self.is_quiet && drawn.is_on_page_bar(at.cell))
+                .filter(|at| drawn.is_on_page_bar(at.cell))
                 .map(|_| Color::Gray),
         }
     }
@@ -457,13 +477,11 @@ impl DebugValues {
         now: Instant,
     ) -> Pointed {
         let look = |it: &Self| {
-            let drawn = it.drawn.as_ref();
             // The bar of the rows is as long as the area while it is held, with the mouse on it.
             let is_on_rail = matches!(it.mouse.drag, Some(Drag::Rows { .. }));
             (
                 it.wanted.number,
-                drawn.and_then(|drawn| it.mouse.lit(drawn)),
-                drawn.and_then(|drawn| it.mouse.page_bar(drawn)),
+                it.stands_out(),
                 it.mouse.at.filter(|_| is_on_rail).map(|at| at.cell.1),
             )
         };
@@ -525,6 +543,7 @@ impl DebugValues {
                     self.mouse.is_quiet = false;
                 }
                 self.mouse.at = at;
+                self.end_turn(now);
                 false
             }
             PointerKind::Up(_) => {
@@ -548,9 +567,8 @@ impl DebugValues {
                 let Some(at) = at else {
                     return false;
                 };
-                let is_inside = is_inside(self);
                 let is_forward = matches!(kind, PointerKind::ScrollDown | PointerKind::ScrollRight);
-                self.turn(is_forward, is_sideways(kind, is_alt), at, is_inside, now)
+                self.turn(is_forward, is_sideways(kind, is_alt), at, now)
             }
         }
     }
@@ -562,15 +580,17 @@ impl DebugValues {
         }
     }
 
-    /// What was held is not there any more, and nothing else is taken before the button is up.
-    fn lose(&mut self) {
+    /// What was held is not there any more, or a window is over it. Nothing else is taken before the
+    /// button is up.
+    pub(super) fn lose(&mut self) {
         if matches!(&self.mouse.drag, Some(drag) if !matches!(drag, Drag::Gone)) {
             self.steady.release();
             self.mouse.drag = Some(Drag::Gone);
         }
     }
 
-    /// Ends a drag whose array is not in `answer`, which came now. `None`: there are no variables.
+    /// Ends a drag whose array is not in `answer`, which came now or is on the screen from now on.
+    /// `None`: there are no variables.
     pub(super) fn check_held(&mut self, answer: Option<&Answer>) {
         let drag = self.mouse.drag.as_ref();
         if let Some(array) = drag.and_then(Drag::array)
@@ -600,7 +620,7 @@ impl DebugValues {
     // Where the user wants everything to be, which can be ahead of what is drawn.
 
     /// The values on the screen.
-    fn shown_values(&self) -> Option<Arc<Values>> {
+    pub(super) fn shown_values(&self) -> Option<Arc<Values>> {
         (self.picture.as_ref()).map(|picture| Arc::clone(&picture.answer.values))
     }
 
@@ -742,6 +762,9 @@ impl DebugValues {
         };
         let (entry, x) = (entry.clone(), usize::from(at.cell.0 - drawn.lines.x));
         let y = usize::from(at.cell.1 - drawn.lines.y);
+        if zone == Zone::Edge && !self.is_in_place(&entry) {
+            return;
+        }
         let BlockKey::Variable(key) = &entry.block else {
             self.fold(&entry.block);
             return;
@@ -858,6 +881,27 @@ impl DebugValues {
         }
     }
 
+    /// Whether the rows of an array are on the screen where the user wants them. Otherwise that is
+    /// on its way, and its lower edge will be in another line than it seems: whoever took it there
+    /// would change the height by more than the mouse moves.
+    fn is_in_place(&self, entry: &Entry) -> bool {
+        let (BlockKey::Variable(key), Some(drawn), Some(values)) =
+            (&entry.block, &self.drawn, self.shown_values())
+        else {
+            return false;
+        };
+        let state = &self.wanted.state;
+        let plan = Plan::new(&values, state, self.room);
+        plan.find_array(key).is_some_and(|block| {
+            let screen = plan.screen(state);
+            let edge = (block.end() - 1).checked_sub(screen.lines.start);
+            drawn.scroll == screen.lines.start
+                && entry.edge == edge
+                && entry.height == block.rows.end - block.rows.start
+                && entry.rows.shown == screen.rows(block)
+        })
+    }
+
     fn hold_edge(&mut self, key: &VariableKey, at: (u16, u16)) {
         let (Some(array), Some(values)) = (self.held(key), self.shown_values()) else {
             return;
@@ -870,6 +914,7 @@ impl DebugValues {
         self.mouse.drag = Some(Drag::Edge {
             array,
             at,
+            line: at.1,
             row,
             is_drag: false,
             pull: None,
@@ -955,13 +1000,15 @@ impl DebugValues {
             Drag::Edge {
                 array,
                 at: from,
+                line,
                 row,
                 is_drag,
                 pull,
             } => {
                 *is_drag |= at.cell.1 != from.1;
                 if *is_drag {
-                    self.follow_edge(&array.key, *row, pull, at.cell.1, now);
+                    let is_moved = std::mem::replace(line, at.cell.1) != at.cell.1;
+                    self.follow_edge(&array.key, *row, pull, (at.cell.1, is_moved), now);
                 }
             }
             Drag::Page { way, from } => {
@@ -978,12 +1025,14 @@ impl DebugValues {
     }
 
     /// The lower edge comes to the line of the mouse. At both ends of the screen it goes on by itself.
+    /// If the mouse was not moved to that line now, an array that is too short for it keeps the height
+    /// that it has once it is long again.
     fn follow_edge(
         &mut self,
         key: &VariableKey,
         row: u64,
         pull: &mut Option<Pull>,
-        y: u16,
+        (y, is_moved): (u16, bool),
         now: Instant,
     ) {
         let (Some(values), Some(drawn)) = (self.shown_values(), &self.drawn) else {
@@ -1009,6 +1058,10 @@ impl DebugValues {
             y.min(height.saturating_sub(1))
         };
         let rows = (line + y).saturating_sub(start + 1) as u64;
+        let most = self.wanted.state.array(key).height.most();
+        if !is_moved && rows.min(most) >= block.total {
+            return;
+        }
         self.move_edge(key, (row, rows), line);
         *pull = end.map(|is_down| Pull {
             is_down,
@@ -1028,7 +1081,7 @@ impl DebugValues {
     }
 
     /// The height goes on while the edge is held at an end of the screen, faster and faster. It
-    /// stands still while there are no values to see.
+    /// stands still while there are no values to see, and while the array is shorter than that.
     pub(super) fn pull(&mut self, now: Instant) -> bool {
         let values = self.shown_values();
         let Some(Drag::Edge {
@@ -1050,6 +1103,9 @@ impl DebugValues {
         let Some(block) = plan.find_array(&key).filter(|it| !it.rows.is_empty()) else {
             return false;
         };
+        if self.wanted.state.array(&key).height.most() > block.total {
+            return false;
+        }
         pull.time += time;
         let rows = pulled(pull.time, block.total);
         let more = rows - pull.rows;
@@ -1113,12 +1169,12 @@ impl DebugValues {
         is_forward: bool,
         is_sideways: bool,
         at: PointerPlace,
-        is_inside: bool,
         now: Instant,
     ) -> bool {
         if self.mouse.at.map(|at| at.cell) != Some(at.cell) {
             (self.mouse.at, self.mouse.is_quiet) = (Some(at), false);
         }
+        self.end_turn(now);
         let last = self.mouse.turn.take();
         if let Some(turn) = &last
             && turn.is_sideways != is_sideways
@@ -1130,6 +1186,7 @@ impl DebugValues {
             return is_ours;
         }
         let same = last.filter(|it| it.goes_on(is_sideways, at.cell, now));
+        let start = same.as_ref().map_or(at.cell, |turn| turn.start);
         let target = match same.map(|turn| turn.target) {
             // It is gone. What is in its place now does not begin to move instead.
             Some(Target::Rows(array)) if !self.is_open_now(&array) => Target::Page,
@@ -1141,7 +1198,10 @@ impl DebugValues {
                 }
             }
             Some(target) => target,
-            None => self.target(is_sideways, at.cell, is_inside),
+            None => {
+                self.mouse.is_quiet = false;
+                self.target(is_sideways, at.cell, self.drawn.as_ref())
+            }
         };
         let is_ours = target != Target::Elsewhere;
         let mover = Mover::Step(now);
@@ -1175,10 +1235,31 @@ impl DebugValues {
         self.mouse.turn = Some(Turn {
             target,
             is_sideways,
+            start,
             at: at.cell,
             last: now,
+            is_past: false,
         });
         is_ours
+    }
+
+    /// The wheel stood still for so long that it is for what is at the mouse now, if that is not
+    /// where it began. Returns whether something else stands out for that.
+    pub(super) fn end_turn(&mut self, now: Instant) -> bool {
+        let Some(turn) = self.mouse.turn.as_ref().filter(|it| !it.is_turning(now)) else {
+            return false;
+        };
+        let is_elsewhere = Some(turn.start) != self.mouse.at.map(|at| at.cell);
+        if !is_elsewhere && (!turn.is_sideways || turn.is_past) {
+            return false;
+        }
+        let before = self.stands_out();
+        if is_elsewhere {
+            (self.mouse.turn, self.mouse.is_quiet) = (None, false);
+        } else if let Some(turn) = &mut self.mouse.turn {
+            turn.is_past = true;
+        }
+        self.stands_out() != before
     }
 
     /// It is there and open, so the wheel goes on with it. While the program runs nobody knows.
@@ -1187,8 +1268,9 @@ impl DebugValues {
             && !self.wanted.state.array(&array.key).is_folded
     }
 
-    fn target(&self, is_sideways: bool, at: (u16, u16), is_inside: bool) -> Target {
-        let Some(drawn) = self.drawn.as_ref().filter(|_| is_inside) else {
+    /// What a wheel that begins to turn at `at` is for.
+    fn target(&self, is_sideways: bool, at: (u16, u16), drawn: Option<&ValuesDrawn>) -> Target {
+        let Some(drawn) = drawn.filter(|drawn| drawn.area.contains(at.into())) else {
             return Target::Elsewhere;
         };
         let array = drawn.zone(at).and_then(|(entry, zone)| match &entry.block {
@@ -1226,9 +1308,48 @@ impl DebugValues {
     // -----------------------------------------------------------------------------------------
     // What stands out. Nothing here moves a value.
 
+    /// What stands out of `drawn`: what is held, or what is at the mouse if the wheel moves that.
+    ///
+    /// While the wheel is for something else, an array has its bars only if it is the one that the
+    /// wheel moves, or if the mouse came there since the last turn. None of them stands out then.
+    pub(super) fn lit(&self, drawn: &ValuesDrawn) -> Option<Lit> {
+        let lit = self.mouse.lit(drawn)?;
+        let Some(turn) = self.other_turn(drawn) else {
+            return Some(lit);
+        };
+        let is_moved = (turn.target.array())
+            .filter(|array| self.is_open_now(array))
+            .is_some_and(|array| lit.block == BlockKey::Variable(array.key.clone()));
+        let is_new = self.mouse.at.is_some_and(|at| at.cell != turn.at);
+        (is_moved || is_new).then_some(Lit {
+            zone: Zone::Body,
+            ..lit
+        })
+    }
+
+    /// The turn of the wheel that goes on with something else than what is at the mouse.
+    fn other_turn(&self, drawn: &ValuesDrawn) -> Option<&Turn> {
+        let turn = self.mouse.turn.as_ref().filter(|turn| !turn.is_past)?;
+        let at = self.mouse.at?;
+        (self.target(false, at.cell, Some(drawn)) != turn.target).then_some(turn)
+    }
+
+    fn page_bar(&self, drawn: &ValuesDrawn) -> Option<Color> {
+        let color = self.mouse.page_bar(drawn)?;
+        self.other_turn(drawn).is_none().then_some(color)
+    }
+
+    fn stands_out(&self) -> (Option<Lit>, Option<Color>) {
+        let drawn = self.drawn.as_ref();
+        (
+            drawn.and_then(|drawn| self.lit(drawn)),
+            drawn.and_then(|drawn| self.page_bar(drawn)),
+        )
+    }
+
     /// The bar of the page gets the colour that tells of the mouse.
     pub(super) fn light_page_bar(&self, buffer: &mut Buffer, drawn: &ValuesDrawn) {
-        if let Some(color) = self.mouse.page_bar(drawn) {
+        if let Some(color) = self.page_bar(drawn) {
             for y in drawn.lines.top()..drawn.lines.bottom() {
                 buffer[(drawn.lines.right(), y)].set_fg(color);
             }
@@ -1433,6 +1554,48 @@ fn pulled(time: Duration, total: u64) -> u64 {
     let speed = GROW_FROM * (time.min(whole) / GROW_TWICE).exp2();
     let grown = (speed - GROW_FROM) * GROW_TWICE / std::f64::consts::LN_2;
     (grown + (time - whole).max(0.0) * most) as u64
+}
+
+#[cfg(test)]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))] // Nothing is debugged.
+impl DebugValues {
+    /// The bar that stands out, for the tests of the screen: `b rows`, `b columns`, or `the page`.
+    pub(in crate::tui) fn bright_bar(&self) -> Option<String> {
+        let (lit, page) = self.stands_out();
+        page.map(|_| "the page".to_owned())
+            .or_else(|| self.bar_of(&lit?))
+    }
+
+    /// The bar at `at`, whether it stands out or not.
+    pub(in crate::tui) fn bar_at(&self, at: (u16, u16)) -> Option<String> {
+        let drawn = self.drawn.as_ref()?;
+        if drawn.is_on_page_bar(at) {
+            return Some("the page".to_owned());
+        }
+        let (entry, zone) = drawn.zone(at)?;
+        self.bar_of(&Lit {
+            block: entry.block.clone(),
+            zone,
+            is_held: false,
+        })
+    }
+
+    fn bar_of(&self, lit: &Lit) -> Option<String> {
+        let BlockKey::Variable(key) = &lit.block else {
+            return None;
+        };
+        let values = self.shown_values()?;
+        let name = &find(&values, key)?.name;
+        match lit.zone {
+            Zone::Rows => Some(format!("{name} rows")),
+            Zone::Columns => Some(format!("{name} columns")),
+            _ => None,
+        }
+    }
+
+    pub(in crate::tui) fn is_mouse_at(&self, at: (u16, u16)) -> bool {
+        self.mouse.at.is_some_and(|it| it.cell == at)
+    }
 }
 
 #[cfg(test)]

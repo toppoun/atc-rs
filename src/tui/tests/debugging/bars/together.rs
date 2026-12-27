@@ -1,0 +1,810 @@
+//! Several things at once: the mouse on a screen that is not yet what the user wants, a step while
+//! something is held or while the wheel stands still, and a window that opens meanwhile.
+
+use super::*;
+
+/// The page is moved far, and its values are not there yet. So the screen shows another place.
+fn scrolled_far(program: &Program, notches: usize) -> Watch {
+    let mut watch = Watch::with_variables(program);
+    watch.expand("c", program);
+    watch.now += GAP;
+    watch.mouse_leaves();
+    watch.stops(program);
+    let area = watch.values_area().unwrap();
+    for _ in 0..notches {
+        watch.mouse(PointerKind::ScrollDown, (area.x + 9, area.y + 1));
+    }
+    watch.unanswered();
+    watch.now += ms(5);
+    watch.look();
+    watch.draw();
+    watch
+}
+
+fn edge_of(watch: &Watch, name: &str) -> (u16, u16) {
+    let area = watch.values_area().unwrap();
+    (
+        area.x + 9,
+        area.y + watch.entry(name).edge.expect("it is on the screen") as u16,
+    )
+}
+
+fn scroll(watch: &Watch) -> usize {
+    watch.app.debug_values().last_drawn().unwrap().scroll()
+}
+
+// ---------------------------------------------------------------------------------------------
+// The lower edge.
+
+/// On a screen that is not where the user wants it to be, the lower edge is somewhere else than it
+/// seems. It cannot be taken before the screen is there, and that click does nothing at all.
+#[test]
+fn an_edge_can_be_taken_only_where_it_is() {
+    let program = with_rows(300, 300);
+    for notches in [30, 90] {
+        let mut watch = scrolled_far(&program, notches);
+        assert_eq!(scroll(&watch), 0, "the values are on their way");
+        let (x, y) = edge_of(&watch, "b");
+        let chosen = watch.chosen();
+        for _ in 0..2 {
+            assert!(watch.mouse(PointerKind::Down(LEFT), (x, y)));
+            for to in [y + 1, y + 9, y - 2] {
+                watch.mouse(PointerKind::Drag(LEFT), (x, to));
+                assert_eq!(watch.chosen(), chosen, "{notches}");
+            }
+            watch.mouse(PointerKind::Up(LEFT), (x, y - 2));
+        }
+        assert_eq!(watch.chosen(), chosen, "{notches}");
+        // Then everything is as it was scrolled to, and an edge there goes by one row for one line.
+        watch.stops(&program);
+        assert_eq!(scroll(&watch), 3 * notches);
+        watch.now += GAP;
+        for _ in 0..notches {
+            let area = watch.values_area().unwrap();
+            watch.mouse(PointerKind::ScrollUp, (area.x + 9, area.y + 1));
+        }
+        watch.stops(&program);
+        // The click before was none, so this is no double click.
+        let edge = edge_of(&watch, "b");
+        watch.mouse(PointerKind::Down(LEFT), edge);
+        watch.drag_to((edge.0, edge.1 + 1), &program);
+        watch.let_go((edge.0, edge.1 + 1), &program);
+        assert_eq!(watch.entry("b").height, 6, "{notches}");
+    }
+    // What was moved only a little is there at once, and so is its edge.
+    let mut watch = scrolled_far(&program, 1);
+    assert_eq!(scroll(&watch), 3);
+    let (x, y) = edge_of(&watch, "b");
+    watch.mouse(PointerKind::Down(LEFT), (x, y));
+    watch.drag_to((x, y + 1), &program);
+    assert_eq!(watch.entry("b").height, 6);
+}
+
+/// The values came since the last drawing, but the user saw the screen before that.
+#[test]
+fn an_edge_that_was_not_drawn_there_cannot_be_taken() {
+    let program = with_rows(300, 300);
+    let mut watch = scrolled_far(&program, 30);
+    let (x, y) = edge_of(&watch, "b");
+    let chosen = watch.chosen();
+    watch.answers(&program);
+    watch.look();
+    watch.mouse(PointerKind::Down(LEFT), (x, y));
+    watch.mouse(PointerKind::Drag(LEFT), (x, y + 1));
+    assert_eq!(watch.chosen(), chosen);
+    watch.mouse(PointerKind::Up(LEFT), (x, y + 1));
+    assert_eq!(watch.chosen(), chosen);
+}
+
+/// An array that is short for a moment does not make the height that the user chose lower, however
+/// long the button is down. Only another line of the mouse does.
+#[test]
+fn a_height_that_is_held_stays_while_the_array_is_short() {
+    let program = with_rows(300, 3);
+    for short in [0, 1, 3, 12, 16, 17, 18, 300] {
+        for sideways in [false, true] {
+            for waits in [0, 700] {
+                let context = format!("{short} rows, {sideways}, {waits} ms");
+                let mut watch = Watch::with_variables(&program);
+                let from = watch.take(Bar::Edge, "b");
+                let mut to = (from.0, from.1 + 12);
+                watch.drag_to(to, &program);
+                assert_eq!(watch.entry("b").height, 17);
+                let now = with_rows(short, 3);
+                watch.step(&now);
+                assert_eq!(watch.entry("b").height, short.min(17), "{context}");
+                if sideways {
+                    to.0 += 5;
+                    watch.drag_to(to, &now);
+                }
+                for _ in 0..waits / 20 {
+                    watch.now += ms(20);
+                    watch.look();
+                    watch.stops(&now);
+                }
+                watch.let_go(to, &now);
+                watch.mouse_leaves();
+                assert_eq!(watch.entry("b").height, short.min(17), "{context}");
+                watch.step(&program);
+                assert_eq!(watch.entry("b").height, 17, "{context}");
+            }
+        }
+    }
+    // The mouse moves the edge of a short array as well: that is what the user sees and wants.
+    let mut watch = Watch::with_variables(&program);
+    let from = watch.take(Bar::Edge, "b");
+    watch.drag_to((from.0, from.1 + 12), &program);
+    let short = with_rows(9, 3);
+    watch.step(&short);
+    watch.drag_to((from.0, from.1 + 2), &short);
+    watch.let_go((from.0, from.1 + 2), &short);
+    watch.step(&program);
+    assert_eq!(watch.entry("b").height, 7);
+}
+
+/// The same while the edge is held at the end of the screen, where the height goes on by itself: it
+/// stands still while the array is too short, and goes on from there.
+#[test]
+fn a_height_that_goes_on_stands_still_while_the_array_is_short() {
+    let program = with_rows(900, 3);
+    let short = with_rows(4, 3);
+    let turn = |watch: &mut Watch, program: &Program, times: usize| {
+        for _ in 0..times {
+            watch.now += ms(20);
+            watch.look();
+            watch.stops(program);
+        }
+    };
+    for is_released in [false, true] {
+        for is_down in [true, false] {
+            let mut watch = Watch::with_variables(&program);
+            let area = watch.values_area().unwrap();
+            let (x, _) = watch.take(Bar::Edge, "b");
+            let bottom = (x, area.bottom() - 1);
+            watch.drag_to(bottom, &program);
+            turn(&mut watch, &program, 80);
+            let mut at = bottom;
+            if !is_down {
+                at = (x, area.y);
+                watch.drag_to(at, &program);
+                turn(&mut watch, &program, 5);
+            }
+            let height = watch.entry("b").height;
+            assert!(height > 40, "{height}");
+            watch.step(&short);
+            turn(&mut watch, &short, 100);
+            assert_eq!(watch.entry("b").height, 4);
+            if is_released {
+                watch.let_go(at, &short);
+                watch.mouse_leaves();
+                watch.step(&program);
+                assert_eq!(watch.entry("b").height, height, "{is_down}");
+            } else {
+                watch.step(&program);
+                let now = watch.entry("b").height;
+                assert!(now.abs_diff(height) <= 40, "{now} after {height}");
+                turn(&mut watch, &program, 20);
+                let then = watch.entry("b").height;
+                assert!(if is_down { then > now } else { then < now }, "{then}");
+            }
+        }
+    }
+}
+
+/// A window opens, and what was held is held no more: the height stands still behind it.
+#[test]
+fn a_window_that_opens_ends_a_drag() {
+    let program = with_rows(900, 300);
+    // The commands, the keys, and the question about another contest.
+    for open in [':', '?', 'c'] {
+        for (bar, name) in BARS {
+            let context = format!("{open} {bar:?}");
+            let mut watch = Watch::with_variables(&program);
+            if bar == Bar::Page {
+                watch.expand("b", &program);
+            }
+            let from = watch.take(bar, name);
+            let area = watch.values_area().unwrap();
+            let to = (from.0 + 4, area.bottom() - 1);
+            watch.drag_to(to, &program);
+            watch.now += ms(60);
+            watch.look();
+            watch.stops(&program);
+            let chosen = watch.chosen();
+            watch.input([char(open)]);
+            assert!(watch.dialogs.is_open(&watch.app), "{context}");
+            for _ in 0..30 {
+                watch.now += ms(20);
+                watch.look();
+                watch.stops(&program);
+                assert_eq!(watch.chosen(), chosen, "{context}");
+            }
+            // It is not held again, neither behind the window nor once that is closed.
+            watch.drag_to((to.0 + 3, to.1 - 5), &program);
+            assert_eq!(watch.chosen(), chosen, "{context}");
+            watch.press(KeyCode::Escape);
+            assert!(!watch.dialogs.is_open(&watch.app), "{context}");
+            for at in [from, to] {
+                watch.drag_to(at, &program);
+                watch.now += ms(300);
+                watch.look();
+                watch.stops(&program);
+                assert_eq!(watch.chosen(), chosen, "{context}");
+            }
+            watch.let_go(to, &program);
+            assert_eq!(watch.chosen(), chosen, "{context}");
+            watch.pull(Bar::Edge, "b", (0, -2), &program);
+            assert_ne!(watch.chosen(), chosen, "{context}");
+        }
+    }
+    // Without anything that is held, the mouse is where it was once the window is closed.
+    let mut watch = Watch::with_variables(&program);
+    let at = watch.thumb(Bar::Rows, "b");
+    watch.mouse(PointerKind::Move, at);
+    let before = watch.variables();
+    assert!(before.iter().any(|line| line.starts_with("▼ b")));
+    watch.press(char(':'));
+    watch.draw();
+    watch.press(KeyCode::Escape);
+    assert_eq!(watch.variables(), before);
+}
+
+/// The screen stays at the stop before, because what came for the new one has nothing of the place
+/// that the user wants. An array that is taken hold of there is not the one with the same name that
+/// comes with the new stop.
+#[test]
+fn what_is_held_on_an_old_screen_is_not_what_comes_next() {
+    let of = |n: u64, block| {
+        let mut program = in_solve("solve", cells(300, 90), block);
+        program.functions[1].1[0].1 = number(n);
+        program
+    };
+    for (bar, name) in [(Bar::Edge, "g"), (Bar::Columns, "g"), (Bar::Rows, "g")] {
+        for (block, is_same) in [("", true), ("1", false)] {
+            let context = format!("{bar:?} {block}");
+            let mut watch = Watch::with_variables(&of(0, ""));
+            let first = watch.last().views.borrow().len() as u64;
+            // Far away from where everything begins.
+            let rail = watch.thumb(Bar::Rows, name);
+            for _ in 0..60 {
+                watch.now += ms(20);
+                watch.mouse(PointerKind::ScrollDown, rail);
+            }
+            watch.stops(&of(0, ""));
+            assert_eq!(watch.rows(name).start, 180);
+            watch.now += GAP;
+            watch.stops(&of(0, ""));
+            let at = watch.thumb(bar, name);
+
+            watch.goes_on();
+            watch.now += ms(5);
+            watch.stops_without_values();
+            watch.answers_to(first, &of(1, block));
+            watch.look();
+            assert!(watch.variables().iter().any(|line| line.contains("n = 0")));
+            watch.mouse(PointerKind::Down(LEFT), at);
+            watch.now += ms(210);
+            watch.look();
+            assert!(watch.variables().iter().any(|line| line.contains("n = 1")));
+            // Nothing else came: only the screen is another one now.
+            let chosen = watch.chosen();
+            watch.mouse(PointerKind::Drag(LEFT), (at.0 + 4, at.1 + 4));
+            assert_eq!(watch.chosen() != chosen, is_same, "{context}");
+            let chosen = watch.chosen();
+            watch.stops(&of(1, block));
+            watch.drag_to((at.0 + 6, at.1 + 6), &of(1, block));
+            assert_eq!(watch.chosen() != chosen, is_same, "{context}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The wheel, and what stands out.
+
+/// What moved, from what the user chose: `b rows`, `b columns`, `the page`, or `the details`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Places {
+    arrays: Vec<(String, u64, u64)>,
+    page: usize,
+    details: usize,
+}
+
+impl Places {
+    fn of(watch: &Watch) -> Self {
+        let drawn = watch.app.debug_values().last_drawn().unwrap();
+        let place = |name: &&str| {
+            let entry = drawn.entry(&variable("main", name))?;
+            let start = |shown: &Range<u64>| shown.start;
+            Some((
+                (*name).to_owned(),
+                start(&entry.rows.shown),
+                start(&entry.columns.shown),
+            ))
+        };
+        Self {
+            arrays: ["a", "e", "b", "c", "d"].iter().filter_map(place).collect(),
+            page: drawn.scroll(),
+            details: watch.app.detail_scroll(),
+        }
+    }
+
+    fn moved_to(&self, now: &Self) -> Vec<String> {
+        let mut moved = Vec::new();
+        if self.page != now.page {
+            moved.push("the page".to_owned());
+        }
+        if self.details != now.details {
+            moved.push("the details".to_owned());
+        }
+        if self.page == now.page {
+            for ((name, rows, columns), (_, now_rows, now_columns)) in
+                self.arrays.iter().zip(&now.arrays)
+            {
+                if rows != now_rows {
+                    moved.push(format!("{name} rows"));
+                }
+                if columns != now_columns {
+                    moved.push(format!("{name} columns"));
+                }
+            }
+        }
+        moved
+    }
+}
+
+impl Watch {
+    /// The bar that stands out, as [`Places`] names what it moves.
+    fn bright(&self) -> Option<String> {
+        self.app.debug_values().bright_bar()
+    }
+
+    /// The array that has its bars on the screen.
+    fn with_bars(&mut self) -> Option<String> {
+        let lines = self.variables();
+        let mut found = lines.iter().filter_map(|line| line.strip_prefix("▼ "));
+        found
+            .next()
+            .map(|line| line.chars().take(1).collect::<String>())
+    }
+
+    /// The answer that came is the last one.
+    fn nothing_follows(&self) {
+        let session = self.last();
+        if let Some(snapshot) = &mut *session.values.borrow_mut() {
+            snapshot.is_answered = true;
+        }
+    }
+
+    /// One turn of the wheel without a move of the mouse, and what it moved.
+    fn turn_at(&mut self, at: (u16, u16), program: &Program) -> Vec<String> {
+        let before = Places::of(self);
+        self.wheel(PointerKind::ScrollDown, at, program);
+        before.moved_to(&Places::of(self))
+    }
+}
+
+fn beside(before: &[&'static str]) -> Program {
+    let more = before.iter().map(|name| (*name, cells(5, 9)));
+    let arrays = ["b", "c", "d"].map(|name| (name, cells(300, 9)));
+    Program::main([("n", number(0))].into_iter().chain(more).chain(arrays))
+}
+
+/// The wheel stood still, and a step brought the bar of another array to the mouse. The wheel is
+/// still for the first one, as long as the mouse stays there. So the other one does not stand out.
+#[test]
+fn a_bar_that_a_step_brings_does_not_stand_out_for_the_wheel() {
+    let (before, after) = (beside(&[]), beside(&["e"]));
+    let mut watch = Watch::with_variables(&before);
+    let at = watch.thumb(Bar::Rows, "c");
+    watch.mouse(PointerKind::Move, at);
+    assert_eq!(watch.bright().as_deref(), Some("c rows"));
+    assert_eq!(watch.turn_at(at, &before), ["c rows"]);
+    assert_eq!(watch.bright().as_deref(), Some("c rows"));
+    for waits in [0, 100, 3000] {
+        watch.now += ms(waits);
+        watch.look();
+        watch.step(&after);
+        let area = watch.values_area().unwrap();
+        let rail = watch.entry("b").rail;
+        assert!(rail.contains(&usize::from(at.1 - area.y)), "{rail:?}");
+        assert_eq!((watch.bright(), watch.with_bars()), (None, None));
+        watch.now += ms(3000);
+        watch.look();
+        assert_eq!((watch.bright(), watch.with_bars()), (None, None));
+        assert_eq!(watch.turn_at(at, &after), ["c rows"], "{waits}");
+        assert_eq!((watch.bright(), watch.with_bars()), (None, None));
+        // It is there again, and so are its bars.
+        watch.step(&before);
+        assert_eq!(watch.bright().as_deref(), Some("c rows"));
+    }
+    // The mouse makes the other one the target, and it stands out at once.
+    watch.now += ms(3000);
+    watch.look();
+    watch.step(&after);
+    assert_eq!(watch.bright(), None);
+    let next = (at.0, at.1 + 1);
+    watch.mouse(PointerKind::Move, next);
+    assert_eq!(watch.bright().as_deref(), Some("b rows"));
+    assert_eq!(watch.with_bars().as_deref(), Some("b"));
+    assert_eq!(watch.turn_at(next, &after), ["b rows"]);
+}
+
+/// The wheel turned while the mouse went to another place. Once it stood still there it is for what is
+/// there, and that stands out from then on without a move of the mouse. Meanwhile nothing does that
+/// the wheel does not move.
+#[test]
+fn the_wheel_that_stood_still_is_for_what_is_at_the_mouse() {
+    // More than fits on the screen, so that the page can move as well.
+    let arrays = ["p", "q", "b", "c", "r", "s", "t", "u"];
+    let program = Program::main(arrays.map(|name| (name, cells(300, 100))));
+    let names = [
+        "the details",
+        "the page",
+        "b rows",
+        "b columns",
+        "c rows",
+        "c columns",
+    ];
+    let mut came = 0;
+    for from in names {
+        for to in names.into_iter().filter(|to| *to != from) {
+            for quick in [40, 240] {
+                let context = format!("{from} -> {to}, {quick} ms");
+                let mut watch = Watch::with_variables(&program);
+                (watch.last()).write(crate::debugger::Stream::Stdout, "7\n".repeat(300));
+                watch.now += GAP;
+                watch.stops(&program);
+                let place = |watch: &Watch, name: &str| {
+                    let (area, detail) = (watch.values_area().unwrap(), watch.info.detail_area);
+                    let (array, part) = name.split_once(' ').unwrap();
+                    match part {
+                        "rows" => {
+                            let rail = watch.entry(array).rail;
+                            (area.right() - 2, area.y + rail.start as u16 + 1)
+                        }
+                        "columns" => {
+                            let entry = watch.entry(array);
+                            let head = area.y + entry.head.unwrap() as u16;
+                            (area.x + entry.bar.start as u16 + 5, head)
+                        }
+                        "page" => (area.x + 9, area.y),
+                        _ => (detail.x + 5, area.y + 20),
+                    }
+                };
+                let start = place(&watch, from);
+                watch.mouse(PointerKind::Move, start);
+                for _ in 0..2 {
+                    watch.now += ms(100);
+                    assert_eq!(watch.turn_at(start, &program), [from], "{context}");
+                }
+                // Where the page moved, the place is another one now.
+                let end = place(&watch, to);
+                watch.now += ms(quick);
+                watch.look();
+                watch.mouse(PointerKind::Move, end);
+                watch.draw();
+                assert_eq!(watch.bright(), None, "{context}");
+                assert_eq!(watch.turn_at(end, &program), [from], "{context}");
+                assert_eq!(watch.bright(), None, "{context}");
+                // Only the array that the wheel moves has its bars, if any.
+                if let Some(name) = watch.with_bars() {
+                    assert!(from.starts_with(&name), "{context}: {name}");
+                }
+                let to = if from == "the page" {
+                    // The place went on with it, and another one is at the mouse.
+                    let Some(there) = watch.app.debug_values().bar_at(end) else {
+                        continue;
+                    };
+                    came += 1;
+                    there
+                } else {
+                    to.to_owned()
+                };
+                let bar = |name: &str| {
+                    let is_bar = name.ends_with("rows") || name.ends_with("columns");
+                    is_bar.then(|| name.to_owned())
+                };
+                // Just before it counts as still, and then without any move of the mouse.
+                watch.now += ms(249);
+                watch.look();
+                watch.draw();
+                assert_eq!(watch.bright(), None, "{context}");
+                watch.now += ms(1);
+                let looks = watch.look();
+                let has_bars = watch.with_bars().is_some();
+                assert_eq!(watch.bright(), bar(&to), "{context}");
+                assert!(looks || !has_bars, "{context}: it is drawn");
+                watch.now += ms(3000);
+                watch.look();
+                for _ in 0..2 {
+                    assert_eq!(watch.turn_at(end, &program), [&*to], "{context}");
+                    assert_eq!(watch.bright(), bar(&to), "{context}");
+                    watch.now += ms(100);
+                }
+            }
+        }
+    }
+    assert!(came > 0, "no bar came to the mouse with the page");
+}
+
+/// A turn to the side at the rail of an array moves its columns, so the rail does not stand out then. It
+/// does again once the wheel stands still, without a move of the mouse, because a turn up or down is
+/// for the rows.
+#[test]
+fn a_rail_stands_out_again_after_a_turn_to_the_side() {
+    let program = with_rows(300, 300);
+    let mut watch = Watch::with_variables(&program);
+    let at = watch.thumb(Bar::Rows, "b");
+    watch.mouse(PointerKind::Move, at);
+    assert_eq!(watch.bright().as_deref(), Some("b rows"));
+    for _ in 0..3 {
+        let first = watch.columns("b").start;
+        for _ in 0..2 {
+            watch.now += ms(100);
+            watch.wheel(PointerKind::ScrollRight, at, &program);
+            assert_eq!(watch.bright(), None);
+            assert_eq!(watch.with_bars().as_deref(), Some("b"));
+        }
+        assert!(watch.columns("b").start > first);
+        watch.now += ms(249);
+        watch.look();
+        watch.draw();
+        assert_eq!(watch.bright(), None);
+        watch.now += ms(1);
+        assert!(watch.look(), "it is drawn");
+        assert_eq!(watch.bright().as_deref(), Some("b rows"));
+        watch.now += ms(3000);
+        assert!(!watch.look());
+    }
+    assert_eq!(watch.turn_at(at, &program), ["b rows"]);
+    assert_eq!(watch.bright().as_deref(), Some("b rows"));
+}
+
+/// The time after which the wheel is for something else does not make the columns narrow: that comes
+/// 0.4 seconds after the last turn, once, and moves nothing of the array that stands out by then.
+#[test]
+fn another_target_leaves_the_clock_of_the_columns_alone() {
+    let program = uneven();
+    let mut watch = Watch::with_variables(&program);
+    let rail = |watch: &Watch, name: &str| {
+        let area = watch.values_area().unwrap();
+        let rail = watch.entry(name).rail;
+        (area.right() - 2, area.y + rail.start as u16 + 1)
+    };
+    let (b, c) = (rail(&watch, "b"), rail(&watch, "c"));
+    watch.mouse(PointerKind::Move, b);
+    for _ in 0..12 {
+        watch.now += ms(60);
+        assert_eq!(watch.turn_at(b, &program), ["b rows"]);
+    }
+    let wide = Look::total(&watch, "b");
+    let (first, other) = (watch.columns("b").start, watch.entry("c"));
+    // The mouse is on the way to `c` with the last turn.
+    watch.now += ms(60);
+    assert_eq!(watch.turn_at(c, &program), ["b rows"]);
+    assert_eq!(watch.bright(), None);
+    let wide = Look::total(&watch, "b").max(wide);
+    for (after, is_bright, is_wide) in [
+        (240, false, true),
+        (260, true, true),
+        (390, true, true),
+        (410, true, false),
+        (900, true, false),
+    ] {
+        let since = [240, 260, 390, 410, 900];
+        let at = since.iter().position(|it| *it == after).unwrap();
+        watch.now += ms(after - if at == 0 { 0 } else { since[at - 1] });
+        watch.look();
+        watch.stops(&program);
+        assert_eq!(watch.bright().is_some(), is_bright, "{after}");
+        assert_eq!(Look::total(&watch, "b") == wide, is_wide, "{after}");
+        assert_eq!(watch.columns("b").start, first, "{after}");
+        assert_eq!(watch.entry("c").columns, other.columns, "{after}");
+        assert_eq!(watch.entry("c").widths, other.widths, "{after}");
+    }
+    assert_eq!(watch.turn_at(c, &program), ["c rows"]);
+}
+
+/// On the way of the page the rail of an array comes below the mouse. However long the wheel stood
+/// still, it goes on with the page, also where that array has rows to go to.
+#[test]
+fn the_page_goes_on_over_a_rail_after_a_pause() {
+    let program = beside(&[]);
+    let mut watch = Watch::with_variables(&program);
+    watch.size.1 = 22;
+    watch.stops(&program);
+    let (_, y) = watch.thumb(Bar::Edge, "b");
+    let at = (watch.values_area().unwrap().right() - 2, y);
+    let mut rails = 0;
+    for _ in 0..4 {
+        watch.now += ms(600);
+        watch.look();
+        let is_on_rail = |watch: &Watch, name: &str| {
+            let area = watch.values_area().unwrap();
+            let drawn = watch.app.debug_values().last_drawn().unwrap();
+            let entry = drawn.entry(&variable("main", name));
+            entry.is_some_and(|entry| entry.rail.contains(&usize::from(at.1 - area.y)))
+        };
+        let on_rail = ["b", "c", "d"].iter().any(|name| is_on_rail(&watch, name));
+        assert_eq!(watch.bright(), None);
+        let moved = watch.turn_at(at, &program);
+        if moved.is_empty() {
+            break;
+        }
+        assert_eq!(moved, ["the page"]);
+        rails += usize::from(on_rail);
+    }
+    assert!(rails > 0);
+}
+
+/// Any order of moves, turns, steps, and pauses: the bar that stands out is the one that the next turn
+/// moves, and a bar at the mouse that it moves stands out.
+#[test]
+fn what_stands_out_is_what_the_wheel_moves() {
+    let programs = [beside(&[]), beside(&["e"]), beside(&["a", "e"])];
+    let (mut bright, mut dark) = (0, 0);
+    for seed in 0..12 {
+        let mut random = Random(seed);
+        let mut watch = Watch::with_variables(&programs[0]);
+        (watch.last()).write(crate::debugger::Stream::Stdout, "7\n".repeat(2000));
+        let mut program = &programs[0];
+        let mut at = (0, 0);
+        for step in 0..60 {
+            let context = format!("seed {seed}, step {step}");
+            let area = watch.values_area().unwrap();
+            let detail = watch.info.detail_area;
+            let any = |random: &mut Random| {
+                let y = area.y + random.below(area.height.into()) as u16;
+                let x = match random.below(6) {
+                    0 => detail.x + 5,
+                    1 | 2 => area.right() - 2,
+                    3 => area.right(),
+                    _ => area.x + random.below(area.width.into()) as u16,
+                };
+                (x, y)
+            };
+            watch.now += ms([5, 60, 130, 240, 260, 700][random.below(6) as usize]);
+            watch.look();
+            watch.stops(program);
+            match random.below(8) {
+                0 | 1 => {
+                    at = any(&mut random);
+                    watch.mouse(PointerKind::Move, at);
+                    watch.stops(program);
+                    continue;
+                }
+                2 => {
+                    program = &programs[random.below(3) as usize];
+                    watch.step(program);
+                    continue;
+                }
+                3 => {
+                    // To the side, which nobody can see before.
+                    let mut event = pointer(PointerKind::ScrollDown, at.0, at.1);
+                    event.modifiers.alt = true;
+                    let before = Places::of(&watch);
+                    watch.events([TerminalEvent::Pointer(event)]);
+                    watch.stops(program);
+                    let moved = before.moved_to(&Places::of(&watch));
+                    if let (Some(bright), [moved]) = (watch.bright(), &moved[..]) {
+                        assert_eq!(&bright, moved, "{context}");
+                    }
+                    // Once that is over, what stands out is for a turn up or down again.
+                    watch.now += ms(300);
+                    watch.look();
+                    watch.stops(program);
+                    continue;
+                }
+                4 => at = any(&mut random),
+                _ => {}
+            }
+            // The mouse can also go there with the wheel. What stood out was at another place then.
+            let is_there = watch.app.debug_values().is_mouse_at(at);
+            let expected = watch.bright().filter(|_| is_there);
+            let there = (watch.app.debug_values().bar_at(at)).filter(|_| is_there);
+            let moved = watch.turn_at(at, program);
+            assert!(moved.len() <= 1, "{context}: {moved:?}");
+            if let Some(expected) = expected.clone() {
+                bright += 1;
+                assert!(
+                    moved.is_empty() || moved == [expected],
+                    "{context}: {moved:?}"
+                );
+            }
+            if let (Some(there), [moved]) = (&there, &moved[..])
+                && there == moved
+            {
+                assert_eq!(expected.as_ref(), Some(there), "{context}");
+            }
+            // What it moves now stands out if it is at the mouse, and nothing else does.
+            let now = watch.bright();
+            if let Some(now) = &now {
+                assert!(
+                    moved.is_empty() || moved == [now.clone()],
+                    "{context}: {now}"
+                );
+            }
+            let below = watch.app.debug_values().bar_at(at);
+            if let (Some(below), [moved]) = (&below, &moved[..])
+                && below == moved
+            {
+                assert_eq!(now.as_ref(), Some(below), "{context}");
+            } else if below.is_some() {
+                dark += 1;
+            }
+        }
+    }
+    assert!(bright > 40 && dark > 10, "{bright} {dark}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// What was agreed, and what no test noticed.
+
+/// The array is too short for the column that the user wants. Its rows are moved up and down
+/// meanwhile, and once it is long again it is at that column.
+#[test]
+fn a_column_comes_back_also_after_the_short_array_was_moved() {
+    let of = |length: u64| Program::main([("n", number(length)), ("b", cells(300, length))]);
+    for is_wheel in [true, false] {
+        let mut watch = Watch::with_variables(&of(90));
+        let edge = watch.entry("b").bar.len() as i32 / 2;
+        watch.pull(Bar::Columns, "b", (edge, 0), &of(90));
+        watch.now += GAP;
+        watch.mouse_leaves();
+        watch.stops(&of(90));
+        let wanted = watch.columns("b");
+        assert!(wanted.start > 20 && wanted.end < 90, "{wanted:?}");
+        for length in [12, 90, 5, 90, 20, 90] {
+            watch.step(&of(length));
+            if length < 90 {
+                assert!(watch.columns("b").start < wanted.start);
+                let rows = watch.rows("b").start;
+                if is_wheel {
+                    let at = watch.thumb(Bar::Rows, "b");
+                    watch.wheel(PointerKind::ScrollDown, at, &of(length));
+                    watch.now += ms(600);
+                    watch.look();
+                    watch.stops(&of(length));
+                } else {
+                    watch.pull(Bar::Rows, "b", (0, 1), &of(length));
+                }
+                assert!(watch.rows("b").start > rows);
+            } else {
+                assert_eq!(watch.columns("b").start, wanted.start, "{is_wheel}");
+            }
+        }
+    }
+}
+
+/// What the user wants to see is not there, and nothing more is on its way. That is told at once, and
+/// not after the 0.2 seconds in which it could still come.
+#[test]
+fn what_will_not_come_says_so_at_once() {
+    let program = with_rows(300, 300);
+    for is_coming in [true, false] {
+        let mut watch = Watch::with_variables(&program);
+        let first = watch.last().views.borrow().len() as u64;
+        let rail = watch.thumb(Bar::Rows, "b");
+        for _ in 0..60 {
+            watch.mouse(PointerKind::ScrollDown, rail);
+        }
+        watch.unanswered();
+        watch.now += ms(5);
+        watch.look();
+        assert_eq!(watch.rows("b").start, 0);
+        let is_loading = |watch: &mut Watch| {
+            let lines = watch.variables();
+            lines.iter().any(|line| line.contains("Loading…"))
+        };
+        assert!(!is_loading(&mut watch));
+        watch.answers_to(first, &program);
+        if !is_coming {
+            watch.nothing_follows();
+        }
+        watch.now += ms(1);
+        watch.look();
+        assert_eq!(is_loading(&mut watch), !is_coming);
+        watch.stops(&program);
+        assert_eq!(watch.rows("b").start, 180);
+    }
+}

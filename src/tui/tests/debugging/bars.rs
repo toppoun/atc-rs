@@ -11,6 +11,8 @@ use crate::tui::debug_values::program::{
 use ratatui::style::{Color, Modifier};
 use std::ops::Range;
 
+mod together;
+
 const LEFT: MouseButton = MouseButton::Left;
 
 /// Every value tells where it is, as in [`assert_one_moment`].

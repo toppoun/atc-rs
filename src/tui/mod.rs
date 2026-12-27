@@ -3757,14 +3757,16 @@ where
             dirty = true;
         }
 
+        let has_window = has_window(
+            &contest_switch,
+            &contest_refresh,
+            &submit,
+            &open_source,
+            &editor_targets,
+            &command_palette,
+        );
         if let Some(view) = &mut saved_view {
-            let modal_active = contest_switch.modal_active()
-                || contest_refresh.modal_active()
-                || submit.modal_active()
-                || open_source.modal_active()
-                || editor_targets.modal_active()
-                || command_palette.is_active()
-                || detail_scrollbar_drag.active.is_some();
+            let modal_active = has_window || detail_scrollbar_drag.active.is_some();
             let (changed, switching) = poll_saved_view(
                 view,
                 &mut app,
@@ -3798,6 +3800,7 @@ where
                 &debug.borrow(),
                 current_destination,
                 &detail_scrollbar_drag,
+                has_window,
                 Instant::now(),
             );
         }
@@ -4962,6 +4965,23 @@ fn handle_key_event_after_delete_disarm(
     Ok(changed)
 }
 
+/// Whether a window is over the contest that takes the keys and the mouse.
+fn has_window(
+    contest_switch: &ContestSwitchController<'_>,
+    contest_refresh: &RefreshContestController,
+    submit: &SubmitController,
+    open_source: &OpenSourceController,
+    editor_targets: &EditorTargetController,
+    command_palette: &CommandPalette,
+) -> bool {
+    contest_switch.modal_active()
+        || contest_refresh.modal_active()
+        || submit.modal_active()
+        || open_source.modal_active()
+        || editor_targets.modal_active()
+        || command_palette.is_active()
+}
+
 /// What the screen shows of the debugging from now on. Right before each drawing, after everything
 /// that changes the selection. Returns whether the screen changes.
 fn show_debugging(
@@ -4969,8 +4989,11 @@ fn show_debugging(
     hub: &debug_hub::DebugHub,
     destination: &Path,
     moving: &DetailScrollbarDragState,
+    has_window: bool,
     now: Instant,
 ) -> bool {
+    let is_covered = has_window || app.shortcut_help_visible();
+    app.debug_values_mut().set_covered(is_covered);
     let mut changed = app.take_entered() && debug_keys::select_target(hub, app, destination);
     changed |= app.set_debug_view(debug_view::DebugView::of(hub, app.contest_id()));
     // A section that folds and a scrollbar that is dragged are given up with every change of the
