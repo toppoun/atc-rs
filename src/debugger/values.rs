@@ -7,10 +7,12 @@
 //! draws; nothing waits for it, and nothing else of a session depends on this.
 //!
 //! **An old value is never given for a new one.** Every run has pipes of its own, GDB counts the
-//! stops of a run, and atc counts the views. An answer has both numbers, and only the one for the
-//! stop at which the program stands now and for the newest view counts. What was shown before stays
-//! available until then ([`Reading::Awaited`]), with the moment from which it is awaited, so that
-//! the front end can keep it for a moment instead of flickering.
+//! stops of a run, and atc counts the views. An answer has both numbers ([`Question`]). It counts
+//! only for the stop at which the program stands now, for a view that was asked for since the
+//! variables are visible, and if none for a newer view came before it. Whoever moves an array again
+//! and again so sees what comes meanwhile; every answer says itself what part of an array it has.
+//! What was shown before stays available until an answer comes ([`Reading::Awaited`]), with the moment
+//! from which it is awaited, so that the front end can keep it for a moment instead of flickering.
 //!
 //! What comes through the pipe is checked completely before any of it counts ([`Feed::take`]). A
 //! message that is not valid ends the variables of that run, and nothing else.
@@ -18,7 +20,8 @@
 //! Only Windows has this. Elsewhere no run ever begins in the store.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::RangeInclusive;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -34,11 +37,18 @@ pub(crate) const HIDDEN: char = '·';
 // ---------------------------------------------------------------------------------------------
 // What is shown.
 
-/// Tells a variable from every other one of the program: its function, the block that declares it,
-/// and its name. It stays the same at every stop and in every run of the same program.
+/// Tells a variable from every other one that is there at the same time: its function, how many
+/// blocks lie around it, and its name. It stays the same at every stop and in every run, also when
+/// the code around it changes. Two blocks of a function that lie one behind the other can have a
+/// variable with the same key; [`Variable::block`] tells them apart.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub(crate) struct VariableKey(String);
+
+/// Tells a function from every other one of the program.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct FunctionKey(String);
 
 #[cfg(test)]
 impl VariableKey {
@@ -47,31 +57,63 @@ impl VariableKey {
     }
 }
 
-/// From where on an array is visible, counted from 0. An array with one dimension has only columns.
-/// One whose rows are strings has a column for each character.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct Position {
+#[cfg(test)]
+impl FunctionKey {
+    pub(crate) fn of(text: &str) -> Self {
+        Self(text.into())
+    }
+}
+
+/// Which part of an array is asked for, counted from 0. An array with one dimension has only
+/// columns. One whose rows are strings has a column for each character.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ArrayPart {
     pub(crate) row: u64,
+    pub(crate) rows: u16,
     pub(crate) column: u64,
 }
 
-/// What the front end shows of the variables at the moment, or can show in a moment while the user
-/// changes the size of the area. GDB reads nothing while they are not visible, and never more than
-/// this.
+impl ArrayPart {
+    /// The most rows of one array (`MAX_ROWS` in `gdb_values.py`).
+    pub(crate) const MAX_ROWS: u16 = 1000;
+}
+
+impl Default for ArrayPart {
+    /// What comes of an array that nothing is said about.
+    fn default() -> Self {
+        Self {
+            row: 0,
+            rows: ViewSize::ROWS,
+            column: 0,
+        }
+    }
+}
+
+/// From where on GDB reads `most` elements of `length` if they are asked for from `first` on: those
+/// at the end if there are not that many behind it (`part` in `gdb_values.py`).
+pub(crate) fn start_of(first: u64, length: u64, most: u16) -> u64 {
+    first.min(length.saturating_sub(most.into()))
+}
+
+/// What the front end wants of the variables: what it shows at the moment, and what it can show in a
+/// moment. GDB reads nothing while they are not visible, and never more than this.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ValuesView {
     pub(crate) is_visible: bool,
-    /// The array that is read first, so that it is there whatever is before it.
-    pub(crate) selected: Option<VariableKey>,
-    /// Where the arrays are that do not begin at their first element.
-    pub(crate) positions: BTreeMap<VariableKey, Position>,
+    /// The arrays that are read before all others, so that they are there whatever else there is.
+    pub(crate) order: Vec<VariableKey>,
+    /// Those of which only the size comes.
+    pub(crate) folded: BTreeSet<VariableKey>,
+    /// Those of which only the number of variables comes.
+    pub(crate) folded_functions: BTreeSet<FunctionKey>,
+    /// [`ArrayPart::default`] for all that are not in it.
+    pub(crate) parts: BTreeMap<VariableKey, ArrayPart>,
     pub(crate) size: ViewSize,
 }
 
-/// How much of each value is read.
+/// How much of each value is read, whatever part of it that is.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ViewSize {
-    rows: u16,
     /// The elements of a row.
     columns: u16,
     /// The characters of a row of a board, and those of a value that is no array.
@@ -79,22 +121,17 @@ pub(crate) struct ViewSize {
 }
 
 impl ViewSize {
-    /// The rows of the array that is selected, and more than any other one shows.
-    const ROWS: u16 = 10;
-    const MAX_COLUMNS: u16 = 200;
+    /// The rows of an array as long as nobody makes it higher.
+    pub(crate) const ROWS: u16 = 5;
+    pub(crate) const MAX_COLUMNS: u16 = 200;
 
     /// What fits in an area with this width: an element of an array has 3 columns with what stands
     /// between it and the next one, or more, and one of a board has one.
     pub(crate) fn of_area(width: u16) -> Self {
         Self {
-            rows: Self::ROWS,
             columns: (width / 3 + 1).min(Self::MAX_COLUMNS),
             width,
         }
-    }
-
-    pub(crate) fn rows(self) -> u16 {
-        self.rows
     }
 
     pub(crate) fn columns(self) -> u16 {
@@ -122,10 +159,13 @@ pub(crate) struct Values {
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Function {
+    pub(crate) key: FunctionKey,
     /// As GDB calls it, with its parameters. A long one is cut off.
     pub(crate) name: String,
     #[serde(rename = "main")]
     pub(crate) is_main: bool,
+    /// How many variables it has, if none of them came because it is folded.
+    pub(crate) folded: Option<u64>,
     /// Those that are declared by now: arguments first, then from the outermost block inwards.
     pub(crate) variables: Vec<Variable>,
 }
@@ -134,6 +174,8 @@ pub(crate) struct Function {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Variable {
     pub(crate) key: VariableKey,
+    /// The place of its block in the code of the function.
+    pub(crate) block: String,
     pub(crate) name: String,
     pub(crate) value: Shown,
 }
@@ -162,12 +204,15 @@ pub(crate) enum Shown {
     /// Rows of characters without anything between them: a `vector<string>`, and an array whose
     /// rows are `vector<char>`. All of them are ASCII or [`HIDDEN`], one for each byte.
     Board(Rows<String>),
+    /// An array that is folded: how many elements it has, and how many each of them has if it is one
+    /// itself. That is `None` if they differ or if nobody looked.
+    Folded(Vec<Option<u64>>),
     /// A type that is not read at all.
     Unsupported,
     /// It cannot be read.
     Unreadable,
-    /// It did not fit in what one reading takes, for its size or for its time. The array that is
-    /// selected is read first, so mostly it is there once it is selected.
+    /// It did not fit in what one reading takes, for its size or for its time. What is asked for
+    /// first ([`ValuesView::order`]) is mostly there.
     LimitExceeded,
 }
 
@@ -194,8 +239,12 @@ pub(crate) struct Rows<Cells> {
     pub(crate) is_whole: bool,
     /// The first one in `rows`.
     pub(crate) first: u64,
-    /// The first element in the cells of every row.
+    /// How many elements the longest row has: of the whole array, or of `rows` if there are too many
+    /// to look at.
+    pub(crate) longest: u64,
+    /// The first element in the cells of every row, and how many were read of each that has them.
     pub(crate) column: u64,
+    pub(crate) columns: u64,
     pub(crate) rows: Vec<Row<Cells>>,
 }
 
@@ -212,8 +261,8 @@ pub(crate) struct Row<Cells> {
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct RowContent<Cells> {
-    /// How many elements the row has. If it has some but no cells, it ends before the part that is
-    /// shown.
+    /// How many elements the row has. If it has some but no cells, it ends before the part that was
+    /// read.
     pub(crate) length: u64,
     pub(crate) cells: Cells,
 }
@@ -249,9 +298,11 @@ struct Answer {
 /// What an answer is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Question {
-    stop: u64,
-    view: u64,
+pub(crate) struct Question {
+    /// The number of the stop in its run.
+    pub(crate) stop: u64,
+    /// The number of the view in its session.
+    pub(crate) view: u64,
 }
 
 /// A line to GDB: `View` in `gdb_values.py`.
@@ -259,8 +310,10 @@ struct Question {
 struct ViewMessage<'a> {
     view: u64,
     visible: bool,
-    selected: Option<&'a VariableKey>,
-    positions: BTreeMap<&'a VariableKey, (u64, u64)>,
+    order: &'a [VariableKey],
+    folded: Vec<&'a str>,
+    /// The first row, how many of them, and the first column.
+    parts: BTreeMap<&'a VariableKey, (u64, u16, u64)>,
     rows: u16,
     columns: u16,
     board: u16,
@@ -283,6 +336,9 @@ impl Values {
     fn check(&mut self) -> Result<(), Broken> {
         for function in &mut self.functions {
             make_safe(&mut function.name);
+            if function.folded.is_some() && !function.variables.is_empty() {
+                return Err(Broken);
+            }
             for variable in &mut function.variables {
                 make_safe(&mut variable.name);
                 match &mut variable.value {
@@ -308,6 +364,11 @@ impl Values {
                             *cells = cells.chars().map(drawn).collect();
                         }
                     }
+                    Shown::Folded(lengths) => {
+                        if !matches!(lengths[..], [Some(_)] | [Some(_), _]) {
+                            return Err(Broken);
+                        }
+                    }
                     Shown::Unsupported | Shown::Unreadable | Shown::LimitExceeded => {}
                 }
             }
@@ -319,13 +380,19 @@ impl Values {
 impl<Cells> Rows<Cells> {
     fn check(&self, count: impl Fn(&Cells) -> usize) -> Result<(), Broken> {
         check_part(self.first, self.rows.len(), self.total)?;
+        let end = (self.column.checked_add(self.columns)).filter(|end| *end <= self.longest);
+        let end = end.ok_or(Broken)?;
         for row in &self.rows {
             if let Some(RowContent { length, cells }) = &row.content {
-                match count(cells) {
-                    0 => {}
-                    count => check_part(self.column, count, *length)?,
+                // All that it has of the part that was read.
+                let expected = end.min(*length).saturating_sub(self.column);
+                if *length > self.longest || count(cells) as u64 != expected {
+                    return Err(Broken);
                 }
             }
+        }
+        if (self.total == 0) != self.rows.is_empty() {
+            return Err(Broken);
         }
         // Every row has as many indices, and one at least.
         let dimensions = self.rows.first().map_or(1, |row| row.indices.len());
@@ -418,6 +485,8 @@ pub(crate) struct ValuesSnapshot {
     pub(crate) revision: u64,
     pub(crate) status: ValuesStatus,
     pub(crate) reading: Reading,
+    /// What the values in `reading` were the answer to, if it has any.
+    pub(crate) answer_to: Option<Question>,
     /// The program stands, and what came is for the newest view: nothing is on its way.
     pub(crate) is_answered: bool,
 }
@@ -472,6 +541,8 @@ struct Inner {
     view: ValuesView,
     /// Counts the views. The first one, which shows nothing, has 0.
     number: u64,
+    /// The one with which the variables became visible last. What was asked for before does not count.
+    visible_since: u64,
     run: Option<Run>,
     revision: u64,
 }
@@ -483,7 +554,9 @@ struct Run {
     /// The number of the last stop that GDB told of.
     stop: u64,
     reading: Reading,
-    /// The view for which an answer came at this stop.
+    /// What the values in `reading` are for.
+    answer_to: Option<Question>,
+    /// The view for which an answer came at this stop, the newest one of them.
     answered: Option<u64>,
 }
 
@@ -502,30 +575,36 @@ impl ValueStore {
             revision: inner.revision,
             status: run.status,
             reading: run.reading.clone(),
+            answer_to: run.answer_to,
             is_answered: run.answered == Some(inner.number),
         })
     }
 
-    /// What the front end shows from now on, also in later runs. The same as before asks for
-    /// nothing.
-    pub(super) fn show(&self, view: ValuesView, now: Instant) {
+    /// What the front end wants from now on, also in later runs. The same as before asks for nothing.
+    /// Returns the number of the view, with which its answer comes.
+    pub(super) fn show(&self, view: ValuesView, now: Instant) -> u64 {
         let mut inner = self.lock();
         if inner.view == view {
-            return;
+            return inner.number;
         }
         let was_visible = inner.view.is_visible;
         let is_visible = view.is_visible;
         inner.view = view;
         inner.number += 1;
+        let number = inner.number;
+        if !was_visible && is_visible {
+            inner.visible_since = number;
+        }
         if let Some(run) = &mut inner.run
             && was_visible != is_visible
             && !matches!(run.reading, Reading::Current(_))
         {
-            run.reading = run.nothing_yet(is_visible, now);
+            run.set(run.nothing_yet(is_visible, now), None);
             inner.revision += 1;
         }
         drop(inner);
         self.changed.notify_all();
+        number
     }
 
     /// The run `generation` begins: nothing of the one before counts any more.
@@ -548,6 +627,7 @@ impl ValueStore {
             status,
             stop: 0,
             reading: Reading::Nothing,
+            answer_to: None,
             answered: None,
         };
         let mut inner = self.lock();
@@ -560,6 +640,11 @@ impl ValueStore {
 }
 
 impl Run {
+    fn set(&mut self, reading: Reading, answer_to: Option<Question>) {
+        self.reading = reading;
+        self.answer_to = answer_to;
+    }
+
     /// The reading before any answer.
     fn nothing_yet(&self, is_visible: bool, now: Instant) -> Reading {
         let may_come = !matches!(
@@ -578,20 +663,22 @@ impl Run {
 
     /// What was read at the last stop is not what the variables are now.
     fn leave(&mut self, is_visible: bool, now: Instant) {
-        self.reading = match std::mem::replace(&mut self.reading, Reading::Nothing) {
-            Reading::Current(values) if is_visible => Reading::Awaited {
-                since: now,
-                last: Some(values),
-            },
-            awaited @ Reading::Awaited { .. } => awaited,
-            _ => self.nothing_yet(is_visible, now),
-        };
         self.answered = None;
+        match std::mem::replace(&mut self.reading, Reading::Nothing) {
+            Reading::Current(values) if is_visible => {
+                self.reading = Reading::Awaited {
+                    since: now,
+                    last: Some(values),
+                };
+            }
+            awaited @ Reading::Awaited { .. } => self.reading = awaited,
+            _ => self.set(self.nothing_yet(is_visible, now), None),
+        }
     }
 
     fn end(&mut self, status: ValuesStatus) {
         self.status = status;
-        self.reading = Reading::Nothing;
+        self.set(Reading::Nothing, None);
         self.answered = None;
     }
 
@@ -609,18 +696,22 @@ pub(super) struct Feed {
 }
 
 impl Feed {
-    fn change(&self, change: impl FnOnce(&mut Run, &ValuesView, u64) -> bool) {
+    /// `change` gets the views of which an answer counts, none while the variables are not visible,
+    /// and returns whether it changed anything.
+    fn change(&self, change: impl FnOnce(&mut Run, Option<RangeInclusive<u64>>) -> bool) {
         let mut inner = self.store.lock();
         let Inner {
             view,
             number,
+            visible_since,
             run: Some(run),
             revision,
         } = &mut *inner
         else {
             return;
         };
-        if run.generation == self.generation && change(run, view, *number) {
+        let views = view.is_visible.then_some(*visible_since..=*number);
+        if run.generation == self.generation && change(run, views) {
             *revision += 1;
             drop(inner);
             self.store.changed.notify_all();
@@ -629,7 +720,7 @@ impl Feed {
 
     /// GDB, and nobody else, opened the pipes.
     pub(super) fn admit(&self) {
-        self.change(|run, _, _| {
+        self.change(|run, _| {
             let is_new = run.status == ValuesStatus::Connecting;
             if is_new {
                 run.status = ValuesStatus::Running;
@@ -641,7 +732,7 @@ impl Feed {
     /// Nothing more comes from the pipes, or nothing of it can be used. After the end of the
     /// program that is as it should be.
     pub(super) fn fail(&self) {
-        self.change(|run, _, _| {
+        self.change(|run, _| {
             let is_new = !matches!(run.status, ValuesStatus::Exited | ValuesStatus::Unavailable);
             if is_new {
                 run.end(ValuesStatus::Unavailable);
@@ -694,19 +785,18 @@ impl Feed {
         }
     }
 
-    /// Takes one line from GDB. An answer for another stop or for an earlier view is dropped.
+    /// Takes one line from GDB. An answer is dropped if it is for another stop, for a view from before
+    /// the variables became visible, or for an older one than an answer that came at this stop.
     pub(super) fn take(&self, line: &[u8], now: Instant) -> Result<(), Broken> {
         let message = Message::read(line)?;
         let mut taken = Ok(());
-        self.change(|run, view, number| {
-            let is_visible = view.is_visible;
+        self.change(|run, views| {
+            let is_visible = views.is_some();
             let is_awaited = |run: &Run, of: Question| {
                 matches!(run.status, ValuesStatus::Stopped(_))
-                    && of
-                        == Question {
-                            stop: run.stop,
-                            view: number,
-                        }
+                    && of.stop == run.stop
+                    && views.as_ref().is_some_and(|views| views.contains(&of.view))
+                    && run.answered.is_none_or(|answered| answered <= of.view)
             };
             match message {
                 // GDB leaves out what is over by the time that it is sent, so the program can have
@@ -725,13 +815,13 @@ impl Feed {
                     run.end(ValuesStatus::Exited);
                     run.stop = stop;
                 }
-                Message::Values(answer) if is_awaited(run, answer.of) => {
-                    run.reading = Reading::Current(Arc::new(answer.values));
-                    run.answered = Some(number);
+                Message::Values(Answer { of, values }) if is_awaited(run, of) => {
+                    run.set(Reading::Current(Arc::new(values)), Some(of));
+                    run.answered = Some(of.view);
                 }
                 Message::Failed(of) if is_awaited(run, of) => {
-                    run.reading = Reading::Failed;
-                    run.answered = Some(number);
+                    run.set(Reading::Failed, None);
+                    run.answered = Some(of.view);
                 }
                 Message::Values(_) | Message::Failed(_) => return false,
                 _ => {
@@ -746,19 +836,18 @@ impl Feed {
 }
 
 fn view_line(view: &ValuesView, number: u64) -> Vec<u8> {
-    let ViewSize {
-        rows,
-        columns,
-        width,
-    } = view.size;
+    let ViewSize { columns, width } = view.size;
+    let functions = view.folded_functions.iter().map(|key| &*key.0);
     let message = ViewMessage {
         view: number,
         visible: view.is_visible,
-        selected: view.selected.as_ref(),
-        positions: (view.positions.iter())
-            .map(|(key, position)| (key, (position.row, position.column)))
+        order: &view.order,
+        // No function has the key of a variable.
+        folded: (functions.chain(view.folded.iter().map(|key| &*key.0))).collect(),
+        parts: (view.parts.iter())
+            .map(|(key, part)| (key, (part.row, part.rows, part.column)))
             .collect(),
-        rows,
+        rows: ViewSize::ROWS,
         columns,
         board: width,
         text: width,

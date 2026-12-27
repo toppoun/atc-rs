@@ -1,32 +1,38 @@
 //! The variables beside the details of the sample that is debugged: which of them are shown now, and
 //! what the user chose to see of them.
 //!
-//! `layout` makes the lines. This module decides what they are made from, and asks for what is
-//! visible. Right before each drawing [`DebugValues::update`] looks at the session, and right after
-//! it [`DebugValues::drawn`] learns what is on the screen now.
+//! `page` knows where everything is, `layout` makes the lines, and `asked` what GDB is asked for. This
+//! module decides what the lines are made from. Right before each drawing [`DebugValues::update`]
+//! looks at the session, and right after it [`DebugValues::drawn`] learns what is on the screen now.
 //!
-//! **What is shown is never older than it may be.** The values of the stop before stay for a moment
-//! after the program went on ([`KEPT`]), so that steps do not flicker, and then they are gone,
-//! whatever happens. The session tells since when they are old, also if nothing came at several
-//! stops.
+//! **What is on the screen is one answer and one state** ([`Picture`]): the values that GDB read at
+//! one moment, and what the user wanted to see at one moment. Nothing of two answers is mixed. Each
+//! answer says itself which rows and columns it has, so an index never stands before the value of
+//! another one, and the range is always that of the values beside it.
 //!
-//! **An array moves once what was asked for is there.** Until then all of it stays: the values, the
-//! indices, and the range. So there are two places of an array, the one that the user wants
-//! (`wanted`) and the one that the screen shows (`shown_at`). What GDB is asked for (`asked`) can
-//! begin before the wanted place, so that the end of an array is at the edge and not in the middle.
+//! **An array moves once its elements are there.** Every time that something changed, the newest state
+//! is taken for which the newest answer has everything that is visible: the one of now, the one for
+//! which the answer was asked, or the one of the screen. So whoever moves on and on sees at least how
+//! far the answers got.
+//!
+//! **What is shown is never older than it may be.** If that is not the state of now, the screen stays
+//! as it is for a moment ([`KEPT`]), counted from when it stopped being what it should be. Only a
+//! screen that is nearer to it begins that moment anew, and no answer alone does. The session tells
+//! when the program went on. Then the newest answer is drawn for the state of now, and what it does
+//! not have says that it is loading. Values of another run are never kept.
 //!
 //! **Moving the line beside the details asks for nothing.** While it is dragged, the widest area that
 //! it can give the variables is asked for, and the drawing takes what fits. So a drag asks twice,
-//! when it begins and when it ends, and never for each column. How much is asked for and from where
-//! on always change together ([`DebugValues::fit`]).
+//! when it begins and when it ends, and never for each column.
 
+mod asked;
 mod divider;
 mod layout;
+mod page;
 #[cfg(test)]
 pub(super) mod program;
 
-use std::collections::BTreeMap;
-use std::ops::Range;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -41,24 +47,33 @@ use super::debug_view::SampleId;
 use super::detail_scrollbar::{DetailScrollbarGeometry, render_detail_scrollbar};
 use super::terminal::{PointerButton, PointerKind};
 use crate::debugger::{
-    Position, Reading, Values, ValuesSnapshot, ValuesStatus, ValuesView, VariableKey, ViewSize,
+    ExecutionGeneration, Question, Reading, Shown, Values, ValuesSnapshot, ValuesStatus,
+    ValuesView, VariableKey, ViewSize,
 };
+use asked::{Asked, Wanted};
 use divider::{Divider, Look, MIN_SIDE, Split};
-use layout::{ArrayPlace, Layout, layout};
+use layout::{Entry, Input, Page, Part};
+use page::{Plan, Room, State};
 
-/// How long the values of the stop before stay when there are no newer ones, and how long the ones
-/// of a stop may take.
+/// How long the screen stays when what should be on it is not there, and how long the values of a
+/// stop may take.
 const KEPT: Duration = Duration::from_millis(200);
 
 /// How long a program can run before GDB counts as unable to tell of its variables. It is ready for
 /// that before the program begins, and atc looks at it many times in a second.
 const CONNECTING: Duration = Duration::from_secs(1);
 
+/// How long an array with one dimension tells where it is after a key moved it.
+const TOLD: Duration = Duration::from_secs(1);
+
 /// With at least this much for both, the variables are beside the details.
 const MIN_WIDTH_FOR_BOTH: u16 = 80;
 
 /// How many lines the wheel moves, as in the details.
 const SCROLL_LINES: usize = super::DETAIL_SCROLL_LINES;
+
+/// Of how many views it is known with which state they were asked for.
+const MAX_REQUESTS: usize = 16;
 
 const RUNNING: &str = "Running...";
 const NOT_AVAILABLE: &str = "Variables are not available";
@@ -71,6 +86,14 @@ pub(super) struct ValuesPane {
     /// The variables take the place of the details where there is no room for both.
     is_in_front: bool,
     split: Split,
+}
+
+/// What stays until atc ends, also when another view takes the place of this one.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct ValuesPreferences {
+    pane: ValuesPane,
+    /// What the user chose to see of the variables of each source.
+    sources: Vec<(SampleId, State)>,
 }
 
 /// Where the variables are.
@@ -126,15 +149,6 @@ pub(super) struct Areas {
     pub(super) values: Option<Rect>,
 }
 
-/// What the area has in it.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-enum Content {
-    #[default]
-    Nothing,
-    Values(Arc<Values>),
-    Message(&'static str),
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Direction {
     Up,
@@ -153,6 +167,49 @@ impl Direction {
     }
 }
 
+/// What GDB read at one moment.
+#[derive(Debug, Clone)]
+struct Answer {
+    values: Arc<Values>,
+    /// The session and its run.
+    run: (u64, ExecutionGeneration),
+    to: Question,
+}
+
+/// What the user wants to see. The number is another one after every change.
+#[derive(Debug, Default, Clone)]
+struct Version {
+    number: u64,
+    state: State,
+}
+
+/// What is on the screen.
+#[derive(Debug)]
+struct Picture {
+    answer: Answer,
+    version: Version,
+    /// The newest version of which everything was on the screen.
+    whole: u64,
+    /// Something of it is not there, and nothing else could be shown any longer.
+    is_late: bool,
+    /// Since when it is not what should be on the screen.
+    old_since: Option<Instant>,
+    /// When the program was seen last at the stop of the answer.
+    seen_at: Instant,
+}
+
+/// What there is to show, as far as the session is concerned.
+#[derive(Debug, Clone)]
+enum Content {
+    Nothing,
+    Message(&'static str),
+    Values {
+        answer: Answer,
+        /// The program went on after that stop.
+        left: Option<Instant>,
+    },
+}
+
 /// What is on the screen of the variables since the last drawing.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct ValuesDrawn {
@@ -162,78 +219,10 @@ pub(crate) struct ValuesDrawn {
     both: Option<Rect>,
     /// Where the lines are.
     lines: Rect,
-    /// The first line that is visible, and the last that can be.
+    /// What has a name there. The places are counted from the first line and the first column.
+    entries: Vec<Entry>,
     scroll: usize,
     max_scroll: usize,
-    arrays: Vec<ArrayPlace>,
-    /// Which of `arrays` has the mark.
-    selected: Option<usize>,
-}
-
-/// An array was moved, and the answer has not been drawn yet.
-#[derive(Debug, Clone)]
-struct Moved {
-    key: VariableKey,
-    vertically: bool,
-    horizontally: bool,
-}
-
-impl Moved {
-    fn none(key: VariableKey) -> Self {
-        Self {
-            key,
-            vertically: false,
-            horizontally: false,
-        }
-    }
-
-    fn direction_mut(&mut self, is_vertical: bool) -> &mut bool {
-        if is_vertical {
-            &mut self.vertically
-        } else {
-            &mut self.horizontally
-        }
-    }
-}
-
-/// An array as it was drawn last, also while it is not there or cannot be read.
-#[derive(Debug, Default, Clone, Copy)]
-struct Seen {
-    rows: u64,
-    columns: u64,
-    is_board: bool,
-}
-
-impl Seen {
-    fn see(&mut self, array: &ArrayPlace) {
-        self.rows = array.rows.total;
-        self.columns = array.columns.total;
-        // One that could not be read tells nothing of its form.
-        if self.columns > 0 {
-            self.is_board = array.is_board;
-        }
-    }
-
-    /// From where on as many elements as `size` has are asked for, so that the ones from `wanted` on
-    /// are shown, or the last ones if there are not that many.
-    ///
-    /// An array can end before that place for a moment. What is asked for behind its end are its
-    /// last elements, whatever its length is by then, and the place is right again once the array is
-    /// as long as before.
-    fn start(self, wanted: Position, size: ViewSize) -> Position {
-        let start = |length: u64, wanted: u64, most: u16| {
-            if wanted < length {
-                wanted.min(length.saturating_sub(most.into()))
-            } else {
-                wanted
-            }
-        };
-        let columns = columns_of(self.is_board, size);
-        Position {
-            row: start(self.rows, wanted.row, size.rows()),
-            column: start(self.columns, wanted.column, columns),
-        }
-    }
 }
 
 /// What the mouse did with the line beside the details.
@@ -249,44 +238,61 @@ pub(super) struct DividerMoved {
 pub(super) struct DebugValues {
     pane: ValuesPane,
     divider: Divider,
-    /// The program that everything below is about. That of the next session of the same source is
-    /// the same one for this.
-    program: Option<SampleId>,
+    /// The source whose variables everything below is about. The next session of it goes on with
+    /// what the user chose.
+    source: Option<SampleId>,
+    /// The same of every other source, until atc ends.
+    others: Vec<(SampleId, State)>,
     /// There is something to show variables of.
     is_open: bool,
-    /// The array that the user selected, also while it is not there.
-    chosen: Option<VariableKey>,
-    /// See the module. Arrays that begin at their first element are in none of them.
-    wanted: BTreeMap<VariableKey, Position>,
-    asked: BTreeMap<VariableKey, Position>,
-    shown_at: BTreeMap<VariableKey, Position>,
-    /// The size that `asked` was made for.
-    asked_size: ViewSize,
-    seen: BTreeMap<VariableKey, Seen>,
-    moved: Option<Moved>,
-    /// The first visible line that the user wants. There can be fewer lines.
-    scroll: usize,
-    /// The selected array has to be visible in the next drawing, and until its answer is drawn.
-    reveals: bool,
-    content: Content,
-    /// Everything that was asked for is in `content`.
-    is_answered: bool,
+    /// What the user wants to see. That can be on its way.
+    wanted: Version,
+    /// Arrays that were moved to the side since they were drawn at the place that the user wants.
+    /// That place can be behind the last one at which they can begin.
+    moving: Vec<VariableKey>,
+    /// The array with one dimension that tells since then where it is.
+    told: Option<(VariableKey, Instant)>,
+    /// `None` while they are not visible.
+    asked: Option<Asked>,
+    /// What was asked for before the line was dragged.
+    asked_before: Option<Asked>,
+    /// The last views with what the user wanted then, the newest one at the end, and the session
+    /// that counts them.
+    requests: VecDeque<(u64, Version)>,
+    session: Option<u64>,
+    /// The newest values of the source, also after they were gone from the screen. They tell only how
+    /// long the arrays are.
+    known: Option<Arc<Values>>,
+    /// In the place of the variables.
+    message: Option<&'static str>,
+    picture: Option<Picture>,
     /// The program runs since then, and GDB has not told of itself.
     unconnected: Option<Instant>,
     /// The width of the area for the details and the variables together, once it was drawn.
     width: Option<u16>,
+    /// The lines of the variables when they were drawn last.
+    room: Room,
     drawn: Option<ValuesDrawn>,
     /// Counts what the user did here.
     changes: u64,
 }
 
 impl DebugValues {
-    pub(super) fn pane(&self) -> ValuesPane {
-        self.pane
+    pub(super) fn preferences(&self) -> ValuesPreferences {
+        let mut sources = self.others.clone();
+        if let Some(source) = &self.source {
+            sources.push((source.clone(), self.wanted.state.clone()));
+        }
+        ValuesPreferences {
+            pane: self.pane,
+            sources,
+        }
     }
 
-    pub(super) fn set_pane(&mut self, pane: ValuesPane) {
-        self.pane = pane;
+    /// For a view that has not shown any variables.
+    pub(super) fn set_preferences(&mut self, preferences: ValuesPreferences) {
+        self.pane = preferences.pane;
+        self.others = preferences.sources;
     }
 
     /// Whether `V` does something: there is something to show variables of.
@@ -332,100 +338,138 @@ impl DebugValues {
         hub: &DebugHub,
         now: Instant,
     ) -> bool {
+        let look = |it: &Self| {
+            let picture = it.picture.as_ref().map(|picture| {
+                let values = Arc::as_ptr(&picture.answer.values);
+                (values, picture.version.number, picture.is_late)
+            });
+            (it.message, picture, it.told.is_some())
+        };
+        let before = look(self);
         self.is_open = sample.is_some();
-        if let Some(sample) = sample
-            && !(self.program.as_ref()).is_some_and(|program| program.has_source_of(sample))
-        {
-            self.forget();
-            self.program = Some(sample.clone());
+        if let Some(sample) = sample {
+            self.show_source(sample);
         }
-        self.fit();
-        hub.show_values(self.view());
+        let mut asks = self.ask(hub);
         let snapshot = hub.values().filter(|_| self.is_visible());
-        let was_answered = std::mem::replace(
-            &mut self.is_answered,
-            snapshot.as_ref().is_some_and(|it| it.is_answered),
-        );
+        // Nothing is on its way if this is the answer to what was asked for last.
+        let is_answered = (snapshot.as_ref()).is_some_and(|(_, snapshot)| snapshot.is_answered);
         let content = match snapshot {
-            Some(snapshot) => self.content_of(snapshot, hub.program_runs(), now),
+            Some((session, snapshot)) => {
+                self.content_of(session, snapshot, hub.program_runs(), now)
+            }
             None => {
                 self.unconnected = None;
                 Content::Nothing
             }
         };
-        let is_new = self.content != content;
-        self.content = content;
-        let moves = self.is_answered && self.shown_at != self.wanted;
-        if moves {
-            self.shown_at.clone_from(&self.wanted);
-        }
-        // With an answer that changes nothing the drawing still has to look at it once.
-        is_new || moves || (self.is_answered && !was_answered && self.needs_answer())
-    }
-
-    /// Something waits for the drawing of an answer.
-    fn needs_answer(&self) -> bool {
-        self.moved.is_some() || self.reveals
-    }
-
-    /// Forgets everything about the program before.
-    fn forget(&mut self) {
-        let Self {
-            pane,
-            is_open,
-            width,
-            changes,
-            ..
-        } = *self;
-        *self = Self {
-            pane,
-            divider: std::mem::take(&mut self.divider),
-            is_open,
-            width,
-            changes: changes + 1,
-            ..Self::default()
-        };
-    }
-
-    fn size(&self) -> ViewSize {
-        let width = self.width.unwrap_or_default();
-        let is_dragged = self.divider.is_dragged();
-        let lines = self.pane.line_width(self.place(width), width, is_dragged);
-        ViewSize::of_area(lines)
-    }
-
-    /// Another size needs other places: with more room, the end of an array begins earlier. Whatever
-    /// changed the size, this comes before anything is asked for with it.
-    fn fit(&mut self) {
-        let size = self.size();
-        if !self.is_visible() || std::mem::replace(&mut self.asked_size, size) == size {
-            return;
-        }
-        for (key, wanted) in &self.wanted {
-            if let Some(seen) = self.seen.get(key) {
-                set(&mut self.asked, key, seen.start(*wanted, size));
+        self.message = None;
+        match content {
+            Content::Nothing => self.picture = None,
+            Content::Message(message) => {
+                self.picture = None;
+                self.message = Some(message);
+            }
+            Content::Values { answer, left } => {
+                let is_known =
+                    (self.known.as_ref()).is_some_and(|known| Arc::ptr_eq(known, &answer.values));
+                if !is_known {
+                    self.known = Some(Arc::clone(&answer.values));
+                    asks |= self.ask(hub);
+                }
+                self.choose(answer, left, asks || !is_answered, now);
             }
         }
+        (self.told).take_if(|(_, since)| now.saturating_duration_since(*since) >= TOLD);
+        look(self) != before
     }
 
-    /// What of the variables is visible.
-    fn view(&self) -> ValuesView {
-        if !self.is_visible() {
-            return ValuesView::default();
+    /// The variables of `sample` are shown from now on.
+    fn show_source(&mut self, sample: &SampleId) {
+        if (self.source.as_ref()).is_some_and(|source| source.has_source_of(sample)) {
+            return;
         }
-        ValuesView {
-            is_visible: true,
-            // The one with the mark if the user selected none.
-            selected: (self.chosen.as_ref())
-                .or_else(|| self.marked().map(|array| &array.key))
-                .cloned(),
-            positions: self.asked.clone(),
-            size: self.size(),
+        let known = (self.others.iter()).position(|(source, _)| source.has_source_of(sample));
+        let state = known.map_or_else(State::default, |at| self.others.swap_remove(at).1);
+        let wanted = Version {
+            number: self.wanted.number + 1,
+            state,
+        };
+        let before = std::mem::replace(&mut self.wanted, wanted);
+        if let Some(source) = self.source.replace(sample.clone()) {
+            self.others.push((source, before.state));
         }
+        self.moving.clear();
+        self.told = None;
+        self.asked = None;
+        self.asked_before = None;
+        self.requests.clear();
+        self.known = None;
+        self.message = None;
+        self.picture = None;
+        self.unconnected = None;
+        self.drawn = None;
+        self.changes += 1;
+    }
+
+    /// The width of the lines, or the most that they can get while the line beside them is dragged.
+    fn line_width(&self) -> u16 {
+        let width = self.width.unwrap_or_default();
+        let is_dragged = self.divider.is_dragged();
+        (self.pane).line_width(self.place(width), width, is_dragged)
+    }
+
+    /// Asks for what is visible, if that was not asked for. Returns whether it is anything new.
+    fn ask(&mut self, hub: &DebugHub) -> bool {
+        if self.is_visible() {
+            let width = self.line_width();
+            let wanted = Wanted {
+                values: self.known.as_deref(),
+                state: &self.wanted.state,
+                room: Room {
+                    width: width.into(),
+                    ..self.room
+                },
+                size: ViewSize::of_area(width),
+            };
+            let is_enough = |asked: &Asked| asked.is_enough(wanted);
+            if !self.asked.as_ref().is_some_and(is_enough) {
+                let is_dragged = self.divider.is_dragged();
+                // The line is back where it was.
+                let before = (self.asked_before)
+                    .take_if(|_| !is_dragged)
+                    .filter(is_enough);
+                let asked = before.unwrap_or_else(|| Asked::new(wanted));
+                let last = self.asked.replace(asked);
+                if is_dragged && self.asked_before.is_none() {
+                    self.asked_before = last;
+                }
+            }
+        } else {
+            self.asked = None;
+            self.asked_before = None;
+        }
+        let view = (self.asked.as_ref()).map_or_else(ValuesView::default, |it| it.view.clone());
+        // Also what was asked for already: the next session has not heard of it.
+        let Some((session, number)) = hub.show_values(view) else {
+            return false;
+        };
+        if self.session.replace(session) != Some(session) {
+            self.requests.clear();
+        }
+        let is_new = (self.requests.back()).is_none_or(|(last, _)| *last != number);
+        if is_new {
+            if self.requests.len() == MAX_REQUESTS {
+                self.requests.pop_front();
+            }
+            self.requests.push_back((number, self.wanted.clone()));
+        }
+        is_new
     }
 
     fn content_of(
         &mut self,
+        session: u64,
         snapshot: ValuesSnapshot,
         program_runs: bool,
         now: Instant,
@@ -433,14 +477,21 @@ impl DebugValues {
         let is_over = |since: Instant, limit| now.saturating_duration_since(since) >= limit;
         self.unconnected = (program_runs && snapshot.status == ValuesStatus::Connecting)
             .then(|| self.unconnected.unwrap_or(now));
+        let (run, to) = ((session, snapshot.generation), snapshot.answer_to);
+        let values = |values: Arc<Values>, left: Option<Instant>| {
+            to.map_or(Content::Nothing, |to| Content::Values {
+                answer: Answer { values, run, to },
+                left,
+            })
+        };
         match (snapshot.reading, snapshot.status) {
-            (Reading::Current(values), _) => Content::Values(values),
+            (Reading::Current(current), _) => values(current, None),
             (Reading::Failed, _) | (_, ValuesStatus::Unavailable) => {
                 Content::Message(NOT_AVAILABLE)
             }
             (Reading::Nothing, _) | (_, ValuesStatus::Exited) => Content::Nothing,
             (Reading::Awaited { since, last }, _) if !is_over(since, KEPT) => {
-                last.map_or(Content::Nothing, Content::Values)
+                last.map_or(Content::Nothing, |last| values(last, Some(since)))
             }
             (Reading::Awaited { .. }, ValuesStatus::Connecting) => {
                 if (self.unconnected).is_some_and(|since| is_over(since, CONNECTING)) {
@@ -457,6 +508,80 @@ impl DebugValues {
             // Also right after a stop: the values for that are on their way.
             (Reading::Awaited { .. }, _) => Content::Message(RUNNING),
         }
+    }
+
+    /// Decides what is on the screen of `answer`, the newest one, or whether the screen stays as it
+    /// is. If the program went on after it, that was at `left`. `is_coming` tells that there will be
+    /// another one.
+    fn choose(&mut self, answer: Answer, left: Option<Instant>, is_coming: bool, now: Instant) {
+        let earliest = |a: Option<Instant>, b: Option<Instant>| a.into_iter().chain(b).min();
+        let mut old = (self.picture.take()).filter(|picture| picture.answer.run == answer.run);
+        if let Some(picture) = &mut old {
+            let is_same_stop = picture.answer.to.stop == answer.to.stop;
+            if is_same_stop && left.is_none() {
+                picture.seen_at = now;
+            } else {
+                // The program can have stopped several times since the last look at it.
+                let went_on = left.filter(|_| is_same_stop).unwrap_or(picture.seen_at);
+                picture.old_since = earliest(picture.old_since, Some(went_on));
+            }
+        }
+
+        let covers = |version: &Version| layout::covers(&answer.values, &version.state, self.room);
+        let is_wanted = covers(&self.wanted);
+        let found = if is_wanted {
+            Some(self.wanted.clone())
+        } else {
+            let request = (self.requests.iter()).find(|(number, _)| *number == answer.to.view);
+            let mut versions: Vec<_> = (request.map(|(_, version)| version).into_iter())
+                .chain(old.as_ref().map(|picture| &picture.version))
+                .collect();
+            versions.sort_by_key(|version| std::cmp::Reverse(version.number));
+            versions.into_iter().find(|it| covers(it)).cloned()
+        };
+        // Nobody asks for less than what is answered.
+        while (self.requests.front()).is_some_and(|(number, _)| *number < answer.to.view) {
+            self.requests.pop_front();
+        }
+
+        let whole = old.as_ref().map_or(0, |picture| picture.whole);
+        // The screen gets nearer to what the user wants. Only that begins the time anew, and never
+        // an answer alone.
+        let is_nearer = (found.as_ref()).is_some_and(|version| version.number > whole);
+        let since = match (is_wanted, is_nearer) {
+            (true, _) => left,
+            (false, true) => left.or(Some(now)),
+            (false, false) => {
+                let since = old.as_ref().and_then(|picture| picture.old_since);
+                earliest(since, left.or(Some(now)))
+            }
+        };
+        let is_over = !is_coming
+            || since.is_some_and(|since| now.saturating_duration_since(since) >= KEPT)
+            || !is_nearer && old.as_ref().is_some_and(|picture| picture.is_late);
+        self.picture = Some(match (found, old) {
+            (Some(version), _) if is_wanted || !is_over => Picture {
+                whole: whole.max(version.number),
+                version,
+                is_late: false,
+                old_since: since,
+                seen_at: now,
+                answer,
+            },
+            (None, Some(picture)) if !is_over => Picture {
+                old_since: since,
+                ..picture
+            },
+            // What is missing has its place, which stays empty for as long as it can still come.
+            _ => Picture {
+                whole,
+                version: self.wanted.clone(),
+                is_late: is_over,
+                old_since: since,
+                seen_at: now,
+                answer,
+            },
+        });
     }
 
     // -----------------------------------------------------------------------------------------
@@ -523,43 +648,36 @@ impl DebugValues {
             width: inner.width.saturating_sub(1),
             ..inner
         };
-        let height = usize::from(lines.height);
-        let layout = match &self.content {
-            Content::Nothing => Layout::default(),
-            Content::Message(message) => {
+        let page = match (&self.picture, self.message) {
+            (Some(picture), _) => layout::page(Input {
+                values: &picture.answer.values,
+                state: &picture.version.state,
+                room: room_of(lines),
+                is_late: picture.is_late,
+                told: self.told.as_ref().map(|(key, _)| key),
+            }),
+            (None, message) => {
                 let style = Style::default().fg(Color::DarkGray);
-                frame.render_widget(Paragraph::new(*message).style(style), lines);
-                Layout::default()
+                frame.render_widget(Paragraph::new(message.unwrap_or("")).style(style), lines);
+                Page::default()
             }
-            Content::Values(values) => layout(
-                values,
-                &self.shown_at,
-                self.chosen.as_ref(),
-                lines.width.into(),
-                height,
-            ),
         };
-        let max_scroll = layout.lines.len().saturating_sub(height);
-        let mut scroll = self.scroll.min(max_scroll);
-        if self.reveals
-            && let Some(selected) = layout.selected
-        {
-            scroll = revealing(&layout.arrays[selected].lines, scroll, height);
-        }
-        if let Some(geometry) = DetailScrollbarGeometry::new(inner, max_scroll, scroll, height, &[])
+        let height = usize::from(lines.height);
+        // The page can end above the bottom: what is at the top stays there when it gets shorter.
+        let max_scroll = page.total.saturating_sub(height).max(page.scroll);
+        if let Some(geometry) =
+            DetailScrollbarGeometry::new(inner, max_scroll, page.scroll, height, &[])
         {
             render_detail_scrollbar(frame, &geometry, None);
         }
-        let visible = layout.lines.into_iter().skip(scroll).take(height);
-        frame.render_widget(Paragraph::new(Text::from_iter(visible)), lines);
+        frame.render_widget(Paragraph::new(Text::from(page.lines)), lines);
         Some(ValuesDrawn {
             area,
             both,
             lines,
-            scroll,
+            entries: page.entries,
+            scroll: page.scroll,
             max_scroll,
-            arrays: layout.arrays,
-            selected: layout.selected,
         })
     }
 
@@ -574,131 +692,174 @@ impl DebugValues {
             // Another size of the screen, or no line any more.
             self.release_divider();
         }
-        let size = self.size();
         let Some(drawn) = &self.drawn else {
             return;
         };
-        for array in &drawn.arrays {
-            let seen = self.seen.entry(array.key.clone()).or_default();
-            seen.see(array);
-        }
-        if self.reveals && drawn.selected.is_some() {
-            self.scroll = drawn.scroll;
-            self.reveals = !self.is_answered;
-        }
-        if !self.is_answered {
-            return;
-        }
-        for array in &drawn.arrays {
-            let ArrayPlace {
-                key, rows, columns, ..
-            } = array;
-            let Some(wanted) = self.wanted.get(key).copied() else {
-                continue;
-            };
-            let most = columns_of(array.is_board, size);
-            let missing_rows = rows.missing(wanted.row, size.rows());
-            let missing_columns = columns.missing(wanted.column, most);
-            if missing_rows.is_some() || missing_columns.is_some() {
-                if let Some(seen) = self.seen.get(key) {
-                    set(&mut self.asked, key, seen.start(wanted, size));
+        self.room = room_of(drawn.lines);
+        // An array that was moved past its end stopped before that. That is the place from which the
+        // next key goes on. One that only became shorter is where it was once it is long again.
+        let is_wanted = |picture: &&mut Picture| {
+            picture.version.number == self.wanted.number && picture.old_since.is_none()
+        };
+        if let Some(picture) = self.picture.as_mut().filter(is_wanted) {
+            self.moving.retain(|key| {
+                let Some(entry) = drawn.entries.iter().find(|entry| entry.is_of(key)) else {
+                    return true;
+                };
+                for state in [&mut self.wanted.state, &mut picture.version.state] {
+                    let mut array = state.array(key);
+                    if entry.columns.total > 0 {
+                        array.column = entry.columns.shown.start;
+                    }
+                    state.set_array(key, array);
                 }
-                continue;
-            }
-            // The place at which it stopped, which is before the wanted one at the end.
-            if let Some(moved) = self.moved.take_if(|moved| moved.key == *key) {
-                let mut stopped = wanted;
-                if moved.vertically {
-                    stopped.row = rows.shown.start;
-                }
-                if moved.horizontally {
-                    stopped.column = columns.shown.start;
-                }
-                set(&mut self.wanted, key, stopped);
-                set(&mut self.shown_at, key, stopped);
-            }
+                false
+            });
         }
     }
 
     // -----------------------------------------------------------------------------------------
-    // What the user does.
+    // What the user does. Everything here changes only what is wanted, and looks only at lengths and
+    // at what was drawn last, so that many events before the next drawing take no time.
 
-    /// The array with the mark, after what the user did since the last drawing.
-    fn marked(&self) -> Option<&ArrayPlace> {
-        let drawn = self.drawn.as_ref()?;
-        let chosen = |array: &&ArrayPlace| Some(&array.key) == self.chosen.as_ref();
-        (drawn.arrays.iter().find(chosen)).or_else(|| drawn.arrays.get(drawn.selected?))
+    /// The user changed what they want to see.
+    fn changed(&mut self) -> bool {
+        self.wanted.number += 1;
+        self.changes += 1;
+        true
+    }
+
+    /// The array that the keys move: the one that is selected, or the first one on the screen.
+    /// `None` if that one is folded.
+    fn keyed(&self, plan: &Plan<'_>) -> Option<VariableKey> {
+        let state = &self.wanted.state;
+        let arrays = || plan.blocks.iter().filter(|block| block.array().is_some());
+        let key = |block: &page::Block<'_>| block.array().map(|array| array.key.clone());
+        let selected = arrays().find(|block| key(block) == state.selected);
+        if let Some(block) = selected {
+            return key(block).filter(|_| !block.is_folded);
+        }
+        let scroll = state.scroll(plan);
+        let screen = scroll..scroll + self.room.height;
+        key(arrays().find(|block| block.is_in(&screen) && !block.is_folded)?)
     }
 
     /// `[` and `]`. Returns whether the screen changes, as everything below.
     pub(super) fn select_next(&mut self, is_forward: bool) -> bool {
-        let Some(marked) = self.marked().map(|array| array.key.clone()) else {
+        let Some(picture) = &self.picture else {
             return false;
         };
-        let arrays = self.drawn.iter().flat_map(|drawn| &drawn.arrays);
-        let keys: Vec<_> = arrays.map(|array| &array.key).collect();
-        let at = keys.iter().position(|key| **key == marked).unwrap_or(0);
-        let next = if is_forward {
-            (at + 1).min(keys.len() - 1)
-        } else {
-            at.saturating_sub(1)
+        let state = &mut self.wanted.state;
+        let plan = Plan::new(&picture.answer.values, state, self.room);
+        let scroll = state.scroll(&plan);
+        let screen = scroll..scroll + self.room.height;
+        let arrays: Vec<_> = (plan.blocks.iter())
+            .filter_map(|block| Some((block, &block.array()?.key)))
+            .collect();
+        let selected = (arrays.iter()).position(|(_, key)| Some(*key) == state.selected.as_ref());
+        let next = match selected {
+            Some(at) if is_forward => (at + 1).min(arrays.len() - 1),
+            Some(at) => at.saturating_sub(1),
+            // The one that the other keys would move.
+            None => (arrays.iter())
+                .position(|(block, _)| block.is_in(&screen))
+                .unwrap_or(0),
         };
-        self.chosen = Some(keys[next].clone());
-        self.reveals = true;
-        self.changes += 1;
-        true
+        let Some((block, key)) = arrays.get(next) else {
+            return false;
+        };
+        state.selected = Some((*key).clone());
+        // Into view, if it is not: all of it, or its start.
+        let line = scroll
+            .max(block.end().saturating_sub(self.room.height))
+            .min(block.start);
+        if line != scroll {
+            state.scroll_to(&plan, line);
+        }
+        self.changed()
     }
 
-    /// `H`, `J`, `K`, and `L`: moves the array with the mark by half of what is visible of it.
-    pub(super) fn move_selected(&mut self, direction: Direction) -> bool {
-        let Some(array) = self.marked().cloned() else {
+    /// `H`, `J`, `K`, and `L`: moves an array by half of what is visible of it, and selects it.
+    pub(super) fn move_selected(&mut self, direction: Direction, now: Instant) -> bool {
+        let Some(picture) = &self.picture else {
             return false;
         };
-        let is_vertical = direction.is_vertical();
-        let part = if is_vertical {
-            &array.rows
-        } else {
-            &array.columns
-        };
-        let mut wanted = self.wanted.get(&array.key).copied().unwrap_or_default();
-        let place = if is_vertical {
-            &mut wanted.row
-        } else {
-            &mut wanted.column
-        };
-        // Several presses before an answer add up.
-        let mut moved = (self.moved.clone())
-            .filter(|moved| moved.key == array.key)
-            .unwrap_or_else(|| Moved::none(array.key.clone()));
-        let is_moving = moved.direction_mut(is_vertical);
-        let from = if *is_moving { *place } else { part.shown.start };
-        let step = ((part.shown.end - part.shown.start) / 2).max(1);
-        let to = if !direction.is_forward() {
-            from.saturating_sub(step)
-        } else if *is_moving || part.has_more_after() {
-            from.saturating_add(step).min(part.total.saturating_sub(1))
-        } else {
-            from
-        };
-        if to == from {
+        let values = Arc::clone(&picture.answer.values);
+        let plan = Plan::new(&values, &self.wanted.state, self.room);
+        let Some(key) = self.keyed(&plan) else {
             return false;
+        };
+        let step = |from: u64, count: u64, last: u64| {
+            let step = (count / 2).max(1);
+            if direction.is_forward() {
+                from.saturating_add(step).min(last.max(from))
+            } else {
+                from.saturating_sub(step)
+            }
+        };
+        if direction.is_vertical() {
+            let Some(block) = plan.find(&page::BlockKey::Variable(key.clone())) else {
+                return false;
+            };
+            let (first, count) = (block.rows.start, block.rows.end - block.rows.start);
+            let total = block
+                .array()
+                .and_then(|array| page::total_rows(&array.value));
+            let to = step(first, count, total.unwrap_or(0).saturating_sub(count));
+            if to == first {
+                return false;
+            }
+            let state = &mut self.wanted.state;
+            state.change_array(&values, self.room, &key, |array| array.row = to);
+        } else {
+            let Some((columns, is_line)) = self.columns_of(&key) else {
+                return false;
+            };
+            let mut array = self.wanted.state.array(&key);
+            // Several presses before the next drawing add up.
+            let is_moving = self.moving.contains(&key);
+            let from = if is_moving {
+                array.column
+            } else {
+                columns.shown.start
+            };
+            let count = columns.shown.end - columns.shown.start;
+            let has_more = is_moving || columns.shown.end < columns.total;
+            let last = if has_more {
+                columns.total.saturating_sub(1)
+            } else {
+                from
+            };
+            let to = step(from, count, last);
+            if to == from {
+                return false;
+            }
+            array.column = to;
+            self.wanted.state.set_array(&key, array);
+            if !is_moving {
+                self.moving.push(key.clone());
+            }
+            if is_line {
+                self.told = Some((key.clone(), now));
+            }
         }
-        *is_moving = true;
-        *place = to;
+        self.wanted.state.selected = Some(key);
+        self.changed()
+    }
 
-        let size = self.size();
-        let mut asked = self.asked.get(&array.key).copied().unwrap_or_default();
-        if is_vertical {
-            asked.row = part.start(to, size.rows());
-        } else {
-            asked.column = part.start(to, columns_of(array.is_board, size));
-        }
-        set(&mut self.wanted, &array.key, wanted);
-        set(&mut self.asked, &array.key, asked);
-        self.moved = Some(moved);
-        self.chosen = Some(array.key);
-        self.changes += 1;
-        true
+    /// Which columns the screen shows of an array, or would if it was there, and whether the array
+    /// has only one dimension.
+    fn columns_of(&self, key: &VariableKey) -> Option<(Part, bool)> {
+        let picture = self.picture.as_ref()?;
+        let state = &picture.version.state;
+        let plan = Plan::new(&picture.answer.values, state, self.room);
+        let block = plan.find(&page::BlockKey::Variable(key.clone()))?;
+        let scroll = state.scroll(&plan);
+        let screen = scroll..scroll + self.room.height;
+        let array = block.array()?;
+        let measured = layout::measure(block, array, state, self.room, &screen)?;
+        let is_line = matches!(array.value, Shown::Row { .. });
+        Some((measured.columns, is_line))
     }
 
     /// The mouse, before anything else learns of it: a press anywhere ends what was done with the
@@ -740,32 +901,24 @@ impl DebugValues {
             return None;
         }
         match kind {
-            PointerKind::Down(PointerButton::Left) => {
-                let line = (drawn.lines.contains((column, row).into()))
-                    .then(|| drawn.scroll + usize::from(row - drawn.lines.y));
-                let clicked = (drawn.arrays.iter())
-                    .find(|array| line.is_some_and(|line| array.lines.contains(&line)))
-                    .map(|array| array.key.clone());
-                let is_new = clicked.is_some() && clicked != self.chosen;
-                if is_new {
-                    self.chosen = clicked;
-                    self.changes += 1;
-                }
-                Some(is_new)
-            }
+            PointerKind::Down(PointerButton::Left) => Some(self.click(column, row)),
             PointerKind::ScrollUp | PointerKind::ScrollDown => {
-                let scroll = if kind == PointerKind::ScrollUp {
-                    drawn.scroll.saturating_sub(SCROLL_LINES)
-                } else {
-                    (drawn.scroll + SCROLL_LINES).min(drawn.max_scroll)
+                let Some(picture) = &self.picture else {
+                    return Some(false);
                 };
-                let is_new = scroll != drawn.scroll;
-                if is_new {
-                    self.scroll = scroll;
-                    self.reveals = false;
-                    self.changes += 1;
+                let state = &mut self.wanted.state;
+                let plan = Plan::new(&picture.answer.values, state, self.room);
+                let from = state.scroll(&plan);
+                let to = if kind == PointerKind::ScrollUp {
+                    from.saturating_sub(SCROLL_LINES)
+                } else {
+                    (from + SCROLL_LINES).min(plan.max_scroll().max(from))
+                };
+                if to == from {
+                    return Some(false);
                 }
-                Some(is_new)
+                state.scroll_to(&plan, to);
+                Some(self.changed())
             }
             PointerKind::Down(_) | PointerKind::ScrollLeft | PointerKind::ScrollRight => {
                 Some(false)
@@ -774,35 +927,59 @@ impl DebugValues {
             PointerKind::Up(_) | PointerKind::Drag(_) | PointerKind::Move => None,
         }
     }
-}
 
-/// How many elements of a row of an array are asked for.
-fn columns_of(is_board: bool, size: ViewSize) -> u16 {
-    if is_board {
-        size.width()
-    } else {
-        size.columns()
+    /// The name of an array or of a function folds and opens it. A click on the rest of an array
+    /// selects it.
+    fn click(&mut self, column: u16, row: u16) -> bool {
+        let (Some(drawn), Some(picture)) = (&self.drawn, &self.picture) else {
+            return false;
+        };
+        if !drawn.lines.contains((column, row).into()) {
+            return false;
+        }
+        let column = usize::from(column - drawn.lines.x);
+        let line = usize::from(row - drawn.lines.y);
+        let Some(entry) = drawn.entries.iter().find(|entry| entry.has(line)) else {
+            return false;
+        };
+        let is_name = entry.head == Some(line) && column < entry.name_end;
+        let state = &mut self.wanted.state;
+        if let page::BlockKey::Variable(key) = &entry.block {
+            let is_selected = state.selected.as_ref() == Some(key);
+            if !entry.is_array || is_selected && !is_name {
+                return false;
+            }
+            state.selected = Some(key.clone());
+        }
+        if is_name {
+            state.toggle(&picture.answer.values, self.room, &entry.block);
+        } else if !entry.is_array {
+            return false;
+        }
+        self.changed()
     }
 }
 
-/// Keeps only places that are not the first element.
-fn set(places: &mut BTreeMap<VariableKey, Position>, key: &VariableKey, place: Position) {
-    if place == Position::default() {
-        places.remove(key);
-    } else {
-        places.insert(key.clone(), place);
+fn room_of(lines: Rect) -> Room {
+    Room {
+        width: lines.width.into(),
+        height: lines.height.into(),
     }
 }
 
-/// The first visible line that is nearest to `scroll` and shows `lines`, or their start if there is
-/// no room for all of them.
-fn revealing(lines: &Range<usize>, scroll: usize, height: usize) -> usize {
-    scroll
-        .max(lines.end.saturating_sub(height))
-        .min(lines.start)
+impl Entry {
+    fn is_of(&self, key: &VariableKey) -> bool {
+        matches!(&self.block, page::BlockKey::Variable(block) if block == key)
+    }
+
+    /// Whether this line of the screen is its name or one of its rows.
+    fn has(&self, line: usize) -> bool {
+        self.lines.contains(&line)
+    }
 }
 
 #[cfg(test)]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))] // Nothing is debugged.
 impl DebugValues {
     /// What was drawn last, for the tests of the screen.
     pub(super) fn last_drawn(&self) -> Option<&ValuesDrawn> {
@@ -811,6 +988,7 @@ impl DebugValues {
 }
 
 #[cfg(test)]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))] // Nothing is debugged.
 impl ValuesDrawn {
     pub(super) fn lines(&self) -> Rect {
         self.lines
@@ -818,5 +996,10 @@ impl ValuesDrawn {
 
     pub(super) fn max_scroll(&self) -> usize {
         self.max_scroll
+    }
+
+    /// What is on the screen of this variable.
+    pub(super) fn entry(&self, key: &VariableKey) -> Option<&Entry> {
+        self.entries.iter().find(|entry| entry.is_of(key))
     }
 }

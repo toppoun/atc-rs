@@ -1,80 +1,88 @@
+use super::super::asked::{Asked, Wanted};
 use super::super::program::{Program, Whole, key, number, row, table, texts};
 use super::*;
-use crate::debugger::{ValuesView, ViewSize};
+use crate::debugger::{FunctionKey, ViewSize};
 
-/// A program on the screen, where the user moved and selected arrays.
+/// A program on the screen, where the user moved, folded, and selected arrays.
 struct Screen {
     program: Program,
-    places: BTreeMap<VariableKey, Position>,
-    chosen: Option<VariableKey>,
-    width: usize,
-    height: usize,
+    state: State,
+    room: Room,
 }
 
 impl Screen {
     fn new(program: Program, width: usize) -> Self {
         Self {
             program,
-            places: BTreeMap::new(),
-            chosen: None,
-            width,
-            height: 40,
+            state: State::default(),
+            room: Room { width, height: 40 },
         }
     }
 
     fn choose(mut self, name: &str) -> Self {
-        self.chosen = Some(key("main", name));
+        self.state.selected = Some(key("main", name));
         self
     }
 
     fn at(mut self, name: &str, row: u64, column: u64) -> Self {
-        let place = Position { row, column };
-        self.places.insert(key("main", name), place);
+        let key = key("main", name);
+        let mut array = self.state.array(&key);
+        (array.row, array.column) = (row, column);
+        self.state.set_array(&key, array);
         self
     }
 
-    /// With everything that is missing read as well.
-    fn layout(&self) -> Layout {
-        let size = ViewSize::of_area(self.width as u16);
-        let mut view = ValuesView {
-            is_visible: true,
-            selected: self.chosen.clone(),
-            positions: self.places.clone(),
-            size,
-        };
+    fn fold(mut self, name: &str) -> Self {
+        let key = key("main", name);
+        let mut array = self.state.array(&key);
+        array.is_folded = !array.is_folded;
+        self.state.set_array(&key, array);
+        self
+    }
+
+    /// What GDB reads for this screen: at first it is not known how long the arrays are.
+    fn values(&self) -> Values {
+        fn wanted<'a>(screen: &'a Screen, values: Option<&'a Values>) -> Wanted<'a> {
+            Wanted {
+                values,
+                state: &screen.state,
+                room: screen.room,
+                size: ViewSize::of_area(screen.room.width as u16),
+            }
+        }
+        let mut asked = Asked::new(wanted(self, None));
+        let mut values = self.program.read(&asked.view);
         for _ in 0..3 {
-            let values = self.program.read(&view);
-            let chosen = self.chosen.as_ref();
-            let layout = layout(&values, &self.places, chosen, self.width, self.height);
-            let before = view.clone();
-            for array in &layout.arrays {
-                let Some(asked) = view.positions.get_mut(&array.key) else {
-                    continue;
-                };
-                let wanted = self.places[&array.key];
-                let columns = if array.is_board {
-                    size.width()
-                } else {
-                    size.columns()
-                };
-                let row = array.rows.missing(wanted.row, size.rows());
-                let column = array.columns.missing(wanted.column, columns);
-                asked.row = row.unwrap_or(asked.row);
-                asked.column = column.unwrap_or(asked.column);
+            if asked.is_enough(wanted(self, Some(&values))) {
+                return values;
             }
-            if view == before {
-                return layout;
-            }
+            asked = Asked::new(wanted(self, Some(&values)));
+            values = self.program.read(&asked.view);
         }
         panic!("something is always missing");
     }
 
+    fn page_of(&self, values: &Values, is_late: bool) -> Page {
+        page(Input {
+            values,
+            state: &self.state,
+            room: self.room,
+            is_late,
+            told: None,
+        })
+    }
+
+    fn page(&self) -> Page {
+        let values = self.values();
+        assert!(
+            covers(&values, &self.state, self.room),
+            "something is missing"
+        );
+        self.page_of(&values, false)
+    }
+
     fn lines(&self) -> Vec<String> {
-        let lines = self.layout().lines;
-        lines
-            .iter()
-            .map(|line| line.to_string().trim_end().to_owned())
-            .collect()
+        text(&self.page())
     }
 
     #[track_caller]
@@ -83,6 +91,24 @@ impl Screen {
         let lines = self.lines();
         assert_eq!(lines, expected, "\n{}\n", lines.join("\n"));
     }
+}
+
+/// The lines without what is empty at their end and at the end of the page.
+fn text(page: &Page) -> Vec<String> {
+    let mut lines: Vec<_> = (page.lines.iter())
+        .map(|line| line.to_string().trim_end().to_owned())
+        .collect();
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    lines
+}
+
+fn entry<'a>(page: &'a Page, name: &str) -> &'a Entry {
+    let block = BlockKey::Variable(key("main", name));
+    (page.entries.iter())
+        .find(|entry| entry.block == block)
+        .unwrap()
 }
 
 /// The text of a line that is not gray.
@@ -118,7 +144,7 @@ fn the_variables_of_main_look_as_agreed() {
             table([vec![1, 2, 3], vec![0], vec![], vec![0, 4, 5, 6]]),
         ),
     ]);
-    let screen = Screen::new(program, 39).choose("dp").at("dp", 0, 2);
+    let screen = Screen::new(program, 41).choose("dp").at("dp", 0, 2);
     screen.assert(
         "
 main
@@ -126,7 +152,7 @@ main
 
   a = {1, 2, 0, 2, 3}
 
-▶ dp                       cols 2–5 / 8
+  dp                       cols 2–5 / 8
   0 │ …  0      1    2      3  …
   1 │ … 10  10000   30     40  …
   2 │ … 15     -1  350  99999  …
@@ -134,19 +160,21 @@ main
   G
   0 │ 1  2  3
   1 │ 0
-  2 │
+  2 │ {}
   3 │ 0  4  5  6
 ",
     );
-    let layout = screen.layout();
+    let page = screen.page();
     // Everything that is no value can be told from one.
-    assert_eq!(plain(&layout.lines[6]), "   0      1    2      3");
-    assert_eq!(plain(&layout.lines[5]).trim_end(), "▶ dp");
-    assert_eq!(layout.selected, Some(1));
-    let lines: Vec<_> = (layout.arrays.iter()).map(|it| it.lines.clone()).collect();
-    assert_eq!(lines, [3..4, 5..9, 10..15]);
-    let dp = &layout.arrays[1];
+    assert_eq!(plain(&page.lines[6]), "   0      1    2      3");
+    assert_eq!(plain(&page.lines[5]).trim_end(), "  dp");
+    assert_eq!(plain(&page.lines[13]).trim_end(), "");
+    let lines = |name| entry(&page, name).lines.clone();
+    assert_eq!([lines("a"), lines("dp"), lines("G")], [3..4, 5..9, 10..15]);
+    let dp = entry(&page, "dp");
     assert_eq!((dp.columns.shown.clone(), dp.columns.total), (2..6, 8));
+    // An empty line is behind the last table as well.
+    assert_eq!((page.scroll, page.total), (0, 16));
 }
 
 #[test]
@@ -179,7 +207,7 @@ fn main_is_above_the_function_in_which_the_program_stopped() {
 main
   n = 1
 
-▶ a = {1}
+  a = {1}
 
   todo, seen (unsupported)
 
@@ -212,10 +240,7 @@ dfs
 ",
     );
     // Where no function of the source runs.
-    assert_eq!(
-        Screen::new(Program::default(), 40).layout(),
-        Layout::default()
-    );
+    assert_eq!(Screen::new(Program::default(), 40).page(), Page::default());
 }
 
 #[test]
@@ -241,45 +266,52 @@ main
 #[test]
 fn a_row_is_as_wide_as_its_values_and_tells_where_it_goes_on() {
     let screen = |values: Vec<u32>, width| Screen::new(Program::main([("a", row(values))]), width);
-    screen(vec![], 30).assert("main\n▶ a = {}");
-    screen(vec![7, 1000, 7], 30).assert("main\n▶ a = {7, 1000, 7}");
+    screen(vec![], 30).assert("main\n  a = {}");
+    screen(vec![7, 1000, 7], 30).assert("main\n  a = {7, 1000, 7}");
     let count = |to: u32| (0..to).collect::<Vec<_>>();
-
-    // Beside another one that is selected, the place is not told.
-    let both = |a: Vec<u32>| Program::main([("a", row(a)), ("b", row(0..0))]);
-    let screen_of_both = |width| Screen::new(both(count(200)), width).choose("b");
-    screen_of_both(30).assert("main\n  a = {0, 1, 2, 3, 4, 5, 6, …}\n▶ b = {}");
-    let moved = screen_of_both(30).at("a", 0, 37);
-    moved.assert("main\n  a = {…, 37, 38, 39, 40, …}\n▶ b = {}");
-    let selected = screen(count(200), 42).at("a", 0, 37);
-    selected.assert("main\n▶ a = {…, 37, 38, 39, …}       37–39 / 200");
-
+    screen(count(200), 32).assert("main\n  a = {0, 1, 2, 3, 4, 5, 6, …}");
+    let moved = screen(count(200), 32).at("a", 0, 37);
+    moved.assert("main\n  a = {…, 37, 38, 39, 40, …}");
     // The last one is at the end, whatever was wanted.
-    for wanted in [197, 199, 500] {
-        let end = screen(count(200), 42).at("a", 0, wanted);
-        end.assert("main\n▶ a = {…, 197, 198, 199}     197–199 / 200");
+    for wanted in [196, 199, 500] {
+        let end = screen(count(200), 32).at("a", 0, wanted);
+        end.assert("main\n  a = {…, 196, 197, 198, 199}");
     }
+
+    // For a moment it tells where it is. That moves nothing, whether it is selected or not.
+    let told = |screen: Screen| {
+        let values = screen.values();
+        let a = key("main", "a");
+        let page = page(Input {
+            values: &values,
+            state: &screen.state,
+            room: screen.room,
+            is_late: false,
+            told: Some(&a),
+        });
+        text(&page)[1].clone()
+    };
+    let selected = screen(count(200), 32).at("a", 0, 37).choose("a");
+    assert_eq!(selected.lines(), moved.lines());
+    assert_eq!(told(selected), "  a = {…, 37, 38…  37–40 / 200");
+    assert_eq!(told(screen(vec![7, 8], 32)), "  a = {7, 8}");
 }
 
+/// Nobody gets more rows than the others, also not the one that is selected.
 #[test]
 fn rows_are_limited_and_the_edge_tells_where_others_are() {
     let dp = |rows: u32| table((0..rows).map(|row| vec![row, 1]));
-    let program = Program::main([("dp", dp(1000)), ("e", dp(6)), ("f", dp(5))]);
+    let program = Program::main([("dp", dp(1000)), ("e", dp(6)), ("f", dp(5)), ("g", dp(2))]);
     let mut screen = Screen::new(program, 44).choose("dp").at("dp", 3, 0);
     screen.assert(
         "
 main
-▶ dp                        rows 3–12 / 1000
-   3 ↑  3  1
-   4 │  4  1
-   5 │  5  1
-   6 │  6  1
-   7 │  7  1
-   8 │  8  1
-   9 │  9  1
-  10 │ 10  1
-  11 │ 11  1
-  12 ↓ 12  1
+  dp                       rows 3–7 / 1000
+    3 ↑ 3  1
+    4 │ 4  1
+    5 │ 5  1
+    6 │ 6  1
+    7 ↓ 7  1
 
   e
   0 │ 0  1
@@ -294,24 +326,26 @@ main
   2 │ 2  1
   3 │ 3  1
   4 │ 4  1
+
+  g
+  0 │ 0  1
+  1 │ 1  1
 ",
     );
-    // Never more than half of the area, but always as many as the others.
-    for (height, rows) in [(40, 10), (20, 10), (16, 8), (11, 5), (4, 5)] {
-        screen.height = height;
-        let layout = screen.layout();
-        assert_eq!(layout.arrays[0].lines.len(), 1 + rows, "{height}");
-        assert_eq!(layout.arrays[1].lines.len(), 1 + 5, "{height}");
+    // At the end the last row is the last line, wherever the user wanted to be.
+    for row in [995, 998, 5000] {
+        screen = screen.at("dp", row, 0);
+        let lines = screen.lines();
+        assert_eq!(lines[2], "  995 ↑ 995  1");
+        assert_eq!(lines[6], "  999 │ 999  1");
+        assert_eq!(entry(&screen.page(), "dp").rows.shown, 995..1000);
     }
-    // At the end the last row is the last line.
-    screen.height = 40;
-    let mut screen = screen.at("dp", 998, 0);
-    assert_eq!(screen.lines()[2..4], ["  990 ↑ 990  1", "  991 │ 991  1"]);
-    assert_eq!(screen.lines()[11], "  999 │ 999  1");
-    screen.chosen = Some(key("main", "e"));
-    let layout = screen.layout();
-    assert_eq!(layout.arrays[0].rows.shown, 995..1000);
-    assert_eq!(layout.arrays[1].lines.len(), 1 + 6);
+    // The page is longer than the area.
+    screen.room.height = 9;
+    let page = screen.page();
+    assert_eq!((page.lines.len(), page.total), (9, 26));
+    assert_eq!(entry(&page, "e").lines, 8..9);
+    assert_eq!(page.entries.len(), 3);
 }
 
 #[test]
@@ -323,23 +357,25 @@ fn a_column_is_as_wide_as_what_is_visible_of_it() {
     };
     let line = |screen: Screen| screen.lines()[2].clone();
     // The wide one is not visible, then it is, and then it is a short one.
-    assert_eq!(line(Screen::new(table_of(-1000), 40)), "  0 │ 0  7");
-    let end = Screen::new(table_of(-1000), 40).at("dp", 2, 0);
-    assert_eq!(line(end), "   2 ↑     2  7");
-    let end = Screen::new(table_of(5), 40).at("dp", 2, 0);
-    assert_eq!(line(end), "   2 ↑ 2  7");
+    assert_eq!(line(Screen::new(table_of(-1000), 40)), "   0 │ 0  7");
+    let end = Screen::new(table_of(-1000), 40).at("dp", 7, 0);
+    assert_eq!(line(end), "   7 ↑     1  7");
+    let end = Screen::new(table_of(5), 40).at("dp", 7, 0);
+    assert_eq!(line(end), "   7 ↑ 1  7");
 }
 
 #[test]
 fn a_row_that_is_empty_differs_from_one_that_ends_before_the_visible_part() {
     let rows = [(0..12).collect(), vec![], vec![1, 2], (0..5).collect()];
-    let screen = Screen::new(Program::main([("G", table(rows))]), 24).at("G", 0, 4);
+    let screen = Screen::new(Program::main([("G", table(rows))]), 24)
+        .choose("G")
+        .at("G", 0, 4);
     screen.assert(
         "
 main
-▶ G        cols 4–8 / 12
-  0 │ … 4  5  6  7  8  …
-  1 │
+  G      cols 4–7 / 12
+  0 │ … 4  5  6  7  …
+  1 │ {}
   2 │ …
   3 │ … 4
 ",
@@ -359,10 +395,10 @@ fn a_board_has_neither_quotes_nor_gaps() {
     screen.assert(
         "
 main
-▶ s
+  s
   0 │ ..#
   1 │ #..
-  2 │
+  2 │ {}
   3 │ ·x·
 
   empty = {}
@@ -370,17 +406,17 @@ main
 ",
     );
     // What stands for another character cannot be taken for it.
-    assert_eq!(plain(&screen.layout().lines[5]).trim(), "x");
+    assert_eq!(plain(&screen.page().lines[5]).trim(), "x");
 
     // As wide as the area, and each character is a column.
     let long: String = ('a'..='z').collect();
     let program = Program::main([("s", board([&long, "abc"]))]);
     let screen = Screen::new(program.clone(), 20);
-    screen.assert("main\n▶ s   cols 0–12 / 26\n  0 │ abcdefghijklm…\n  1 │ abc");
+    screen.assert("main\n  s\n  0 │ abcdefghijk…\n  1 │ abc");
     let moved = Screen::new(program.clone(), 20).at("s", 0, 5);
-    assert_eq!(moved.lines()[2..], ["  0 │ …fghijklmnopq…", "  1 │ …"]);
+    assert_eq!(moved.lines()[2..], ["  0 │ …fghijklmno…", "  1 │ …"]);
     let end = Screen::new(program, 20).at("s", 0, 25);
-    assert_eq!(end.lines()[2..], ["  0 │ …nopqrstuvwxyz", "  1 │ …"]);
+    assert_eq!(end.lines()[2..], ["  0 │ …pqrstuvwxyz", "  1 │ …"]);
 }
 
 #[test]
@@ -397,7 +433,7 @@ fn texts_and_pairs_are_aligned_to_the_left() {
     Screen::new(Program::main([("p", pairs), ("ok", flags)]), 40).assert(
         "
 main
-▶ p
+  p
   0 │ (1, 2)    (3, 4)
   1 │ (10, 20)  (5, 6)
 
@@ -425,9 +461,9 @@ fn more_dimensions_have_their_indices_side_by_side() {
     Screen::new(Program::main([("dp", dp), ("e", four)]), 40).assert(
         "
 main
-▶ dp
+  dp
    1 0 │ 5   8  2
-   1 1 │
+   1 1 │ {}
    2 0 │ 7
   10 3 │ 1  22  3
 
@@ -461,7 +497,7 @@ fn wide_characters_and_long_values_stay_within_their_lines() {
 main
   名前 = \"日本語の文字列は…
 
-▶ t
+  t
   0 │ \"あ\"  \"b\"     \"\"
   1 │ \"c\"   \"いう\"  \"d\"
 
@@ -470,8 +506,8 @@ main
     );
 }
 
-/// Whatever there is and wherever it is: no line is wider than the room, a part that is shown was
-/// read, and there is something of every array.
+/// Whatever there is, wherever it is, and also if it is folded or not read yet: no line is wider than
+/// the room, nothing is told of a part that was not read, and every line belongs to one variable.
 #[test]
 fn no_room_is_too_small() {
     let wide = 1_000_000_000_000_000_000_u64;
@@ -492,62 +528,183 @@ fn no_room_is_too_small() {
         for height in [0, 1, 7, 30] {
             for place in [0, 1, 4, 8, 15, 29, 1000] {
                 for name in ["a", "g", "b"] {
-                    let mut screen = Screen::new(program.clone(), width).choose(name);
-                    screen = screen.at(name, place, place);
-                    screen.height = height;
-                    let layout = screen.layout();
-                    let context = format!("{name} at {place} in {width} x {height}");
-                    for line in &layout.lines {
-                        assert!(line.width() <= width, "{context}: {line}");
-                    }
-                    assert_eq!(layout.arrays.len(), 4, "{context}");
-                    for array in &layout.arrays {
-                        for part in [&array.rows, &array.columns] {
-                            assert!(part.shown.start >= part.read.start, "{context}");
-                            assert!(part.shown.end <= part.read.end, "{context}");
-                            assert!(part.read.end <= part.total, "{context}");
+                    for is_folded in [false, true] {
+                        let mut screen = Screen::new(program.clone(), width).choose(name);
+                        screen = screen.at(name, place, place);
+                        if is_folded {
+                            screen = screen.fold(name);
+                        }
+                        screen.room.height = height;
+                        let context = format!("{name} at {place} in {width} x {height}");
+                        let values = screen.values();
+                        assert!(covers(&values, &screen.state, screen.room), "{context}");
+                        // As it is, scrolled to its end, and with what was read for the start.
+                        let first = screen.program.read(&Default::default());
+                        for (values, scroll) in [(&values, 0), (&values, 1000), (&first, 0)] {
+                            let plan = Plan::new(values, &screen.state, screen.room);
+                            screen.state.scroll_to(&plan, scroll);
+                            for is_late in [false, true] {
+                                let page = screen.page_of(values, is_late);
+                                assert!(page.lines.len() <= height, "{context}");
+                                for line in &page.lines {
+                                    assert!(line.width() <= width, "{context}: {line}");
+                                }
+                                for entry in &page.entries {
+                                    assert!(entry.lines.end <= height, "{context}");
+                                    for part in [&entry.rows, &entry.columns] {
+                                        assert!(part.shown.end <= part.total, "{context}");
+                                    }
+                                }
+                            }
                         }
                     }
-                    let index = layout.selected.unwrap();
-                    assert_eq!(layout.arrays[index].key, key("main", name), "{context}");
-                    // Its longest visible row can end before what was read.
-                    let has_some = !layout.arrays[index].columns.shown.is_empty();
-                    assert!(has_some || name == "g" || width == 0, "{context}");
                 }
             }
         }
     }
 }
 
+/// Only the colour of its name tells which array is selected.
 #[test]
-fn the_mark_is_at_the_array_that_was_chosen_or_at_the_first_one() {
-    let program = Program::main([("n", number(1)), ("a", row([1])), ("x", Whole::Unreadable)]);
-    let selected = |chosen: Option<VariableKey>| {
+fn the_name_of_the_array_that_was_chosen_has_another_colour() {
+    let program = Program::main([
+        ("n", number(1)),
+        ("a", row([1])),
+        ("g", table([vec![1]])),
+        ("x", Whole::Unreadable),
+    ]);
+    let coloured = |chosen: Option<VariableKey>, folded: &[&str]| {
         let mut screen = Screen::new(program.clone(), 40);
-        screen.chosen = chosen;
-        let layout = screen.layout();
-        let key = layout
-            .selected
-            .map(|index| layout.arrays[index].key.clone());
-        key.unwrap()
+        for name in folded {
+            screen = screen.fold(name);
+        }
+        screen.state.selected = chosen;
+        let page = screen.page();
+        let spans = page.lines.iter().flat_map(|line| &line.spans);
+        (spans.filter(|span| span.style == SELECTED))
+            .map(|span| span.content.to_string())
+            .collect::<Vec<_>>()
     };
-    let main = |name| key("main", name);
-    assert_eq!(selected(None), main("a"));
-    assert_eq!(selected(Some(main("a"))), main("a"));
+    let main = |name| Some(key("main", name));
+    assert_eq!(coloured(None, &[]), [""; 0]);
+    assert_eq!(coloured(main("a"), &[]), ["a"]);
+    assert_eq!(coloured(main("g"), &["g"]), ["g"]);
     // Its value cannot be read at the moment.
-    assert_eq!(selected(Some(main("x"))), main("x"));
+    assert_eq!(coloured(main("x"), &[]), ["x"]);
     // It is not there, it is one of another function, and it is no array any more.
-    for gone in [main("b"), key("solve", "a"), main("n")] {
-        assert_eq!(selected(Some(gone)), main("a"));
+    for gone in [main("b"), Some(key("solve", "a")), main("n")] {
+        assert_eq!(coloured(gone, &[]), [""; 0]);
     }
+}
+
+/// What is folded has its size, without a look at what is in it.
+#[test]
+fn what_is_folded_tells_how_large_it_is() {
+    let program = Program::main([
+        ("n", number(1)),
+        ("a", row(0..200)),
+        ("dp", table((0..12).map(|_| 0..9).map(Vec::from_iter))),
+        ("G", table([vec![1], vec![1, 2]])),
+        ("s", board(["..", ".#"])),
+        ("e", table::<u32>([])),
+        ("b", row([1])),
+    ])
+    .called("solve", [("k", number(1)), ("v", row([1]))]);
+    let mut screen = Screen::new(program, 40);
+    for name in ["a", "dp", "G", "s", "e"] {
+        screen = screen.fold(name);
+    }
+    let expected = "
+main
+  n = 1
+
+▶ a  200
+
+▶ dp  12 × 9
+
+▶ G  2 × …
+
+▶ s  2 × 2
+▶ e  0
+  b = {1}
+
+solve
+  k = 1
+
+  v = {1}
+";
+    screen.assert(expected);
+    let page = screen.page();
+    assert_eq!(entry(&page, "dp").name_end, "▶ dp  12 × 9".chars().count());
+
+    let values = screen.values();
+    for function in ["main", "solve"] {
+        let block = BlockKey::Title(FunctionKey::of(function));
+        screen.state.toggle(&values, screen.room, &block);
+    }
+    screen.assert("▶ main  7 variables\n\n▶ solve  2 variables");
+    // Before GDB knows it, and with one variable.
+    let one = Screen::new(Program::main([("n", number(1))]), 40);
+    let values = one.values();
+    let mut folded = Screen::new(one.program.clone(), 40);
+    let block = BlockKey::Title(FunctionKey::of("main"));
+    folded.state.toggle(&values, folded.room, &block);
+    assert_eq!(
+        text(&folded.page_of(&values, false)),
+        ["▶ main  1 variable"]
+    );
+    assert!(covers(&values, &folded.state, folded.room));
+}
+
+/// What was not read yet, what is empty, and what cannot be read all look different.
+#[test]
+fn what_is_missing_says_why() {
+    let rows = (0..100).map(|row| if row == 51 { vec![] } else { vec![row; 60] });
+    let program = Program::main([("dp", table(rows)), ("a", row(0..200))]);
+    let mut screen = Screen::new(program, 40);
+    let first = screen.values();
+    screen = screen.at("dp", 50, 0).at("a", 0, 100);
+    assert!(!covers(&first, &screen.state, screen.room));
+    let lines = |values: &Values, is_late| text(&screen.page_of(values, is_late));
+    assert_eq!(
+        lines(&first, false),
+        [
+            "main", "  dp", "  50 ↑", "  51 │", "  52 │", "  53 │", "  54 ↓", "", "  a ="
+        ]
+    );
+    let late = lines(&first, true);
+    assert_eq!(late[2], "  50 ↑ Loading…");
+    assert_eq!(late[6], "  54 ↓ Loading…");
+    assert_eq!(late[8], "  a = Loading…");
+    let there = lines(&screen.values(), true);
+    assert!(there[2].starts_with("  50 ↑ 50  50"), "{there:?}");
+    assert_eq!(there[3], "  51 │ {}");
+
+    // The rows are there, and the columns are not.
+    let screen = screen.at("dp", 0, 40);
+    let page = screen.page_of(&first, true);
+    assert_eq!(text(&page)[2], "   0 │ Loading…");
+    assert!(entry(&page, "dp").columns.shown.is_empty());
+
+    // It was folded when it was read, and it is open now.
+    let folded = screen.fold("dp").fold("a");
+    let values = folded.values();
+    let open = folded.fold("dp").fold("a");
+    assert!(!covers(&values, &open.state, open.room));
+    assert_eq!(
+        text(&open.page_of(&values, true)),
+        ["main", "  dp  Loading…", "", "  a  Loading…"]
+    );
 }
 
 #[test]
 fn a_function_is_told_without_its_parameters() {
     let title = |name: &str| {
         super::title(&Function {
+            key: FunctionKey::of("f"),
             name: name.into(),
             is_main: false,
+            folded: None,
             variables: Vec::new(),
         })
     };
@@ -568,8 +725,10 @@ fn a_function_is_told_without_its_parameters() {
         assert_eq!(title(name), expected);
     }
     let main = Function {
+        key: FunctionKey::of("main"),
         name: "main(int, char**)".into(),
         is_main: true,
+        folded: None,
         variables: Vec::new(),
     };
     assert_eq!(super::title(&main), "main");
@@ -635,27 +794,12 @@ fn a_function_with_long_parameters_is_told_by_its_name_alone() {
             format!("{}…", &name[..199])
         };
         let title = super::title(&Function {
+            key: FunctionKey::of("f"),
             name: sent.clone(),
             is_main: false,
+            folded: None,
             variables: Vec::new(),
         });
         assert_eq!(title, expected, "{sent}");
     }
-}
-
-/// What has to be read so that the end of an array is at the edge.
-#[test]
-fn a_part_tells_what_was_not_read_for_it() {
-    let part = |shown, read, total| Part { shown, read, total };
-    // All from the wanted place on is there, or the wanted place is past the end.
-    assert_eq!(part(10..14, 10..20, 100).missing(10, 10), None);
-    assert_eq!(part(95..100, 90..100, 100).missing(99, 10), None);
-    assert_eq!(part(0..3, 0..3, 3).missing(50, 10), None);
-    // The array became shorter: something before could be shown.
-    assert_eq!(part(50..52, 50..52, 52).missing(50, 10), Some(42));
-    assert_eq!(part(50..50, 50..50, 20).missing(50, 10), Some(10));
-    // It became longer, and the wanted place is there again.
-    assert_eq!(part(11..12, 2..12, 100).missing(50, 10), Some(50));
-    assert_eq!(part(5..9, 2..12, 13).missing(5, 10), None);
-    assert_eq!(part(0..0, 0..0, 0).missing(5, 10), None);
 }

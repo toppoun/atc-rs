@@ -50,8 +50,8 @@ pub(crate) use owner::{SessionHandle, adapter_host, check_request, start, state_
 pub(crate) use types::DebuggerError;
 #[cfg(any(target_os = "macos", windows))]
 pub(crate) use types::{
-    Completion, DebugTarget, EditorStart, EndReason, Event, ExecutionGeneration, PrepareStep,
-    Reclaim, RunEnd, StartRequest, Stream,
+    Completion, DebugTarget, EditorStart, EndReason, Event, PrepareStep, Reclaim, RunEnd,
+    StartRequest, Stream,
 };
 // The rest of the boundary, for the TUI (DBG4): the CLI does not need it.
 #[cfg(any(target_os = "macos", windows))]
@@ -67,8 +67,10 @@ pub(crate) use {
     types::{DebugCase, EndKind, NOT_COMPILED, Phase, RunStatus, SessionSnapshot, SourceContent},
 };
 // The variables, for the TUI. What draws them is the same on every system.
+pub(crate) use types::ExecutionGeneration;
 #[allow(unused_imports)]
 pub(crate) use values::{
-    Function, HIDDEN, Kind, Position, Reading, Row, RowContent, Rows, Shown, Values,
-    ValuesSnapshot, ValuesStatus, ValuesView, Variable, VariableKey, ViewSize,
+    ArrayPart, Function, FunctionKey, HIDDEN, Kind, Question, Reading, Row, RowContent, Rows,
+    Shown, Values, ValuesSnapshot, ValuesStatus, ValuesView, Variable, VariableKey, ViewSize,
+    start_of,
 };

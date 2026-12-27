@@ -3,10 +3,15 @@
 
 use super::*;
 use crate::debugger::{
-    Kind, Position, Reading, Stream, Values, ValuesSnapshot, ValuesStatus, ValuesView, VariableKey,
+    Kind, Question, Reading, Stream, Values, ValuesSnapshot, ValuesStatus, ValuesView,
 };
-use crate::tui::debug_values::program::{Program, Whole, key as variable, number, row, table};
+use crate::tui::debug_values::ValuesPreferences;
+use crate::tui::debug_values::program::{
+    Program, Random, Whole, key as variable, number, row, table,
+};
 use ratatui::layout::Rect;
+use ratatui::style::Color;
+use std::ops::Range;
 
 /// Wide enough for the details and the variables: 50 columns for each.
 const WIDE: (u16, u16) = (102, 40);
@@ -30,7 +35,13 @@ impl Watch {
 
     /// The same before the first stop.
     pub(super) fn with_values() -> Self {
+        Self::with_preferences(ValuesPreferences::default())
+    }
+
+    /// The same for somebody who chose something before.
+    fn with_preferences(preferences: ValuesPreferences) -> Self {
         let mut watch = Self::new();
+        (watch.app.debug_values_mut()).set_preferences(preferences);
         watch.world.has_values.set(true);
         (watch.size.0, watch.size.1) = WIDE;
         watch.press(char('D'));
@@ -47,12 +58,35 @@ impl Watch {
 
     /// The session tells this from now on.
     fn tell(&self, status: ValuesStatus, reading: Reading, is_answered: bool) {
-        *self.last().values.borrow_mut() = Some(ValuesSnapshot {
+        let newest = self.last().views.borrow().len() as u64;
+        self.tell_of(newest, status, reading, is_answered);
+    }
+
+    /// The same if values are the answer to the view with the number `view`.
+    fn tell_of(&self, view: u64, status: ValuesStatus, reading: Reading, is_answered: bool) {
+        let session = self.last();
+        let mut values = session.values.borrow_mut();
+        let stands = |status| matches!(status, ValuesStatus::Stopped(_));
+        if stands(status) && !(values.as_ref()).is_some_and(|last| stands(last.status)) {
+            session.stops.set(session.stops.get() + 1);
+        }
+        let answer_to = match &reading {
+            Reading::Current(_) => Some(Question {
+                stop: session.stops.get(),
+                view,
+            }),
+            Reading::Awaited { last: Some(_), .. } => {
+                values.as_ref().and_then(|last| last.answer_to)
+            }
+            _ => None,
+        };
+        *values = Some(ValuesSnapshot {
             generation: FIRST,
             revision: 0,
             status,
             reading,
             is_answered,
+            answer_to,
         });
     }
 
@@ -108,6 +142,14 @@ impl Watch {
         self.tell(status, Reading::Current(values), true);
     }
 
+    /// GDB answers the view with this number, which can be an earlier one, and the program is there.
+    fn answers_to(&self, view: u64, program: &Program) {
+        let asked = self.last().views.borrow()[view as usize - 1].clone();
+        let is_newest = view == self.last().views.borrow().len() as u64;
+        let values = Reading::Current(Arc::new(program.read(&asked)));
+        self.tell_of(view, ValuesStatus::Stopped(self.now), values, is_newest);
+    }
+
     /// The user did something, and what they see then was asked for but is not there yet.
     pub(super) fn unanswered(&self) {
         let session = self.last();
@@ -161,16 +203,31 @@ impl Watch {
         assert_eq!(lines, expected, "\n{}\n", lines.join("\n"));
     }
 
-    /// The array that has the mark, by its name.
-    #[track_caller]
+    /// The array whose name has another colour, or nothing.
     pub(super) fn mark(&mut self) -> String {
-        let marked = (self.variables().into_iter())
-            .filter_map(|line| line.strip_prefix("▶ ").map(str::to_owned))
-            .collect::<Vec<_>>();
-        let [line] = &marked[..] else {
-            panic!("{marked:?}");
+        self.draw();
+        let area = self.values_area().expect("the variables are drawn");
+        let mut terminal = Terminal::new(TestBackend::new(self.size.0, self.size.1)).unwrap();
+        let draw = |frame: &mut ratatui::Frame<'_>| {
+            view::render(frame, &self.app, &mut self.layout);
         };
-        line.split(' ').next().unwrap().to_owned()
+        terminal.draw(draw).unwrap();
+        let buffer = terminal.backend().buffer();
+        // The names are at the start of their lines.
+        (area.y..area.bottom())
+            .flat_map(|y| (area.x + 2..area.x + 12).map(move |x| &buffer[(x, y)]))
+            .filter(|cell| cell.fg == Color::Cyan)
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    /// Which rows and which elements of a row are drawn of an array, and the line with its name.
+    #[track_caller]
+    pub(super) fn part(&self, function: &str, name: &str) -> [Range<u64>; 2] {
+        let drawn = self.app.debug_values().last_drawn().unwrap();
+        let entry = drawn.entry(&variable(function, name));
+        let entry = entry.unwrap_or_else(|| panic!("{name} is not on the screen"));
+        [&entry.rows, &entry.columns].map(|part| part.shown.clone())
     }
 
     pub(super) fn at(&self, x: u16, y: u16, kind: PointerKind) -> TerminalEvent {
@@ -211,7 +268,7 @@ fn in_solve() -> Program {
 fn the_variables_are_beside_the_details() {
     let small = Program::main([("n", number(4)), ("a", array(1, 4))]);
     let mut watch = Watch::with_variables(&small);
-    watch.assert_variables("main\n  n = 4\n\n▶ a = {1, 2, 3}");
+    watch.assert_variables("main\n  n = 4\n\n  a = {1, 2, 3}");
     let pane = watch.pane(WIDE.0, WIDE.1);
     // Half of the width for both, from the name of the problem down to the bottom line.
     assert_eq!(watch.info.detail_area.width, 100);
@@ -280,7 +337,7 @@ fn there_is_room_for_both_from_80_columns_on() {
     watch.screen(82, 30);
     let (area, size) = (watch.values_area().unwrap(), watch.view().size);
     assert_eq!((area.width, size.width()), (38, 38));
-    assert_eq!((size.rows(), size.columns()), (10, 13));
+    assert_eq!(size.columns(), 13);
 }
 
 #[test]
@@ -535,6 +592,7 @@ fn without_variables_there_is_no_area_and_no_key() {
         status: ValuesStatus::Unavailable,
         reading: Reading::Nothing,
         is_answered: false,
+        answer_to: None,
     }));
     let before = watch.pane(WIDE.0, WIDE.1);
     let keys = "Tab Switch   D Re-debug   Esc Stop";
@@ -692,52 +750,59 @@ fn the_keys_select_an_array_and_move_only_that_one() {
     let program = program();
     let mut watch = Watch::with_variables(&program);
     let line = |watch: &mut Watch, at: usize| words(&watch.variables()[at]);
-    assert_eq!(watch.mark(), "a");
+    // Nothing is selected, and the keys move the first one that is visible.
+    assert_eq!(watch.mark(), "");
     let first = line(&mut watch, 3);
-    let whole = "▶ a = {0, 1, 2, 3, 4, 5, 6, …} 0–6 / 200";
-    assert_eq!(first, whole);
-
-    // Half of the 7 that are visible.
-    watch.press_at('L', &program);
-    let moved = "▶ a = {…, 3, 4, 5, 6, 7, 8, …} 3–8 / 200";
-    assert_eq!(line(&mut watch, 3), moved);
-    watch.press_at('H', &program);
-    watch.press_at('H', &program);
-    assert_eq!(line(&mut watch, 3), first);
+    assert_eq!(first, "a = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, …}");
     assert!(!watch.press(char('H')), "it is at its start");
     // It has no rows.
     assert!(!watch.press(char('J')));
     assert!(!watch.press(char('K')));
+    assert_eq!(watch.mark(), "");
+
+    // Half of the 11 that are visible. For a moment it tells where that is, over the last ones.
+    watch.press_at('L', &program);
+    assert_eq!(watch.mark(), "a");
+    let told = "a = {…, 5, 6, 7, 8, 9, 10, 11, … 5–13 / 200";
+    assert_eq!(line(&mut watch, 3), told);
+    watch.now += ms(999);
+    assert!(!watch.look());
+    watch.now += ms(1);
+    assert!(watch.look(), "the loop notices the end of that moment");
+    let moved = "a = {…, 5, 6, 7, 8, 9, 10, 11, 12, 13, …}";
+    assert_eq!(line(&mut watch, 3), moved);
+    watch.press_at('H', &program);
+    watch.press_at('H', &program);
+    watch.now += ms(1000);
+    assert_eq!(line(&mut watch, 3), first);
+    assert!(!watch.press(char('H')), "it is at its start");
     watch.press_at('L', &program);
 
     watch.press_at(']', &program);
     assert_eq!(watch.mark(), "dp");
-    // Only the one that is selected tells where it is, and it has more rows.
+    // Only a table that is selected tells where it is, and it has no more rows than the others.
     let variables = watch.variables();
-    assert_eq!(
-        variables[3],
-        "  a = {…, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, …}"
-    );
-    assert_eq!(words(&variables[5]), "▶ dp rows 0–9 / 100 cols 0–7 / 100");
-    assert_eq!(variables.len(), 16);
+    assert_eq!(words(&variables[3]), moved);
+    assert_eq!(words(&variables[5]), "dp rows 0–4 / 100 cols 0–6 / 100");
+    assert_eq!(variables.len(), 11);
     watch.press_at('J', &program);
     watch.press_at('J', &program);
     watch.press_at('L', &program);
     let variables = watch.variables();
     assert!(
-        variables[5].ends_with("rows 10–19 / 100   cols 3–8 / 100"),
+        variables[5].ends_with("rows 4–8 / 100   cols 3–9 / 100"),
         "{variables:?}"
     );
     assert!(
-        variables[6].starts_with("  10 ↑ … 1003  1004"),
+        variables[6].starts_with("   4 ↑ … 403  404"),
         "{variables:?}"
     );
     assert!(
-        variables[15].starts_with("  19 ↓ … 1903  1904"),
+        variables[10].starts_with("   8 ↓ … 803  804"),
         "{variables:?}"
     );
     watch.press_at('K', &program);
-    assert!(line(&mut watch, 5).contains("rows 5–14 / 100"));
+    assert!(line(&mut watch, 5).contains("rows 2–6 / 100"));
 
     // The first and the last stay at the ends, and every array keeps its place.
     watch.press_at(']', &program);
@@ -757,108 +822,119 @@ fn the_keys_select_an_array_and_move_only_that_one() {
 fn an_array_moves_once_the_elements_are_there() {
     let program = program();
     let mut watch = Watch::with_variables(&program);
-    let first = watch.variables();
-    // Held down: each press goes on from the one before.
+    // The number of the first element, as it is drawn and as the array tells it.
+    let place = |watch: &mut Watch| {
+        let line = watch.variables()[3].clone();
+        let [_, columns] = watch.part("main", "a");
+        let first = line.split(['{', ',', ' ']).find_map(|it| it.parse().ok());
+        assert_eq!(first, Some(columns.start), "{line}");
+        if line.contains(" / 200") {
+            let range = format!("{}–{} / 200", columns.start, columns.end - 1);
+            assert!(line.ends_with(&range), "{line}");
+        }
+        columns.start
+    };
+    assert_eq!(place(&mut watch), 0);
+    // Held down: each time the keys go on from the one before.
     for _ in 0..5 {
         watch.now += ms(30);
-        assert!(watch.input([char('L')]));
+        watch.undrawn([char('L'); 4]);
         watch.unanswered();
-        assert_eq!(watch.variables(), first);
+        assert_eq!(place(&mut watch), 0);
     }
-    let asked = |watch: &Watch| watch.view().positions[&variable("main", "a")];
-    assert_eq!(asked(&watch).column, 15);
-    // An answer for an earlier place never gets here: the session drops it. The last one counts.
+    let asked = |watch: &Watch| watch.view().parts[&variable("main", "a")];
+    assert_eq!(asked(&watch).column, 100);
     watch.stops(&program);
-    let moved = watch.variables();
-    assert!(moved[3].ends_with("15–19 / 200"), "{moved:?}");
+    assert_eq!(place(&mut watch), 100);
 
     // The program goes on meanwhile, and what comes is for the place that was asked for last.
-    watch.input([char('L')]);
+    watch.undrawn([char('L'); 4]);
     watch.goes_on();
     watch.now += ms(20);
-    assert_eq!(watch.variables(), moved);
+    assert_eq!(place(&mut watch), 100);
     watch.stops_without_values();
-    assert_eq!(watch.variables(), moved);
+    assert_eq!(place(&mut watch), 100);
     watch.stops(&program);
-    let variables = watch.variables();
-    assert!(variables[3].ends_with("17–21 / 200"), "{variables:?}");
+    assert_eq!(place(&mut watch), 112);
+    // What was read already is there at once.
+    watch.input([char('L')]);
+    watch.unanswered();
+    assert_eq!(place(&mut watch), 115);
 }
 
 #[test]
 fn the_last_element_stops_at_the_edge() {
     let program = program();
     let mut watch = Watch::with_variables(&program);
-    let line = |watch: &mut Watch| words(&watch.variables()[3]);
-    let mut last = line(&mut watch);
+    let mut last = watch.part("main", "a");
     for _ in 0..200 {
         watch.now += ms(30);
         if !watch.input([char('L')]) {
             break;
         }
         watch.stops(&program);
-        let now = line(&mut watch);
+        let now = watch.part("main", "a");
         assert_ne!(now, last, "every press shows something else");
         last = now;
     }
-    assert_eq!(last, "▶ a = {…, 196, 197, 198, 199} 196–199 / 200");
+    watch.now += ms(1000);
+    let end = "a = {…, 193, 194, 195, 196, 197, 198, 199}";
+    assert_eq!(words(&watch.variables()[3]), end);
+    assert_eq!(last[1], 193..200);
     // The first press back is one from there.
     watch.press_at('H', &program);
-    assert!(watch.variables()[3].ends_with("194–197 / 200"));
+    assert_eq!(watch.part("main", "a")[1], 190..196);
 
     // Many presses at once, past the end.
     watch.now += GAP;
     watch.undrawn([char('L'); 100]);
     watch.unanswered();
     watch.stops(&program);
-    assert_eq!(line(&mut watch), last);
+    assert_eq!(watch.part("main", "a"), last);
     watch.press_at('H', &program);
-    assert!(watch.variables()[3].ends_with("194–197 / 200"));
+    assert_eq!(watch.part("main", "a")[1], 190..196);
 
     // The same with rows.
     watch.press_at(']', &program);
     watch.now += GAP;
     watch.undrawn([char('J'); 100]);
     watch.stops(&program);
-    assert!(watch.variables()[5].contains("rows 90–99 / 100"));
+    assert!(watch.variables()[5].contains("rows 95–99 / 100"));
     assert!(!watch.press(char('J')));
     watch.press_at('K', &program);
-    assert!(watch.variables()[5].contains("rows 85–94 / 100"));
+    assert!(watch.variables()[5].contains("rows 93–97 / 100"));
 }
 
 #[test]
 fn the_selection_and_the_places_stay_for_the_same_variable() {
     let mut watch = Watch::with_variables(&in_solve());
-    let solve = |watch: &mut Watch| {
-        let variables = watch.variables();
-        let at = variables.iter().position(|line| line == "solve").unwrap();
-        words(&variables[at + 1])
-    };
-    for _ in 0..2 {
+    let in_main = |watch: &Watch| watch.part("main", "a")[1].start;
+    let solve = |watch: &Watch| watch.part("solve", "a")[1].start;
+    for _ in 0..3 {
         watch.press_at(']', &in_solve());
     }
-    let first = "▶ a = {500, 501, 502, 503, …} 0–3 / 200";
-    assert_eq!(solve(&mut watch), first);
+    assert_eq!((watch.mark(), solve(&watch)), ("a".into(), 0));
     watch.press_at('L', &in_solve());
-    let moved = "▶ a = {…, 502, 503, 504, 505, …} 2–5 / 200";
-    assert_eq!(solve(&mut watch), moved);
+    let moved = solve(&watch);
+    assert!(moved > 0);
     // The one with the same name in `main` is another one.
-    assert!(watch.variables()[3].starts_with("  a = {0, 1,"));
+    assert_eq!(in_main(&watch), 0);
 
-    // Back in `main`, which has the mark at its first array, and in the function again.
+    // Back in `main`, which has nothing that is selected, and in the function again.
     watch.goes_on();
     watch.stops(&program());
-    assert_eq!(watch.mark(), "a");
-    assert!(watch.variables()[3].starts_with("▶ a = {0, 1,"));
+    assert_eq!((watch.mark(), in_main(&watch)), ("".into(), 0));
     watch.goes_on();
     watch.stops(&in_solve());
-    assert_eq!(solve(&mut watch), moved);
+    assert_eq!((watch.mark(), solve(&watch)), ("a".into(), moved));
 
-    // Whoever moves the one that only has the mark selects it.
+    // Whoever moves the first one selects it.
     watch.stops(&program());
     watch.press_at('L', &program());
     watch.stops(&in_solve());
-    assert!(watch.variables()[3].starts_with("▶ a = {…, 3,"));
-    assert!(solve(&mut watch).starts_with("a = {…, 502,"));
+    let first = in_main(&watch);
+    assert!(first > 0);
+    assert_eq!(solve(&watch), moved);
 
     // Also for the next session of the source, and not for another source.
     let next = |watch: &mut Watch, source: &str| {
@@ -870,10 +946,19 @@ fn the_selection_and_the_places_stay_for_the_same_variable() {
         watch.turn();
         watch.runs();
         watch.stops(&program());
-        watch.variables()[3].clone()
+        in_main(watch)
     };
-    assert!(next(&mut watch, "D.cpp").starts_with("▶ a = {…, 3,"));
-    assert!(next(&mut watch, "D.2.cpp").starts_with("▶ a = {0, 1,"));
+    assert_eq!(next(&mut watch, "D.cpp"), first);
+    assert_eq!(next(&mut watch, "D.2.cpp"), 0);
+    // And for the first one again after that, also in a view that takes the place of this one.
+    assert_eq!(next(&mut watch, "D.cpp"), first);
+    watch.press(KeyCode::Escape);
+    watch.ended();
+    let preferences = watch.app.debug_values().preferences();
+    watch.come_back(false);
+    watch.app.debug_values_mut().set_preferences(preferences);
+    assert_eq!(next(&mut watch, "D.2.cpp"), 0);
+    assert_eq!(next(&mut watch, "D.cpp"), first);
 }
 
 #[test]
@@ -881,28 +966,31 @@ fn an_array_that_becomes_shorter_ends_at_the_edge() {
     let of = |length: u32| Program::main([("a", array(0, length))]);
     let mut watch = Watch::with_variables(&of(200));
     watch.now += GAP;
-    watch.undrawn([char('L'); 12]);
+    watch.undrawn([char('L'); 8]);
     watch.stops(&of(200));
+    watch.now += ms(1000);
     let far = watch.variables()[1].clone();
-    assert!(far.contains(" 36–"), "{far}");
+    assert!(far.starts_with("  a = {…, 40, 41,"), "{far}");
     for (length, expected) in [
-        (50, "36–40 / 50"),
-        (40, "39} 34–39 / 40"),
-        (20, "19} 14–19 / 20"),
-        (3, "▶ a = {0, 1, 2}"),
-        (0, "▶ a = {}"),
-        (20, "19} 14–19 / 20"),
+        (50, "{…, 40, 41, 42, 43, 44, 45, 46, 47, …}"),
+        (40, "{…, 31, 32, 33, 34, 35, 36, 37, 38, 39}"),
+        (20, "{…, 11, 12, 13, 14, 15, 16, 17, 18, 19}"),
+        (3, "{0, 1, 2}"),
+        (0, "{}"),
+        (20, "{…, 11, 12, 13, 14, 15, 16, 17, 18, 19}"),
     ] {
         watch.goes_on();
         watch.stops(&of(length));
         let line = words(&watch.variables()[1]);
-        assert!(line.ends_with(expected), "{length}: {line}");
+        assert_eq!(line, format!("a = {expected}"), "{length}");
     }
     // It is as long again, and where it was.
     watch.stops(&of(200));
     assert_eq!(watch.variables()[1], far);
 }
 
+/// What is visible is read without a selection. If there is no room for all of it, the one that is
+/// selected comes first.
 #[test]
 fn an_array_that_did_not_fit_is_read_once_it_is_selected() {
     let program = Program::main([
@@ -910,19 +998,32 @@ fn an_array_that_did_not_fit_is_read_once_it_is_selected() {
         ("late", Whole::Late(array(5, 8).into())),
     ]);
     let mut watch = Watch::with_variables(&program);
-    watch.assert_variables("main\n▶ a = {0, 1, 2}\n  late (limit exceeded)");
-    assert_eq!(watch.view().selected, Some(variable("main", "a")));
+    watch.assert_variables("main\n  a = {0, 1, 2}\n  late (limit exceeded)");
+    let order = |watch: &Watch| watch.view().order;
+    let [a, late] = ["a", "late"].map(|name| variable("main", name));
+    assert_eq!(order(&watch), [a.clone(), late.clone()]);
+    // It is not asked for again and again.
+    let asked = watch.last().views.borrow().len();
+    for _ in 0..5 {
+        watch.goes_on();
+        watch.stops(&program);
+    }
+    assert_eq!(watch.last().views.borrow().len(), asked);
+
+    watch.press_at(']', &program);
+    assert_eq!(watch.mark(), "a");
     watch.press(char(']'));
     watch.unanswered();
-    watch.assert_variables("main\n  a = {0, 1, 2}\n▶ late (limit exceeded)");
-    assert_eq!(watch.view().selected, Some(variable("main", "late")));
+    watch.assert_variables("main\n  a = {0, 1, 2}\n  late (limit exceeded)");
+    assert_eq!(watch.mark(), "late");
+    assert_eq!(order(&watch), [late, a]);
     watch.stops(&program);
-    watch.assert_variables("main\n  a = {0, 1, 2}\n▶ late = {5, 6, 7}");
+    watch.assert_variables("main\n  a = {0, 1, 2}\n  late = {5, 6, 7}");
 
-    // The one with the mark is read first also if nobody selected it.
+    // The first one that is visible comes first if nobody selected any.
     let late = |name| (name, Whole::Late(array(5, 8).into()));
     let watch = &mut Watch::with_variables(&Program::main([late("a"), late("b")]));
-    watch.assert_variables("main\n▶ a = {5, 6, 7}\n  b (limit exceeded)");
+    watch.assert_variables("main\n  a = {5, 6, 7}\n  b (limit exceeded)");
 }
 
 #[test]
@@ -993,16 +1094,18 @@ fn an_array_that_is_selected_is_scrolled_into_view() {
     assert!(!watch.variables().iter().any(|line| line == "solve"));
     let height = usize::from(watch.values_area().unwrap().height);
     assert!(watch.app.debug_values().last_drawn().unwrap().max_scroll() > 0);
-    for name in ["b", "c", "d", "e", "f", "g", "h", "r"] {
+    for name in ["a", "b", "c", "d", "e", "f", "g", "h", "r"] {
         watch.press_at(']', &many());
         assert_eq!(watch.mark(), name);
         // All of it.
         let variables = watch.variables();
-        let at = (variables.iter())
-            .position(|line| line.starts_with('▶'))
-            .unwrap();
-        let lines = if name == "r" { 1 } else { 11 };
-        assert!(at + lines <= height, "{name}: {variables:?}");
+        let function = if name == "r" { "solve" } else { "main" };
+        let drawn = watch.app.debug_values().last_drawn().unwrap();
+        let entry = drawn.entry(&variable(function, name)).unwrap();
+        let lines = if name == "r" { 1 } else { 6 };
+        assert_eq!(entry.lines.len(), lines, "{name}: {variables:?}");
+        assert!(entry.lines.end <= height, "{name}: {variables:?}");
+        assert!(entry.head.is_some(), "{name}: {variables:?}");
     }
     assert!(watch.variables().iter().any(|line| line == "solve"));
     assert!(!visible(&mut watch, "a"));
@@ -1084,6 +1187,7 @@ fn the_wheel_turns_the_side_on_which_it_is() {
     assert_eq!(watch.variables(), end);
 }
 
+/// A click on its name folds it, and one on its values selects it.
 #[test]
 fn a_click_on_an_array_selects_it() {
     let program = program();
@@ -1091,17 +1195,23 @@ fn a_click_on_an_array_selects_it() {
     let area = watch.values_area().unwrap();
     let revision = watch.app.detail_revision();
     let left = PointerKind::Down(MouseButton::Left);
-    // Its name, a value, and behind the last one.
-    for x in [area.x, area.x + 7, area.right() - 1] {
+    // A value, and behind the last one.
+    for x in [area.x + 7, area.right() - 1] {
         for (y, name) in [(5, "dp"), (3, "a"), (8, "dp"), (3, "a")] {
-            watch.pointer(left, x, area.y + y);
+            assert!(watch.pointer(left, x, area.y + y));
             assert_eq!(watch.mark(), name);
         }
     }
-    // Not an array, nothing, the edges, and another button.
+    let open = watch.variables();
+    // Before a row, too.
+    watch.pointer(left, area.x, area.y + 8);
+    assert_eq!(watch.mark(), "dp");
+    watch.pointer(left, area.x + 7, area.y + 3);
+    // Not an array, nothing, the edges, the empty line below the rows, and another button.
     for (kind, x, y) in [
         (left, area.x + 3, area.y + 1),
         (left, area.x + 3, area.y + 4),
+        (left, area.x + 3, area.y + 11),
         (left, area.x + 3, area.bottom() - 1),
         (left, area.right(), area.y + 5),
         (
@@ -1117,6 +1227,43 @@ fn a_click_on_an_array_selects_it() {
     assert!(watch.pointer(left, area.x - 1, area.y + 5));
     assert_eq!(watch.mark(), "a");
     watch.pointer(PointerKind::Up(MouseButton::Left), area.x - 1, area.y + 5);
+
+    // The names: only how long it is stays there, and then it is as it was.
+    for x in [area.x, area.x + 2, area.x + 3] {
+        // Only GDB can tell how long all of its rows are.
+        let before = watch.variables();
+        assert!(watch.pointer(left, x, area.y + 5));
+        watch.unanswered();
+        assert_eq!(watch.variables(), before);
+        watch.stops(&program);
+        assert_eq!(watch.mark(), "dp");
+        let folded = watch.variables();
+        assert_eq!(folded[..5], open[..5]);
+        assert_eq!(folded[5..], ["▶ dp  100 × 100"]);
+        // It has no rows and no columns to move, and it can be selected as before.
+        for code in ['H', 'J', 'K', 'L'] {
+            assert!(!watch.press(char(code)), "{code}");
+        }
+        watch.pointer(left, area.x + 1, area.y + 5);
+        watch.stops(&program);
+        assert_eq!(words(&watch.variables()[6]), words(&open[6]));
+        assert_eq!(watch.variables().len(), open.len());
+    }
+    assert!(watch.pointer(left, area.x, area.y + 3));
+    watch.unanswered();
+    assert_eq!(watch.variables()[3], "▶ a  200");
+    watch.stops(&program);
+    assert_eq!(watch.variables()[3], "▶ a  200");
+    // The name of a function folds all of it.
+    for column in 0..4 {
+        assert!(watch.pointer(left, area.x + column, area.y));
+        watch.stops(&program);
+        watch.assert_variables("▶ main  3 variables");
+        assert!(watch.pointer(left, area.x, area.y));
+        watch.stops(&program);
+        assert_eq!(watch.variables()[3], "▶ a  200");
+    }
+    assert!(!watch.pointer(left, area.x + 4, area.y));
     assert_eq!(watch.app.detail_revision(), revision);
 
     // The sections of the details can still be clicked, but not where the variables are.
@@ -1140,21 +1287,21 @@ fn what_was_clicked_is_what_was_drawn() {
     assert_eq!(watch.values_area(), None);
     watch.press(char('V'));
     watch.stops(&program());
-    assert_eq!(watch.mark(), "a", "the click was not for the array");
+    assert_eq!(watch.mark(), "", "the click was not for the array");
 
     // `]` scrolls another array to where it was.
     let mut watch = Watch::with_variables(&many());
     let (row, name) = {
         let mut other = Watch::with_variables(&many());
-        for _ in 0..7 {
+        for _ in 0..8 {
             other.press_at(']', &many());
         }
         let variables = other.variables();
         let row = variables.iter().position(|line| line == "  f").unwrap();
-        (row as u16, "f")
+        (row as u16 + 2, "f")
     };
     let click = watch.at(area.x + 3, area.y + row, left);
-    let events = (0..7).map(|_| press(']')).chain([click]);
+    let events = (0..8).map(|_| press(']')).chain([click]);
     watch.now += GAP;
     watch.events(events);
     assert_eq!(watch.mark(), name);
@@ -1247,9 +1394,10 @@ fn stepping_through_loops_keeps_the_place_and_makes_no_gaps() {
     let steps = knapsack();
     let mut watch = Watch::with_variables(&steps[0]);
     watch.press_at(']', &steps[0]);
+    watch.press_at(']', &steps[0]);
     watch.press_at('L', &steps[0]);
-    let wanted = watch.view().positions;
-    assert_eq!(watch.view().selected, Some(variable("main", "dp")));
+    let wanted = watch.view().parts;
+    assert_eq!(watch.mark(), "dp");
     let mut views = watch.last().views.borrow().len();
     for (at, program) in steps.iter().enumerate() {
         watch.goes_on();
@@ -1279,7 +1427,7 @@ fn stepping_through_loops_keeps_the_place_and_makes_no_gaps() {
         );
         let lines = &lines[end..];
         assert_eq!(lines[..3], ["", "  a = {3, 5, 7, 2}", ""], "{context}");
-        assert!(lines[3].starts_with("▶ dp  "), "{context}");
+        assert!(lines[3].starts_with("  dp  "), "{context}");
         assert_eq!(lines.len(), 4 + 5, "{context}");
         // The columns are as wide as what is visible, and they begin at the same element.
         let first = lines[3].split("cols ").nth(1).unwrap().split('–').next();
@@ -1309,6 +1457,313 @@ fn what_is_drawn_is_what_the_session_told() {
     // Where no function of the source runs there is nothing, and that is no failure.
     watch.stops(&Program::default());
     watch.assert_variables("");
-    let places: std::collections::BTreeMap<VariableKey, Position> = watch.view().positions;
-    assert!(places.is_empty());
+    assert!(watch.view().parts.is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Answers that come late.
+
+/// What the program has at its `n`th moment. An element tells what it is, where it is, and of which
+/// moment it is.
+fn moment(n: u64, random: &mut Random) -> Program {
+    let of = |place: u64| (n % 90 + 10) * 100_000 + place;
+    let grid = |rows: u64, columns: u64| {
+        table((0..rows).map(|row| (0..columns).map(|at| of(row * 100 + at)).collect()))
+    };
+    let names = ["b", "c", "d", "e"];
+    let mut variables = vec![("n", number(n)), ("a", row((0..random.below(99)).map(of)))];
+    variables.extend(names.map(|name| (name, grid(random.below(60), 1 + random.below(60)))));
+    let program = Program::main(variables);
+    if random.is_one_of(2) {
+        return program;
+    }
+    let (rows, columns) = (random.below(60), 1 + random.below(60));
+    program.called("solve", [("g", grid(rows, columns))])
+}
+
+/// Everything on the screen is of one moment, and every value is where the numbers beside it say.
+/// Returns that moment, if there is any.
+#[track_caller]
+fn assert_one_moment(watch: &mut Watch) -> Option<u64> {
+    let lines = watch.variables();
+    let context = lines.join("\n");
+    let drawn = watch.app.debug_values().last_drawn()?.clone();
+    let mut moments = Vec::new();
+    for line in &lines {
+        if let Some(n) = line.strip_prefix("  n = ") {
+            moments.push(n.parse::<u64>().unwrap());
+        }
+    }
+    let mut check = |cells: &str, first: u64, what: &str| {
+        let cells = cells
+            .split([',', ' ', '{', '}'])
+            .filter(|it| !it.is_empty());
+        // A number that is cut off by the range is none.
+        for (at, value) in cells.filter_map(|it| it.parse::<u64>().ok()).enumerate() {
+            assert_eq!(value % 100_000, first + at as u64, "{what}:\n{context}");
+            moments.push(value / 100_000 - 10);
+        }
+    };
+    for name in ["a", "b", "c", "d", "e", "g"] {
+        let function = if name == "g" { "solve" } else { "main" };
+        let Some(entry) = drawn.entry(&variable(function, name)) else {
+            continue;
+        };
+        if entry.is_folded || entry.lines.is_empty() {
+            continue;
+        }
+        let head = entry.head.and_then(|line| lines.get(line));
+        let (rows, columns) = (&entry.rows, &entry.columns);
+        if name == "a" {
+            let head = head.unwrap();
+            let (cells, range) = match head.rsplit_once("  ") {
+                Some((cells, range)) if range.contains(" / ") => (cells, Some(range)),
+                _ => (head.as_str(), None),
+            };
+            check(cells, columns.shown.start, name);
+            assert!(range.is_none_or(|range| range == columns.range(false)));
+            continue;
+        }
+        if let Some((_, range)) = head.and_then(|head| head.split_once("rows ")) {
+            assert!(range.starts_with(&rows.range(false)), "{context}");
+        }
+        if let Some((_, range)) = head.and_then(|head| head.split_once("cols ")) {
+            assert_eq!(range, columns.range(false), "{context}");
+        }
+        let first = entry.lines.start + usize::from(entry.head.is_some());
+        for (at, line) in (first..entry.lines.end).enumerate() {
+            let line = lines.get(line).map_or("", String::as_str);
+            let (index, cells) = line.split_at(line.find(['│', '↑', '↓', '↕']).unwrap());
+            let row = rows.shown.start + at as u64;
+            assert_eq!(index.trim().parse(), Ok(row), "{context}");
+            check(cells, row * 100 + columns.shown.start, name);
+        }
+    }
+    let moment = moments.first().copied();
+    assert!(
+        moments.iter().all(|it| it % 90 == moment.unwrap() % 90),
+        "{moments:?}:\n{context}"
+    );
+    moment
+}
+
+/// The user moves and folds things while the program stands, goes on, and changes its values, and
+/// answers come early, late, or never, also those to earlier questions. No screen has anything of two
+/// moments, nothing goes back to an earlier one, and what was there before the program went on is
+/// gone after 0.2 seconds. In the end there is what the user wants to see.
+#[test]
+fn late_answers_mix_nothing_and_bring_nothing_back() {
+    for seed in 0..15 {
+        let mut random = Random(seed);
+        let mut n = 1;
+        let mut program = moment(n, &mut random);
+        let mut watch = Watch::with_variables(&program);
+        // When the program left the stops, and the last moment of each.
+        let mut left: Vec<(u64, Instant)> = Vec::new();
+        let (mut shown, mut answered) = (0, watch.last().views.borrow().len() as u64);
+        for step in 0..50 {
+            watch.now += ms([0, 1, 5, 30, 90][random.below(5) as usize]);
+            let area = watch.values_area().unwrap();
+            match random.below(12) {
+                0 | 1 => {
+                    let key = [']', '['][random.below(2) as usize];
+                    watch.input([char(key)]);
+                }
+                2..=4 => {
+                    let key = ['H', 'J', 'K', 'L'][random.below(4) as usize];
+                    watch.undrawn(vec![char(key); 1 + random.below(9) as usize]);
+                }
+                5 | 6 => {
+                    let kind = [PointerKind::ScrollDown, PointerKind::ScrollUp];
+                    let kind = kind[random.below(2) as usize];
+                    for _ in 0..random.below(5) {
+                        watch.pointer(kind, area.x, area.y);
+                    }
+                }
+                7 => {
+                    let line = random.below(area.height.into()) as u16;
+                    let left = PointerKind::Down(MouseButton::Left);
+                    watch.pointer(left, area.x + 2, area.y + line);
+                }
+                // The user changes a variable in VS Code.
+                8 => {
+                    n += 1;
+                    program = moment(n, &mut random);
+                }
+                _ => {
+                    watch.goes_on();
+                    left.push((n, watch.now));
+                    watch.now += ms(random.below(20));
+                    if random.is_one_of(2) {
+                        assert_one_moment(&mut watch);
+                    }
+                    watch.stops_without_values();
+                    n += 1;
+                    program = moment(n, &mut random);
+                    answered = answered.max(1);
+                }
+            }
+            let context = format!("seed {seed}, step {step}");
+            let mut look = |watch: &mut Watch| {
+                watch.look();
+                let Some(moment) = assert_one_moment(watch) else {
+                    return;
+                };
+                assert!(moment >= shown, "{context}: {moment} after {shown}");
+                shown = moment;
+                let gone = left.iter().find(|(last, _)| *last >= moment);
+                if let Some((_, at)) = gone {
+                    assert!(watch.now - *at < ms(200), "{context}");
+                }
+            };
+            look(&mut watch);
+            // The session gives nothing that is older than what it gave before.
+            let newest = watch.last().views.borrow().len() as u64;
+            if !random.is_one_of(3) {
+                answered += random.below(newest - answered + 1);
+                watch.answers_to(answered, &program);
+                look(&mut watch);
+            }
+        }
+        watch.stops(&program);
+        watch.now += ms(1000);
+        assert_eq!(assert_one_moment(&mut watch), Some(n), "seed {seed}");
+        // As if it had always been so.
+        let mut other = Watch::with_preferences(watch.app.debug_values().preferences());
+        other.stops(&program);
+        assert_eq!(other.variables(), watch.variables(), "seed {seed}");
+        let drawn = |watch: &Watch| watch.app.debug_values().last_drawn().cloned();
+        assert_eq!(drawn(&other), drawn(&watch), "seed {seed}");
+    }
+}
+
+/// The answers never have what is on the screen, as if each was for a question before the last one.
+/// The stop before is gone after 0.2 seconds all the same, however often that begins anew.
+#[test]
+fn answers_that_do_not_fit_keep_nothing_longer() {
+    let program = |n: u64| {
+        let grid = |rows: u64| table((0..rows).map(|row| vec![row; 100]));
+        Program::main([("n", number(n)), ("a", grid(150)), ("b", grid(6))])
+    };
+    for gap in [1, 15, 99] {
+        let mut watch = Watch::with_variables(&program(1));
+        let first = watch.last().views.borrow().len() as u64;
+        watch.press_at(']', &program(1));
+        watch.undrawn([char('J'); 60]);
+        watch.undrawn([char('L'); 20]);
+        let n = |watch: &mut Watch| {
+            let line = watch.variables()[1].clone();
+            line.strip_prefix("  n = ").unwrap().parse::<u64>().unwrap()
+        };
+        // What was asked for the start has nothing of the rows that the user wants. What is there is
+        // old from now on.
+        watch.unanswered();
+        assert_eq!(n(&mut watch), 1);
+        let mut since = watch.now;
+        let mut last = 1;
+        for stop in 2..60 {
+            watch.goes_on();
+            watch.now += ms(gap);
+            watch.stops_without_values();
+            let now = n(&mut watch);
+            assert!(watch.now - since < ms(200) || now + 1 >= stop, "{gap} ms");
+            watch.answers_to(first, &program(stop));
+            let now = n(&mut watch);
+            if now != last {
+                (since, last) = (watch.now, now);
+            }
+            // Never one that was left more than 0.2 seconds ago.
+            assert!(
+                now == stop || (stop - now) * gap < 200 + gap,
+                "{now} at {stop} after {gap} ms"
+            );
+        }
+        // Without another stop: what is not there says so after that time.
+        watch.now += ms(200);
+        watch.look();
+        let lines = watch.variables();
+        assert!(lines[4].ends_with("Loading…"), "{lines:?}");
+        assert_eq!(n(&mut watch), 59);
+        watch.stops(&program(59));
+        assert!(watch.variables()[4].starts_with("  120 ↑ … 120  120"));
+    }
+}
+
+/// The program stands, and GDB does not answer: what was there says after 0.2 seconds that it is not
+/// what the user wants to see. Whoever moves on meanwhile does not make that longer.
+#[test]
+fn a_place_that_does_not_come_says_so() {
+    let program = program();
+    let mut watch = Watch::with_variables(&program);
+    let first = watch.variables();
+    let is_loading = |watch: &mut Watch| {
+        watch.look();
+        watch.variables()[3] == "  a = Loading…"
+    };
+    watch.undrawn([char('L'); 20]);
+    watch.unanswered();
+    watch.draw();
+    let asked = watch.last().views.borrow().len() as u64;
+    for _ in 0..19 {
+        watch.now += ms(10);
+        watch.undrawn([char('L')]);
+        watch.unanswered();
+        let line = watch.variables()[3].clone();
+        assert!(line.starts_with("  a = {0, 1, 2,"), "{line}");
+    }
+    watch.now += ms(9);
+    assert!(!is_loading(&mut watch));
+    watch.now += ms(1);
+    assert!(is_loading(&mut watch));
+    // The rest is there as before.
+    assert_eq!(watch.variables()[4..], first[4..]);
+    // The answer to an earlier question is nearer to it. Then the time begins again.
+    let newest = watch.last().views.borrow().len() as u64;
+    assert!(newest > asked + 5);
+    watch.answers_to(newest - 5, &program);
+    assert!(!is_loading(&mut watch));
+    let near = watch.part("main", "a")[1].start;
+    assert!(near > 100, "{near}");
+    watch.now += ms(199);
+    assert!(!is_loading(&mut watch));
+    watch.now += ms(1);
+    assert!(is_loading(&mut watch));
+    // The same once more is no news.
+    watch.answers_to(newest - 5, &program);
+    assert!(is_loading(&mut watch));
+    watch.stops(&program);
+    assert!(watch.part("main", "a")[1].start > near);
+}
+
+/// What looks as in the beginning is always there, so nothing is asked for while the page is
+/// scrolled, and also not at its ends.
+#[test]
+fn the_wheel_asks_for_nothing() {
+    let program = many();
+    let mut watch = Watch::with_variables(&program);
+    let area = watch.values_area().unwrap();
+    let asked = |watch: &Watch| watch.last().views.borrow().len();
+    let before = asked(&watch);
+    for kind in [PointerKind::ScrollDown, PointerKind::ScrollUp] {
+        while watch.pointer(kind, area.x, area.y) {
+            watch.unanswered();
+            let lines = watch.variables();
+            assert!(!lines.iter().any(|line| line.contains("Loading…")));
+            assert_one_page(&lines);
+        }
+        assert!(!watch.pointer(kind, area.x, area.y));
+    }
+    assert_eq!(asked(&watch), before);
+}
+
+/// Every row has its values.
+#[track_caller]
+fn assert_one_page(lines: &[String]) {
+    for line in lines {
+        if let Some((index, cells)) = line.split_once(['│', '↓', '↑']) {
+            let row: u32 = index.trim().parse().unwrap();
+            let expected = [0, 1, 2].map(|column| (row * 3 + column).to_string());
+            assert_eq!(cells.split_whitespace().collect::<Vec<_>>(), expected);
+        }
+    }
 }

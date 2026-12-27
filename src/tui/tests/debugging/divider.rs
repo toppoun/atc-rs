@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::debugger::Stream;
-use crate::tui::debug_values::program::{Program, Whole, number, row, table};
+use crate::tui::debug_values::program::{Program, Whole, key, number, row, table};
 use ratatui::style::Color;
 
 const LEFT: MouseButton = MouseButton::Left;
@@ -97,22 +97,31 @@ impl Watch {
 
     /// What part of `a` is visible.
     fn range(&mut self) -> String {
-        let variables = self.variables();
-        let line = variables.iter().find(|line| line.starts_with("▶ a"));
-        let line = line.unwrap_or_else(|| panic!("{variables:?}"));
-        line.rsplit("}").next().unwrap().trim().to_owned()
+        self.draw();
+        let drawn = self.app.debug_values().last_drawn().unwrap();
+        let entry = drawn.entry(&key("main", "a")).unwrap();
+        entry.columns.range(false)
     }
 
     /// The visible elements of `a`, whose values are their indices.
     fn elements(&mut self) -> Vec<u32> {
         let variables = self.variables();
-        let line = variables.iter().find(|line| line.starts_with("▶ a"));
+        let line = variables.iter().find(|line| line.starts_with("  a = "));
         let line = line.unwrap_or_else(|| panic!("{variables:?}"));
         let values = line.split(['{', '}']).nth(1).unwrap();
-        values
+        let drawn: Vec<u32> = values
             .split(", ")
             .filter_map(|it| it.parse().ok())
-            .collect()
+            .collect();
+        // What it tells of itself is what is drawn. The range can be over the last ones.
+        let [_, columns] = self.part("main", "a");
+        let columns: Vec<_> = columns.map(|column| column as u32).collect();
+        if line.contains(" / ") {
+            assert!(columns.starts_with(&drawn), "{line}: {columns:?}");
+        } else {
+            assert_eq!(columns, drawn, "{line}");
+        }
+        columns
     }
 
     /// `a` is shown from the element `wanted` on, or up to its end if there is room for more.
@@ -144,8 +153,8 @@ fn a_drag_asks_twice_however_far_it_goes() {
     for keys in [
         "",
         "LLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL",
-        "]LLLLLLLLLLLLLLLLLLLLLLJJJJ",
-        "]LLJ",
+        "]]LLLLLLLLLLLLLLLLLLLLLLJJJJ",
+        "]]LLJ",
     ] {
         let mut watch = Watch::divided(&program);
         for key in keys.chars() {
@@ -355,11 +364,9 @@ fn an_array_that_changes_its_length_meanwhile_is_shown_where_it_would_be() {
             }
             watch.stops(&program());
             assert_eq!(watch.variables(), expected, "{context}");
-            // Twice for the drag, and then only for what became shorter than what was asked for, or
-            // longer at its end. One that grows by one element with each step asks for nothing.
-            let changes = lengths.len().min(4);
+            // Twice for the drag, and never for an array that changes its length.
             let count = watch.asked() - asked;
-            assert!(count <= 2 + changes, "{context}: {count}");
+            assert!(count <= 2, "{context}: {count}");
         }
     }
 }
@@ -406,6 +413,7 @@ fn one_click_on_the_line_changes_nothing() {
     watch.now += GAP;
     watch.stops(&program);
     watch.press_at(']', &program);
+    assert_eq!(watch.mark(), "dp");
     let (values, area) = (watch.values_area().unwrap(), watch.info.detail_area);
     watch.pointer(PointerKind::ScrollDown, area.x + 3, watch.y());
     watch.move_to(watch.divider() + 13, &program);
@@ -589,6 +597,7 @@ fn the_line_is_lit_and_nothing_else_moves() {
 fn a_drag_has_nothing_to_do_with_what_it_passes() {
     let program = program();
     let mut watch = Watch::divided(&program);
+    watch.press_at(']', &program);
     watch.last().write(Stream::Stdout, "7\n".repeat(200));
     watch.now += GAP;
     watch.stops(&program);
@@ -643,7 +652,7 @@ fn a_drag_has_nothing_to_do_with_what_it_passes() {
 fn what_follows_a_drag_is_for_what_is_drawn_then() {
     let program = program();
     let mut watch = Watch::divided(&program);
-    let (from, y) = (watch.divider(), watch.info.detail_area.y + 5);
+    let (from, y) = (watch.divider(), watch.info.detail_area.y + 7);
     // On an array only after the line has moved.
     let to = from - 30;
     let events = [
@@ -690,7 +699,7 @@ fn a_press_elsewhere_ends_a_drag_without_moving_the_line() {
                 let place = watch.place(DetailTab::Test);
                 (place.x, place.y)
             }
-            "an array" => (area.x + 3, area.y + 5),
+            "an array" => (area.x + 3, area.y + 7),
             "the scrollbar" => (gutter.gutter.x, gutter.thumb_start_row),
             "the details" => (watch.info.detail_area.x + 3, area.y + 9),
             _ => (area.x + 3, area.bottom() - 1),

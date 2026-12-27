@@ -102,8 +102,9 @@ pub(crate) trait DebugSession {
     ) -> Option<OutputChunk>;
     /// The variables, as far as the last [`Self::show_values`] asked for them.
     fn values(&self) -> Option<ValuesSnapshot>;
-    /// What of the variables is visible from now on. The same as before does nothing.
-    fn show_values(&self, view: ValuesView);
+    /// What of the variables is wanted from now on. The same as before does nothing. Returns the
+    /// number of the view.
+    fn show_values(&self, view: ValuesView) -> u64;
     fn end(&self);
     fn force(&self);
 }
@@ -149,8 +150,8 @@ impl DebugSession for SessionHandle {
         SessionHandle::values(self)
     }
 
-    fn show_values(&self, view: ValuesView) {
-        SessionHandle::show_values(self, view);
+    fn show_values(&self, view: ValuesView) -> u64 {
+        SessionHandle::show_values(self, view)
     }
 
     fn end(&self) {
@@ -470,16 +471,16 @@ impl DebugHub {
         self.running().filter(|_| self.next.is_none())
     }
 
-    /// The variables of [`Self::target`].
-    pub(crate) fn values(&self) -> Option<ValuesSnapshot> {
-        self.debugged()?.followed.session.values()
+    /// The variables of [`Self::target`], with the number of the session that tells them.
+    pub(crate) fn values(&self) -> Option<(u64, ValuesSnapshot)> {
+        let followed = &self.debugged()?.followed;
+        Some((followed.number, followed.session.values()?))
     }
 
-    /// What of them is visible from now on.
-    pub(crate) fn show_values(&self, view: ValuesView) {
-        if let Some(active) = self.debugged() {
-            active.followed.session.show_values(view);
-        }
+    /// What of them is wanted from now on. Returns the numbers of the session and of the view.
+    pub(crate) fn show_values(&self, view: ValuesView) -> Option<(u64, u64)> {
+        let followed = &self.debugged()?.followed;
+        Some((followed.number, followed.session.show_values(view)))
     }
 
     /// Whether the program of [`Self::target`] was let run. It may stand in the debugger.

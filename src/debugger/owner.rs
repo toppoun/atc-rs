@@ -1062,10 +1062,10 @@ impl SessionHandle {
     }
 
     /// What of the variables is visible from now on, in this run and in every later one. Nothing
-    /// is, and GDB reads nothing, before the first call. Returns at once; [`Self::values`] tells
-    /// what came of it.
-    pub(crate) fn show_values(&self, view: ValuesView) {
-        self.values.show(view, Instant::now());
+    /// is, and GDB reads nothing, before the first call. Returns at once, with the number of the
+    /// view; [`Self::values`] tells what came of it.
+    pub(crate) fn show_values(&self, view: ValuesView) -> u64 {
+        self.values.show(view, Instant::now())
     }
 
     /// The session thread completes even when it panics. Should it have ended without that, the

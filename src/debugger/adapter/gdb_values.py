@@ -4,16 +4,16 @@ The launch hook starts this in GDB as the last thing before its mark (`start_val
 `gdb_launch.py`). The check of the program and its end never depend on it: whatever fails here ends
 at most the variables on the screen, and the program is debugged as without them.
 
-atc makes two pipes for each run (`values_pipe.rs`). Through `view` it says what is visible, and
-through `values` it hears of every stop and, as long as something is visible, of the variables in
-that part. One line of JSON is one message; `values.rs` has the form of both.
+atc makes two pipes for each run (`values_pipe.rs`). Through `view` it says which part of each array
+it wants, and through `values` it hears of every stop and, as long as something is visible, of the
+variables with these parts. One line of JSON is one message; `values.rs` has the form of both.
 
 - The values are read by GDB's own thread only, from the memory of the program. No printer and no
   function of the program is called, so nothing of the program runs for it, and the containers of
   libstdc++ are known by the places of their members (GCC, 64 bits).
 - Every reading has a limit for its time and for what it takes, so that a step and a Stop never wait
-  for a large array. What does not fit is told apart from what cannot be read, and the array that
-  is selected is read first.
+  for a large array. What does not fit is told apart from what cannot be read, and atc says what is
+  read first.
 - Each pipe has a thread of its own, which waits while atc does not read or write. GDB never does.
 - Every reading gives one answer, also if it fails, with the number of the stop and of the view that
   it is for, so that atc never takes an old one for a new one.
@@ -37,15 +37,19 @@ WALK_SECONDS = 0.015
 # How many calls lie between the stop and `main`, at most, for `main` to be found.
 MAX_DEPTH = 128
 # The most elements of arrays that one reading gives. The characters of boards do not count.
-MAX_CELLS = 5000
+MAX_CELLS = 32000
 # The most that a view gets of one array, whatever atc asks for.
-MAX_ROWS = 10
+MAX_ROWS = 1000
 MAX_COLUMNS = 200
 MAX_WIDTH = 1000
 # The most characters of one element of an array.
 MAX_CELL_TEXT = 24
 # The most arrays that are looked through to count the rows of one with 3 dimensions or more.
 MAX_COUNTED = 400000
+# The most rows whose lengths are looked at to find the longest one, and in how many places of the
+# memory they may lie.
+MAX_LENGTHS = 10000
+MAX_LENGTH_PLACES = 500
 # A container that says to have more bytes than this was not constructed.
 MAX_BYTES = 1 << 32
 # The most bytes of a message, in both directions (`MAX_LINE` in `values.rs`).
@@ -182,9 +186,12 @@ def cut(text, most):
     return text if len(text) <= most else text[:most - 1] + "\u2026"
 
 
+DRAWN = bytes(byte if 0x20 <= byte < 0x7f else 0xb7 for byte in range(256))
+
+
 def drawn(raw):
     """A part of a board: one character for each byte. Whatever could move the others is a dot."""
-    return "".join(chr(byte) if 0x20 <= byte < 0x7f else "\u00b7" for byte in raw)
+    return raw.translate(DRAWN).decode("latin-1")
 
 
 # ---------------------------------------------------------------------------------------------
@@ -192,18 +199,20 @@ def drawn(raw):
 
 
 def part(length, first, most):
-    """Which elements of `length` are visible from `first` on. Beyond the end, the last ones."""
-    if first >= length:
-        first = max(0, length - most)
+    """Which elements of `length` atc gets that asked for `most` from `first` on: the last ones if
+    there are not that many behind it. `start_of` in `values.rs` counts in the same way."""
+    first = min(first, max(0, length - most))
     return first, min(most, length - first)
 
 
 class Reader:
-    """One reading. `view` is what atc asked for."""
+    """One reading. `view` is what atc asked for, and `room` how many bytes of the message are left
+    for the values."""
 
-    def __init__(self, view, deadline):
+    def __init__(self, view, deadline, room):
         self.view = view
         self.deadline = deadline
+        self.room = room
         self.cells = MAX_CELLS
         self.counted = MAX_COUNTED
         self.memory = gdb.selected_inferior()
@@ -218,19 +227,88 @@ class Reader:
         self.cells -= cells
         self.counted -= counted
 
-    def variable(self, address, form, position):
+    def told(self, address, form, key):
+        """The value at `address` for the message. Every value is measured on its own, so that one
+        with long texts leaves the others their place."""
+        cells = self.cells
+        try:
+            text = dumps(self.variable(address, form, key))
+            if len(text) > self.room:
+                raise TooMuch
+        except TooMuch:
+            self.cells = cells
+            raise
+        self.room -= len(text)
+        return text
+
+    def variable(self, address, form, key):
         """The value at `address` as atc gets it (`Shown` in `values.rs`)."""
         raw = self.bytes_at(address, form.size)
-        if form.form == "bits":
-            return self.row(raw, form, position)
-        if form.form == "vector":
-            if form.detail.form == "text":
-                return self.lines(raw, form, position)
-            if form.detail.form in ("vector", "bits"):
-                return self.table(raw, form, position)
-            return self.row(raw, form, position)
+        if form.form in ARRAYS:
+            if key in self.view.folded:
+                return {"folded": self.lengths(raw, form)}
+            asked = self.view.parts.get(key, self.view.part)
+            if form.form == "vector" and form.detail.form == "text":
+                return self.lines(raw, form, asked)
+            if form.form == "vector" and form.detail.form in ARRAYS:
+                return self.table(raw, form, asked)
+            return self.row(raw, form, asked)
         self.spend()
         return {"one": {"kind": form.show, "text": self.text(raw, form, self.view.text)}}
+
+    def lengths(self, raw, form):
+        """How many elements an array has, and how many each of them has if it is one itself. That
+        is None if they differ, if it cannot be told, and if they are arrays of arrays. Nothing else
+        of the array is looked at."""
+        self.spend()
+        start, length = self.head(raw, form)
+        inner = form.detail
+        if form.form == "bits" or inner.form not in ARRAYS + ("text",) or length == 0:
+            return [length]
+        if inner.form == "vector" and inner.detail.form in ARRAYS or length > MAX_LENGTHS:
+            return [length, None]
+        try:
+            found = self.lengths_at(start, length, inner)
+        except gdb.MemoryError:
+            found = None
+        return [length, found.pop() if found and len(found) == 1 else None]
+
+    def lengths_at(self, start, count, form):
+        """How many elements the `count` rows have that lie one behind the other from `start` on,
+        each number once. None if the memory of one of them holds no row."""
+        words = array.array("Q", self.bytes_at(start, count * form.size))
+        if form.form == "text":
+            found = set(words[1::4])
+            return found if max(found) <= MAX_BYTES else None
+        if form.form == "bits":
+            ends = zip(map(int.__sub__, words[2::5], words[0::5]), words[3::5])
+            ends = {(size, last & 0xffffffff) for size, last in ends}
+            if any(not 0 <= size <= MAX_BYTES or last > 63 for size, last in ends):
+                return None
+            return {size * 8 + last for size, last in ends}
+        size = form.detail.size
+        found = set(map(int.__sub__, words[1::3], words[0::3]))
+        if any(not 0 <= length <= MAX_BYTES or length % size for length in found):
+            return None
+        return {length // size for length in found}
+
+    def longest(self, places, form):
+        """How many elements the longest of all rows of an array has. `places` are those where rows
+        lie, each with their number, or None for too many. None if it cannot be told."""
+        if places is None or sum(count for _, count in places) > MAX_LENGTHS:
+            return None
+        self.spend()
+        longest = 0
+        try:
+            for start, count in places:
+                if count:
+                    found = self.lengths_at(start, count, form)
+                    if found is None:
+                        return None
+                    longest = max(longest, *found)
+        except gdb.MemoryError:
+            return None
+        return longest
 
     def text(self, raw, form, most):
         """One value, in at most `most` characters."""
@@ -302,49 +380,57 @@ class Reader:
             return [str(number) for number in struct.unpack("<%d%s" % (count, element.detail), held)]
         return [self.text(held[at * size:(at + 1) * size], element, most) for at in range(count)]
 
-    def row(self, raw, form, position):
+    def row(self, raw, form, asked):
         """An array with one dimension."""
         start, length = self.head(raw, form)
-        first, count = part(length, position[1], self.view.columns)
+        first, count = part(length, asked.column, self.view.columns)
         self.spend(cells=count)
         cells = self.cells_at(start, form, first, count)
         return {"row": {"kind": form.show, "length": length, "first": first, "cells": cells}}
 
-    def lines(self, raw, form, position):
+    def lines(self, raw, form, asked):
         """A `vector<string>`: a board with one string in each row."""
         start, total = self.head(raw, form)
-        first, count = part(total, position[0], self.view.rows)
+        first, count = part(total, asked.row, asked.rows)
         size = form.detail.size
         held = self.bytes_at(start + first * size, count * size)
         heads = [((first + at,), held[at * size:(at + 1) * size]) for at in range(count)]
-        rows = self.board_rows(heads, self.text_head, position[1])
+        longest = self.longest([(start, total)], form.detail)
+        rows = self.board_rows(heads, self.text_head, asked.column, longest)
         return {"board": {"total": total, "whole": True, "first": first, **rows}}
 
-    def table(self, raw, form, position):
+    def table(self, raw, form, asked):
         """An array with 2 dimensions or more: its innermost rows, one below the other."""
-        total, whole, first, inner, heads = self.rows(raw, form, position[0], self.view.rows)
+        total, whole, first, inner, heads, places = self.rows(raw, form, asked.row, asked.rows)
+        longest = self.longest(places, inner)
         shape = {"total": total, "whole": whole, "first": first}
         if inner.form == "vector" and inner.detail.form == "char":
-            rows = self.board_rows(heads, lambda head: self.head(head, inner), position[1])
+            rows = self.board_rows(
+                heads, lambda raw: self.head(raw, inner), asked.column, longest)
             return {"board": {**shape, **rows}}
-        rows = self.table_rows(heads, inner, position[1])
+        rows = self.table_rows(heads, inner, asked.column, longest)
         return {"table": {"kind": inner.show, "array": {**shape, **rows}}}
 
-    def found_rows(self, heads, head_of, column, most):
-        """Where the rows are, and from which element on all of them are shown. Rows keep their
-        places when they are moved, so a short one may have none in the visible part."""
+    def found_rows(self, heads, head_of, column, most, longest):
+        """Where the rows are, and which elements of all of them are read. Rows keep their places
+        when they are moved, so a short one may have none in that part. It ends with the longest row
+        of the whole array if that is known (`longest`), so that it is the same from every row on."""
         found = []
         for indices, raw in heads:
             try:
                 found.append((indices,) + head_of(raw))
             except Broken:
                 found.append((indices, 0, None))
-        longest = max((length for _, _, length in found if length is not None), default=0)
-        return part(longest, column, most)[0], found
+        if longest is None:
+            longest = max((length for _, _, length in found if length is not None), default=0)
+        column, columns = part(longest, column, most)
+        return {"longest": longest, "column": column, "columns": columns}, found
 
-    def table_rows(self, heads, form, column):
+    def table_rows(self, heads, form, column, longest):
         most = self.view.columns
-        column, found = self.found_rows(heads, lambda raw: self.head(raw, form), column, most)
+        read, found = self.found_rows(
+            heads, lambda raw: self.head(raw, form), column, most, longest)
+        column = read["column"]
 
         self.spend(cells=sum(
             max(0, min(most, length - column)) for *_, length in found if length is not None))
@@ -352,19 +438,26 @@ class Reader:
         def cells(start, count):
             return self.cells_at(start, form, column, count)
 
-        return {"column": column, "rows": self.contents(found, column, most, cells)}
+        return {**read, "rows": self.contents(found, column, most, cells)}
 
-    def board_rows(self, heads, head_of, column):
+    def board_rows(self, heads, head_of, column, longest):
         most = self.view.board
-        column, found = self.found_rows(heads, head_of, column, most)
+        read, found = self.found_rows(heads, head_of, column, most, longest)
+        column = read["column"]
+
+        # Every character takes a byte of the message at least. What has too many of them is not
+        # read, so that the time is there for the others.
+        if self.room < sum(
+                max(0, min(most, length - column)) for *_, length in found if length is not None):
+            raise TooMuch
 
         def cells(start, count):
             return drawn(self.bytes_at(start + column, count))
 
-        return {"column": column, "rows": self.contents(found, column, most, cells)}
+        return {**read, "rows": self.contents(found, column, most, cells)}
 
     def contents(self, found, column, most, cells):
-        """The rows with their visible part. One that cannot be read leaves the others."""
+        """The rows with the part that is read. One that cannot be read leaves the others."""
         rows = []
         for indices, start, length in found:
             content = None
@@ -380,17 +473,18 @@ class Reader:
 
     def rows(self, raw, form, first, most):
         """The innermost rows of an array with 2 dimensions or more: how many there are, whether
-        that is all of them, the first one that is shown, the form of a row, and for each one that
-        is shown its indices and the vector itself."""
+        that is all of them, the first one that is read, the form of a row, for each one that is
+        read its indices and the vector itself, and the places at which all of them lie."""
         inner = form.detail
         between = 0  # How many dimensions lie between the outermost one and the rows.
-        while inner.form == "vector" and inner.detail.form in ("vector", "bits"):
+        while inner.form == "vector" and inner.detail.form in ARRAYS:
             inner = inner.detail
             between += 1
         start, length = self.head(raw, form)
         if between == 0:
             first, count = part(length, first, most)
-            return length, True, first, inner, self.heads_at((), start, first, count, inner.size)
+            heads = self.heads_at((), start, first, count, inner.size)
+            return length, True, first, inner, heads, [(start, length)]
         level = [((), start, length)]  # The arrays of one dimension.
         form = form.detail
         for _ in range(between - 1):
@@ -453,7 +547,11 @@ class Reader:
                     if looked % CLOCK_EVERY == 0:
                         self.spend()
             before += rows
-        return total, whole, first, inner, found
+        places = None
+        if sum(count for _, count, *_ in counted) <= MAX_LENGTH_PLACES:
+            places = [(begin, (end - begin) // inner.size) for _, _, begins, ends, _ in counted
+                      for begin, end in zip(begins, ends)]
+        return total, whole, first, inner, found, places
 
     @staticmethod
     def near(begins, ends, rows, size, wanted):
@@ -473,6 +571,7 @@ class Reader:
 # Which variables are there.
 
 REFERENCES = (gdb.TYPE_CODE_REF, gdb.TYPE_CODE_RVALUE_REF)
+ARRAYS = ("vector", "bits")
 
 models = {}
 
@@ -616,7 +715,10 @@ def find_frames():
 
 
 class Function:
-    """A function on the screen with its variables: (what tells it from every other one, symbol)."""
+    """A function on the screen with its variables: (key, block, symbol). The key tells a variable
+    from the others that are there at the same time, and stays the same when the code around it
+    changes: its function, how many blocks lie around it, and its name. Two blocks one behind the
+    other can have a variable with the same key, and there the block tells which one it is."""
 
     def __init__(self, found, is_main):
         self.frame, has_called = found
@@ -624,78 +726,109 @@ class Function:
         # A call returns to the place behind it, which may be on the next line already.
         address = self.frame.pc() - (1 if has_called else 0)
         line = self.frame.find_sal().line
-        self.name, self.is_main = function.name, is_main
+        self.key, self.name, self.is_main = name_of(function), function.name, is_main
         self.variables = [
-            ("%s|%d.%x-%x|%s" % ((name_of(function),) + key + (symbol.name,)), symbol)
-            for key, symbol in model_of(function).declared(self.frame, address, line)]
+            ("%s|%d|%s" % (self.key, depth, symbol.name), "%x-%x" % (start, end), symbol)
+            for (depth, start, end), symbol
+            in model_of(function).declared(self.frame, address, line)]
 
-    def shown(self, symbol, position, reader):
+    def shown(self, key, symbol, reader):
+        """The value for the message."""
         try:
             value = symbol.value(self.frame)
             if value.type.strip_typedefs().code in REFERENCES:
                 value = value.referenced_value()
             form = form_of(value.type)
             if form.form == "other":
-                return "unsupported"
-            return reader.variable(int(value.address), form, position)
+                return '"unsupported"'
+            return reader.told(int(value.address), form, key)
         except TooMuch:
-            return "limitExceeded"
+            return LIMIT_EXCEEDED
         except Exception:  # noqa: BLE001 - the others are shown all the same
-            return "unreadable"
+            return '"unreadable"'
+
+    def told(self, view, shown):
+        """The function for the message, with the values in `shown`. One that is folded only tells
+        how many variables it has."""
+        is_folded = self.key in view.folded
+        variables = [] if is_folded else [
+            '{"key":%s,"block":%s,"name":%s,"value":%s}' % (
+                dumps(key), dumps(block), dumps(cut(symbol.name, MAX_NAME)),
+                shown.get(key, LIMIT_EXCEEDED))
+            for key, block, symbol in self.variables]
+        return '{"key":%s,"name":%s,"main":%s,"folded":%s,"variables":[%s]}' % (
+            dumps(self.key), dumps(cut(self.name, MAX_NAME)), dumps(self.is_main),
+            dumps(len(self.variables) if is_folded else None), ",".join(variables))
 
 
-def collect(view):
-    """What is visible of the variables at this stop."""
+def is_array(symbol):
+    try:
+        kind = symbol.type.strip_typedefs()
+        return form_of(kind.target() if kind.code in REFERENCES else kind).form in ARRAYS
+    except Exception:  # noqa: BLE001 - whoever reads it finds out why
+        return False
+
+
+# As long as any other word that stands for a value.
+LIMIT_EXCEEDED = '"limitExceeded"'
+
+
+def collect(view, of):
+    """The message with what atc asked for of the variables at this stop."""
     stopped, main, is_cut = find_frames()
     functions = [Function(found, is_main) for found, is_main in ((stopped, False), (main, True))
                  if found is not None]
-    order = [(function, key, symbol) for function in functions
-             for key, symbol in function.variables]
-    # What is selected is read whatever comes before it. Otherwise nobody could ever see an array
-    # behind others that reach the limit.
-    order.sort(key=lambda known: known[1] != view.selected)
+
+    def message(shown):
+        told = ",".join(function.told(view, shown) for function in functions)
+        return '{"values":{"of":%s,"values":{"tooDeep":%s,"functions":[%s]}}}\n' % (
+            dumps(of), dumps(is_cut), told)
+
+    order = [(function, key, symbol) for function in functions if function.key not in view.folded
+             for key, _, symbol in function.variables]
+    # What atc wants first is read whatever comes before it. Otherwise nobody could ever see an
+    # array behind others that reach the limit. A value that is no array takes no time, and `i` has
+    # to be there however many arrays there are.
+    rank = {key: at for at, key in enumerate(view.order)}
+    order.sort(key=lambda known: (is_array(known[2]), rank.get(known[1], len(rank))))
     # The model of a function is made once, so its time does not count.
-    reader = Reader(view, time.perf_counter() + READ_SECONDS)
-    shown = {key: function.shown(symbol, view.positions.get(key, (0, 0)), reader)
-             for function, key, symbol in order}
-    return {
-        "tooDeep": is_cut,
-        "functions": [{
-            "name": cut(function.name, MAX_NAME),
-            "main": function.is_main,
-            "variables": [{"key": key, "name": cut(symbol.name, MAX_NAME), "value": shown[key]}
-                          for key, symbol in function.variables],
-        } for function in functions],
-    }
+    reader = Reader(view, time.perf_counter() + READ_SECONDS, MAX_LINE - len(message({})))
+    return message({key: function.shown(key, symbol, reader) for function, key, symbol in order})
 
 
 # ---------------------------------------------------------------------------------------------
 # The pipes.
 
 
+# Which part of an array atc wants: so many rows from `row` on, and each from `column` on.
+Part = collections.namedtuple("Part", "row rows column")
+
+
 class View:
-    """What atc shows at the moment (`ViewMessage` in `values.rs`)."""
+    """What atc asks for at the moment (`ViewMessage` in `values.rs`)."""
 
     def __init__(self, line):
         told = json.loads(line)
 
-        def size(name, most):
-            return max(1, min(most, int(told[name])))
+        def size(number, most):
+            return max(1, min(most, int(number)))
 
         self.number = int(told["view"])
         self.is_visible = told["visible"] is True
-        self.selected = told["selected"]
-        self.positions = {
-            key: (max(0, int(row)), max(0, int(column)))
-            for key, (row, column) in told["positions"].items()}
-        self.rows = size("rows", MAX_ROWS)
-        self.columns = size("columns", MAX_COLUMNS)
-        self.board = size("board", MAX_WIDTH)
-        self.text = size("text", MAX_WIDTH)
+        self.order = told["order"]  # What is read first.
+        self.folded = set(told["folded"])  # The functions and the arrays that only tell their size.
+        self.parts = {
+            key: Part(max(0, int(row)), size(rows, MAX_ROWS), max(0, int(column)))
+            for key, (row, rows, column) in told["parts"].items()}
+        self.part = Part(0, size(told["rows"], MAX_ROWS), 0)  # Of every other array.
+        self.columns = size(told["columns"], MAX_COLUMNS)
+        self.board = size(told["board"], MAX_WIDTH)
+        self.text = size(told["text"], MAX_WIDTH)
 
 
-def encoded(message):
-    return json.dumps(message, separators=(",", ":")).encode("ascii") + b"\n"
+def dumps(message):
+    """One line, and only ASCII."""
+    return json.dumps(message, separators=(",", ":"))
 
 
 class Channel:
@@ -766,11 +899,7 @@ class Channel:
                     messages = self.state, self.values
                     self.state = self.values = None
                 for message in messages:
-                    if message is None:
-                        continue
-                    line = encoded(message)
-                    if len(line) > MAX_LINE:
-                        line = encoded({"failed": message["values"]["of"]})
+                    line = (message or "").encode("ascii")
                     while line:
                         line = line[os.write(self.values_pipe, line):]
         except BaseException:  # noqa: BLE001 - as above
@@ -789,10 +918,11 @@ class Channel:
     # GDB's own thread. An event handler that raised would only make GDB print something.
 
     def tell(self, state=None, values=None):
-        """For the thread that sends. One that atc does not take yet stands for all before it."""
+        """For the thread that sends: a line, or a new state of the program. One that atc does not
+        take yet stands for all before it."""
         with self.changed:
             if state is not None:
-                self.state, self.values = state, None
+                self.state, self.values = dumps(state) + "\n", None
             else:
                 self.values = values
             self.changed.notify_all()
@@ -835,23 +965,25 @@ class Channel:
             return
         of = {"stop": self.stop, "view": view.number}
         try:
-            message = {"values": {"of": of, "values": self.read_in_thread(view)}}
+            line = self.read_in_thread(view, of)
         except BaseException:  # noqa: BLE001 - atc waits for an answer
-            message = {"failed": of}
-        self.tell(values=message)
+            line = None
+        if line is None or len(line) > MAX_LINE:
+            line = dumps({"failed": of}) + "\n"
+        self.tell(values=line)
 
-    def read_in_thread(self, view):
+    def read_in_thread(self, view, of):
         """Reads from the thread that stopped. The editor may have made GDB look at another one, and
         gets back what it had."""
         if not self.is_permitted():
             raise RuntimeError("the program may not run yet")
         selected = gdb.selected_thread()
         if self.thread is None or selected is not None and selected.num == self.thread.num:
-            return collect(view)
+            return collect(view, of)
         frame = gdb.selected_frame()
         try:
             self.thread.switch()
-            return collect(view)
+            return collect(view, of)
         finally:
             selected.switch()
             frame.select()

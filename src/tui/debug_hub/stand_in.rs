@@ -81,6 +81,8 @@ pub(crate) struct StandInSession {
     pub(crate) copies: Cell<usize>,
     /// What the session tells of the variables.
     pub(crate) values: RefCell<Option<ValuesSnapshot>>,
+    /// How often its program stopped, for what is told of the variables.
+    pub(crate) stops: Cell<u64>,
     /// What was asked for of them, without what is the same as the one before.
     pub(crate) views: RefCell<Vec<ValuesView>>,
     reclaims: Cell<bool>,
@@ -178,6 +180,7 @@ impl DebugService for Service {
             written: RefCell::default(),
             copies: Cell::default(),
             values: RefCell::default(),
+            stops: Cell::default(),
             views: RefCell::default(),
             reclaims: Cell::default(),
             ends: Cell::default(),
@@ -257,11 +260,12 @@ impl DebugSession for Handle {
         self.0.values.borrow().clone()
     }
 
-    fn show_values(&self, view: ValuesView) {
+    fn show_values(&self, view: ValuesView) -> u64 {
         let mut views = self.0.views.borrow_mut();
         if *views.last().unwrap_or(&ValuesView::default()) != view {
             views.push(view);
         }
+        views.len() as u64
     }
 
     fn end(&self) {

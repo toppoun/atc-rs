@@ -19,8 +19,9 @@ fn visible() -> ValuesView {
 
 /// `value` as the only variable of `main`.
 fn values(value: serde_json::Value) -> serde_json::Value {
-    json!({"tooDeep": false, "functions": [{"name": "main()", "main": true, "variables": [
-        {"key": "main|0.0-10|a", "name": "a", "value": value}]}]})
+    json!({"tooDeep": false, "functions": [{
+        "key": "main", "name": "main()", "main": true, "folded": null,
+        "variables": [{"key": "main|0|a", "block": "0-10", "name": "a", "value": value}]}]})
 }
 
 fn number(number: u32) -> serde_json::Value {
@@ -126,7 +127,8 @@ fn every_sort_of_value_is_read() {
         })
     );
     // An empty row, one that ends before the visible part, and one that cannot be read.
-    let array = json!({"total": 9, "whole": false, "first": 4, "column": 2, "rows": [
+    let array = json!({"total": 9, "whole": false, "first": 4,
+        "longest": 5, "column": 2, "columns": 3, "rows": [
         {"at": [1, 0], "content": {"length": 4, "cells": ["7", "8"]}},
         {"at": [1, 1], "content": {"length": 0, "cells": []}},
         {"at": [2, 0], "content": {"length": 1, "cells": []}},
@@ -146,7 +148,9 @@ fn every_sort_of_value_is_read() {
                 total: 9,
                 is_whole: false,
                 first: 4,
+                longest: 5,
                 column: 2,
+                columns: 3,
                 rows: vec![
                     row([1, 0], Some((4, &["7", "8"]))),
                     row([1, 1], Some((0, &[]))),
@@ -156,12 +160,31 @@ fn every_sort_of_value_is_read() {
             }
         })
     );
-    let board = json!({"total": 1, "whole": true, "first": 0, "column": 1, "rows": [
+    let board = json!({"total": 1, "whole": true, "first": 0,
+        "longest": 4, "column": 1, "columns": 3, "rows": [
         {"at": [0], "content": {"length": 4, "cells": ".#."}}]});
     let Ok(Shown::Board(board)) = shown(json!({"board": board})) else {
         panic!("no board");
     };
     assert_eq!(board.rows[0].content.as_ref().unwrap().cells, ".#.");
+    // Folded: a row, one whose rows have as many elements, and one where they differ.
+    for (lengths, expected) in [
+        (json!([200]), vec![Some(200)]),
+        (json!([3, 4]), vec![Some(3), Some(4)]),
+        (json!([3, null]), vec![Some(3), None]),
+    ] {
+        assert_eq!(
+            shown(json!({"folded": lengths})),
+            Ok(Shown::Folded(expected))
+        );
+    }
+    let message = json!({"values": {"of": {"stop": 1, "view": 1}, "values": {
+        "tooDeep": false, "functions": [{
+            "key": "f", "name": "f()", "main": false, "folded": 7, "variables": []}]}}});
+    let Ok(Message::Values(answer)) = read(&message) else {
+        panic!("no answer");
+    };
+    assert_eq!(answer.values.functions[0].folded, Some(7));
 }
 
 /// Whoever draws counts with the numbers, so none of them can point outside.
@@ -181,7 +204,8 @@ fn numbers_that_do_not_fit_together_are_refused() {
 
     let table = |total: u64, first: u64, column: u64, rows: serde_json::Value| {
         shown(json!({"table": {"kind": "number", "array": {
-            "total": total, "whole": true, "first": first, "column": column, "rows": rows}}}))
+            "total": total, "whole": true, "first": first,
+            "longest": 4, "column": column, "columns": 2, "rows": rows}}}))
     };
     let one = |at: &[u64], length: u64, cells: usize| json!({"at": at, "content": {"length": length, "cells": vec!["1"; cells]}});
     assert!(table(1, 0, 2, json!([one(&[0], 4, 2)])).is_ok());
@@ -190,10 +214,32 @@ fn numbers_that_do_not_fit_together_are_refused() {
     assert_eq!(table(1, 0, 0, json!([one(&[], 4, 2)])), Err(Broken));
     let uneven = json!([one(&[0], 1, 1), one(&[0, 1], 1, 1)]);
     assert_eq!(table(2, 0, 0, uneven), Err(Broken));
+    // Every row has all that it can have of the part that was read, and none is longer than the
+    // longest one.
+    assert!(table(1, 0, 0, json!([one(&[0], 1, 1)])).is_ok());
+    for (length, cells) in [(1, 0), (3, 1), (3, 3), (5, 2)] {
+        assert_eq!(
+            table(1, 0, 0, json!([one(&[0], length, cells)])),
+            Err(Broken)
+        );
+    }
+    // An array has no rows if it is empty, and only then.
+    assert!(table(0, 0, 0, json!([])).is_ok());
+    assert_eq!(table(1, 0, 0, json!([])), Err(Broken));
 
-    let board = json!({"total": 1, "whole": true, "first": 0, "column": 0, "rows": [
+    let board = json!({"total": 1, "whole": true, "first": 0,
+        "longest": 2, "column": 0, "columns": 2, "rows": [
         {"at": [0], "content": {"length": 2, "cells": "···"}}]});
     assert_eq!(shown(json!({"board": board})), Err(Broken));
+
+    for lengths in [json!([]), json!([null]), json!([1, 2, 3])] {
+        assert_eq!(shown(json!({"folded": lengths})), Err(Broken));
+    }
+    // A function that is folded has nothing in it.
+    let mut both = values(json!("unsupported"));
+    both["functions"][0]["folded"] = json!(1);
+    let both = json!({"values": {"of": {"stop": 1, "view": 1}, "values": both}});
+    assert!(read(&both).is_err());
 }
 
 #[test]
@@ -222,6 +268,7 @@ fn what_gdb_never_writes_is_refused() {
         json!({"one": {"kind": "number", "text": 1}}),
         json!({"one": {"kind": "number", "text": "1", "more": 1}}),
         json!({"row": {"kind": "number", "length": 1, "cells": []}}),
+        json!({"folded": [-1]}),
     ] {
         assert_eq!(shown(value.clone()), Err(Broken), "{value}");
     }
@@ -242,7 +289,8 @@ fn no_text_has_a_character_that_a_terminal_obeys() {
     };
     assert_eq!(cells, [safe]);
     // A board keeps its places.
-    let board = json!({"total": 1, "whole": true, "first": 0, "column": 0, "rows": [
+    let board = json!({"total": 1, "whole": true, "first": 0,
+        "longest": 6, "column": 0, "columns": 6, "rows": [
         {"at": [0], "content": {"length": 6, "cells": "# \x1b\tあ\u{202e}"}}]});
     let Ok(Shown::Board(board)) = shown(json!({"board": board})) else {
         panic!("no board");
@@ -250,8 +298,9 @@ fn no_text_has_a_character_that_a_terminal_obeys() {
     assert_eq!(board.rows[0].content.as_ref().unwrap().cells, "# ····");
 
     let message = json!({"values": {"of": {"stop": 1, "view": 1}, "values": {
-        "tooDeep": true, "functions": [{"name": "f<\x1b>", "main": false, "variables": [
-            {"key": "k\x1b", "name": "v\x1b", "value": "unsupported"}]}]}}});
+        "tooDeep": true, "functions": [{
+            "key": "f\x1b", "name": "f<\x1b>", "main": false, "folded": null, "variables": [
+            {"key": "k\x1b", "block": "0-10", "name": "v\x1b", "value": "unsupported"}]}]}}});
     let Ok(Message::Values(answer)) = read(&message) else {
         panic!("no answer");
     };
@@ -259,8 +308,9 @@ fn no_text_has_a_character_that_a_terminal_obeys() {
     let function = &answer.values.functions[0];
     assert_eq!(function.name, r"f<\x1b>");
     assert_eq!(function.variables[0].name, r"v\x1b");
-    // The key is no text for the screen, and has to go back to GDB as it came.
+    // The keys are no text for the screen, and have to go back to GDB as they came.
     assert_eq!(function.variables[0].key, VariableKey::of("k\x1b"));
+    assert_eq!(function.key, FunctionKey::of("f\x1b"));
 }
 
 #[test]
@@ -360,44 +410,89 @@ fn the_last_values_are_awaited_until_those_of_the_next_stop_come() {
     assert_eq!(run.snapshot().status, ValuesStatus::Exited);
 }
 
-/// Scrolling at one stop: only the answer to the last question counts.
+/// Scrolling at one stop: what comes meanwhile counts as well, but never one after a newer one, and
+/// none for a view that nobody asked for.
 #[test]
-fn only_the_newest_view_gets_an_answer() {
+fn an_answer_counts_unless_it_is_older_than_the_last_one() {
     let run = Fixture::new(visible());
     run.take(10, json!({"stopped": 1})).unwrap();
     run.answer(11, 1, 1, 1);
-    let before = run.snapshot().revision;
+    let of = |stop, view| Some(Question { stop, view });
+    assert_eq!(run.snapshot().answer_to, of(1, 1));
     for row in 1..=3 {
-        let position = Position { row, column: 0 };
-        let positions = [(VariableKey::of("a"), position)].into();
+        let part = ArrayPart {
+            row,
+            ..ArrayPart::default()
+        };
         let view = ValuesView {
-            positions,
+            parts: [(VariableKey::of("a"), part)].into(),
             ..visible()
         };
-        run.store.show(view.clone(), run.at(20));
+        assert_eq!(run.store.show(view.clone(), run.at(20)), row + 1);
         // The same once more asks for nothing.
-        run.store.show(view, run.at(21));
+        assert_eq!(run.store.show(view, run.at(21)), row + 1);
     }
     // What is there stays as it is: every array says itself where it begins.
     assert_eq!(run.reading(), ("current", Some("1".into()), None));
     assert!(!run.snapshot().is_answered);
-    for (view, value) in [(1, 11), (2, 12), (3, 13), (5, 15)] {
-        run.answer(22, 1, view, value);
-        run.take(22, json!({"failed": {"stop": 1, "view": view}}))
+    // For the view before the last one, and then an older one, one of another stop, and one with a
+    // number that no view has.
+    run.answer(22, 1, 3, 13);
+    let before = run.snapshot();
+    assert_eq!(run.reading(), ("current", Some("13".into()), None));
+    assert_eq!((before.answer_to, before.is_answered), (of(1, 3), false));
+    for (stop, view) in [(1, 1), (1, 2), (0, 4), (2, 4), (1, 5), (1, u64::MAX)] {
+        run.answer(23, stop, view, 99);
+        run.take(23, json!({"failed": {"stop": stop, "view": view}}))
             .unwrap();
     }
-    assert_eq!(run.reading(), ("current", Some("1".into()), None));
-    assert_eq!(run.snapshot().revision, before);
-    run.answer(23, 1, 4, 14);
+    assert_eq!(run.reading(), ("current", Some("13".into()), None));
+    assert_eq!(run.snapshot().revision, before.revision);
+    run.answer(24, 1, 4, 14);
     assert_eq!(run.reading(), ("current", Some("14".into()), None));
-    assert!(run.snapshot().is_answered && run.snapshot().revision > before);
+    assert!(run.snapshot().is_answered && run.snapshot().revision > before.revision);
     // It may come again: the user changed a variable.
-    run.answer(24, 1, 4, 15);
+    run.answer(25, 1, 4, 15);
     assert_eq!(run.reading(), ("current", Some("15".into()), None));
     // Not after the program went on.
     run.take(30, json!({"running": 1})).unwrap();
     run.answer(31, 1, 4, 16);
     assert_eq!(run.reading(), ("awaited", Some("15".into()), Some(30)));
+    // It still tells what those were the answer to.
+    assert_eq!(run.snapshot().answer_to, of(1, 4));
+    // At the next stop any view that is asked for counts again.
+    run.take(40, json!({"stopped": 2})).unwrap();
+    run.answer(41, 2, 2, 17);
+    assert_eq!(run.reading(), ("current", Some("17".into()), None));
+    assert_eq!(run.snapshot().answer_to, of(2, 2));
+    // What cannot be read is no answer that values belong to.
+    run.take(42, json!({"failed": {"stop": 2, "view": 4}}))
+        .unwrap();
+    assert_eq!(run.snapshot().answer_to, None);
+}
+
+/// What was asked for before the variables were hidden is over, also at the same stop.
+#[test]
+fn nothing_comes_from_before_the_variables_were_hidden() {
+    let run = Fixture::new(visible());
+    run.take(10, json!({"stopped": 1})).unwrap();
+    run.answer(11, 1, 1, 1);
+    let hidden = run.store.show(ValuesView::default(), run.at(20));
+    // Neither while they are hidden, nor for the view that hides them.
+    run.answer(21, 1, 1, 2);
+    run.answer(21, 1, hidden, 2);
+    let shown = run.store.show(visible(), run.at(30));
+    assert_eq!((hidden, shown), (2, 3));
+    run.answer(31, 1, 1, 3);
+    run.answer(31, 1, hidden, 3);
+    assert_eq!(run.reading(), ("current", Some("1".into()), None));
+    let wider = ValuesView {
+        size: ViewSize::of_area(90),
+        ..visible()
+    };
+    assert_eq!(run.store.show(wider, run.at(40)), 4);
+    run.answer(41, 1, shown, 4);
+    assert_eq!(run.reading(), ("current", Some("4".into()), None));
 }
 
 #[test]
@@ -534,8 +629,18 @@ fn the_view_is_sent_once_and_then_when_it_changes() {
     store.show(
         ValuesView {
             is_visible: true,
-            selected: Some(VariableKey::of("main|0.0-10|\"g\"")),
-            positions: [(VariableKey::of("a"), Position { row: 2, column: 5 })].into(),
+            order: vec![VariableKey::of("main|0|\"g\""), VariableKey::of("b")],
+            folded: [VariableKey::of("b")].into(),
+            folded_functions: [FunctionKey::of("f")].into(),
+            parts: [(
+                VariableKey::of("a"),
+                ArrayPart {
+                    row: 2,
+                    rows: 30,
+                    column: 5,
+                },
+            )]
+            .into(),
             size: ViewSize::of_area(90),
         },
         now,
@@ -544,8 +649,8 @@ fn the_view_is_sent_once_and_then_when_it_changes() {
     assert_eq!(number, 1);
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&line).unwrap(),
-        json!({"view": 1, "visible": true, "selected": "main|0.0-10|\"g\"",
-               "positions": {"a": [2, 5]}, "rows": 10, "columns": 31, "board": 90, "text": 90})
+        json!({"view": 1, "visible": true, "order": ["main|0|\"g\"", "b"], "folded": ["f", "b"],
+               "parts": {"a": [2, 30, 5]}, "rows": 5, "columns": 31, "board": 90, "text": 90})
     );
 
     // A new run gets it as well, and whoever waits for the one before ends.
@@ -569,9 +674,13 @@ fn the_view_is_sent_once_and_then_when_it_changes() {
 fn an_area_of_any_width_asks_for_no_more_than_it_can_show() {
     let size = |width| {
         let size = ViewSize::of_area(width);
-        (size.rows, size.columns, size.width)
+        (size.columns, size.width)
     };
-    assert_eq!(size(0), (10, 1, 0));
-    assert_eq!(size(60), (10, 21, 60));
-    assert_eq!(size(u16::MAX), (10, 200, u16::MAX));
+    assert_eq!(size(0), (1, 0));
+    assert_eq!(size(60), (21, 60));
+    assert_eq!(size(u16::MAX), (200, u16::MAX));
+    // The same place as in GDB, also far behind the end.
+    let starts = [0, 7, 10, 11, u64::MAX].map(|first| start_of(first, 20, 10));
+    assert_eq!(starts, [0, 7, 10, 10, 10]);
+    assert_eq!(start_of(3, 5, 10), 0);
 }

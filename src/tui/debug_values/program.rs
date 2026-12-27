@@ -1,8 +1,8 @@
 //! For tests: a program that stands, and what GDB reads of it for a view (`adapter/gdb_values.py`).
 
 use crate::debugger::{
-    Function, Kind, Position, Row, RowContent, Rows, Shown, Values, ValuesView, Variable,
-    VariableKey,
+    ArrayPart, Function, FunctionKey, Kind, Row, RowContent, Rows, Shown, Values, ValuesView,
+    Variable, VariableKey, start_of,
 };
 
 /// A whole value.
@@ -15,13 +15,31 @@ pub(in crate::tui) enum Whole {
     Board(Vec<String>),
     Unsupported,
     Unreadable,
-    /// It is read only while it is selected, as if there was too much before it.
+    /// It is read only while it is asked for before all others, as if there was too much before it.
     Late(Box<Whole>),
     /// It is read only while no more columns than this are asked for, as if there was too much
     /// before it otherwise.
     #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
     // Nothing is debugged.
     Narrow(u16, Box<Whole>),
+}
+
+/// Numbers that are the same in every run.
+pub(in crate::tui) struct Random(pub(in crate::tui) u64);
+
+impl Random {
+    pub(in crate::tui) fn below(&mut self, end: u64) -> u64 {
+        // The generator SplitMix64.
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut mixed = self.0;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        (mixed ^ (mixed >> 31)) % end
+    }
+
+    pub(in crate::tui) fn is_one_of(&mut self, count: u64) -> bool {
+        self.below(count) == 0
+    }
 }
 
 /// The functions that are shown, with their variables: the key is the name behind that of the
@@ -78,10 +96,15 @@ impl Program {
     pub(in crate::tui) fn read(&self, view: &ValuesView) -> Values {
         let read = |function: &str, name: &str, value: &Whole| {
             let key = key(function, name);
-            let at = view.positions.get(&key).copied().unwrap_or_default();
-            let value = read(value, view, at, view.selected.as_ref() == Some(&key));
+            let part = view.parts.get(&key).copied().unwrap_or_default();
+            let value = if view.folded.contains(&key) {
+                folded(value).unwrap_or_else(|| read(value, view, part, false))
+            } else {
+                read(value, view, part, view.order.first() == Some(&key))
+            };
             Variable {
                 key,
+                block: "0-10".into(),
                 name: name.into(),
                 value,
             }
@@ -89,30 +112,54 @@ impl Program {
         Values {
             is_too_deep: self.is_too_deep,
             functions: (self.functions.iter())
-                .map(|(name, variables)| Function {
-                    name: format!("{name}(int)"),
-                    is_main: *name == "main",
-                    variables: (variables.iter())
-                        .map(|(variable, value)| read(name, variable, value))
-                        .collect(),
+                .map(|(name, variables)| {
+                    let key = FunctionKey::of(name);
+                    let is_folded = view.folded_functions.contains(&key);
+                    Function {
+                        key,
+                        name: format!("{name}(int)"),
+                        is_main: *name == "main",
+                        folded: is_folded.then_some(variables.len() as u64),
+                        variables: (variables.iter())
+                            .filter(|_| !is_folded)
+                            .map(|(variable, value)| read(name, variable, value))
+                            .collect(),
+                    }
                 })
                 .collect(),
         }
     }
 }
 
-/// `part` of `gdb_values.py`.
-fn part(length: usize, first: u64, most: u16) -> (usize, usize) {
-    let (first, most) = (first as usize, usize::from(most));
-    let first = if first >= length {
-        length.saturating_sub(most)
-    } else {
-        first
-    };
-    (first, most.min(length - first))
+/// Which of `length` elements come if `most` are asked for from `first` on.
+fn part(length: usize, first: u64, most: u16) -> std::ops::Range<usize> {
+    let start = start_of(first, length as u64, most) as usize;
+    start..length.min(start + usize::from(most))
 }
 
-fn read(value: &Whole, view: &ValuesView, at: Position, is_selected: bool) -> Shown {
+/// Only how long an array is.
+fn folded(value: &Whole) -> Option<Shown> {
+    fn lengths<T>(rows: &[T], length: impl Fn(&T) -> usize) -> Shown {
+        let first = rows.first().map(&length);
+        let is_even = rows.iter().all(|row| Some(length(row)) == first);
+        let inner = first.map(|first| is_even.then_some(first as u64));
+        Shown::Folded(
+            [Some(Some(rows.len() as u64)), inner]
+                .into_iter()
+                .flatten()
+                .collect(),
+        )
+    }
+    match value {
+        Whole::Row(_, values) => Some(Shown::Folded(vec![Some(values.len() as u64)])),
+        Whole::Table(_, rows) => Some(lengths(rows, |(_, row)| row.len())),
+        Whole::Board(rows) => Some(lengths(rows, |row| row.chars().count())),
+        Whole::Late(value) | Whole::Narrow(_, value) => folded(value),
+        Whole::One(..) | Whole::Unsupported | Whole::Unreadable => None,
+    }
+}
+
+fn read(value: &Whole, view: &ValuesView, asked: ArrayPart, is_first: bool) -> Shown {
     let size = view.size;
     match value {
         Whole::One(kind, text) => Shown::One {
@@ -120,24 +167,19 @@ fn read(value: &Whole, view: &ValuesView, at: Position, is_selected: bool) -> Sh
             text: text.clone(),
         },
         Whole::Row(kind, values) => {
-            let (first, count) = part(values.len(), at.column, size.columns());
+            let part = part(values.len(), asked.column, size.columns());
             Shown::Row {
                 kind: *kind,
                 length: values.len() as u64,
-                first: first as u64,
-                cells: values[first..first + count].to_vec(),
+                first: part.start as u64,
+                cells: values[part].to_vec(),
             }
         }
         Whole::Table(kind, rows) => Shown::Table {
             kind: *kind,
-            array: read_rows(
-                rows,
-                size.rows(),
-                size.columns(),
-                at,
-                Vec::len,
-                |row, cells| row[cells].to_vec(),
-            ),
+            array: read_rows(rows, asked, size.columns(), Vec::len, |row, cells| {
+                row[cells].to_vec()
+            }),
         },
         Whole::Board(rows) => {
             let rows: Vec<_> = (rows.iter().enumerate())
@@ -145,47 +187,46 @@ fn read(value: &Whole, view: &ValuesView, at: Position, is_selected: bool) -> Sh
                 .collect();
             Shown::Board(read_rows(
                 &rows,
-                size.rows(),
+                asked,
                 size.width(),
-                at,
                 Vec::len,
                 |row, cells| row[cells].iter().collect(),
             ))
         }
         Whole::Unsupported => Shown::Unsupported,
         Whole::Unreadable => Shown::Unreadable,
-        Whole::Late(value) if is_selected => read(value, view, at, true),
-        Whole::Narrow(most, value) if size.columns() <= *most => read(value, view, at, is_selected),
+        Whole::Late(value) if is_first => read(value, view, asked, true),
+        Whole::Narrow(most, value) if size.columns() <= *most => read(value, view, asked, is_first),
         Whole::Late(_) | Whole::Narrow(..) => Shown::LimitExceeded,
     }
 }
 
 fn read_rows<T, Cells>(
     rows: &[(Vec<u64>, T)],
-    most_rows: u16,
-    most_columns: u16,
-    at: Position,
+    asked: ArrayPart,
+    most: u16,
     length: impl Fn(&T) -> usize,
     cells: impl Fn(&T, std::ops::Range<usize>) -> Cells,
 ) -> Rows<Cells> {
-    let (first, count) = part(rows.len(), at.row, most_rows);
-    let shown = &rows[first..first + count];
-    let longest = shown.iter().map(|(_, row)| length(row)).max().unwrap_or(0);
-    let (column, _) = part(longest, at.column, most_columns);
+    let shown = part(rows.len(), asked.row, asked.rows);
+    let longest = rows.iter().map(|(_, row)| length(row)).max().unwrap_or(0);
+    let columns = part(longest, asked.column, most);
     Rows {
         total: rows.len() as u64,
         is_whole: true,
-        first: first as u64,
-        column: column as u64,
-        rows: (shown.iter())
+        first: shown.start as u64,
+        longest: longest as u64,
+        column: columns.start as u64,
+        columns: columns.len() as u64,
+        rows: (rows[shown].iter())
             .map(|(indices, row)| {
                 let length = length(row);
-                let end = length.min(column + usize::from(most_columns));
+                let end = length.min(columns.end);
                 Row {
                     indices: indices.clone(),
                     content: Some(RowContent {
                         length: length as u64,
-                        cells: cells(row, column.min(end)..end),
+                        cells: cells(row, columns.start.min(end)..end),
                     }),
                 }
             })

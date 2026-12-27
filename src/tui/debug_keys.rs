@@ -167,7 +167,7 @@ impl DebugInput<'_> {
                 return Some(app.debug_values_mut().select_next(is_forward));
             }
             Request::MoveArray(direction) => {
-                return Some(app.debug_values_mut().move_selected(direction));
+                return Some((app.debug_values_mut()).move_selected(direction, self.now));
             }
         }
         Some(true)

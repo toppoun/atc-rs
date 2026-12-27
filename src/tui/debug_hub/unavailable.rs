@@ -69,11 +69,13 @@ impl DebugHub {
         false
     }
 
-    pub(crate) fn values(&self) -> Option<ValuesSnapshot> {
+    pub(crate) fn values(&self) -> Option<(u64, ValuesSnapshot)> {
         None
     }
 
-    pub(crate) fn show_values(&self, _view: ValuesView) {}
+    pub(crate) fn show_values(&self, _view: ValuesView) -> Option<(u64, u64)> {
+        None
+    }
 
     pub(crate) fn program_runs(&self) -> bool {
         false

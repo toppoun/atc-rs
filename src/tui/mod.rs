@@ -90,33 +90,34 @@ const TERMINAL_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const DETAIL_FOLD_ANIMATION_DURATION: Duration = Duration::from_millis(100);
 const REFRESH_EDIT_NOTICE: &str = "Finish editing the User Input before refreshing.";
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct FrontendPreferences {
     debug: bool,
     side_pane: app::SidePaneState,
     /// The tab that comes back with the sample that is debugged.
     detail_tab: app::DetailTab,
-    /// Whether the variables are shown beside or instead of the details of that tab.
-    values: debug_values::ValuesPane,
+    /// Whether the variables are shown beside or instead of the details of that tab, and what the
+    /// user chose to see of them.
+    values: debug_values::ValuesPreferences,
     /// The key that is held down when a view takes the place of another one goes on in that.
     held_keys: debug_keys::HeldKeys,
 }
 
 impl FrontendPreferences {
-    fn apply(self, app: &mut WatchApp) {
+    fn apply(&self, app: &mut WatchApp) {
         if self.debug != app.debug_enabled() {
             app.toggle_debug();
         }
         app.set_side_pane_state(self.side_pane);
         app.select_detail_tab(self.detail_tab);
-        app.debug_values_mut().set_pane(self.values);
+        (app.debug_values_mut()).set_preferences(self.values.clone());
     }
 
     fn capture(&mut self, app: &WatchApp) {
         self.debug = app.debug_enabled();
         self.side_pane = app.side_pane_state();
         self.detail_tab = app.detail_tab();
-        self.values = app.debug_values().pane();
+        self.values = app.debug_values().preferences();
     }
 }
 

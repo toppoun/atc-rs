@@ -1,7 +1,7 @@
 use super::*;
 use crate::debugger::platform::windows::access;
 use crate::debugger::values::{
-    Position, Reading, ValueStore, ValuesStatus, ValuesView, VariableKey, ViewSize,
+    ArrayPart, Reading, ValueStore, ValuesStatus, ValuesView, VariableKey, ViewSize,
 };
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
@@ -153,14 +153,9 @@ fn the_view_goes_out_and_the_values_come_in_once_both_ends_are_known() {
         run.store.snapshot().unwrap().is_answered
     });
 
-    let selected = Some(VariableKey::of("a"));
-    run.store.show(
-        ValuesView {
-            selected,
-            ..visible()
-        },
-        Instant::now(),
-    );
+    let order = vec![VariableKey::of("a")];
+    run.store
+        .show(ValuesView { order, ..visible() }, Instant::now());
     assert!(lines.recv_timeout(LIMIT).unwrap().contains("\"view\":2,"));
     // Once is enough.
     run.pipes.as_mut().unwrap().check(|_, _| panic!("again"));
@@ -254,15 +249,16 @@ fn a_view_that_nobody_reads_holds_up_nothing() {
     let (view, values) = run.open();
     run.check(true);
     for round in 0..50 {
-        let positions = (0..5000).map(|index| {
-            let position = Position {
+        let parts = (0..5000).map(|index| {
+            let part = ArrayPart {
                 row: round,
+                rows: 5,
                 column: index,
             };
-            (VariableKey::of(&format!("variable {index}")), position)
+            (VariableKey::of(&format!("variable {index}")), part)
         });
         let view = ValuesView {
-            positions: positions.collect(),
+            parts: parts.collect(),
             ..visible()
         };
         run.store.show(view, Instant::now());

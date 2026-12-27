@@ -5,7 +5,7 @@
 use super::*;
 use crate::debugger::platform::values_pipe::{Names, ValuesPipes};
 use crate::debugger::values::{
-    Function, Position, Reading, Row, Rows, Shown, ValueStore, Values, ValuesSnapshot,
+    ArrayPart, Function, Reading, Row, Rows, Shown, ValueStore, Values, ValuesSnapshot,
     ValuesStatus, ValuesView, Variable, VariableKey, ViewSize,
 };
 use std::collections::BTreeMap;
@@ -126,6 +126,22 @@ impl Watching {
         answer["body"]["result"].clone()
     }
 
+    /// Gives the variable `name` another value, as in the list of variables of VS Code.
+    fn set_variable(&mut self, name: &str, value: &str) {
+        let trace = json!({"threadId": self.stopped.thread, "levels": 1});
+        let trace = self.stopped.dap.request("stackTrace", trace);
+        let frame = json!({"frameId": trace["body"]["stackFrames"][0]["id"]});
+        let scopes = self.stopped.dap.request("scopes", frame);
+        let locals = scopes["body"]["scopes"].as_array().unwrap().iter();
+        let mut locals = locals.filter(|scope| scope["name"] == "Locals");
+        let locals = &locals.next().unwrap()["variablesReference"];
+        let all = json!({"variablesReference": locals});
+        self.stopped.dap.request("variables", all);
+        let set = json!({"variablesReference": locals, "name": name, "value": value});
+        let answer = self.stopped.dap.request("setVariable", set);
+        assert_eq!(answer["success"], true, "{answer}");
+    }
+
     fn line(&mut self) -> i64 {
         let trace = json!({"threadId": self.stopped.thread, "levels": 1});
         let trace = self.stopped.dap.request("stackTrace", trace);
@@ -173,6 +189,7 @@ fn text(shown: &Shown) -> String {
         }
         Shown::Table { array, .. } => rows(array, |cells| cells.join(" ")),
         Shown::Board(array) => format!("#{}", rows(array, Clone::clone)),
+        Shown::Folded(lengths) => format!("folded {lengths:?}"),
         Shown::Unsupported => "unsupported".into(),
         Shown::Unreadable => "unreadable".into(),
         Shown::LimitExceeded => "over the limit".into(),
@@ -914,7 +931,7 @@ fn gdb_values_of_functions_with_the_same_name_are_told_apart() {
                 assert!(!keys.contains(&key), "{key:?} of {place}");
                 keys.push(key.clone());
                 last = watching.show(|view| {
-                    view.positions.insert(key, position(0, column));
+                    view.parts.insert(key, part(0, column));
                 });
             } else {
                 assert_eq!(known.key, keys[place]);
@@ -944,20 +961,33 @@ fn gdb_values_keep_their_indices_behind_empty_arrays() {
         ("e", &["1.1.0|1:4", "1.1.1|0:", "3.0.0|1:5"]),
         ("f", &["0.0.0.0|1:1", "2.1.1.0|1:2", "2.1.1.1|1:3"]),
     ];
-    // From every row on. Behind the last one, all of them, as they fit.
+    // From every row on. All of them fit, so the first ones come before the wanted one.
     for first in 0..4 {
         let values = watching.values();
         let places = arrays.map(|(name, _)| (named(&values, 0, name).key.clone(), first));
         let values = watching.show(|view| {
-            view.positions = (places.into_iter())
-                .map(|(key, first)| (key, position(first, 0)))
+            view.parts = (places.into_iter())
+                .map(|(key, first)| (key, part(first, 0)))
                 .collect();
         });
         for (name, rows) in arrays {
-            let first = usize::try_from(first).unwrap();
-            let first = if first < rows.len() { first } else { 0 };
-            let expected = format!("[{}@{first},0 {}]", rows.len(), rows[first..].join(" / "));
-            assert_eq!(shown(&values, 0, name), expected, "{name}");
+            let expected = format!("[{}@0,0 {}]", rows.len(), rows.join(" / "));
+            assert_eq!(shown(&values, 0, name), expected, "{name} from {first}");
+        }
+        // One or two rows at a time.
+        for most in 1..3 {
+            let values = watching.show(|view| {
+                for part in view.parts.values_mut() {
+                    part.rows = most;
+                }
+            });
+            for (name, rows) in arrays {
+                let most = usize::from(most).min(rows.len());
+                let first = (first as usize).min(rows.len() - most);
+                let expected = rows[first..first + most].join(" / ");
+                let expected = format!("[{}@{first},0 {expected}]", rows.len());
+                assert_eq!(shown(&values, 0, name), expected, "{name} from {first}");
+            }
         }
     }
 }
@@ -1063,10 +1093,10 @@ fn gdb_values_of_large_arrays_follow_the_view_at_one_stop() {
     let [a, grid, deep, board] = ["a", "grid", "deep", "board"].map(key);
     let place = |at: u64| {
         BTreeMap::from([
-            (a.clone(), position(0, at * 997 % 200_000)),
-            (grid.clone(), position(at * 7 % 990, at * 3 % 979)),
-            (deep.clone(), position(at * 991, 0)),
-            (board.clone(), position(at % 290, at % 240)),
+            (a.clone(), part(0, at * 997 % 200_000)),
+            (grid.clone(), part(at * 7 % 990, at * 3 % 979)),
+            (deep.clone(), part(at * 991, 0)),
+            (board.clone(), part(at % 290, at % 240)),
         ])
     };
     let check = |values: &Values, at: u64| {
@@ -1100,20 +1130,20 @@ fn gdb_values_of_large_arrays_follow_the_view_at_one_stop() {
 
     // One after the other. Each reading begins its time anew: together they take many times 20 ms.
     for at in 0..200 {
-        let values = watching.show(|view| view.positions = place(at));
+        let values = watching.show(|view| view.parts = place(at));
         check(&values, at);
     }
     // Without waiting for the answers.
     for at in 0..500 {
-        watching.view.positions = place(at);
+        watching.view.parts = place(at);
         watching.store.show(watching.view.clone(), Instant::now());
     }
     check(&watching.values(), 499);
 
     // Beyond the end, the last ones.
-    let end = position(u64::MAX, u64::MAX);
+    let end = part(u64::MAX, u64::MAX);
     let values = watching.show(|view| {
-        view.positions = [&a, &grid, &deep, &board]
+        view.parts = [&a, &grid, &deep, &board]
             .map(|key| (key.clone(), end))
             .into();
     });
@@ -1144,8 +1174,12 @@ fn gdb_values_of_large_arrays_follow_the_view_at_one_stop() {
     assert_eq!(shown(&values, 0, "i"), "0");
 }
 
-fn position(row: u64, column: u64) -> Position {
-    Position { row, column }
+fn part(row: u64, column: u64) -> ArrayPart {
+    ArrayPart {
+        row,
+        rows: 10,
+        column,
+    }
 }
 
 /// Steps while the view changes all the time: no value of an earlier stop comes after one of a later
@@ -1168,7 +1202,7 @@ fn gdb_values_never_go_back_while_the_program_steps_and_the_view_moves() {
             let pause = Duration::from_millis(5);
             while is_over.recv_timeout(pause) == Err(mpsc::RecvTimeoutError::Timeout) {
                 seen += 1;
-                view.positions = [(grid.clone(), position(seen % 900, seen % 700))].into();
+                view.parts = [(grid.clone(), part(seen % 900, seen % 700))].into();
                 store.show(view.clone(), Instant::now());
                 if let Some(ValuesSnapshot {
                     reading: Reading::Current(values),
@@ -1224,15 +1258,15 @@ int work(int n) {
     return f3[0][0] + small[0];  // WORK
 }
 int main() {
-    int n = 12;
+    int n = 45;
     vector<vector<int>> m0(n, vector<int>(300, 2)), m1 = m0, m2 = m0, m3 = m0;
     vector<string> b0(n, string(300, '0')), b1 = b0, b2 = b0, b3 = b0, b4 = b0;
     return work(n) + m3[0][0] + b4.size() == 0;
 }
 "#;
 
-/// The array that is selected is there whatever stands before it, in both functions. What does not
-/// fit takes nothing away from what is smaller, and boards do not count.
+/// What is asked for first is there whatever stands before it, in both functions. What does not fit
+/// takes nothing away from what is smaller, and boards do not count.
 #[test]
 #[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
 fn gdb_values_of_the_selected_array_come_first() {
@@ -1240,36 +1274,60 @@ fn gdb_values_of_the_selected_array_come_first() {
     let bare = Bare::of(MANY);
     let mut watching = Watching::at(&bare, "", line_in(MANY, "WORK"));
     watching.show(|view| view.size = ViewSize::of_area(600));
+    // All rows of every array: 9,000 elements.
+    let values = watching.values();
+    let all = values.functions.iter().flat_map(|it| &it.variables);
+    let all = all.map(|known| {
+        (
+            known.key.clone(),
+            ArrayPart {
+                rows: 45,
+                ..part(0, 0)
+            },
+        )
+    });
+    let all = all.collect();
+    watching.show(|view| view.parts = all);
     let names = ["f0", "f1", "f2", "f3", "m0", "m1", "m2", "m3"];
     let function = |name: &str| usize::from(name.starts_with('m'));
     let keys = |values: &Values| names.map(|name| named(values, function(name), name).key.clone());
     let keys = keys(&watching.values());
-    for selected in 0..=names.len() {
-        let values = watching.show(|view| view.selected = keys.get(selected).cloned());
-        // Two of them fit in one reading: the one that is selected, and then the first ones.
-        let mut order = (0..names.len()).collect::<Vec<_>>();
-        order.sort_by_key(|index| *index != selected);
+    for wanted in [
+        &[][..],
+        &[0],
+        &[3],
+        &[7],
+        &[5, 2],
+        &[7, 6, 5, 4],
+        &[6, 0, 4, 1, 5, 2, 3, 7],
+    ] {
+        let values = watching.show(|view| {
+            view.order = wanted.iter().map(|index| keys[*index].clone()).collect();
+        });
+        // Three of them fit in one reading: those that are wanted, and then the first ones.
+        let mut order = wanted.to_vec();
+        order.extend((0..names.len()).filter(|index| !wanted.contains(index)));
         for (place, index) in order.into_iter().enumerate() {
             let value = &named(&values, function(names[index]), names[index]).value;
             match value {
-                Shown::Table { array, .. } if place < 2 => {
+                Shown::Table { array, .. } if place < 3 => {
                     let is_whole = |row: &Row<Vec<String>>| {
                         (row.content.as_ref()).is_some_and(|content| content.cells.len() == 200)
                     };
-                    assert_eq!((array.total, array.rows.len()), (12, 10));
+                    assert_eq!((array.total, array.rows.len()), (45, 45));
                     assert!(array.rows.iter().all(is_whole));
                 }
-                Shown::LimitExceeded if place >= 2 => {}
-                other => panic!("{} at {place} for {selected}: {other:?}", names[index]),
+                Shown::LimitExceeded if place >= 3 => {}
+                other => panic!("{} at {place} for {wanted:?}: {other:?}", names[index]),
             }
         }
         assert_eq!(shown(&values, 0, "small"), "{4, 4, 4}");
-        assert_eq!(shown(&values, 1, "n"), "12");
+        assert_eq!(shown(&values, 1, "n"), "45");
         for board in ["b0", "b1", "b2", "b3", "b4"] {
             let Shown::Board(array) = &named(&values, 1, board).value else {
                 panic!("{board}: {values:?}");
             };
-            assert_eq!((array.total, array.rows.len()), (12, 10));
+            assert_eq!((array.total, array.rows.len()), (45, 45));
             for row in &array.rows {
                 let content = row.content.as_ref().unwrap();
                 assert_eq!((content.length, &content.cells), (300, &"0".repeat(300)));
@@ -1407,9 +1465,9 @@ fn gdb_values_of_what_is_not_constructed_yet_do_no_harm() {
     // Again and again, also far behind the start.
     for at in 1..100 {
         let far = (values.functions[0].variables.iter())
-            .map(|known| (known.key.clone(), position(at * at * at, at * at * at)))
+            .map(|known| (known.key.clone(), part(at * at * at, at * at * at)))
             .collect();
-        let values = watching.show(|view| view.positions = far);
+        let values = watching.show(|view| view.parts = far);
         assert_eq!(shown(&values, 0, "cube"), "unreadable");
     }
 }
@@ -1473,7 +1531,7 @@ fn gdb_values_are_those_of_the_thread_that_stopped() {
         let trace = json!({"threadId": other});
         watching.stopped.dap.request("stackTrace", trace);
         let values = watching.show(|view| {
-            view.positions = [(VariableKey::of("none"), position(turn as u64 + 1, 0))].into();
+            view.parts = [(VariableKey::of("none"), part(turn as u64 + 1, 0))].into();
         });
         assert_eq!(all_text(&values), text);
     }
@@ -1597,4 +1655,302 @@ fn gdb_values_come_in_every_run_of_a_session() {
     assert_eq!(completion.reclaim, Reclaim::Reclaimed);
     assert!(session.handle().values().is_none());
     session.assert_removed();
+}
+
+/// Variables in memory and one in a register, and arrays with rows of any length.
+const CHANGES: &str = r##"#include <bits/stdc++.h>
+using namespace std;
+struct Pair { int a, b; };
+int count_of(vector<int>& a) {
+    static int inner = 1;
+    return a.size() + inner;
+}
+int main() {
+    int n = 1;
+    register int held asm("ebx") = 7;
+    vector<int> a(300, 5);
+    vector<vector<int>> dp(200, vector<int>(200, 3)), G(50);
+    for (int i = 0; i < 50; ++i) for (int j = 0; j <= i % 40; ++j) G[i].push_back(i * 100 + j);
+    vector<string> board = {"..#", "#"}, wide(1000, string(1200, '.'));
+    n += held + count_of(a) + dp[0][0];  // CHANGES
+    held += n;
+    return n == 0;
+}
+"##;
+
+/// The user changes a value in VS Code while the program stands. The new one comes without any other
+/// question: nothing is scrolled, and the program does not go on.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_that_the_editor_changes_come_by_themselves() {
+    let _quiet = quiet();
+    let bare = Bare::of(CHANGES);
+    let mut watching = Watching::at(&bare, "", line_in(CHANGES, "CHANGES"));
+    let values = watching.values();
+    assert_eq!(shown(&values, 0, "n"), "1");
+    // Nothing is told of one that is in a register, so nothing old can be there either.
+    assert_eq!(shown(&values, 0, "held"), "unreadable");
+    let number = watching.snapshot().answer_to;
+    let changed = |watching: &Watching, name: &str, wanted: &str| {
+        until("the new value", SOON, || {
+            let snapshot = watching.snapshot();
+            assert!(matches!(snapshot.status, ValuesStatus::Stopped(_)));
+            assert_eq!(
+                snapshot.answer_to, number,
+                "the answer to the same question"
+            );
+            let Reading::Current(values) = snapshot.reading else {
+                panic!("{snapshot:?}");
+            };
+            shown(&values, 0, name).contains(wanted).then_some(())
+        });
+    };
+    watching.set_variable("n", "42");
+    changed(&watching, "n", "42");
+    watching.evaluate("n = 43");
+    changed(&watching, "n", "43");
+    watching.evaluate("*a._M_impl._M_start = 77");
+    changed(&watching, "a", "{77, 5, ");
+    watching.evaluate("*dp._M_impl._M_start[0]._M_impl._M_start = 88");
+    changed(&watching, "dp", "0|200:88 3 ");
+    watching.evaluate("held = 9");
+    watching.set_variable("n", "44");
+    changed(&watching, "n", "44");
+    changed(&watching, "held", "unreadable");
+}
+
+/// The view moves all the time while the values change at one stop: whoever saw a new value never
+/// sees an older one again, whichever question it is the answer to.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_never_go_back_at_one_stop() {
+    let _quiet = quiet();
+    let bare = Bare::of(CHANGES);
+    let mut watching = Watching::at(&bare, "", line_in(CHANGES, "CHANGES"));
+    let dp = named(&watching.values(), 0, "dp").key.clone();
+    let (over, is_over) = mpsc::channel::<()>();
+    let store = Arc::clone(&watching.store);
+    let mut view = watching.view.clone();
+    std::thread::scope(|scope| {
+        let looks = scope.spawn(move || {
+            let (mut last, mut seen, mut earlier) = (0, 0, 0);
+            let pause = Duration::from_millis(1);
+            while is_over.recv_timeout(pause) == Err(mpsc::RecvTimeoutError::Timeout) {
+                seen += 1;
+                view.parts = [(dp.clone(), part(seen % 190, seen % 170))].into();
+                let asked = store.show(view.clone(), Instant::now());
+                let snapshot = store.snapshot().unwrap();
+                let Reading::Current(values) = snapshot.reading else {
+                    panic!("{snapshot:?}");
+                };
+                earlier += u32::from(snapshot.answer_to.unwrap().view < asked);
+                let n = shown(&values, 0, "n").parse::<u32>().unwrap();
+                assert!(n >= last, "{n} after {last}");
+                last = n;
+            }
+            (last, earlier)
+        });
+        let over = over;
+        for n in 2..=100 {
+            watching.evaluate(&format!("n = {n}"));
+        }
+        until("the last value", SOON, || {
+            let Reading::Current(values) = watching.snapshot().reading else {
+                return None;
+            };
+            (shown(&values, 0, "n") == "100").then_some(())
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        drop(over);
+        let (last, earlier) = looks.join().unwrap();
+        assert_eq!(last, 100);
+        assert!(earlier > 0, "answers to earlier questions were there");
+    });
+}
+
+/// The keys stay when a line is added above, so that what was chosen for an array is still there in
+/// the next session.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_have_the_same_keys_after_an_edit() {
+    let _quiet = quiet();
+    let keys = |source: &str| {
+        let bare = Bare::of(source);
+        let watching = Watching::at(&bare, "", line_in(source, "WORK"));
+        let values = watching.values();
+        let variables = values.functions.iter().flat_map(|it| &it.variables);
+        let functions = values.functions.iter().map(|it| it.key.clone());
+        (
+            functions.collect::<Vec<_>>(),
+            variables.map(|it| it.key.clone()).collect::<Vec<_>>(),
+        )
+    };
+    let edited = MANY
+        .replace(
+            "int work(int n) {\n",
+            "int work(int n) {\n    int more = 1; more += n;\n",
+        )
+        .replace("    int n = 45;\n", "    int n = 45;\n\n    n += 0;\n");
+    let (before, after) = (keys(MANY), keys(&edited));
+    assert_eq!(before.0, after.0);
+    let after: Vec<_> = (after.1.into_iter())
+        .filter(|key| before.1.contains(key))
+        .collect();
+    assert_eq!(before.1, after);
+}
+
+/// What is folded tells its size, and its elements are not touched: the memory of some is not there.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_that_are_folded_are_not_read() {
+    let _quiet = quiet();
+    let bare = Bare::of(GARBAGE);
+    let mut watching = Watching::at(&bare, "", line_in(GARBAGE, "TORN"));
+    let values = watching.values();
+    let key = |name: &str| named(&values, 0, name).key.clone();
+    let names = ["missing", "whole", "partly", "grid", "bits", "backward"];
+    let folded = names.map(key).into();
+    let functions = values.functions.len();
+    assert_eq!(functions, 2);
+    let values = watching.show(|view| view.folded = folded);
+    for (name, expected) in names.into_iter().zip([
+        "folded [Some(1073741824)]",
+        "folded [Some(3)]",
+        "folded [Some(3), None]",
+        "folded [Some(200), None]",
+        "unreadable",
+        "unreadable",
+    ]) {
+        assert_eq!(shown(&values, 0, name), expected, "{name}");
+    }
+    // The others are as they were, and a function that is folded has nothing but its name.
+    assert_eq!(shown(&values, 0, "flag"), "77");
+    let (torn, count) = (
+        values.functions[0].key.clone(),
+        values.functions[0].variables.len(),
+    );
+    let values = watching.show(|view| view.folded_functions = [torn].into());
+    assert_eq!(values.functions[0].folded, Some(count as u64));
+    assert!(values.functions[0].variables.is_empty());
+    assert_eq!(values.functions[1].folded, None);
+    drop(watching);
+
+    let bare = Bare::of(CHANGES);
+    let mut watching = Watching::at(&bare, "", line_in(CHANGES, "CHANGES"));
+    let values = watching.values();
+    let all = (values.functions[0].variables.iter()).map(|known| known.key.clone());
+    let all = all.collect();
+    let values = watching.show(|view| view.folded = all);
+    for (name, expected) in [
+        ("n", "1"),
+        ("a", "folded [Some(300)]"),
+        ("dp", "folded [Some(200), Some(200)]"),
+        ("G", "folded [Some(50), None]"),
+        ("board", "folded [Some(2), None]"),
+        ("wide", "folded [Some(1000), Some(1200)]"),
+    ] {
+        assert_eq!(shown(&values, 0, name), expected, "{name}");
+    }
+}
+
+/// All rows of an array end with the longest one of all of them, wherever they are read, and one
+/// array with too much text takes nothing away from the others.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_with_rows_of_any_length_have_one_end() {
+    let _quiet = quiet();
+    let bare = Bare::of(CHANGES);
+    let mut watching = Watching::at(&bare, "", line_in(CHANGES, "CHANGES"));
+    let values = watching.values();
+    let key = |name: &str| named(&values, 0, name).key.clone();
+    let (g, board, wide) = (key("G"), key("board"), key("wide"));
+    for row in [0, 17, 38, 45, 1000] {
+        for column in [0, 7, 19, 30, 1000] {
+            let values = watching.show(|view| {
+                view.parts = [
+                    (g.clone(), part(row, column)),
+                    (board.clone(), part(0, column)),
+                ]
+                .into();
+            });
+            let Shown::Table { array, .. } = &named(&values, 0, "G").value else {
+                panic!("{values:?}");
+            };
+            let place = (row.min(40), column.min(40 - 21));
+            assert_eq!((array.first, array.column), place);
+            assert_eq!(
+                (array.longest, array.columns, array.rows.len()),
+                (40, 21, 10)
+            );
+            for (at, read) in array.rows.iter().enumerate() {
+                let index = place.0 + at as u64;
+                let content = read.content.as_ref().unwrap();
+                assert_eq!(content.length, index % 40 + 1);
+                let first = content.cells.first();
+                let expected =
+                    (content.length > place.1).then(|| (index * 100 + place.1).to_string());
+                assert_eq!(first, expected.as_ref());
+            }
+            let Shown::Board(array) = &named(&values, 0, "board").value else {
+                panic!("{values:?}");
+            };
+            assert_eq!((array.longest, array.column, array.columns), (3, 0, 3));
+        }
+    }
+
+    // 1,000 rows of 1,200 characters are more than one message takes.
+    let all = ArrayPart {
+        rows: 1000,
+        ..ArrayPart::default()
+    };
+    let values = watching.show(|view| {
+        view.size = ViewSize::of_area(1200);
+        view.parts = [(wide.clone(), all)].into();
+        view.order = vec![wide.clone()];
+    });
+    assert_eq!(shown(&values, 0, "wide"), "over the limit");
+    assert_eq!(shown(&values, 0, "n"), "1");
+    let dp = shown(&values, 0, "dp");
+    assert!(dp.starts_with("[200@0,0 0|200:3 3 "), "{dp}");
+    // Most of them are not too many.
+    let most = ArrayPart { rows: 700, ..all };
+    let values = watching.show(|view| view.parts = [(wide, most)].into());
+    assert!(shown(&values, 0, "wide").starts_with("#[1000@0,0 0|1200:...."));
+}
+
+/// Two arrays with 3 dimensions of which only one can be counted in the time that a stop has.
+const DEEP: &str = r#"#include <bits/stdc++.h>
+using namespace std;
+int main() {
+    vector<vector<vector<int>>> x(300000, vector<vector<int>>(1, vector<int>(1, 1))), y = x;
+    vector<int> a = {1, 2};
+    int n = 3;
+    return x[0][0][0] + y[0][0][0] + a[0] + n == 0;  // DEEP
+}
+"#;
+
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_of_two_deep_arrays_come_in_the_order_that_is_asked_for() {
+    let _quiet = quiet();
+    let bare = Bare::of(DEEP);
+    let mut watching = Watching::at(&bare, "", line_in(DEEP, "DEEP"));
+    let values = watching.values();
+    let [x, y] = ["x", "y"].map(|name| named(&values, 0, name).key.clone());
+    for (order, there, not_there) in [
+        (vec![x.clone(), y.clone()], "x", "y"),
+        (vec![y.clone(), x.clone()], "y", "x"),
+        (vec![x], "x", "y"),
+        (vec![y], "y", "x"),
+    ] {
+        let values = watching.show(|view| view.order = order);
+        let text = shown(&values, 0, there);
+        assert!(
+            text.starts_with("[300000@0,0 0.0|1:1 / 1.0|1:1"),
+            "{there}: {text}"
+        );
+        assert_eq!(shown(&values, 0, not_there), "over the limit");
+        assert_eq!(shown(&values, 0, "a"), "{1, 2}");
+        assert_eq!(shown(&values, 0, "n"), "3");
+    }
 }
