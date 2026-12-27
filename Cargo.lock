@@ -2917,7 +2917,7 @@ dependencies = [
 [[package]]
 name = "termina"
 version = "0.3.3"
-source = "git+https://github.com/toppoun/termina?rev=6c208fd5ce149db85625af75f7b526424d605550#6c208fd5ce149db85625af75f7b526424d605550"
+source = "git+https://github.com/toppoun/termina?rev=e49730d3dcaddab1ca5ddd5237bca1107f764591#e49730d3dcaddab1ca5ddd5237bca1107f764591"
 dependencies = [
  "bitflags 2.13.1",
  "parking_lot",

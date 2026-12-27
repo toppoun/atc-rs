@@ -160,6 +160,24 @@ mod tests {
         }))
     }
 
+    /// The digits of the report would be keys, and Esc ends the debugging.
+    #[test]
+    fn a_mouse_report_right_behind_escape_is_no_key() {
+        let mut parser = termina::Parser::default();
+        parser.parse(b"\x1b\x1b[<65;18;10M", false);
+        let events: Vec<_> = std::iter::from_fn(|| parser.pop()).map(translate).collect();
+
+        let expected = [
+            key(
+                TerminaKeyCode::Escape,
+                TerminaKeyEventKind::Press,
+                TerminaModifiers::NONE,
+            ),
+            pointer(MouseEventKind::ScrollDown, TerminaModifiers::NONE),
+        ];
+        assert_eq!(events, expected.map(translate));
+    }
+
     #[test]
     fn translates_q_without_normalizing_its_character() {
         assert_eq!(

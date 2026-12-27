@@ -27,7 +27,7 @@ reqwest = { version = "0.13.4", features = ["blocking", "cookies", "form"] }
 scraper = "0.27.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.149"
-termina = { git = "https://github.com/toppoun/termina", rev = "6c208fd5ce149db85625af75f7b526424d605550" }
+termina = { git = "https://github.com/toppoun/termina", rev = "e49730d3dcaddab1ca5ddd5237bca1107f764591" }
 tempfile = "3.27.0"
 toml = "1.1.4"
 toml_edit = "0.25.15"
@@ -89,4 +89,4 @@ windows-sys = { version = "0.61.2", features = [
 windows-sys = { version = "0.61.2", features = ["Win32_System_Diagnostics_Debug"] }
 
 [patch.crates-io]
-termina = { git = "https://github.com/toppoun/termina", rev = "6c208fd5ce149db85625af75f7b526424d605550" }
+termina = { git = "https://github.com/toppoun/termina", rev = "e49730d3dcaddab1ca5ddd5237bca1107f764591" }
