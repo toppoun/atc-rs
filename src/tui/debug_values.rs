@@ -536,6 +536,10 @@ impl DebugValues {
             let mut versions: Vec<_> = (request.map(|(_, version)| version).into_iter())
                 .chain(old.as_ref().map(|picture| &picture.version))
                 .collect();
+            // At one stop nothing goes back to a state before one that was there as a whole.
+            let same = (old.as_ref()).filter(|it| it.answer.to.stop == answer.to.stop);
+            let least = same.map_or(0, |picture| picture.whole);
+            versions.retain(|version| version.number >= least);
             versions.sort_by_key(|version| std::cmp::Reverse(version.number));
             versions.into_iter().find(|it| covers(it)).cloned()
         };

@@ -961,6 +961,35 @@ fn the_selection_and_the_places_stay_for_the_same_variable() {
     assert_eq!(next(&mut watch, "D.cpp"), first);
 }
 
+/// The type of a variable is no part of its key, and there is nothing to open in a string.
+#[test]
+fn a_string_in_the_place_of_a_folded_array_is_shown() {
+    let with = |s: Whole| Program::main([("n", number(1)), ("s", s)]);
+    let array = with(row([1, 2, 3]));
+    let string = with(Whole::One(Kind::Text, "\"abc\"".into()));
+    let mut watch = Watch::with_variables(&array);
+    let area = watch.values_area().unwrap();
+    watch.pointer(PointerKind::Down(MouseButton::Left), area.x + 2, area.y + 3);
+    watch.stops(&array);
+    let folded = "main\n  n = 1\n\n▶ s  3";
+    watch.assert_variables(folded);
+    for value in [&string, &with(Whole::Unreadable)] {
+        watch.goes_on();
+        watch.stops(value);
+        let lines = watch.variables();
+        let text = if std::ptr::eq(value, &string) {
+            "  s = \"abc\""
+        } else {
+            "  s (unreadable)"
+        };
+        assert_eq!(lines[3], text);
+    }
+    // It is one again.
+    watch.goes_on();
+    watch.stops(&array);
+    watch.assert_variables(folded);
+}
+
 #[test]
 fn an_array_that_becomes_shorter_ends_at_the_edge() {
     let of = |length: u32| Program::main([("a", array(0, length))]);
@@ -1634,6 +1663,57 @@ fn late_answers_mix_nothing_and_bring_nothing_back() {
         assert_eq!(other.variables(), watch.variables(), "seed {seed}");
         let drawn = |watch: &Watch| watch.app.debug_values().last_drawn().cloned();
         assert_eq!(drawn(&other), drawn(&watch), "seed {seed}");
+    }
+}
+
+/// Everything that the user wants to see is there, and then an answer comes that was asked for when
+/// they wanted something else. It brings neither that place nor that look back.
+#[test]
+fn an_answer_for_a_place_that_was_left_changes_nothing() {
+    let program = program();
+    let mut watch = Watch::with_variables(&program);
+    let area = watch.values_area().unwrap();
+    let name_of_dp = |watch: &mut Watch| {
+        watch.pointer(PointerKind::Down(MouseButton::Left), area.x + 2, area.y + 5);
+    };
+    let there: [fn(&mut Watch); 2] = [
+        |watch| watch.undrawn([char('L'); 30]),
+        |watch| watch.undrawn([char('H'); 60]),
+    ];
+    for is_place in [true, false] {
+        // A click on a name selects it.
+        watch.press(char(if is_place { '[' } else { ']' }));
+        watch.stops(&program);
+        let before = watch.variables();
+        let mut views = Vec::new();
+        for go in there {
+            if is_place {
+                go(&mut watch);
+            } else {
+                name_of_dp(&mut watch);
+            }
+            watch.unanswered();
+            watch.now += ms(5);
+            watch.draw();
+            views.push(watch.last().views.borrow().len() as u64);
+        }
+        assert!(views[0] < views[1], "both were asked for");
+        let same = |lines: Vec<String>| {
+            // The array that a key moved tells for a moment where it is.
+            let lines = lines.into_iter().filter(|line| !line.starts_with("  a = "));
+            lines.collect::<Vec<_>>()
+        };
+        for view in views {
+            assert_eq!(watch.part("main", "a")[1].start, 0);
+            assert_eq!(same(watch.variables()), same(before.clone()), "{view}");
+            watch.answers_to(view, &program);
+            watch.now += ms(5);
+            watch.draw();
+        }
+        assert_eq!(watch.part("main", "a")[1].start, 0);
+        watch.stops(&program);
+        watch.now += ms(1000);
+        assert_eq!(watch.variables(), before);
     }
 }
 

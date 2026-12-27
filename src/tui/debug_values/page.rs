@@ -313,7 +313,8 @@ impl<'a> Plan<'a> {
         // Lines of one variable each need nothing between them.
         let mut after_line = false;
         for variable in rows {
-            let is_folded = state.array(&variable.key).is_folded;
+            // What was an array with this key can be something else now, which has nothing to fold.
+            let is_folded = is_array(&variable.value) && state.array(&variable.key).is_folded;
             let is_line = !has_rows(&variable.value);
             if !(is_line && after_line) {
                 self.part();

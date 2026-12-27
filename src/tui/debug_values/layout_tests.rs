@@ -554,6 +554,13 @@ fn no_room_is_too_small() {
                                     for part in [&entry.rows, &entry.columns] {
                                         assert!(part.shown.end <= part.total, "{context}");
                                     }
+                                    // One element at least, if there is room and it was read.
+                                    let is_empty = entry.columns.shown.is_empty();
+                                    let is_read = width > 0 && !std::ptr::eq(values, &first);
+                                    assert!(
+                                        !is_empty || entry.columns.total == 0 || !is_read,
+                                        "{context}: {entry:?}"
+                                    );
                                 }
                             }
                         }
