@@ -1,8 +1,8 @@
 //! For tests: a program that stands, and what GDB reads of it for a view (`adapter/gdb_values.py`).
 
 use crate::debugger::{
-    ArrayPart, Function, FunctionKey, Kind, Row, RowContent, Rows, Shown, Values, ValuesView,
-    Variable, VariableKey, start_of,
+    ArrayPart, Function, FunctionKey, Kind, Marks, Row, RowContent, Rows, Shown, Values,
+    ValuesView, Variable, VariableKey, first_column, start_of,
 };
 
 /// A whole value.
@@ -10,9 +10,13 @@ use crate::debugger::{
 pub(in crate::tui) enum Whole {
     One(Kind, String),
     Row(Kind, Vec<String>),
+    /// An array of characters, or a bitset with its [`Marks`].
+    Line(String),
     /// Its innermost rows with their indices.
     Table(Kind, Vec<(Vec<u64>, Vec<String>)>),
     Board(Vec<String>),
+    /// An array that tells this of itself.
+    Marked(Marks, Box<Whole>),
     Unsupported,
     Unreadable,
     /// It is read only while it is asked for before all others, as if there was too much before it.
@@ -74,6 +78,38 @@ pub(in crate::tui) fn table<T: ToString>(rows: impl IntoIterator<Item = Vec<T>>)
     )
 }
 
+pub(in crate::tui) const HEAP: Marks = Marks {
+    is_heap: true,
+    ..PLAIN
+};
+pub(in crate::tui) const BITS: Marks = Marks {
+    is_bits: true,
+    ..PLAIN
+};
+pub(in crate::tui) const STACKED_ROWS: Marks = Marks {
+    has_stacked_rows: true,
+    ..PLAIN
+};
+pub(in crate::tui) const STACKED_COLUMNS: Marks = Marks {
+    has_stacked_columns: true,
+    ..PLAIN
+};
+const PLAIN: Marks = Marks {
+    is_heap: false,
+    is_bits: false,
+    has_stacked_rows: false,
+    has_stacked_columns: false,
+};
+
+pub(in crate::tui) fn marked(marks: Marks, value: Whole) -> Whole {
+    Whole::Marked(marks, Box::new(value))
+}
+
+/// Its text as `to_string()` gives it.
+pub(in crate::tui) fn bitset(digits: impl Into<String>) -> Whole {
+    marked(BITS, Whole::Line(digits.into()))
+}
+
 pub(in crate::tui) fn key(function: &str, name: &str) -> VariableKey {
     VariableKey::of(&format!("{function}|{name}"))
 }
@@ -99,6 +135,8 @@ impl Program {
         let read = |function: &str, name: &str, value: &Whole| {
             let key = key(function, name);
             let part = view.parts.get(&key).copied().unwrap_or_default();
+            let is_folded = view.folded.contains(&key) && folded(value).is_some();
+            let marks = marks_of(value).filter(|_| !is_folded);
             let value = if view.folded.contains(&key) {
                 folded(value).unwrap_or_else(|| read(value, view, part, false))
             } else {
@@ -108,6 +146,9 @@ impl Program {
                 key,
                 block: self.block.into(),
                 name: name.into(),
+                marks: marks
+                    .filter(|_| value != Shown::LimitExceeded)
+                    .unwrap_or_default(),
                 value,
             }
         };
@@ -139,6 +180,14 @@ fn part(length: usize, first: u64, most: u16) -> std::ops::Range<usize> {
     start..length.min(start + usize::from(most))
 }
 
+fn marks_of(value: &Whole) -> Option<Marks> {
+    match value {
+        Whole::Marked(marks, _) => Some(*marks),
+        Whole::Late(value) | Whole::Narrow(_, value) => marks_of(value),
+        _ => None,
+    }
+}
+
 /// Only how long an array is.
 fn folded(value: &Whole) -> Option<Shown> {
     fn lengths<T>(rows: &[T], length: impl Fn(&T) -> usize) -> Shown {
@@ -154,28 +203,46 @@ fn folded(value: &Whole) -> Option<Shown> {
     }
     match value {
         Whole::Row(_, values) => Some(Shown::Folded(vec![Some(values.len() as u64)])),
+        Whole::Line(text) => Some(Shown::Folded(vec![Some(text.chars().count() as u64)])),
         Whole::Table(_, rows) => Some(lengths(rows, |(_, row)| row.len())),
         Whole::Board(rows) => Some(lengths(rows, |row| row.chars().count())),
-        Whole::Late(value) | Whole::Narrow(_, value) => folded(value),
+        Whole::Late(value) | Whole::Narrow(_, value) | Whole::Marked(_, value) => folded(value),
         Whole::One(..) | Whole::Unsupported | Whole::Unreadable => None,
     }
 }
 
 fn read(value: &Whole, view: &ValuesView, asked: ArrayPart, is_first: bool) -> Shown {
     let size = view.size;
+    let column = asked.column.unwrap_or(0);
     match value {
         Whole::One(kind, text) => Shown::One {
             kind: *kind,
             text: text.clone(),
         },
         Whole::Row(kind, values) => {
-            let part = part(values.len(), asked.column, size.columns());
+            let part = part(values.len(), column, size.columns());
             Shown::Row {
                 kind: *kind,
                 length: values.len() as u64,
                 first: part.start as u64,
                 cells: values[part].to_vec(),
             }
+        }
+        Whole::Line(text) => {
+            let text: Vec<_> = text.chars().collect();
+            let part = part(text.len(), column, size.width());
+            Shown::Line {
+                length: text.len() as u64,
+                first: part.start as u64,
+                text: text[part].iter().collect(),
+            }
+        }
+        Whole::Marked(marks, value) => {
+            let asked = ArrayPart {
+                column: Some(first_column(asked.column, marks.is_bits)),
+                ..asked
+            };
+            read(value, view, asked, is_first)
         }
         Whole::Table(kind, rows) => Shown::Table {
             kind: *kind,
@@ -212,7 +279,7 @@ fn read_rows<T, Cells>(
 ) -> Rows<Cells> {
     let shown = part(rows.len(), asked.row, asked.rows);
     let longest = rows.iter().map(|(_, row)| length(row)).max().unwrap_or(0);
-    let columns = part(longest, asked.column, most);
+    let columns = part(longest, asked.column.unwrap_or(0), most);
     Rows {
         total: rows.len() as u64,
         is_whole: true,

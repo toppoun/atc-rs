@@ -70,7 +70,9 @@ impl FunctionKey {
 pub(crate) struct ArrayPart {
     pub(crate) row: u64,
     pub(crate) rows: u16,
-    pub(crate) column: u64,
+    /// `None` is where the array begins as long as nobody moved it to the side ([`first_column`]).
+    /// Only its type tells where that is, and GDB knows it before atc does.
+    pub(crate) column: Option<u64>,
 }
 
 impl ArrayPart {
@@ -84,7 +86,7 @@ impl Default for ArrayPart {
         Self {
             row: 0,
             rows: ViewSize::ROWS,
-            column: 0,
+            column: None,
         }
     }
 }
@@ -93,6 +95,13 @@ impl Default for ArrayPart {
 /// at the end if there are not that many behind it (`part` in `gdb_values.py`).
 pub(crate) fn start_of(first: u64, length: u64, most: u16) -> u64 {
     first.min(length.saturating_sub(most.into()))
+}
+
+/// What [`ArrayPart::column`] stands for, before [`start_of`] looks at the length (`part` in
+/// `gdb_values.py`). A bitset begins at its bit 0, which is the last one on the screen, and
+/// everything else at its first element.
+pub(crate) fn first_column(column: Option<u64>, is_bits: bool) -> u64 {
+    column.unwrap_or(if is_bits { u64::MAX } else { 0 })
 }
 
 /// What the front end wants of the variables: what it shows at the moment, and what it can show in a
@@ -178,6 +187,28 @@ pub(crate) struct Variable {
     pub(crate) block: String,
     pub(crate) name: String,
     pub(crate) value: Shown,
+    /// Only what is open has some.
+    #[serde(default)]
+    pub(crate) marks: Marks,
+}
+
+/// What an array tells of itself besides its elements. These are always in the order of the screen:
+/// the top of a stack is the first one of them, and the last bit of a bitset, too.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub(crate) struct Marks {
+    /// There is a `priority_queue` in it, whose elements are in the order of its heap.
+    #[serde(rename = "heap")]
+    pub(crate) is_heap: bool,
+    /// Each row is a `bitset`.
+    #[serde(rename = "bits")]
+    pub(crate) is_bits: bool,
+    /// The rows are in a `stack`.
+    #[serde(rename = "stackedRows")]
+    pub(crate) has_stacked_rows: bool,
+    /// Each row is a `stack`, or the only one is.
+    #[serde(rename = "stackedColumns")]
+    pub(crate) has_stacked_columns: bool,
 }
 
 /// A value in the form of `assets/debug.hpp`. No text has a character that a terminal obeys.
@@ -195,6 +226,13 @@ pub(crate) enum Shown {
         first: u64,
         cells: Vec<String>,
     },
+    /// The same with characters and without anything between them: a `bitset`, and an array of
+    /// `char` whose type tells its length. As in a [`Self::Board`].
+    Line {
+        length: u64,
+        first: u64,
+        text: String,
+    },
     /// An array with 2 dimensions or more.
     Table {
         /// Of its elements.
@@ -202,7 +240,8 @@ pub(crate) enum Shown {
         array: Rows<Vec<String>>,
     },
     /// Rows of characters without anything between them: a `vector<string>`, and an array whose
-    /// rows are `vector<char>`. All of them are ASCII or [`HIDDEN`], one for each byte.
+    /// rows are `vector<char>` or a `bitset`. All of them are ASCII or [`HIDDEN`], one for each byte
+    /// or bit.
     Board(Rows<String>),
     /// An array that is folded: how many elements it has, and how many each of them has if it is one
     /// itself. That is `None` if they differ or if nobody looked.
@@ -312,8 +351,8 @@ struct ViewMessage<'a> {
     visible: bool,
     order: &'a [VariableKey],
     folded: Vec<&'a str>,
-    /// The first row, how many of them, and the first column.
-    parts: BTreeMap<&'a VariableKey, (u64, u16, u64)>,
+    /// The first row, how many of them, and the first column if it is known.
+    parts: BTreeMap<&'a VariableKey, (u64, u16, Option<u64>)>,
     rows: u16,
     columns: u16,
     board: u16,
@@ -331,6 +370,11 @@ impl Message {
 }
 
 impl Values {
+    pub(crate) fn find(&self, key: &VariableKey) -> Option<&Variable> {
+        let mut variables = self.functions.iter().flat_map(|it| &it.variables);
+        variables.find(|variable| variable.key == *key)
+    }
+
     /// Refuses numbers that do not fit together, so that whoever draws can count with them, and
     /// makes every text safe for a terminal. GDB does the second as well.
     fn check(&mut self) -> Result<(), Broken> {
@@ -351,6 +395,14 @@ impl Values {
                     } => {
                         check_part(*first, cells.len(), *length)?;
                         cells.iter_mut().for_each(make_safe);
+                    }
+                    Shown::Line {
+                        length,
+                        first,
+                        text,
+                    } => {
+                        check_part(*first, text.chars().count(), *length)?;
+                        *text = text.chars().map(drawn).collect();
                     }
                     Shown::Table { array, .. } => {
                         array.check(Vec::len)?;

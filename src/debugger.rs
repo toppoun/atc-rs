@@ -70,7 +70,7 @@ pub(crate) use {
 pub(crate) use types::ExecutionGeneration;
 #[allow(unused_imports)]
 pub(crate) use values::{
-    ArrayPart, Function, FunctionKey, HIDDEN, Kind, Question, Reading, Row, RowContent, Rows,
-    Shown, Values, ValuesSnapshot, ValuesStatus, ValuesView, Variable, VariableKey, ViewSize,
-    start_of,
+    ArrayPart, Function, FunctionKey, HIDDEN, Kind, Marks, Question, Reading, Row, RowContent,
+    Rows, Shown, Values, ValuesSnapshot, ValuesStatus, ValuesView, Variable, VariableKey, ViewSize,
+    first_column, start_of,
 };

@@ -362,6 +362,7 @@ impl DebugValues {
         }
         let moves = self.steady.settle(now) | self.pull(now) | self.end_turn(now);
         let shown = self.shown_values();
+        self.fit_places();
         let mut asks = self.ask(hub);
         let snapshot = hub.values().filter(|_| self.is_visible());
         // Nothing is on its way if this is the answer to what was asked for last.
@@ -394,6 +395,7 @@ impl DebugValues {
                     (self.known.as_ref()).is_some_and(|known| Arc::ptr_eq(known, &answer.values));
                 if !is_known {
                     self.known = Some(Arc::clone(&answer.values));
+                    self.fit_places();
                     self.check_held(Some(&answer));
                     asks |= self.ask(hub);
                 }
@@ -443,6 +445,23 @@ impl DebugValues {
         self.unconnected = None;
         self.drawn = None;
         self.changes += 1;
+    }
+
+    /// An array whose elements come in another order now begins from the start, so that nobody waits
+    /// for the place where it was, or takes what is there for what was there before.
+    fn fit_places(&mut self) {
+        let Some(values) = &self.known else {
+            return;
+        };
+        let fitted = self.wanted.state.fit(values);
+        if fitted.is_empty() {
+            return;
+        }
+        for key in &fitted {
+            self.steady.forget(key);
+        }
+        self.moving.retain(|key| !fitted.contains(key));
+        self.wanted.number += 1;
     }
 
     /// The width of the lines, or the most that they can get while the line beside them is dragged.
@@ -579,7 +598,13 @@ impl DebugValues {
             let least = same.map_or(0, |picture| picture.whole);
             versions.retain(|version| version.number >= least);
             versions.sort_by_key(|version| std::cmp::Reverse(version.number));
-            versions.into_iter().find(|it| covers(it)).cloned()
+            // They can be from before an array became another one.
+            let mut fitted = versions.into_iter().map(|version| {
+                let mut version = version.clone();
+                version.state.fit(&answer.values);
+                version
+            });
+            fitted.find(covers)
         };
         // Nobody asks for less than what is answered.
         while (self.requests.front()).is_some_and(|(number, _)| *number < answer.to.view) {
@@ -774,12 +799,20 @@ impl DebugValues {
                 let Some(entry) = drawn.entries.iter().find(|entry| entry.is_of(key)) else {
                     return true;
                 };
+                let columns = &entry.columns;
+                let column = if entry.is_bits && columns.shown.end == columns.total {
+                    // The bit 0 stays where it is, also when the area gets narrower.
+                    Column::LAST
+                } else {
+                    Column::From(columns.shown.start)
+                };
                 for state in [&mut self.wanted.state, &mut picture.version.state] {
                     let mut array = state.array(key);
-                    if entry.columns.total > 0 {
-                        array.set_column(Column::From(entry.columns.shown.start));
+                    if columns.total > 0 {
+                        array.set_column(column, entry.is_bits);
                     }
                     state.set_array(key, array);
+                    state.note_orders(&picture.answer.values);
                 }
                 false
             });
@@ -828,11 +861,11 @@ impl DebugValues {
                 continue;
             }
             // Where the user wants to see another place, that comes first.
-            let column = picture.version.state.array(key).column;
+            let shown = picture.version.state.array(key);
             let others = self.requests.iter_mut().map(|(_, version)| version);
             for version in others.chain([&mut self.wanted, &mut picture.version]) {
                 let mut array = version.state.array(key);
-                if array.column == column {
+                if array.has_column_of(&shown) {
                     let columns = &entry.columns;
                     array.keep(columns.shown.start, columns.total, self.room.width);
                     version.state.set_array(key, array);
@@ -847,6 +880,9 @@ impl DebugValues {
 
     /// The user changed what they want to see.
     fn changed(&mut self) -> bool {
+        if let Some(values) = self.shown_values() {
+            self.wanted.state.note_orders(&values);
+        }
         self.wanted.number += 1;
         self.changes += 1;
         true

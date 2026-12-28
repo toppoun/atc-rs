@@ -12,6 +12,9 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+#[path = "owner_windows_gdb_containers_tests.rs"]
+mod containers;
+
 /// How long atc lets the last values stand while it waits for the next ones. Everything here takes
 /// a part of that.
 const SOON: Duration = Duration::from_secs(10);
@@ -187,6 +190,11 @@ fn text(shown: &Shown) -> String {
             };
             format!("{{{}}}{part}", cells.join(", "))
         }
+        Shown::Line {
+            length,
+            first,
+            text,
+        } => format!("'{text}'@{first} of {length}"),
         Shown::Table { array, .. } => rows(array, |cells| cells.join(" ")),
         Shown::Board(array) => format!("#{}", rows(array, Clone::clone)),
         Shown::Folded(lengths) => format!("folded {lengths:?}"),
@@ -573,17 +581,17 @@ const AROUND_SHOW: &str = "\
 11 i=1 cur={8, 8} nxt={15, 15} j=1
 8 i=1
 16
-17
-18
-19 x=3 y=4
-20 x=3 y=4
-21 x=3 y=4 k=0
-20 x=3 y=4 k=0
-21 x=3 y=4 k=1
-20 x=3 y=4 k=1
-17
-24
-25
+17 q={(3, 4)}
+18 q={(3, 4)}
+19 q={(3, 4)} x=3 y=4
+20 q={} x=3 y=4
+21 q={} x=3 y=4 k=0
+20 q={} x=3 y=4 k=0
+21 q={} x=3 y=4 k=1
+20 q={} x=3 y=4 k=1
+17 q={}
+24 q={}
+25 q={}
 ";
 
 /// Loops and blocks on one line that call a function, and what is there of `main` in every call.
@@ -858,7 +866,7 @@ fn gdb_values_stay_until_they_are_destroyed() {
 #[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
 fn gdb_values_stay_while_a_loop_inside_goes_on() {
     let _quiet = quiet();
-    let around = [" s=\"abc\"", " cnt=unsupported", " q=unsupported"];
+    let around = [" s=\"abc\"", " cnt=unsupported"];
     let mut shown = String::new();
     for line in steps(AROUND, 8).lines() {
         let (number, rest) = line.split_once(" main: dp=[").unwrap();
@@ -1042,8 +1050,8 @@ fn gdb_values_have_the_form_of_the_debug_header() {
         ("d3", "[2@0,0 1.0|1:1 / 1.1|2:7 7]"),
         ("d4", "[2@0,0 0.1.0|1:1 / 0.1.1|2:7 7]"),
         ("nested", "{(1, {2, 3})}"),
-        ("raw", "unsupported"),
-        ("arr", "unsupported"),
+        ("raw", "{0, 0, 0}"),
+        ("arr", "{0, 0}"),
         ("edge", "unsupported"),
         ("ptr", "unsupported"),
         ("mp", "unsupported"),
@@ -1178,7 +1186,7 @@ fn part(row: u64, column: u64) -> ArrayPart {
     ArrayPart {
         row,
         rows: 10,
-        column,
+        column: Some(column),
     }
 }
 

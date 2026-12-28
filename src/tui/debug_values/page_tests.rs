@@ -1,5 +1,9 @@
-use super::super::program::{Program, Random, Whole, key, number, row, table};
+use super::super::program::{
+    BITS, HEAP, Program, Random, STACKED_COLUMNS, STACKED_ROWS, Whole, bitset, key, marked, number,
+    row, table,
+};
 use super::*;
+use crate::debugger::Marks;
 
 const ROOM: Room = Room {
     width: 40,
@@ -292,4 +296,125 @@ fn a_change_of_the_height_keeps_the_rows_in_view() {
         }
     }
     assert!(checked.iter().all(|count| *count > 500), "{checked:?}");
+}
+
+/// A place at the end where an array begins is none, whether it is the first element or the bit 0.
+#[test]
+fn an_array_at_its_beginning_was_never_moved() {
+    for (is_bits, start, end) in [
+        (false, Column::From(0), Column::LAST),
+        (true, Column::LAST, Column::From(0)),
+    ] {
+        let mut array = ArrayState::default();
+        array.set_column(start, is_bits);
+        assert_eq!(array, ArrayState::default());
+        assert_eq!(array.asked_column(1000, 40, 21), None);
+        for column in [end, Column::From(7), Column::Until(7)] {
+            array.set_column(column, is_bits);
+            assert_eq!(array.column, column);
+            assert!(array.asked_column(1000, 40, 21).is_some());
+        }
+        array.set_column(start, is_bits);
+        assert_eq!(array, ArrayState::default());
+        let beginning = if is_bits {
+            Start::Until(u64::MAX)
+        } else {
+            Start::From(0)
+        };
+        for length in [0, 1, 1000] {
+            assert_eq!(array.start(length, 40, is_bits), beginning);
+            // The rows move up and down, and it stays the beginning.
+            array.keep(length / 2, length, 40);
+            assert_eq!(array, ArrayState::default());
+        }
+    }
+}
+
+/// A place is forgotten only when the elements come from another end, for each direction on its own,
+/// and never for something that has no direction.
+#[test]
+fn a_place_is_forgotten_with_the_order_that_it_is_for() {
+    let grid = || table((0..9).map(|row| vec![row; 9]));
+    let board = || Whole::Board(vec!["010".into(); 9]);
+    let both = Marks {
+        is_bits: true,
+        ..STACKED_ROWS
+    };
+    let arrays = [
+        ("vector", row(0..9)),
+        ("heap", marked(HEAP, row(0..9))),
+        ("text", Whole::Line("abc".into())),
+        ("stack", marked(STACKED_COLUMNS, row(0..9))),
+        ("bits", bitset("010")),
+        ("grid", grid()),
+        ("board", board()),
+        ("stack of vectors", marked(STACKED_ROWS, grid())),
+        ("vector of stacks", marked(STACKED_COLUMNS, grid())),
+        ("vector of bits", marked(BITS, board())),
+        ("stack of bits", marked(both, board())),
+    ];
+    let without = [
+        ("number", number(1)),
+        ("unsupported", Whole::Unsupported),
+        ("unreadable", Whole::Unreadable),
+        ("too much", Whole::Late(row(0..9).into())),
+    ];
+    // Of the rows and of the columns.
+    let order = |name: &str| match name {
+        "vector" | "heap" | "text" => (None, Some(Order::First)),
+        "stack" => (None, Some(Order::Top)),
+        "bits" => (None, Some(Order::Bits)),
+        "grid" | "board" => (Some(Order::First), Some(Order::First)),
+        "stack of vectors" => (Some(Order::Top), Some(Order::First)),
+        "vector of stacks" => (Some(Order::First), Some(Order::Top)),
+        "vector of bits" => (Some(Order::First), Some(Order::Bits)),
+        "stack of bits" => (Some(Order::Top), Some(Order::Bits)),
+        _ => (None, None),
+    };
+    let of = |value: &Whole| read(&Program::main([("a", value.clone())]));
+    let a = key("main", "a");
+    let place = ArrayState {
+        height: Height::Set(7),
+        row: 3,
+        column: Column::From(2),
+        ..ArrayState::default()
+    };
+    for (from, first) in &arrays {
+        for (to, then) in arrays.iter().chain(&without) {
+            let context = format!("{from}, then {to}");
+            let mut state = State::default();
+            state.set_array(&a, place);
+            let first = of(first);
+            state.note_orders(&first);
+            assert_eq!(state.fit(&first), []);
+            // What comes between them tells nothing: another variable, and one without a value.
+            for (_, value) in &without {
+                assert_eq!(state.fit(&of(value)), []);
+                state.note_orders(&of(value));
+            }
+            assert_eq!(state.fit(&read(&Program::main([("b", row(0..3))]))), []);
+
+            let then = of(then);
+            let is_same = |before: Option<Order>, now: Option<Order>| {
+                before.is_none() || now.is_none() || before == now
+            };
+            let (before, now) = (order(from), order(to));
+            let (rows, columns) = (is_same(before.0, now.0), is_same(before.1, now.1));
+            let is_fitted = !(rows && columns);
+            assert_eq!(state.fit(&then).len(), usize::from(is_fitted), "{context}");
+            let left = state.array(&a);
+            assert_eq!(left.row, if rows { 3 } else { 0 }, "{context}");
+            let column = if columns {
+                place.column
+            } else {
+                Column::Unmoved
+            };
+            assert_eq!(left.column, column, "{context}");
+            assert_eq!(left.height, Height::Set(7));
+            // Once is enough, and it does not come back.
+            assert_eq!(state.fit(&then), []);
+            assert_eq!(state.fit(&first), []);
+            assert_eq!(state.array(&a), left);
+        }
+    }
 }

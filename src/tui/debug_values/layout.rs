@@ -11,6 +11,10 @@
 //!   0 │ …  0      1    2      3  …
 //!   1 │ … 10  10000   30     40  …
 //!
+//!   s = abc·····
+//!
+//!   pq = heap {9, 5, 8, 1}
+//!
 //! ▶ G  200 × 300
 //! ```
 //!
@@ -27,8 +31,7 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use super::page::{
-    Block, BlockKey, Column, Content, GAP, Height, INDENT, Plan, Room, Screen, Start, State,
-    UNSUPPORTED,
+    Block, BlockKey, Content, GAP, Height, INDENT, Plan, Room, Screen, Start, State, UNSUPPORTED,
 };
 use super::steady::{Steady, Widths};
 use crate::debugger::{
@@ -55,6 +58,8 @@ const LEAST_BAR: usize = 10;
 const MORE: &str = "…";
 const RANGE_GAP: &str = "   ";
 const LOADING: &str = "Loading…";
+/// Before the elements of a `priority_queue`, which are not in the order in which they come out.
+const HEAP: &str = "heap ";
 
 const GRAY: Style = Style::new().fg(Color::DarkGray);
 const SELECTED: Style = Style::new().fg(Color::Cyan);
@@ -109,6 +114,8 @@ pub(in crate::tui) struct Entry {
     pub(in crate::tui) has_more: bool,
     /// The elements of a row, or its characters. A row can end before others.
     pub(in crate::tui) columns: Part,
+    /// They are bits, and the last one is the bit 0.
+    pub(in crate::tui) is_bits: bool,
     /// Where it is moved to the side: the values of an array with one dimension, or what is beside
     /// the name of another one. Without any if nothing is there.
     pub(in crate::tui) bar: Range<usize>,
@@ -157,6 +164,14 @@ impl Part {
         let Range { start, end } = self.shown;
         let more = if more { "+" } else { "" };
         format!("{start}–{} / {}{more}", end.max(start + 1) - 1, self.total)
+    }
+
+    /// `bits 58–0 / 1000`: the numbers of the first and of the last one that is visible, from the
+    /// left.
+    fn bits(&self) -> String {
+        let Range { start, end } = self.shown;
+        let (first, last) = (self.total - 1 - start, self.total - end.max(start + 1));
+        format!("bits {first}–{last} / {}", self.total)
     }
 }
 
@@ -239,7 +254,34 @@ pub(super) fn measure(
     screen: &Screen,
     steady: &Steady,
 ) -> Option<Measured> {
-    let start = |length: u64| state.array(&variable.key).start(length, room.width);
+    let marks = variable.marks;
+    let start = |length: u64| {
+        let array = state.array(&variable.key);
+        array.start(length, room.width, marks.is_bits)
+    };
+    // An array with one dimension, which stands beside its name.
+    let line = |first: u64, length: u64, widths: Vec<usize>, form: Form| {
+        let strip = Strip {
+            first,
+            length,
+            widths: &widths,
+            form,
+        };
+        let heap = if marks.is_heap { HEAP.width() } else { 0 };
+        let used = INDENT + name_of(variable, room.width).width() + 3 + heap;
+        let room = room.width.saturating_sub(used + RIGHT);
+        let (columns, has_columns) = strip.shown(start(length), room);
+        Some(Measured {
+            seen: 0..0,
+            deciding: 0..0,
+            columns,
+            first,
+            widths,
+            indices: Vec::new(),
+            is_there: has_columns,
+            has_columns,
+        })
+    };
     let table = Table {
         block,
         room,
@@ -254,27 +296,14 @@ pub(super) fn measure(
             cells,
             ..
         } => {
-            let widths: Vec<_> = cells.iter().map(|cell| cell.width()).collect();
-            let strip = Strip {
-                first: *first,
-                length: *length,
-                widths: &widths,
-                form: Form::ROW,
-            };
-            let used = INDENT + name_of(variable, room.width).width() + 3;
-            let room = room.width.saturating_sub(used + RIGHT);
-            let (columns, has_columns) = strip.shown(start(*length), room);
-            Some(Measured {
-                seen: 0..0,
-                deciding: 0..0,
-                columns,
-                first: *first,
-                widths,
-                indices: Vec::new(),
-                is_there: has_columns,
-                has_columns,
-            })
+            let widths = cells.iter().map(|cell| cell.width()).collect();
+            line(*first, *length, widths, Form::ROW)
         }
+        Shown::Line {
+            length,
+            first,
+            text,
+        } => line(*first, *length, vec![1; text.chars().count()], Form::BOARD),
         Shown::Table { kind, array } if array.total > 0 => {
             Some(table.measure(array, Form::of(*kind), start(array.longest)))
         }
@@ -388,15 +417,19 @@ fn gutter(indices: &[usize]) -> usize {
     INDENT + indices.iter().sum::<usize>() + indices.len() - 1 + 3
 }
 
-/// `rows 3–7 / 1000   cols 0–9 / 1000`, without what is visible as a whole. `more` tells that not all
-/// rows were counted.
-pub(super) fn range(rows: &Part, columns: &Part, more: bool) -> String {
+/// `rows 3–7 / 1000   cols 0–9 / 1000`, without what is visible as a whole. `is_bits` tells what the
+/// columns are, and `more` that not all rows were counted.
+pub(super) fn range(rows: &Part, columns: &Part, is_bits: bool, more: bool) -> String {
     let mut ranges = Vec::new();
     if !rows.shown.is_empty() && (more || !rows.is_whole()) {
         ranges.push(format!("rows {}", rows.range(more)));
     }
     if !columns.is_whole() && !columns.shown.is_empty() {
-        ranges.push(format!("cols {}", columns.range(false)));
+        ranges.push(if is_bits {
+            columns.bits()
+        } else {
+            format!("cols {}", columns.range(false))
+        });
     }
     ranges.join(RANGE_GAP)
 }
@@ -438,7 +471,9 @@ fn size(value: &Shown) -> Option<Size> {
         }
     }
     match value {
-        Shown::Row { length, .. } => Some(Size::Exact(length.to_string())),
+        Shown::Row { length, .. } | Shown::Line { length, .. } => {
+            Some(Size::Exact(length.to_string()))
+        }
         Shown::Table { array, .. } => Some(of_rows(array)),
         Shown::Board(array) => Some(of_rows(array)),
         Shown::Folded(lengths) => {
@@ -532,6 +567,7 @@ impl<'a> Drawing<'a, '_> {
             rows: Part::default(),
             has_more: false,
             columns: Part::default(),
+            is_bits: block.array().is_some_and(|array| array.marks.is_bits),
             bar: 0..0,
             has_range: false,
             rail: 0..0,
@@ -603,6 +639,11 @@ impl<'a> Drawing<'a, '_> {
             ..
         } = self.input;
         let measured = measure(self.block, variable, state, room, self.screen, steady);
+        if variable.marks.is_heap && !self.block.rows.is_empty() {
+            // It belongs to the name, so that no bar and no button is over it.
+            head.push(Span::styled(format!(" {}", HEAP.trim_end()), GRAY));
+            name_end = head.iter().map(Span::width).sum();
+        }
         self.entry(name_end);
         match (&variable.value, measured) {
             (Shown::One { text, .. }, _) => {
@@ -610,7 +651,38 @@ impl<'a> Drawing<'a, '_> {
                 self.put(0, head);
             }
             (Shown::Row { cells, .. }, Some(measured)) => {
-                self.row(head, variable, cells, &measured);
+                self.row(head, variable, &measured, |head| {
+                    let columns = &measured.columns;
+                    head.push(Span::raw("{"));
+                    if columns.shown.start > 0 {
+                        head.push(Span::styled(MORE, GRAY));
+                        head.push(Span::raw(", "));
+                    }
+                    head.push(Span::raw(cells[measured.shown()].join(", ")));
+                    if columns.shown.end < columns.total {
+                        head.push(Span::raw(", "));
+                        head.push(Span::styled(MORE, GRAY));
+                    }
+                    head.push(Span::raw("}"));
+                });
+            }
+            (Shown::Line { length: 0, .. }, _) => {
+                head.push(Span::raw(" = {}"));
+                self.put(0, head);
+            }
+            (Shown::Line { text, .. }, Some(measured)) => {
+                self.row(head, variable, &measured, |head| {
+                    let Measured {
+                        columns, widths, ..
+                    } = &measured;
+                    let cells = &text.texts()[measured.shown()];
+                    Form::BOARD.write(
+                        head,
+                        cells.iter().zip(widths),
+                        &columns.shown,
+                        columns.total,
+                    );
+                });
             }
             (Shown::Table { kind, array }, Some(measured)) => {
                 self.table(head, is_selected, array, Form::of(*kind), &measured);
@@ -619,7 +691,11 @@ impl<'a> Drawing<'a, '_> {
                 self.table(head, is_selected, array, Form::BOARD, &measured);
             }
             (Shown::Table { .. } | Shown::Board(_), None) => {
-                head.push(Span::raw(" = {}"));
+                head.push(Span::raw(" = "));
+                if variable.marks.is_heap {
+                    head.push(Span::styled(HEAP, GRAY));
+                }
+                head.push(Span::raw("{}"));
                 self.put(0, head);
             }
             (value, _) => {
@@ -639,20 +715,22 @@ impl<'a> Drawing<'a, '_> {
         &mut self.page.entries[last]
     }
 
-    /// `a = {…, 37, 38, …}`
+    /// `a = {…, 37, 38, …}`. What is behind the ` = ` comes from `write`.
     fn row(
         &mut self,
         mut head: Vec<Span<'static>>,
         variable: &Variable,
-        cells: &[String],
         measured: &Measured,
+        write: impl FnOnce(&mut Vec<Span<'static>>),
     ) {
         let columns = &measured.columns;
+        let marks = variable.marks;
         head.push(Span::raw(" = "));
         let edge = self.input.room.width.saturating_sub(RIGHT);
+        let heap = if marks.is_heap { HEAP.width() } else { 0 };
         let entry = self.last();
         entry.columns = columns.clone();
-        entry.bar = (entry.name_end + 3).min(edge)..edge;
+        entry.bar = (entry.name_end + 3 + heap).min(edge)..edge;
         if columns.shown.is_empty() && columns.total > 0 {
             if self.input.is_late {
                 head.push(Span::styled(LOADING, GRAY));
@@ -660,27 +738,26 @@ impl<'a> Drawing<'a, '_> {
             self.put(0, head);
             return;
         }
-        head.push(Span::raw("{"));
-        if columns.shown.start > 0 {
-            head.push(Span::styled(MORE, GRAY));
-            head.push(Span::raw(", "));
+        if marks.is_heap {
+            head.push(Span::styled(HEAP, GRAY));
         }
-        head.push(Span::raw(cells[measured.shown()].join(", ")));
-        if columns.shown.end < columns.total {
-            head.push(Span::raw(", "));
-            head.push(Span::styled(MORE, GRAY));
-        }
-        head.push(Span::raw("}"));
+        let before = head.len();
+        write(&mut head);
         let active = self.active();
         let is_told = self.input.told == Some(&variable.key);
         if (is_told || active.is_some()) && !columns.is_whole() {
-            // Over the last elements for that time, so that none of them moves.
-            let range = format!("  {}", columns.range(false));
-            let line = fit_styled_row(head, edge.saturating_sub(range.width()));
-            head = line.spans;
             let is_held = active.is_some_and(|active| active.is_held);
             let style = if is_told || is_held { SELECTED } else { GRAY };
-            head.push(Span::styled(range, style));
+            if marks.is_bits {
+                let digits = head.split_off(before);
+                head.extend(over_first(digits, columns, style));
+            } else {
+                // Over the last elements for that time, so that none of them moves.
+                let range = format!("  {}", columns.range(false));
+                let line = fit_styled_row(head, edge.saturating_sub(range.width()));
+                head = line.spans;
+                head.push(Span::styled(range, style));
+            }
         }
         self.put(0, head);
     }
@@ -701,11 +778,12 @@ impl<'a> Drawing<'a, '_> {
         };
         self.places(array, measured, &rows);
         // While the bar needs that place, the range is over it only as long as the mouse holds it.
-        let (is_active, has_range) = (self.active().is_some(), self.last().has_range);
+        let is_active = self.active().is_some();
+        let (has_range, is_bits) = (self.last().has_range, self.last().is_bits);
         let is_stuck = self.screen.is_stuck(self.block);
         let tells = is_selected || is_stuck || is_active;
         let range = if tells && (has_range || !is_active) {
-            range(&rows, columns, !array.is_whole)
+            range(&rows, columns, is_bits, !array.is_whole)
         } else {
             String::new()
         };
@@ -838,6 +916,31 @@ impl Measured {
     }
 }
 
+/// The `digits` of a bitset with the range of the visible ones over the first of them: the last ones
+/// are those that count, and none of them moves. Without a range if no digit would be left.
+fn over_first(digits: Vec<Span<'static>>, columns: &Part, style: Style) -> Vec<Span<'static>> {
+    let range = format!("{} ", columns.bits());
+    // There is always something before those that are left.
+    let hidden = range.width() + 1;
+    let has_after = columns.shown.end < columns.total;
+    let width: usize = digits.iter().map(Span::width).sum();
+    if width <= hidden + usize::from(has_after) {
+        return digits;
+    }
+    let mut spans = vec![Span::styled(range, style), Span::styled(MORE, GRAY)];
+    let mut left = hidden;
+    for span in digits {
+        // Each character has one column.
+        let count = span.content.chars().count();
+        let rest: String = span.content.chars().skip(left).collect();
+        left = left.saturating_sub(count);
+        if !rest.is_empty() {
+            spans.push(Span::styled(rest, span.style));
+        }
+    }
+    spans
+}
+
 fn indent() -> &'static str {
     "  "
 }
@@ -966,8 +1069,8 @@ impl Strip<'_> {
         let count = self.widths.len();
         let end = self.first + count as u64;
         let known = match start {
-            Start::Wanted(Column::From(first)) | Start::Kept(first) => first.min(self.length - 1),
-            Start::Wanted(Column::Until(end)) => end.clamp(1, self.length) - 1,
+            Start::From(first) | Start::Kept(first) => first.min(self.length - 1),
+            Start::Until(end) => end.clamp(1, self.length) - 1,
         };
         if !(self.first..end).contains(&known) {
             return (part(known..known), false);
@@ -989,10 +1092,8 @@ impl Strip<'_> {
         let fits = |start, end| needed(start, end, has_before(start), has_after(end)) <= room;
         // What has to be visible up to here lets others in before it, as far as it still fits.
         let end = match start {
-            Start::Wanted(Column::Until(end)) if end < self.length => {
-                Some((end.max(1) - self.first) as usize)
-            }
-            Start::Wanted(_) if !has_after(count) => Some(count),
+            Start::Until(end) if end < self.length => Some((end.max(1) - self.first) as usize),
+            Start::From(_) | Start::Until(_) if !has_after(count) => Some(count),
             _ => None,
         };
         let mut start = (known - self.first) as usize;

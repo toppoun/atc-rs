@@ -26,10 +26,10 @@ use ratatui::style::{Color, Modifier, Style};
 use unicode_width::UnicodeWidthStr;
 
 use super::layout::{self, Entry, Part, RIGHT};
-use super::page::{BlockKey, Column, Place, Plan};
+use super::page::{BlockKey, Column, Place, Plan, Start};
 use super::steady::Mover;
 use super::{Answer, DebugValues, ValuesDrawn};
-use crate::debugger::{ExecutionGeneration, Shown, Values, Variable, VariableKey};
+use crate::debugger::{ExecutionGeneration, Shown, Values, VariableKey};
 use crate::tui::detail_scrollbar::DetailScrollbarGeometry;
 use crate::tui::mouse::PointerPlace;
 use crate::tui::terminal::{PointerButton, PointerKind};
@@ -89,12 +89,12 @@ struct Held {
 
 impl Held {
     fn of(key: &VariableKey, answer: &Answer) -> Option<Self> {
-        let variable = find(&answer.values, key)?;
+        let variable = answer.values.find(key)?;
         let held = Self {
             key: key.clone(),
             block: variable.block.clone(),
             run: answer.run,
-            is_table: !matches!(variable.value, Shown::Row { .. }),
+            is_table: !matches!(variable.value, Shown::Row { .. } | Shown::Line { .. }),
         };
         held.is_in(answer).then_some(held)
     }
@@ -102,10 +102,12 @@ impl Held {
     /// Whether it is still there, with anything in it. One that could not be read for the limits is.
     fn is_in(&self, answer: &Answer) -> bool {
         self.run == answer.run
-            && find(&answer.values, &self.key).is_some_and(|variable| {
+            && (answer.values.find(&self.key)).is_some_and(|variable| {
                 variable.block == self.block
                     && match &variable.value {
-                        Shown::Row { length, .. } => !self.is_table && *length > 0,
+                        Shown::Row { length, .. } | Shown::Line { length, .. } => {
+                            !self.is_table && *length > 0
+                        }
                         Shown::Table { array, .. } => self.is_table && array.total > 0,
                         Shown::Board(array) => self.is_table && array.total > 0,
                         Shown::LimitExceeded | Shown::Folded(_) => true,
@@ -113,11 +115,6 @@ impl Held {
                     }
             })
     }
-}
-
-fn find<'a>(values: &'a Values, key: &VariableKey) -> Option<&'a Variable> {
-    let mut variables = values.functions.iter().flat_map(|it| &it.variables);
-    variables.find(|variable| variable.key == *key)
 }
 
 /// The way from where the thumb was to both ends of its bar.
@@ -657,11 +654,10 @@ impl DebugValues {
         let drawn = self.drawn.as_ref().and_then(|drawn| drawn.entry_of(key));
         let count = drawn.map_or(1, |entry| entry.columns.count()).max(1);
         let count = count.min(total);
-        let first = match state.array(key).start(total, room.width) {
-            super::page::Start::Kept(first) | super::page::Start::Wanted(Column::From(first)) => {
-                first
-            }
-            super::page::Start::Wanted(Column::Until(end)) => end.min(total).saturating_sub(count),
+        let start = (state.array(key)).start(total, room.width, array.marks.is_bits);
+        let first = match start {
+            Start::Kept(first) | Start::From(first) => first,
+            Start::Until(end) => end.min(total).saturating_sub(count),
         };
         let first = first.min(total - count);
         let shown = first..first + count;
@@ -700,11 +696,14 @@ impl DebugValues {
 
     /// `column` is where the user wants an array to be.
     pub(super) fn move_columns(&mut self, key: &VariableKey, column: Column) {
-        let mut array = self.wanted.state.array(key);
-        if array.column == column && array.kept.is_none() {
+        let values = self.shown_values();
+        let is_bits = values.is_some_and(|it| it.find(key).is_some_and(|it| it.marks.is_bits));
+        let before = self.wanted.state.array(key);
+        let mut array = before;
+        array.set_column(column, is_bits);
+        if (array.column, array.kept) == (before.column, before.kept) {
             return;
         }
-        array.set_column(column);
         self.wanted.state.set_array(key, array);
         if !self.moving.contains(key) {
             self.moving.push(key.clone());
@@ -1455,11 +1454,11 @@ impl DebugValues {
                 // What is drawn, and not where the mouse goes to.
                 let (rows, no) = (&entry.rows, &Part::default());
                 let text = if entry.has_range {
-                    layout::range(rows, &entry.columns, entry.has_more)
+                    layout::range(rows, &entry.columns, entry.is_bits, entry.has_more)
                 } else if lit.zone == Zone::Rows {
-                    layout::range(rows, no, entry.has_more)
+                    layout::range(rows, no, false, entry.has_more)
                 } else {
-                    layout::range(no, &entry.columns, false)
+                    layout::range(no, &entry.columns, entry.is_bits, false)
                 };
                 draw_over(buffer, area, entry, y, &text);
             }
@@ -1623,7 +1622,7 @@ impl DebugValues {
             return None;
         };
         let values = self.shown_values()?;
-        let name = &find(&values, key)?.name;
+        let name = &values.find(key)?.name;
         match lit.zone {
             Zone::Rows => Some(format!("{name} rows")),
             Zone::Columns => Some(format!("{name} columns")),

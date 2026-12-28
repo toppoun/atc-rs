@@ -11,6 +11,7 @@ use crate::tui::debug_values::program::{
 use ratatui::style::{Color, Modifier};
 use std::ops::Range;
 
+mod containers;
 mod together;
 
 const LEFT: MouseButton = MouseButton::Left;

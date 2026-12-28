@@ -10,6 +10,11 @@
 //!
 //! An array can be higher than the screen. While its rows are at the top of the screen, its name is
 //! over the first of them ([`Screen`]), so that whoever is in the middle of it can still fold it.
+//!
+//! **A place counts only for the order in which it was chosen.** The key of a variable stays the same
+//! when its type changes, and the element 500 of a vector has nothing to do with the bit that is
+//! there in a bitset. So the state knows from which end the elements came then ([`Order`]), and goes
+//! back to the beginning once they come from another one ([`State::fit`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -59,6 +64,42 @@ pub(super) struct ArrayState {
     pub(super) row: u64,
     pub(super) column: Column,
     pub(super) kept: Option<Kept>,
+    /// The orders for which `row` and `column` were chosen. `None` where nothing was, and before
+    /// [`State::note_orders`].
+    pub(super) row_order: Option<Order>,
+    pub(super) column_order: Option<Order>,
+}
+
+/// From which end on the elements of an array are on the screen, in one direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Order {
+    /// Their index begins with 0.
+    First,
+    /// The top of a stack is the first one.
+    Top,
+    /// The bit 0 is the last one.
+    Bits,
+}
+
+impl Order {
+    /// Those of the rows and of the columns. `None` if there is no such direction, or if nobody can
+    /// tell at the moment: that is not another order.
+    fn of(variable: &Variable) -> (Option<Self>, Option<Self>) {
+        let marks = variable.marks;
+        let or_first = |is_there, order| if is_there { order } else { Self::First };
+        let rows = or_first(marks.has_stacked_rows, Self::Top);
+        let columns = or_first(marks.has_stacked_columns, Self::Top);
+        let columns = if marks.is_bits { Self::Bits } else { columns };
+        match variable.value {
+            Shown::Row { .. } | Shown::Line { .. } => (None, Some(columns)),
+            Shown::Table { .. } | Shown::Board(_) => (Some(rows), Some(columns)),
+            Shown::One { .. }
+            | Shown::Folded(_)
+            | Shown::Unsupported
+            | Shown::Unreadable
+            | Shown::LimitExceeded => (None, None),
+        }
+    }
 }
 
 /// How many rows an array has on the page, of those that it has.
@@ -90,8 +131,12 @@ impl Height {
 
 /// Where the visible part of each row is. How many elements that are is known only once they are
 /// there.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Column {
+    /// Where it is as long as nobody moves it: from the first element on, or up to the bit 0 of a
+    /// bitset, which is the last one.
+    #[default]
+    Unmoved,
     /// From this element on, or up to the last one if there are not enough behind it.
     From(u64),
     /// Up to the one before this, or up to the last one.
@@ -100,12 +145,6 @@ pub(super) enum Column {
 
 impl Column {
     pub(super) const LAST: Self = Self::Until(u64::MAX);
-}
-
-impl Default for Column {
-    fn default() -> Self {
-        Self::From(0)
-    }
 }
 
 /// The first column that was visible when the rows began to move up or down. It stays the first one
@@ -124,58 +163,95 @@ pub(super) struct Kept {
 /// Which element is the first visible one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Start {
-    Wanted(Column),
+    /// As in [`Column`].
+    From(u64),
+    Until(u64),
     /// This one, also if there is room for others before it.
     Kept(u64),
 }
 
 impl ArrayState {
-    /// The user moves it to the side.
-    pub(super) fn set_column(&mut self, column: Column) {
-        self.column = column;
-        self.kept = None;
+    /// The user moves it to the side. At the end where a bitset begins, it is as if they never did.
+    pub(super) fn set_column(&mut self, column: Column, is_bits: bool) {
+        let start = if is_bits {
+            Column::LAST
+        } else {
+            Column::From(0)
+        };
+        self.column = if column == start {
+            Column::Unmoved
+        } else {
+            column
+        };
+        (self.kept, self.column_order) = (None, None);
     }
 
     /// `first` is the first visible column, of rows with up to `length` elements.
     pub(super) fn keep(&mut self, first: u64, length: u64, width: usize) {
-        // From the start there is never room for others before it.
-        let is_at_start = self.column == Column::default();
-        if !is_at_start && matches!(self.start(length, width), Start::Wanted(_)) {
-            let is_there = match self.column {
-                Column::From(column) => column < length,
-                Column::Until(end) => end <= length,
-            };
-            self.kept = Some(Kept {
-                first,
-                width,
-                length: (!is_there).then_some(length),
-            });
+        if matches!(self.start(length, width, false), Start::Kept(_)) {
+            return;
         }
+        let is_there = match self.column {
+            // There is never room for others before the start, and those behind a bitset are none.
+            Column::Unmoved | Column::From(0) => return,
+            Column::From(column) => column < length,
+            Column::Until(end) => end <= length,
+        };
+        self.kept = Some(Kept {
+            first,
+            width,
+            length: (!is_there).then_some(length),
+        });
     }
 
     /// `length` is that of the longest row, and `width` that of the area.
-    pub(super) fn start(&self, length: u64, width: usize) -> Start {
+    pub(super) fn start(&self, length: u64, width: usize, is_bits: bool) -> Start {
         let kept = self.kept.filter(|kept| {
             kept.width == width
                 && kept.first < length
                 && match (kept.length, self.column) {
                     (Some(of), _) => of == length,
+                    (None, Column::Unmoved) => false,
                     (None, Column::From(column)) => column < length,
                     (None, Column::Until(end)) => end <= length,
                 }
         });
-        kept.map_or(Start::Wanted(self.column), |kept| Start::Kept(kept.first))
+        match (kept, self.column) {
+            (Some(kept), _) => Start::Kept(kept.first),
+            (None, Column::Unmoved) if is_bits => Start::Until(u64::MAX),
+            (None, Column::Unmoved) => Start::From(0),
+            (None, Column::From(first)) => Start::From(first),
+            (None, Column::Until(end)) => Start::Until(end),
+        }
+    }
+
+    /// The first of the `most` elements that GDB is asked for, or `None` if it knows that better:
+    /// nobody moved the array, and atc may not have heard yet that it is a bitset now.
+    pub(super) fn asked_column(&self, length: u64, width: usize, most: u16) -> Option<u64> {
+        let is_moved = self.column != Column::Unmoved;
+        is_moved.then(|| self.start(length, width, false).first(most))
+    }
+
+    /// The place where the user wants to see it, to the side.
+    pub(super) fn has_column_of(&self, other: &Self) -> bool {
+        (self.column, self.column_order) == (other.column, other.column_order)
+    }
+
+    /// What has not been moved has no order.
+    fn drop_orders(&mut self) {
+        self.row_order.take_if(|_| self.row == 0);
+        self.column_order
+            .take_if(|_| self.column == Column::Unmoved);
     }
 }
 
 impl Start {
-    /// The first of the `most` elements that GDB is asked for.
-    pub(super) fn first(self, most: u16) -> u64 {
+    fn first(self, most: u16) -> u64 {
         match self {
-            Self::Kept(first) | Self::Wanted(Column::From(first)) => first,
+            Self::Kept(first) | Self::From(first) => first,
             // There is never room for all that are asked for. So the last ones can be behind the
             // end, where narrow elements fill what is left of the room.
-            Self::Wanted(Column::Until(end)) => {
+            Self::Until(end) => {
                 let before = most - most.saturating_sub(2).min(3);
                 end.saturating_sub(before.into())
             }
@@ -224,12 +300,61 @@ impl State {
     }
 
     /// Without a look at the page: only for what cannot move it.
-    pub(super) fn set_array(&mut self, key: &VariableKey, array: ArrayState) {
+    pub(super) fn set_array(&mut self, key: &VariableKey, mut array: ArrayState) {
+        array.drop_orders();
         if array == ArrayState::default() {
             self.arrays.remove(key);
         } else {
             self.arrays.insert(key.clone(), array);
         }
+    }
+
+    /// The user moved arrays, and `values` are what they saw then. An order that is known stays:
+    /// these can be older than what it is from.
+    pub(super) fn note_orders(&mut self, values: &Values) {
+        for (key, array) in &mut self.arrays {
+            let is_new = array.row > 0 && array.row_order.is_none()
+                || array.column != Column::Unmoved && array.column_order.is_none();
+            if let Some(variable) = values.find(key).filter(|_| is_new) {
+                let (rows, columns) = Order::of(variable);
+                array.row_order = array.row_order.or(rows);
+                array.column_order = array.column_order.or(columns);
+                array.drop_orders();
+            }
+        }
+    }
+
+    /// Takes the arrays back to the beginning whose elements come in another order in `values`, each
+    /// direction on its own. Returns which those are. Their height stays, and whether they are
+    /// folded.
+    pub(super) fn fit(&mut self, values: &Values) -> Vec<VariableKey> {
+        let is_other = |before: Option<Order>, now: Option<Order>| {
+            before.zip(now).is_some_and(|(before, now)| before != now)
+        };
+        let mut fitted = Vec::new();
+        for (key, array) in &self.arrays {
+            // Most of them were never moved.
+            if array.row_order.is_none() && array.column_order.is_none() {
+                continue;
+            }
+            let Some(variable) = values.find(key) else {
+                continue;
+            };
+            let (rows, columns) = Order::of(variable);
+            let mut array = *array;
+            if is_other(array.row_order, rows) {
+                array.row = 0;
+            }
+            if is_other(array.column_order, columns) {
+                (array.column, array.kept) = (Column::Unmoved, None);
+            }
+            fitted.push((key.clone(), array));
+        }
+        fitted.retain(|(key, array)| self.array(key) != *array);
+        for (key, array) in &fitted {
+            self.set_array(key, *array);
+        }
+        fitted.into_iter().map(|(key, _)| key).collect()
     }
 
     /// The first line of the page that is on the screen.
@@ -252,8 +377,10 @@ impl State {
         line: usize,
         change: impl FnOnce(&mut ArrayState),
     ) {
-        let mut array = self.array(key);
+        let before = self.array(key);
+        let mut array = before;
         change(&mut array);
+        array.row_order.take_if(|_| array.row != before.row);
         self.set_array(key, array);
         self.scroll_to(&Plan::new(values, self, room), line);
     }
@@ -743,6 +870,7 @@ fn wrap(widths: impl Iterator<Item = usize>, gap: usize, room: usize) -> Vec<Ran
 fn is_array(value: &Shown) -> bool {
     match value {
         Shown::Row { .. }
+        | Shown::Line { .. }
         | Shown::Table { .. }
         | Shown::Board(_)
         | Shown::Folded(_)

@@ -13,7 +13,9 @@ use std::ops::Range;
 use super::layout::measure;
 use super::page::{Block, Plan, Room, State};
 use super::steady::Steady;
-use crate::debugger::{ArrayPart, Shown, Values, ValuesView, VariableKey, ViewSize, start_of};
+use crate::debugger::{
+    ArrayPart, Shown, Values, ValuesView, VariableKey, ViewSize, first_column, start_of,
+};
 
 /// How many elements are asked for, in all arrays together. What is on the screen is always asked
 /// for, also if that is more.
@@ -56,15 +58,16 @@ struct Needed {
     /// wants to see a place that the array does not have at the moment.
     first: u64,
     count: u64,
-    /// The first column that is asked for, and those that are visible, of how many. `None` while it
-    /// is not known how wide they are.
-    column: u64,
+    /// The first column that is asked for ([`ArrayPart::column`]), and those that are visible, of how
+    /// many. `None` while it is not known how wide they are.
+    column: Option<u64>,
     columns: Option<Range<u64>>,
     longest: u64,
+    is_bits: bool,
     /// How many elements of a row come.
     most: u16,
     /// They are characters without anything between them, which do not count.
-    is_board: bool,
+    is_dense: bool,
 }
 
 impl Asked {
@@ -121,7 +124,7 @@ impl Asked {
             let part = ArrayPart {
                 row: array.row,
                 rows: array.height.most().min(room.height.max(1) as u64) as u16,
-                column: array.start(u64::MAX, room.width).first(size.columns()),
+                column: array.asked_column(u64::MAX, room.width, size.columns()),
             };
             (key, part)
         });
@@ -170,7 +173,7 @@ impl Asked {
 impl Near<'_> {
     fn elements(&self) -> u64 {
         self.needed.as_ref().map_or(0, |needed| {
-            if needed.is_board {
+            if needed.is_dense {
                 return 0;
             }
             u64::from(needed.most) * needed.total.min(needed.count).max(1)
@@ -191,7 +194,7 @@ impl Needed {
         let start = start_of(part.row, self.total, part.rows);
         let has_rows = self.rows.is_empty()
             || start <= self.rows.start && self.rows.end <= start + u64::from(part.rows);
-        let start = |column| start_of(column, self.longest, self.most);
+        let start = |column| start_of(first_column(column, self.is_bits), self.longest, self.most);
         let read = start(part.column)..start(part.column) + u64::from(self.most);
         let has_columns = start(self.column) == read.start
             || (self.columns.as_ref())
@@ -214,7 +217,7 @@ fn near<'a>(plan: &'a Plan<'_>, wanted: Wanted<'_>, margin: usize) -> Vec<Near<'
     let needed = |block: &Block<'_>| {
         let array = block.array()?;
         let measured = measure(block, array, state, room, &screen, steady)?;
-        let is_board = matches!(array.value, Shown::Board(_));
+        let is_dense = matches!(array.value, Shown::Board(_) | Shown::Line { .. });
         let near = block.rows_in(&lines);
         let deciding = &measured.deciding;
         let mut rows = match (near.is_empty(), deciding.is_empty()) {
@@ -240,7 +243,7 @@ fn near<'a>(plan: &'a Plan<'_>, wanted: Wanted<'_>, margin: usize) -> Vec<Near<'
             rows.end
         };
         let longest = measured.columns.total;
-        let most = if is_board {
+        let most = if is_dense {
             size.width()
         } else {
             size.columns()
@@ -254,11 +257,12 @@ fn near<'a>(plan: &'a Plan<'_>, wanted: Wanted<'_>, margin: usize) -> Vec<Near<'
             count: (end - rows.start).max(1),
             rows,
             total: block.total,
-            column: wanted.start(longest, room.width).first(most),
+            column: wanted.asked_column(longest, room.width, most),
             columns: measured.has_columns.then(|| measured.columns.shown.clone()),
             longest,
+            is_bits: array.marks.is_bits,
             most,
-            is_board,
+            is_dense,
         })
     };
     (plan.blocks.iter())

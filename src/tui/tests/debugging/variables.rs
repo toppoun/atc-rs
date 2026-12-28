@@ -848,7 +848,7 @@ fn an_array_moves_once_the_elements_are_there() {
         assert_eq!(place(&mut watch), 0);
     }
     let asked = |watch: &Watch| watch.view().parts[&variable("main", "a")];
-    assert_eq!(asked(&watch).column, 100);
+    assert_eq!(asked(&watch).column, Some(100));
     watch.stops(&program);
     assert_eq!(place(&mut watch), 100);
 
@@ -1474,7 +1474,11 @@ fn stepping_through_loops_keeps_the_place_and_makes_no_gaps() {
         // The columns are as wide as what is visible, and they begin at the same element.
         let first = lines[3].split("cols ").nth(1).unwrap().split('–').next();
         let place = wanted[&variable("main", "dp")];
-        assert_eq!(first, Some(&*place.column.to_string()), "{context}");
+        assert_eq!(
+            first,
+            Some(&*place.column.unwrap().to_string()),
+            "{context}"
+        );
         let rest = |line: &String| line.split("│ … ").nth(1).unwrap().to_owned();
         let has_narrow_start = lines[4..].iter().any(|line| !rest(line).starts_with(' '));
         assert!(has_narrow_start, "{context}");

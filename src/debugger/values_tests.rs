@@ -188,6 +188,80 @@ fn every_sort_of_value_is_read() {
 }
 
 /// Whoever draws counts with the numbers, so none of them can point outside.
+/// `value` with what it tells of itself.
+fn marks(marks: serde_json::Value) -> Result<Marks, Broken> {
+    let mut values = values(json!("unsupported"));
+    values["functions"][0]["variables"][0]["marks"] = marks;
+    let message = json!({"values": {"of": {"stop": 1, "view": 1}, "values": values}});
+    let Message::Values(answer) = read(&message)? else {
+        panic!("not an answer");
+    };
+    Ok(answer.values.functions[0].variables[0].marks)
+}
+
+/// Characters without anything between them, and what an array is besides its elements.
+#[test]
+fn lines_and_marks_are_read() {
+    let line = |length: u64, first: u64, text: &str| {
+        shown(json!({"line": {"length": length, "first": first, "text": text}}))
+    };
+    let read = |length, first, text: &str| {
+        Ok(Shown::Line {
+            length,
+            first,
+            text: text.into(),
+        })
+    };
+    assert_eq!(line(8, 0, "abc·····"), read(8, 0, "abc·····"));
+    assert_eq!(line(1000, 940, "0101"), read(1000, 940, "0101"));
+    assert_eq!(line(0, 0, ""), read(0, 0, ""));
+    // Each character keeps its place, and none reaches the terminal that it obeys.
+    assert_eq!(line(6, 1, "\u{1b}\tあ\u{202e}"), read(6, 1, "····"));
+    assert_eq!(line(3, 2, "ab"), Err(Broken));
+    assert_eq!(line(3, 4, ""), Err(Broken));
+    assert_eq!(line(u64::MAX, u64::MAX, "a"), Err(Broken));
+    assert!(shown(json!({"line": {"length": 1, "first": 0}})).is_err());
+
+    // Those that are not there do not count, and neither do all of them.
+    let none = Marks::default();
+    assert_eq!(marks(json!({})), Ok(none));
+    for (name, expected) in [
+        (
+            "heap",
+            Marks {
+                is_heap: true,
+                ..none
+            },
+        ),
+        (
+            "bits",
+            Marks {
+                is_bits: true,
+                ..none
+            },
+        ),
+        (
+            "stackedRows",
+            Marks {
+                has_stacked_rows: true,
+                ..none
+            },
+        ),
+        (
+            "stackedColumns",
+            Marks {
+                has_stacked_columns: true,
+                ..none
+            },
+        ),
+    ] {
+        assert_eq!(marks(json!({ name: true })), Ok(expected), "{name}");
+    }
+    for wrong in [json!({"other": true}), json!({"heap": 1}), json!(null)] {
+        assert_eq!(marks(wrong), Err(Broken));
+    }
+}
+
 #[test]
 fn numbers_that_do_not_fit_together_are_refused() {
     let row = |length: u64, first: u64, cells: usize| {
@@ -632,15 +706,16 @@ fn the_view_is_sent_once_and_then_when_it_changes() {
             order: vec![VariableKey::of("main|0|\"g\""), VariableKey::of("b")],
             folded: [VariableKey::of("b")].into(),
             folded_functions: [FunctionKey::of("f")].into(),
-            parts: [(
-                VariableKey::of("a"),
-                ArrayPart {
-                    row: 2,
-                    rows: 30,
-                    column: 5,
-                },
-            )]
-            .into(),
+            parts: [("a", Some(5)), ("bits", None)]
+                .map(|(name, column)| {
+                    let part = ArrayPart {
+                        row: 2,
+                        rows: 30,
+                        column,
+                    };
+                    (VariableKey::of(name), part)
+                })
+                .into(),
             size: ViewSize::of_area(90),
         },
         now,
@@ -650,7 +725,8 @@ fn the_view_is_sent_once_and_then_when_it_changes() {
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&line).unwrap(),
         json!({"view": 1, "visible": true, "order": ["main|0|\"g\"", "b"], "folded": ["f", "b"],
-               "parts": {"a": [2, 30, 5]}, "rows": 5, "columns": 31, "board": 90, "text": 90})
+               "parts": {"a": [2, 30, 5], "bits": [2, 30, null]},
+               "rows": 5, "columns": 31, "board": 90, "text": 90})
     );
 
     // A new run gets it as well, and whoever waits for the one before ends.
@@ -683,4 +759,8 @@ fn an_area_of_any_width_asks_for_no_more_than_it_can_show() {
     let starts = [0, 7, 10, 11, u64::MAX].map(|first| start_of(first, 20, 10));
     assert_eq!(starts, [0, 7, 10, 10, 10]);
     assert_eq!(start_of(3, 5, 10), 0);
+    // Where nobody moved it: at the bit 0 of a bitset, and at the first element of the others.
+    let first = |column, is_bits| start_of(first_column(column, is_bits), 20, 10);
+    assert_eq!([first(None, false), first(None, true)], [0, 10]);
+    assert_eq!([first(Some(3), false), first(Some(3), true)], [3, 3]);
 }

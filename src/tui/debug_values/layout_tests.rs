@@ -1,5 +1,8 @@
 use super::super::asked::{Asked, Wanted};
-use super::super::program::{Program, Whole, key, number, row, table, texts};
+use super::super::page::Column;
+use super::super::program::{
+    BITS, HEAP, Program, STACKED_COLUMNS, Whole, bitset, key, marked, number, row, table, texts,
+};
 use super::super::steady::Steady;
 use super::*;
 use crate::debugger::{FunctionKey, ViewSize};
@@ -319,6 +322,222 @@ fn a_row_is_as_wide_as_its_values_and_tells_where_it_goes_on() {
     assert_eq!(told(screen(vec![7, 8], 32)), "  a = {7, 8}");
 }
 
+/// The other containers of the specification.
+#[test]
+fn containers_look_as_agreed() {
+    let grid = || table([vec![9, 5], vec![7]]);
+    let program = Program::main([
+        ("a", row([1, 2, 3])),
+        ("st", marked(STACKED_COLUMNS, row([5, 4, 3]))),
+        ("pq", marked(HEAP, row([9, 5, 8, 1]))),
+        ("s", Whole::Line("abc·····".into())),
+        ("b", bitset("00101101")),
+        ("no_heap", marked(HEAP, row::<u32>([]))),
+        ("no_heaps", marked(HEAP, table::<u32>([]))),
+        ("no_bits", bitset("")),
+        ("no_word", Whole::Line(String::new())),
+        ("sets", marked(BITS, board(["0001", "1000"]))),
+        ("h", marked(HEAP, grid())),
+        ("p", Whole::One(Kind::Pair, "(1, heap {9, 5})".into())),
+    ]);
+    let screen = Screen::new(program, 40);
+    screen.assert(
+        "
+main
+  p = (1, heap {9, 5})
+
+  a = {1, 2, 3}
+  st = {5, 4, 3}
+  pq = heap {9, 5, 8, 1}
+  s = abc·····
+  b = 00101101
+  no_heap = heap {}
+  no_heaps = heap {}
+  no_bits = {}
+  no_word = {}
+
+  sets
+  0 │ 0001
+  1 │ 1000
+
+  h heap
+  0 │ 9  5
+  1 │ 7
+",
+    );
+    // What cannot be drawn is not the same as a dot of the program, and `heap` is no value.
+    let page = screen.page();
+    let line = |start: &str| {
+        let line = page
+            .lines
+            .iter()
+            .find(|line| line.to_string().starts_with(start));
+        plain(line.unwrap())
+    };
+    assert_eq!(line("  s = "), "  s = abc");
+    assert_eq!(line("  pq = "), "  pq = {9, 5, 8, 1}");
+    assert_eq!(line("  h "), "  h");
+
+    // Folded, they are like all others.
+    let mut folded = screen;
+    for name in ["st", "pq", "s", "b", "no_heap", "sets", "h"] {
+        folded = folded.fold(name);
+    }
+    folded.assert(
+        "
+main
+  p = (1, heap {9, 5})
+
+  a = {1, 2, 3}
+▶ st  3
+▶ pq  4
+▶ s  8
+▶ b  8
+▶ no_heap  0
+  no_heaps = heap {}
+  no_bits = {}
+  no_word = {}
+
+▶ sets  2 × 4
+
+▶ h  2 × …
+",
+    );
+}
+
+/// The bit 0 is the last one, and it is there as long as nobody moves the bitset.
+#[test]
+fn a_bitset_begins_at_its_right_end() {
+    let digits: String = (0..1000)
+        .map(|at| if at % 7 == 0 { '1' } else { '0' })
+        .collect();
+    let rows = (0..3).map(|at| digits[at..at + 100].to_owned()).collect();
+    let program = Program::main([
+        ("bb", bitset(digits.clone())),
+        ("s", Whole::Line("0123456789".repeat(9))),
+        ("v", marked(BITS, Whole::Board(rows))),
+    ]);
+    let screen = |width| Screen::new(program.clone(), width);
+    let expected = "
+main
+  bb = …000100000010000001000000100000
+  s = 0123456789012345678901234567890…
+
+  v
+  0 │ …0100000010000001000000100000010
+  1 │ …1000000100000010000001000000100
+  2 │ …0000001000000100000010000001000
+";
+    screen(40).assert(expected);
+    // Every width ends with it, however narrow it is.
+    for width in 12..90 {
+        let page = screen(width).page();
+        for (name, total) in [("bb", 1000), ("v", 100)] {
+            let columns = &entry(&page, name).columns;
+            assert_eq!(
+                (columns.shown.end, columns.total),
+                (total, total),
+                "{width}"
+            );
+        }
+        assert_eq!(entry(&page, "s").columns.shown.start, 0);
+        assert!(
+            page.lines[1]
+                .to_string()
+                .trim_end()
+                .ends_with(&digits[999..])
+        );
+    }
+    // From a place that the user chose, like every other array.
+    let moved = screen(40).at("bb", 0, 0).at("s", 0, 11).at("v", 1, 3);
+    moved.assert(
+        "
+main
+  bb = 100000010000001000000100000010…
+  s = …123456789012345678901234567890…
+
+  v
+  0 │ …000010000001000000100000010000…
+  1 │ …000100000010000001000000100000…
+  2 │ …001000000100000010000001000000…
+",
+    );
+}
+
+/// The numbers of the bits are over the first ones that are visible, so that the last ones stay, and
+/// beside the name of a table where every range is.
+#[test]
+fn a_bitset_tells_the_numbers_of_its_bits() {
+    let digits = "0110".repeat(250);
+    let program = Program::main([
+        ("bb", bitset(digits.clone())),
+        ("s", Whole::Line("x".repeat(200))),
+        (
+            "v",
+            marked(BITS, Whole::Board(vec![digits[..100].to_owned(); 9])),
+        ),
+        ("short", bitset("0101")),
+    ]);
+    let told = |screen: &Screen, name: &str, is_active: bool| {
+        let values = screen.values();
+        let key = key("main", name);
+        let block = BlockKey::Variable(key.clone());
+        let page = page(Input {
+            values: &values,
+            state: &screen.state,
+            room: screen.room,
+            is_late: false,
+            steady: &STEADY,
+            active: is_active.then_some(Active {
+                block: &block,
+                is_held: true,
+            }),
+            told: (!is_active).then_some(&key),
+        });
+        let head = entry(&page, name).head.unwrap();
+        text(&page).get(head).cloned().unwrap_or_default()
+    };
+    let screen = Screen::new(program.clone(), 40);
+    // Without it there would be 30 digits, and those that are left are the last 13 of them.
+    assert_eq!(screen.lines()[1].len(), "  bb = …".len() + 30);
+    for (is_active, mark) in [(false, " "), (true, "▼")] {
+        let line = format!("{mark} bb = bits 29–0 / 1000 …0011001100110");
+        assert_eq!(told(&screen, "bb", is_active), line);
+    }
+    assert!(told(&screen, "s", false).ends_with("x…  0–30 / 200"));
+    assert_eq!(told(&screen, "short", false), "  short = 0101");
+    let mut chosen = Screen::new(program.clone(), 40).choose("v");
+    let head = |screen: &Screen| screen.lines()[4].clone();
+    assert_eq!(head(&chosen), "  v     rows 0–4 / 9   bits 30–0 / 100");
+    chosen = chosen.at("v", 0, 10);
+    assert_eq!(head(&chosen), "  v    rows 0–4 / 9   bits 89–60 / 100");
+    // At the left end those are over which nobody looks for, and both sides tell that there are more.
+    let left = Screen::new(program.clone(), 40).at("bb", 0, 0);
+    let line = told(&left, "bb", false);
+    assert_eq!(line, "  bb = bits 999–970 / 1000 …110011001…");
+    // Nothing that is visible is another bit than before.
+    for width in 0..80 {
+        for column in [None, Some(0), Some(500), Some(960), Some(999)] {
+            let mut screen = Screen::new(program.clone(), width);
+            if let Some(column) = column {
+                screen = screen.at("bb", 0, column);
+            }
+            let plain = screen.lines().get(1).cloned().unwrap_or_default();
+            let told = told(&screen, "bb", false);
+            assert!(told.width() <= width, "{told}");
+            let digits = |line: &str| {
+                let is_digit = |it: &char| matches!(it, '0' | '1');
+                let end = line.trim_end_matches('…').chars().rev();
+                end.take_while(is_digit).collect::<String>()
+            };
+            let (all, left) = (digits(&plain), digits(&told));
+            assert!(all.starts_with(&left), "{plain}\n{told}");
+            assert_eq!(all.is_empty(), left.is_empty(), "{plain}\n{told}");
+            assert_eq!(plain.ends_with('…'), told.ends_with('…'));
+        }
+    }
+}
+
 /// Nobody gets more rows than the others, also not the one that is selected.
 #[test]
 fn rows_are_limited_and_the_edge_tells_where_others_are() {
@@ -546,10 +765,30 @@ fn no_room_is_too_small() {
         ("x", Whole::Unreadable),
     ])
     .called("solve", [("late", Whole::Late(row([1]).into()))]);
+    assert_every_room_is_enough(&program, ["a", "g", "b"]);
+}
+
+/// The same for what has another beginning, or something else beside its name.
+#[test]
+fn no_room_is_too_small_for_the_other_containers() {
+    let wide = 1_000_000_000_000_000_000_u64;
+    let program = Program::main([
+        ("s", bitset("0110100110010110")),
+        ("t", Whole::Line("x·yz".repeat(5))),
+        ("a", marked(HEAP, row([wide, 3, wide, 1]))),
+        ("v", marked(BITS, board(["0110100110010110"; 30]))),
+        ("h", marked(HEAP, table((0..9).map(|row| vec![wide; row])))),
+    ]);
+    assert_every_room_is_enough(&program, ["s", "t", "a"]);
+    assert_every_room_is_enough(&program, ["v", "h", "a"]);
+}
+
+#[track_caller]
+fn assert_every_room_is_enough(program: &Program, names: [&str; 3]) {
     for width in 0..70 {
         for height in [0, 1, 7, 30] {
             for place in [0, 1, 4, 8, 15, 29, 1000] {
-                for name in ["a", "g", "b"] {
+                for name in names {
                     // Folded, and with each kind of height.
                     for rows in [
                         None,

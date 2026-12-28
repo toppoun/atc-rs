@@ -253,7 +253,7 @@ fn a_view_that_nobody_reads_holds_up_nothing() {
             let part = ArrayPart {
                 row: round,
                 rows: 5,
-                column: index,
+                column: Some(index),
             };
             (VariableKey::of(&format!("variable {index}")), part)
         });

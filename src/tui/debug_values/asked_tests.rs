@@ -1,5 +1,5 @@
 use super::super::page::{ArrayState, Column};
-use super::super::program::{Program, Whole, key, row, table};
+use super::super::program::{BITS, HEAP, Program, Whole, bitset, key, marked, row, table};
 use super::*;
 
 /// Nothing moves.
@@ -140,6 +140,64 @@ fn a_length_that_changes_asks_for_nothing() {
     }
 }
 
+/// atc knows no type before the first answer, and that already has what is on the screen: a bitset
+/// from its right end. What nobody moved is no question for one array only.
+#[test]
+fn the_first_answer_has_the_end_at_which_an_array_begins() {
+    let digits = |count: usize| "01101".repeat(count / 5);
+    let of = |length: usize| {
+        Program::main([
+            ("a", row(0..length as u64)),
+            ("b", bitset(digits(length))),
+            ("c", Whole::Line("x·y".repeat(length))),
+            ("d", marked(BITS, Whole::Board(vec![digits(length); 9]))),
+            ("e", marked(HEAP, grid(4, 7))),
+        ])
+    };
+    for width in [1, 20, 48, 300] {
+        let room = Room { width, height: 40 };
+        let state = State::default();
+        let asked = Asked::new(wanted(None, &state, room), None);
+        assert!(asked.view.parts.is_empty());
+        for length in [1000, 5, 300, 0, 40, 100_000] {
+            let values = of(length).read(&asked.view);
+            let covers = super::super::layout::covers(&values, &state, room, &STEADY);
+            assert!(covers, "{length} in {width}");
+            let now = wanted(Some(&values), &state, room);
+            let next = Asked::new(now, None);
+            assert!(next.view.parts.values().all(|part| part.column.is_none()));
+            let values = of(length).read(&next.view);
+            assert!(next.is_enough(wanted(Some(&values), &state, room)));
+        }
+    }
+
+    // A place in it, also at the left end, is one like that of any other array.
+    let room = Room {
+        width: 48,
+        height: 30,
+    };
+    for column in [Column::From(0), Column::From(77), Column::From(990)] {
+        let mut state = State::default();
+        for name in ["b", "d"] {
+            let array = ArrayState {
+                column,
+                ..ArrayState::default()
+            };
+            state.set_array(&key("main", name), array);
+        }
+        let asked = Asked::new(wanted(None, &state, room), None);
+        let values = of(1000).read(&asked.view);
+        assert!(super::super::layout::covers(&values, &state, room, &STEADY));
+        let parts = &asked.view.parts;
+        assert!(
+            ["b", "d"]
+                .iter()
+                .all(|name| parts[&key("main", name)].column.is_some())
+        );
+        assert!(asked.is_enough(wanted(Some(&values), &state, room)));
+    }
+}
+
 /// Everything on the screen is asked for, however much that is, and what is selected comes first.
 #[test]
 fn the_screen_comes_before_what_is_near_it() {
@@ -177,7 +235,7 @@ fn the_screen_comes_before_what_is_near_it() {
     state.set_array(&key("solve", "a"), array);
     let asked = Asked::new(wanted(Some(&values), &state, room), None);
     let part = asked.view.parts[&key("solve", "a")];
-    assert_eq!((part.row, part.rows, part.column), (40, 5, 3));
+    assert_eq!((part.row, part.rows, part.column), (40, 5, Some(3)));
     let folded = ArrayState {
         is_folded: true,
         ..array
