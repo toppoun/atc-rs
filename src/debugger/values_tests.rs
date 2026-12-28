@@ -187,7 +187,6 @@ fn every_sort_of_value_is_read() {
     assert_eq!(answer.values.functions[0].folded, Some(7));
 }
 
-/// Whoever draws counts with the numbers, so none of them can point outside.
 /// `value` with what it tells of itself.
 fn marks(marks: serde_json::Value) -> Result<Marks, Broken> {
     let mut values = values(json!("unsupported"));
@@ -262,6 +261,7 @@ fn lines_and_marks_are_read() {
     }
 }
 
+/// Whoever draws counts with the numbers, so none of them can point outside.
 #[test]
 fn numbers_that_do_not_fit_together_are_refused() {
     let row = |length: u64, first: u64, cells: usize| {

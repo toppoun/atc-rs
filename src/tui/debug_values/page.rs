@@ -357,6 +357,39 @@ impl State {
         fitted.into_iter().map(|(key, _)| key).collect()
     }
 
+    /// Whether the user went to another place in an array than the one where it begins.
+    pub(super) fn is_moved(&self, key: &VariableKey) -> bool {
+        let array = self.array(key);
+        array.row > 0 || array.column != Column::Unmoved || self.top_array() == Some(key)
+    }
+
+    /// The array with the top of the screen among its rows, or right behind them.
+    pub(super) fn top_array(&self) -> Option<&VariableKey> {
+        match self.anchor.as_ref()? {
+            Anchor {
+                block: BlockKey::Variable(key),
+                at: At::Row(_) | At::LastRow(_) | At::End(_),
+                ..
+            } => Some(key),
+            _ => None,
+        }
+    }
+
+    /// Takes an array that has no rows in `values` back to where it begins, in both directions. If
+    /// the top of the screen was in it, its name comes there, and otherwise the page stays where it
+    /// is. Its height stays.
+    pub(super) fn begin_anew(&mut self, values: &Values, room: Room, key: &VariableKey) {
+        let mut array = self.array(key);
+        array.row = 0;
+        array.set_column(Column::Unmoved, false);
+        self.set_array(key, array);
+        if self.top_array() == Some(key) {
+            let plan = Plan::new(values, self, room);
+            let name = plan.find_array(key).map(|block| block.start);
+            self.scroll_to(&plan, name.unwrap_or_else(|| self.scroll(&plan)));
+        }
+    }
+
     /// The first line of the page that is on the screen.
     pub(super) fn scroll(&self, plan: &Plan<'_>) -> usize {
         self.anchor

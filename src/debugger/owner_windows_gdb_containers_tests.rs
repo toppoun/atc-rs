@@ -458,6 +458,53 @@ fn gdb_values_of_uneven_arrays_are_found_everywhere() {
     }
 }
 
+const FAR: &str = r#"#include <bits/stdc++.h>
+using namespace std;
+int main() {
+    static queue<array<int, 2>> q[100005]; vector<int> v = {1, 2}; int n = 0;
+    for (int i = 0; i < 100005; ++i) for (int j = 0; j < i % 3; ++j) q[i].push({i, j});
+    ++n;  // FAR
+    ++n;
+    return n + v[0] + q[1].size() == 0;
+}
+"#;
+
+/// The way to a row can be too long for one reading. It is so at every stop, and the first rows are
+/// there again as soon as they are asked for. Nothing else is missing meanwhile.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_that_are_too_far_away_leave_the_first_ones_readable() {
+    let _quiet = quiet();
+    let bare = Bare::of(FAR);
+    let mut watching = Watching::at(&bare, "", line_in(FAR, "FAR"));
+    let key = named(&watching.values(), 0, "q").key.clone();
+    let assert_there = |values: &Values, start: &str, n: &str| {
+        let q = shown(values, 0, "q");
+        assert!(q.starts_with(start), "{q}");
+        assert_eq!(
+            (shown(values, 0, "v"), shown(values, 0, "n")),
+            ("{1, 2}".into(), n.into())
+        );
+    };
+    let beginning = "[100005@0,0 1.0|2:1 0";
+    assert_there(&watching.values(), beginning, "0");
+    let far = ArrayPart {
+        row: 90_000,
+        ..part(0, 0)
+    };
+    for _ in 0..3 {
+        let values = watching.show(|view| view.parts = [(key.clone(), far)].into());
+        assert_there(&values, "over the limit", "0");
+        let values = watching.show(|view| view.parts.clear());
+        assert_there(&values, beginning, "0");
+    }
+    watching.show(|view| view.parts = [(key.clone(), far)].into());
+    assert!(watching.step("next"));
+    assert_there(&watching.values(), "over the limit", "1");
+    let values = watching.show(|view| view.parts.clear());
+    assert_there(&values, beginning, "1");
+}
+
 /// Every line changes one container, and in the same line a `vector` that has what should be there.
 /// The deques go on from one piece of their memory to the next one in both directions.
 const TURNS: &str = r#"#include <bits/stdc++.h>

@@ -254,6 +254,9 @@ enum Target {
     Page,
     Rows(Held),
     Columns(Held),
+    /// One that did not fit goes back to where it begins. Nothing else moves before the wheel stands
+    /// still.
+    Beginning(Held),
     /// Nothing that can be moved to the side.
     Nothing,
     /// It is not for the variables.
@@ -263,7 +266,7 @@ enum Target {
 impl Target {
     fn array(&self) -> Option<&Held> {
         match self {
-            Self::Rows(array) | Self::Columns(array) => Some(array),
+            Self::Rows(array) | Self::Columns(array) | Self::Beginning(array) => Some(array),
             Self::Page | Self::Nothing | Self::Elsewhere => None,
         }
     }
@@ -292,8 +295,12 @@ impl Turn {
         self.is_sideways == is_sideways && (self.is_there(at, now) || self.is_turning(now))
     }
 
-    /// The mouse is where it was, or slipped only a little since the last report.
+    /// The mouse is where it was, or slipped only a little since the last report. An array that went
+    /// to its beginning is there: the next turn is for something else, also at the same place.
     fn is_there(&self, at: (u16, u16), now: Instant) -> bool {
+        if matches!(self.target, Target::Beginning(_)) {
+            return false;
+        }
         let is_near =
             self.start.0.abs_diff(at.0) <= SLIP.0 && self.start.1.abs_diff(at.1) <= SLIP.1;
         self.start == at || is_near && now.saturating_duration_since(self.last) < SLIP_PAUSE
@@ -691,8 +698,38 @@ impl DebugValues {
         Some((line, plan.max_scroll().max(line)))
     }
 
+    /// Whether an open array was not read because of the limits, at another place than the one where
+    /// it begins. That place can be the reason, and without rows nothing leads away from there.
+    fn is_lost(&self, key: &VariableKey) -> bool {
+        let is_late = |values: Arc<Values>| {
+            (values.find(key)).is_some_and(|array| array.value == Shown::LimitExceeded)
+        };
+        let state = &self.wanted.state;
+        self.shown_values().is_some_and(is_late)
+            && !state.array(key).is_folded
+            && (state.is_moved(key) || self.asked.as_ref().is_some_and(|it| it.is_moved(key)))
+    }
+
     // -----------------------------------------------------------------------------------------
     // How it gets there.
+
+    /// Takes an array that is lost back to where it begins, and asks for it there. Returns whether it
+    /// was lost: one that does not fit at its beginning either is not asked for again.
+    pub(super) fn begin_anew(&mut self, key: &VariableKey) -> bool {
+        let Some(values) = self.shown_values().filter(|_| self.is_lost(key)) else {
+            return false;
+        };
+        self.wanted.state.begin_anew(&values, self.room, key);
+        for asked in [&mut self.asked, &mut self.asked_before]
+            .into_iter()
+            .flatten()
+        {
+            asked.forget(key);
+        }
+        self.steady.forget(key);
+        self.moving.retain(|moving| moving != key);
+        self.changed()
+    }
 
     /// `column` is where the user wants an array to be.
     pub(super) fn move_columns(&mut self, key: &VariableKey, column: Column) {
@@ -807,6 +844,8 @@ impl DebugValues {
             return;
         };
         if let BlockKey::Variable(key) = block {
+            // One that did not fit is at its beginning when it is opened again.
+            self.begin_anew(key);
             self.steady.forget(key);
         }
         self.wanted.state.toggle(&values, self.room, block);
@@ -1226,7 +1265,11 @@ impl DebugValues {
             Some(target) => target,
             None => {
                 self.mouse.is_quiet = false;
-                self.target(is_sideways, at.cell, self.drawn.as_ref())
+                let lost = self
+                    .lost_at(at.cell)
+                    .filter(|_| !is_forward && !is_sideways);
+                lost.map(Target::Beginning)
+                    .unwrap_or_else(|| self.target(is_sideways, at.cell, self.drawn.as_ref()))
             }
         };
         let is_ours = target != Target::Elsewhere;
@@ -1240,7 +1283,13 @@ impl DebugValues {
         };
         match &target {
             Target::Page => {
-                if let Some((line, last)) = self.wanted_scroll() {
+                // The page moved through the rows of an array until they were too far away.
+                let top = self.wanted.state.top_array().filter(|_| !is_forward);
+                if let Some(key) = top.cloned()
+                    && self.begin_anew(&key)
+                {
+                    self.mouse.is_quiet = true;
+                } else if let Some((line, last)) = self.wanted_scroll() {
                     let to = step(line as u64, WHEEL, last as u64) as usize;
                     self.move_page(to, mover);
                     self.mouse.is_quiet = true;
@@ -1253,6 +1302,13 @@ impl DebugValues {
                     let by = WHEEL.min(rows.count());
                     let to = step(rows.shown.start, by, rows.total - rows.count());
                     self.move_rows(&array.key, to, place, mover);
+                } else if !is_forward {
+                    self.begin_anew(&array.key);
+                }
+            }
+            Target::Beginning(array) => {
+                if !is_forward {
+                    self.begin_anew(&array.key);
                 }
             }
             Target::Columns(array) => self.step_columns(&array.key, is_forward, WHEEL),
@@ -1303,6 +1359,15 @@ impl DebugValues {
     fn is_open_now(&self, array: &Held) -> bool {
         (self.picture.as_ref()).is_none_or(|picture| array.is_in(&picture.answer))
             && !self.wanted.state.array(&array.key).is_folded
+    }
+
+    /// The array at `at` that did not fit where it is, for a wheel that turns up.
+    fn lost_at(&self, at: (u16, u16)) -> Option<Held> {
+        let (entry, _) = self.drawn.as_ref()?.zone(at)?;
+        match &entry.block {
+            BlockKey::Variable(key) if self.is_lost(key) => self.held(key),
+            _ => None,
+        }
     }
 
     /// What a wheel that begins to turn at `at` is for.

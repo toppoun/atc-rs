@@ -6,7 +6,8 @@
 //! array is known beforehand ([`start_of`]), so an array that changes its length asks for nothing.
 //!
 //! What cannot be read or did not fit counts as answered. Otherwise the same would be asked for again
-//! and again.
+//! and again. Only the user can take an array that did not fit back to where it begins, which is
+//! asked for once then ([`Asked::forget`]).
 
 use std::ops::Range;
 
@@ -140,6 +141,17 @@ impl Asked {
         }
         (view.parts).retain(|_, part| *part != ArrayPart::default());
         Self { view, margin }
+    }
+
+    /// Whether an array was asked for from another place than the one where it begins.
+    pub(super) fn is_moved(&self, key: &VariableKey) -> bool {
+        (self.view.parts.get(key)).is_some_and(|part| part.row > 0 || part.column.is_some())
+    }
+
+    /// An array counts as not asked for, so that it is once it is visible.
+    pub(super) fn forget(&mut self, key: &VariableKey) {
+        self.view.order.retain(|asked| asked != key);
+        self.view.parts.remove(key);
     }
 
     /// Whether everything that is visible now was asked for, and enough of what is next to it. What

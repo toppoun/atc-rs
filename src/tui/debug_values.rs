@@ -955,6 +955,10 @@ impl DebugValues {
         let number = self.wanted.number;
         let half = |count: u64| (count / 2).max(1);
         if direction.is_vertical() {
+            if !direction.is_forward() && self.begin_anew(&key) {
+                self.wanted.state.selected = Some(key);
+                return self.changed();
+            }
             let Some((rows, place)) = self.wanted_rows(&key) else {
                 return false;
             };

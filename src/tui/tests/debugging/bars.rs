@@ -12,6 +12,7 @@ use ratatui::style::{Color, Modifier};
 use std::ops::Range;
 
 mod containers;
+mod limits;
 mod together;
 
 const LEFT: MouseButton = MouseButton::Left;

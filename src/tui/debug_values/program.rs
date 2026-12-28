@@ -26,6 +26,11 @@ pub(in crate::tui) enum Whole {
     #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
     // Nothing is debugged.
     Narrow(u16, Box<Whole>),
+    /// It is read only while it is asked for from this row and column on, or from before them, as if
+    /// the way to the others was too long.
+    #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+    // Nothing is debugged.
+    Far(u64, Box<Whole>),
 }
 
 /// Numbers that are the same in every run.
@@ -183,7 +188,7 @@ fn part(length: usize, first: u64, most: u16) -> std::ops::Range<usize> {
 fn marks_of(value: &Whole) -> Option<Marks> {
     match value {
         Whole::Marked(marks, _) => Some(*marks),
-        Whole::Late(value) | Whole::Narrow(_, value) => marks_of(value),
+        Whole::Late(value) | Whole::Narrow(_, value) | Whole::Far(_, value) => marks_of(value),
         _ => None,
     }
 }
@@ -206,7 +211,10 @@ fn folded(value: &Whole) -> Option<Shown> {
         Whole::Line(text) => Some(Shown::Folded(vec![Some(text.chars().count() as u64)])),
         Whole::Table(_, rows) => Some(lengths(rows, |(_, row)| row.len())),
         Whole::Board(rows) => Some(lengths(rows, |row| row.chars().count())),
-        Whole::Late(value) | Whole::Narrow(_, value) | Whole::Marked(_, value) => folded(value),
+        Whole::Late(value)
+        | Whole::Narrow(_, value)
+        | Whole::Far(_, value)
+        | Whole::Marked(_, value) => folded(value),
         Whole::One(..) | Whole::Unsupported | Whole::Unreadable => None,
     }
 }
@@ -266,7 +274,10 @@ fn read(value: &Whole, view: &ValuesView, asked: ArrayPart, is_first: bool) -> S
         Whole::Unreadable => Shown::Unreadable,
         Whole::Late(value) if is_first => read(value, view, asked, true),
         Whole::Narrow(most, value) if size.columns() <= *most => read(value, view, asked, is_first),
-        Whole::Late(_) | Whole::Narrow(..) => Shown::LimitExceeded,
+        Whole::Far(last, value) if asked.row.max(column) <= *last => {
+            read(value, view, asked, is_first)
+        }
+        Whole::Late(_) | Whole::Narrow(..) | Whole::Far(..) => Shown::LimitExceeded,
     }
 }
 
