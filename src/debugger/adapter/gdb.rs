@@ -39,9 +39,11 @@ use crate::runner::{self, ExecutionOutcome};
 /// The hook itself; [`launch_hook`] wraps it.
 const BODY: &str = include_str!("gdb_launch.py");
 
-/// What reads the variables for the screen of atc. The hook starts it as its last step, from text:
-/// joined to the hook, a mistake in it would keep the hook from being installed.
+/// What reads the variables for the screen of atc: the part of GDB, and the part that is the same for
+/// every debugger, which it needs. The hook starts them as its last step, from text: joined to the
+/// hook, a mistake in them would keep the hook from being installed.
 const VALUES: &str = include_str!("gdb_values.py");
+const VALUES_CORE: &str = include_str!("values_core.py");
 
 /// The exit code of GDB when its launch hook could not be installed, or could not keep a program
 /// that may not run from running past the start of `main` (`gdb_launch.py`).
@@ -414,11 +416,11 @@ pub(in crate::debugger) fn launch_hook() -> String {
 }
 
 fn wrap(body: &str) -> String {
-    wrap_with(body, VALUES)
+    wrap_with(body, VALUES_CORE, VALUES)
 }
 
-/// `body` finds `values` as the hexadecimal text VALUES.
-fn wrap_with(body: &str, values: &str) -> String {
+/// `body` finds `core` and `values` as the hexadecimal texts VALUES_CORE and VALUES.
+fn wrap_with(body: &str, core: &str, values: &str) -> String {
     let hexadecimal = |text: &str| {
         let mut hexadecimal = String::with_capacity(2 * text.len());
         for byte in text.bytes() {
@@ -426,7 +428,7 @@ fn wrap_with(body: &str, values: &str) -> String {
         }
         hexadecimal
     };
-    let (body, values) = (hexadecimal(body), hexadecimal(values));
+    let [body, core, values] = [body, core, values].map(hexadecimal);
     format!(
         "# The launch hook of GDB for an atc debug session (src/debugger/adapter/gdb.rs).\n\
          # If it cannot be installed, GDB ends here: it would run the program without it.\n\
@@ -434,7 +436,7 @@ fn wrap_with(body: &str, values: &str) -> String {
          try:\n    \
              exec(compile(bytes.fromhex(\"{body}\").decode(\"utf-8\"), \
              \"atc-launch-hook\", \"exec\"), {{\"__name__\": \"atc_launch_hook\", \
-             \"VALUES\": \"{values}\"}})\n\
+             \"VALUES_CORE\": \"{core}\", \"VALUES\": \"{values}\"}})\n\
          except BaseException:\n    \
              os._exit({HOOK_FAILED})\n"
     )
@@ -530,9 +532,9 @@ pub(in crate::debugger) mod tests {
         wrap(body)
     }
 
-    /// The hook of the product with another text for the variables.
-    pub(in crate::debugger) fn launch_hook_with_values(values: &str) -> String {
-        wrap_with(BODY, values)
+    /// The hook of the product with other texts for the variables.
+    pub(in crate::debugger) fn launch_hook_with_values(core: &str, values: &str) -> String {
+        wrap_with(BODY, core, values)
     }
 
     /// The body of the product, for tests that change a part of it.
@@ -712,13 +714,13 @@ pub(in crate::debugger) mod tests {
         assert_eq!(String::from_utf8(bytes).unwrap(), BODY);
     }
 
-    /// The part that reads the variables comes as text of its own, which the hook compiles in a `try`
-    /// of its own: joined to the hook, a mistake in it would keep the hook from being installed. What
-    /// both sides count with is the same.
+    /// The two parts that read the variables come as texts of their own, which the hook compiles in a
+    /// `try` of its own: joined to the hook, a mistake in them would keep the hook from being
+    /// installed. What both sides count with is the same.
     #[test]
     fn the_text_for_the_variables_is_apart_from_the_hook() {
-        let text = |hook: &str| {
-            let hexadecimal = hook.split("\"VALUES\": \"").nth(1).unwrap();
+        let text = |hook: &str, name: &str| {
+            let hexadecimal = hook.split(&format!("\"{name}\": \"")).nth(1).unwrap();
             let hexadecimal = hexadecimal.split('"').next().unwrap();
             let bytes = (0..hexadecimal.len())
                 .step_by(2)
@@ -726,15 +728,21 @@ pub(in crate::debugger) mod tests {
                 .collect::<Vec<_>>();
             String::from_utf8(bytes).unwrap()
         };
-        assert_eq!(text(&launch_hook()), VALUES);
-        assert_eq!(text(&launch_hook_with_values("other あ")), "other あ");
-        assert!(
-            !VALUES.contains('\r'),
-            "gdb_values.py was checked out with CR LF; see .gitattributes"
-        );
+        assert_eq!(text(&launch_hook(), "VALUES"), VALUES);
+        assert_eq!(text(&launch_hook(), "VALUES_CORE"), VALUES_CORE);
+        let other = launch_hook_with_values("other い", "other あ");
+        assert_eq!(text(&other, "VALUES"), "other あ");
+        assert_eq!(text(&other, "VALUES_CORE"), "other い");
+        for (name, embedded) in [("gdb_values.py", VALUES), ("values_core.py", VALUES_CORE)] {
+            assert!(
+                !embedded.contains('\r'),
+                "{name} was checked out with CR LF; see .gitattributes"
+            );
+        }
         assert_eq!(crate::debugger::values::MAX_LINE, 1024 * 1024);
-        assert!(VALUES.contains("\nMAX_LINE = 1024 * 1024\n"));
+        assert!(VALUES_CORE.contains("\nMAX_LINE = 1024 * 1024\n"));
         assert!(BODY.contains("bytes.fromhex(VALUES)"));
+        assert!(BODY.contains("bytes.fromhex(VALUES_CORE)"));
     }
 
     /// The command after the hook ends GDB unless the hook left the mark of this request, which it

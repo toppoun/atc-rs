@@ -20,8 +20,9 @@ wraps it), and every adapter runs one generation of the program. It
    program can be stepped through lines with any text,
 6. gives what GDB writes more room, so that many breakpoints do not hang it. Where that cannot be
    done, GDB is used as it is, with a line in the debug console that says so,
-7. starts the part that reads the variables for the screen of atc (`gdb_values.py`). It comes last,
-   and nothing above depends on it: if it cannot start, there are only no variables.
+7. starts the part that reads the variables for the screen of atc (`gdb_values.py` with
+   `values_core.py`). It comes last, and nothing above depends on it: if it cannot start, there are
+   only no variables.
 
 A breakpoint of the user at the same place still stops, and so do breakpoints in constructors,
 which run before `main`. The answer is looked for only once `main` is reached, so a long stop
@@ -773,10 +774,15 @@ def give_room():
 
 def start_values(launch):
     """Starts `gdb_values.py`, which gets the variables of the program to atc. Its text comes as
-    VALUES from the wrapper (`wrap` in `gdb.rs`), and it runs in a space of its own: whatever is
-    wrong with it, the check above is installed and the program is debugged without it."""
+    VALUES from the wrapper (`wrap` in `gdb.rs`), and that of `values_core.py`, which it needs as
+    `core`, as VALUES_CORE. Both run in spaces of their own: whatever is wrong with them, the check
+    above is installed and the program is debugged without them."""
     try:
-        space = {"__name__": "atc_values"}
+        import types
+        core = types.ModuleType("atc_values_core")
+        exec(compile(bytes.fromhex(VALUES_CORE).decode("utf-8"), "atc-values-core", "exec"),
+             core.__dict__)
+        space = {"__name__": "atc_values", "core": core}
         exec(compile(bytes.fromhex(VALUES).decode("utf-8"), "atc-values", "exec"), space)
         space["start"](
             os.environ[PREFIX + "VIEW_PIPE"], os.environ[PREFIX + "VALUES_PIPE"],

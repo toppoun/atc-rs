@@ -27,7 +27,7 @@ use std::time::Instant;
 
 use super::types::ExecutionGeneration;
 
-/// The most bytes of one message, in both directions (`MAX_LINE` in `gdb_values.py`).
+/// The most bytes of one message, in both directions (`MAX_LINE` in `values_core.py`).
 pub(super) const MAX_LINE: usize = 1024 * 1024;
 
 /// What stands for a character of a board that could move the others: a control character, one that
@@ -76,7 +76,7 @@ pub(crate) struct ArrayPart {
 }
 
 impl ArrayPart {
-    /// The most rows of one array (`MAX_ROWS` in `gdb_values.py`).
+    /// The most rows of one array (`MAX_ROWS` in `values_core.py`).
     pub(crate) const MAX_ROWS: u16 = 1000;
 }
 
@@ -92,13 +92,13 @@ impl Default for ArrayPart {
 }
 
 /// From where on GDB reads `most` elements of `length` if they are asked for from `first` on: those
-/// at the end if there are not that many behind it (`part` in `gdb_values.py`).
+/// at the end if there are not that many behind it (`part` in `values_core.py`).
 pub(crate) fn start_of(first: u64, length: u64, most: u16) -> u64 {
     first.min(length.saturating_sub(most.into()))
 }
 
 /// What [`ArrayPart::column`] stands for, before [`start_of`] looks at the length (`part` in
-/// `gdb_values.py`). A bitset begins at its bit 0, which is the last one on the screen, and
+/// `values_core.py`). A bitset begins at its bit 0, which is the last one on the screen, and
 /// everything else at its first element.
 pub(crate) fn first_column(column: Option<u64>, is_bits: bool) -> u64 {
     column.unwrap_or(if is_bits { u64::MAX } else { 0 })
@@ -309,7 +309,7 @@ pub(crate) struct RowContent<Cells> {
 // ---------------------------------------------------------------------------------------------
 // The messages.
 
-/// Something that `gdb_values.py` never writes.
+/// Something that GDB never writes.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Broken;
 
@@ -344,7 +344,7 @@ pub(crate) struct Question {
     pub(crate) view: u64,
 }
 
-/// A line to GDB: `View` in `gdb_values.py`.
+/// A line to GDB: `View` in `values_core.py`.
 #[derive(Debug, Serialize)]
 struct ViewMessage<'a> {
     view: u64,

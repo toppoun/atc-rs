@@ -354,7 +354,7 @@ DBG2-2 のコミット `bfc0edc` の CI（[Run 50072409729](https://github.com/t
 ## 3. MVP 完了後の候補
 
 - Vim・Neovim の正式対応（nvim-dap の `dap.run` に atc-rs の起動仕様を渡す薄い Lua プラグイン。GDB DAP・lldb-dap・codelldb のアダプタ定義は nvim-dap の wiki にある [公式]）。
-- 独自可視化（[VISUALIZATION_EXTENSION.md](VISUALIZATION_EXTENSION.md)）。
+- 独自可視化（[VISUALIZATION_EXTENSION.md](VISUALIZATION_EXTENSION.md)）。変数の値を atc の画面に出す部分は、Windows だけ実装済み。型の読み方は、macOS の LLDB でも使えるように、GDB に触れない部分に分けてある（[DBG1_WINDOWS_SPEC.md](DBG1_WINDOWS_SPEC.md) 21 章）。LLDB の部分と、libc++ の読み方はまだない。
 - Python のデバッグ（debugpy）。
 
 ## 4. 未確認事項と次の判断に必要な情報

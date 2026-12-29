@@ -15,6 +15,10 @@ use std::sync::Arc;
 #[path = "owner_windows_gdb_containers_tests.rs"]
 mod containers;
 
+/// The parts that read the variables, as the hook of the product has them.
+const VALUES: &str = include_str!("adapter/gdb_values.py");
+const VALUES_CORE: &str = include_str!("adapter/values_core.py");
+
 /// How long atc lets the last values stand while it waits for the next ones. Everything here takes
 /// a part of that.
 const SOON: Duration = Duration::from_secs(10);
@@ -1581,10 +1585,10 @@ fn gdb_values_that_cannot_be_read_change_nothing_else() {
         "def start(*_):\n    raise KeyboardInterrupt",
         "import gdb\ndef start(*_):\n    gdb.events.nothing.connect(start)",
         // The pipes were never made.
-        include_str!("adapter/gdb_values.py"),
+        VALUES,
     ];
     for values in broken {
-        let hook = adapter::gdb_launch_hook_with_values(values);
+        let hook = adapter::gdb_launch_hook_with_values(VALUES_CORE, values);
         let mut stopped = Stopped::at_line(&bare, &hook, "plain\n", line_of("BREAK"), |_| {});
         stopped.dap.request("setBreakpoints", {
             json!({"source": {"path": bare.root.join("A.cpp")}, "breakpoints": []})
@@ -1602,6 +1606,7 @@ fn gdb_values_that_cannot_be_read_change_nothing_else() {
 
     // One that opens the pipes and then says something else ends the variables, and nothing more.
     let hook = adapter::gdb_launch_hook_with_values(
+        VALUES_CORE,
         "import os\ndef start(view, values, _):\n    global held\n    held = [os.open(view, os.O_RDONLY), \
          os.open(values, os.O_WRONLY)]\n    os.write(held[1], b'{\"stopped\": \"many\"}\\n')",
     );
@@ -1613,6 +1618,97 @@ fn gdb_values_that_cannot_be_read_change_nothing_else() {
     while watching.step("continue") {}
     let exited = watching.stopped.dap.event("exited");
     assert_eq!(exited["body"]["exitCode"], 0, "{exited}");
+}
+
+/// The same for the part that every debugger shares: the program starts, steps, goes on to its end,
+/// and is stopped as ever. What cannot be read is told apart from the other variables.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_with_a_broken_shared_part_change_nothing_else() {
+    fn assert_ends(bare: &Bare, mut stopped: Stopped) {
+        let none = json!({"source": {"path": bare.root.join("A.cpp")}, "breakpoints": []});
+        stopped.dap.request("setBreakpoints", none);
+        stopped.step("next");
+        let thread = json!({"threadId": stopped.thread});
+        stopped.dap.send("continue", thread);
+        let exited = stopped.dap.event("exited");
+        assert_eq!(exited["body"]["exitCode"], 0, "{exited}");
+        drop(stopped);
+        assert_eq!(bare.file("out.txt"), "out plain 6\n");
+        assert!(bare.record::<Failed>("failed").is_none());
+    }
+    fn assert_stops(mut stopped: Stopped) {
+        let end = json!({"terminateDebuggee": true});
+        stopped.dap.send("disconnect", end);
+        until("the end of GDB", SOON, || stopped.gdb.try_wait().unwrap());
+        assert!(stopped.program.wait(WAIT).unwrap(), "the program goes on");
+    }
+
+    let _quiet = quiet();
+    let bare = Bare::new();
+    let line = line_of("BREAK");
+
+    // It cannot be loaded: a mistake, an error, and what only a newer Python knows.
+    for (core, error) in [
+        ("def form_of(", "(atc-values-core, line 1)"),
+        ("lazy import json", "(atc-values-core, line 1)"),
+        ("raise SystemExit('no start')", "no start"),
+        ("import no_such_module", "No module named 'no_such_module'"),
+    ] {
+        let hook = adapter::gdb_launch_hook_with_values(core, VALUES);
+        let start = || Stopped::at_line(&bare, &hook, "plain\n", line, |_| {});
+        let mut stopped = start();
+        stopped.assert_told("atc: no variables are shown: ");
+        stopped.assert_told(error);
+        assert_ends(&bare, stopped);
+        assert_stops(start());
+    }
+
+    // It can be loaded, but lacks everything, or fails at every reading, or for one type.
+    let with = |place: &str, added: &str| {
+        assert_eq!(VALUES_CORE.matches(place).count(), 1, "{place}");
+        VALUES_CORE.replace(place, &format!("{place}{added}"))
+    };
+    let every_reading = with(
+        "def collect(layer, view, of):\n",
+        "    raise ValueError(\"no reading\")\n",
+    );
+    let one_type = with(
+        "def make_library_form(kind):\n",
+        "    if kind.name.startswith(\"std::vector<\"):\n        raise ValueError(\"no vector\")\n",
+    );
+    for (core, expected) in [
+        (String::new(), None),
+        (every_reading, Some(false)),
+        (one_type, Some(true)),
+    ] {
+        let hook = adapter::gdb_launch_hook_with_values(&core, VALUES);
+        let start = || Watching::with(&bare, &hook, "plain\n", line);
+        let assert_told = |watching: &Watching| match expected {
+            None => {
+                until("the end of the variables", SOON, || {
+                    (status(&watching.store) == Some(ValuesStatus::Unavailable)).then_some(())
+                });
+                assert_eq!(watching.snapshot().reading, Reading::Nothing);
+            }
+            Some(false) => assert_eq!(watching.answer(), Reading::Failed),
+            Some(true) => {
+                let values = watching.values();
+                assert_eq!(shown(&values, 0, "numbers"), "unreadable");
+                assert_eq!(shown(&values, 0, "command"), "\"plain\"");
+                assert_eq!(shown(&values, 0, "unique"), "unsupported");
+            }
+        };
+        let mut watching = start();
+        assert_told(&watching);
+        assert!(watching.step("next"));
+        assert_told(&watching);
+        assert_ends(&bare, watching.stopped);
+        drop(watching.pipes); // The next ones have the same names.
+        let watching = start();
+        assert_told(&watching);
+        assert_stops(watching.stopped);
+    }
 }
 
 /// The whole way in a session of the product: its owner makes the pipes and looks at who opened them,

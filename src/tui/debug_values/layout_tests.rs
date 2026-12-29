@@ -1032,7 +1032,7 @@ fn a_function_is_told_without_its_parameters() {
 }
 
 /// The names that GDB 17.2 has for functions with the arguments of many solutions. The hook cuts them
-/// off after 200 characters (`cut` in `gdb_values.py`), so that the parameters have no end.
+/// off after 200 characters (`cut` in `values_core.py`), so that the parameters have no end.
 #[test]
 fn a_function_with_long_parameters_is_told_by_its_name_alone() {
     const STRING: &str =

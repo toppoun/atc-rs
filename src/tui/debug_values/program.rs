@@ -1,4 +1,4 @@
-//! For tests: a program that stands, and what GDB reads of it for a view (`adapter/gdb_values.py`).
+//! For tests: a program that stands, and what GDB reads of it for a view (`adapter/values_core.py`).
 
 use crate::debugger::{
     ArrayPart, Function, FunctionKey, Kind, Marks, Row, RowContent, Rows, Shown, Values,

@@ -120,6 +120,8 @@ GitHub Actions の concurrency group は大文字・小文字を区別しませ�
    - `cargo check --locked --all-features`
    - `cargo clippy --locked --all-targets --all-features`（警告はエラーにしない）
    - `cargo test --locked --all-features --no-fail-fast`
+   - VS Code の拡張機能のテスト（`node --test`）
+   - macOS だけ: 変数の型の読み方のテスト（`python -B src/debugger/adapter/values_core_tests.py`）を、Python 3.9 で動かす。Apple の LLDB に入っている Python が 3.9 のため
    - リリースビルド。Windows は `x86_64-pc-windows-msvc`（静的 CRT）、macOS は `aarch64-apple-darwin`
    - 生成したバイナリのアーキテクチャの確認
 

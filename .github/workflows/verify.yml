@@ -185,6 +185,20 @@ jobs:
         working-directory: extensions/vscode
         run: node --test
 
+      # The part that reads the variables for every debugger (src/debugger/adapter/values_core.py)
+      # has to run in Python 3.9, which the LLDB of Apple has. As above, no result hides another.
+      - name: Install Python 3.9
+        if: ${{ !cancelled() }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.9"
+
+      - name: Test the reading of variables
+        if: ${{ !cancelled() }}
+        run: |
+          python -c 'import sys; print(sys.version); assert sys.version_info[:2] == (3, 9)'
+          python -B src/debugger/adapter/values_core_tests.py
+
       - name: Build
         run: cargo build --release --locked --target aarch64-apple-darwin
 
