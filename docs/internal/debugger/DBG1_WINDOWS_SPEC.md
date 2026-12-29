@@ -1209,12 +1209,19 @@ Windows のホスト（`platform/windows/host.rs`）を実装しました。実�
 
 ### 16.8 製品のバイナリによる実機の検証
 
-`owner_windows_gdb_tests.rs` の `gdb_` で始まるテストは、MSYS2 の g++・GDB と、ソースより新しい `target\debug\atc.exe` を使います（古ければ失敗して作り直しを求める）。所有者はテストのプロセスの中で `start_with` から動き、ホストは製品の `atc.exe debugger adapter-host`（`LOCALAPPDATA` をテストの状態ディレクトリに向ける）、拡張機能の役はテストが DAP と通知で演じます（通知の順番は 2.2 と今の拡張機能の `track` に合わせ、異常終了の後に `disconnecting` を送らない WE の修正後の形）。`#[ignore]` なので CI では動きません。
+`owner_windows_gdb_tests.rs` の `gdb_` で始まるテストは、MSYS2 の g++・GDB と、今のソースから作った `atc.exe` を使います（場所と新しさは下の手順の後）。所有者はテストのプロセスの中で `start_with` から動き、ホストは製品の `atc.exe debugger adapter-host`（`LOCALAPPDATA` をテストの状態ディレクトリに向ける）、拡張機能の役はテストが DAP と通知で演じます（通知の順番は 2.2 と今の拡張機能の `track` に合わせ、異常終了の後に `disconnecting` を送らない WE の修正後の形）。`#[ignore]` なので CI では動きません。
 
 ```text
 cargo build --locked --all-features
 cargo test --locked --all-features --bin atc gdb_ -- --ignored --test-threads=1
 ```
+
+`atc.exe` は、テストが cargo に作らせ、場所も cargo に聞きます（`cargo build --message-format=json-render-diagnostics`。テストのプロセスごとに、最初に要るときの 1 回だけ）。最新なら何も作り直しません。ない、または古いときは、その場で作って続けます。作れないときは、理由を出して失敗します。
+
+2 行目を始めたら、終わるまで次のことをしません。テストは、どちらにも気付けません。
+
+- ソースを直す。テストのコンパイル中に保存すると、テストは古く `atc.exe` だけ新しいまま、成功することがある。
+- 同じ出力先に作る別の `cargo build`・`cargo test` などを流す。テストが覚えるのは場所だけなので、途中で `atc.exe` の中身が置き換わることがある。
 
 | テスト | 確かめたこと | 結果 |
 | --- | --- | --- |
@@ -1247,7 +1254,7 @@ cargo test --locked --all-features --bin atc gdb_ -- --ignored --test-threads=1
 | `gdb_measure_one_handle_for_the_input_and_the_output_of_the_host` | N-5（16.10） | 成功（安全側の終了） |
 | `gdb_a_state_directory_that_the_tools_cannot_use_stops_the_start_before_a_session` | 非 ASCII の状態ディレクトリで、GDB の確認の後、セッションを作る前に拒否 | 成功 |
 
-GDB を使わないテスト（同じファイル）: `a_contest_that_the_tools_cannot_use_is_refused_before_anything_is_made`（非 ASCII と長すぎるパスで、`start_with` が状態ディレクトリにも触れずに拒否）、`a_state_directory_that_the_tools_cannot_use_is_refused`。UNC は単体テスト（`tool_path`）だけで、実際の共有は使っていない。
+GDB を使わないテスト（同じファイル）: `atc_is_found_in_the_messages_of_cargo`（cargo の出力から `atc.exe` の場所を取り出す）、`a_contest_that_the_tools_cannot_use_is_refused_before_anything_is_made`（非 ASCII と長すぎるパスで、`start_with` が状態ディレクトリにも触れずに拒否）、`a_state_directory_that_the_tools_cannot_use_is_refused`。UNC は単体テスト（`tool_path`）だけで、実際の共有は使っていない。
 
 2 章の表のうち、この検証で製品のバイナリで再現したもの: 0 と 7 の終了、`abort()`、NULL への書き込みの後の Stop、Stop、Restart、DAP の入力が閉じた場合（GDB は 0）、GDB の異常終了、ホストの強制終了、GDB の無応答、子を残すプログラム。所有者の消失は 3.4 の経路で再現した。終わり方の判定と回収の結果は、どの場合も別々に確かめた。
 

@@ -5,14 +5,24 @@
 //! owner runs in this process from `start_with`, with GDB, which `adapter::select` chooses on
 //! Windows, and with a state directory of the test.
 //!
-//! They need MSYS2's g++ and GDB on `PATH`, and an atc.exe that is newer than every source:
+//! They need MSYS2's g++ and GDB on `PATH`, and the atc.exe of these sources:
 //!
 //! ```text
 //! cargo build --locked --all-features
 //! cargo test --locked --all-features --bin atc gdb_ -- --ignored --test-threads=1
 //! ```
 //!
-//! Only tests whose names start with `gdb_` need them. The others here run everywhere.
+//! The tests ask cargo for that atc.exe, once, when the first of them needs it, and cargo makes it if
+//! it is missing or older than its sources. From the start of the second command to its end:
+//!
+//! - Change no source. If one is saved while the tests are compiled, the tests can be of the old
+//!   sources and atc.exe of the new ones, and they can succeed all the same.
+//! - Run no other `cargo build`, `cargo test`, or the like that writes to the same target directory.
+//!   The tests remember only where atc.exe is, so another build can replace it under them.
+//!
+//! Nothing here notices either of them.
+//!
+//! Only the tests whose names start with `gdb_` need any of this. The others here run everywhere.
 
 use super::*;
 use crate::debugger::bridge::{AdapterProcess, AdapterResult, EditorEvent, EditorNotice, Go, STOP};
@@ -31,6 +41,7 @@ use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver};
 
 const WAIT: Duration = Duration::from_secs(60);
@@ -134,35 +145,47 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).replace("\r\n", "\n")
 }
 
-/// The atc.exe that `cargo build` made, if it is newer than every source of it.
+/// The atc.exe of the sources. Cargo is asked for it once, and a failure is remembered as well: every
+/// test of this process that needs it then fails with the same reason.
 fn built_atc() -> PathBuf {
-    let test = std::env::current_exe().unwrap();
-    let atc = test.parent().unwrap().parent().unwrap().join("atc.exe");
-    let modified = |path: &Path| std::fs::metadata(path).unwrap().modified().unwrap();
-    assert!(
-        atc.is_file(),
-        "{} is missing: run `cargo build --locked --all-features`",
-        atc.display()
-    );
-    let mut newest = SystemTime::UNIX_EPOCH;
-    let mut directories = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
-    while let Some(directory) = directories.pop() {
-        for entry in std::fs::read_dir(directory).unwrap() {
-            let path = entry.unwrap().path();
-            let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            if path.is_dir() {
-                directories.push(path);
-            } else if name != "tests.rs" && !name.ends_with("_tests.rs") {
-                newest = newest.max(modified(&path));
-            }
-        }
+    static BUILT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    match BUILT.get_or_init(build_atc) {
+        Ok(atc) => atc.clone(),
+        Err(reason) => panic!("{reason}"),
     }
-    assert!(
-        modified(&atc) >= newest,
-        "{} is older than the sources: run `cargo build --locked --all-features`",
-        atc.display()
-    );
-    atc
+}
+
+/// Lets the cargo that made this test build atc.exe, which does nothing if it is up to date, and say
+/// where it is. Where cargo puts the tests themselves is no promise, and has changed (cargo 1.100),
+/// so atc.exe is not looked for from there. What cargo has to say goes to the screen as it comes.
+fn build_atc() -> Result<PathBuf, String> {
+    let output = Command::new(env!("CARGO"))
+        .args(["build", "--locked", "--all-features", "--bin", "atc"])
+        .arg("--message-format=json-render-diagnostics")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .stdin(Stdio::null())
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|error| format!("atc.exe cannot be built: cargo cannot be run: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "atc.exe cannot be built: cargo ended with {}; its output above says why",
+            output.status
+        ));
+    }
+    atc_in(&String::from_utf8_lossy(&output.stdout))
+        .ok_or_else(|| "cargo built atc.exe, but did not say where it is".to_owned())
+}
+
+/// Where atc.exe is, from the messages of cargo: one JSON object in each line.
+fn atc_in(messages: &str) -> Option<PathBuf> {
+    messages.lines().find_map(|line| {
+        let message: Value = serde_json::from_str(line).ok()?;
+        if message["reason"] != "compiler-artifact" || message["target"]["name"] != "atc" {
+            return None;
+        }
+        message["executable"].as_str().map(PathBuf::from)
+    })
 }
 
 /// A contest with problem A, one sample for each command, and the program as `A.cpp`.
@@ -888,6 +911,40 @@ impl Dap {
         self.input.take();
         self.ended
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// How the tests find atc.exe. This needs no GDB.
+
+/// Only what cargo says about the program `atc` counts, and only if it says where it is.
+#[test]
+fn atc_is_found_in_the_messages_of_cargo() {
+    let artifact = |name: &str, executable: Value| {
+        json!({
+            "reason": "compiler-artifact",
+            "target": { "name": name },
+            "executable": executable,
+        })
+        .to_string()
+    };
+    let before = [
+        "a line that is not JSON".to_owned(),
+        String::new(),
+        artifact("build-script-build", Value::Null),
+        artifact("other", json!(r"D:\some where\target\debug\other.exe")),
+        json!({ "reason": "build-script-executed", "out_dir": r"D:\atc" }).to_string(),
+    ];
+    let after = [json!({ "reason": "build-finished", "success": true }).to_string()];
+    let messages = |atc: &[String]| [&before[..], atc, &after[..]].concat().join("\n");
+
+    let path = r"D:\some where\target\debug\atc.exe";
+    assert_eq!(
+        atc_in(&messages(&[artifact("atc", json!(path))])),
+        Some(PathBuf::from(path))
+    );
+    assert_eq!(atc_in(&messages(&[artifact("atc", Value::Null)])), None);
+    assert_eq!(atc_in(&messages(&[])), None);
+    assert_eq!(atc_in(""), None);
 }
 
 // ---------------------------------------------------------------------------------------------
