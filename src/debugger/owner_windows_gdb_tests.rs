@@ -1858,6 +1858,12 @@ impl Bare {
     }
 
     fn of(source: impl AsRef<[u8]>) -> Self {
+        Self::of_parts(source, &[])
+    }
+
+    /// As `of`. With `parts`, the source is compiled once with each of these options, and all of them
+    /// together are the program.
+    fn of_parts(source: impl AsRef<[u8]>, parts: &[&str]) -> Self {
         let temp = tempfile::Builder::new()
             .prefix("atc hook ")
             .tempdir()
@@ -1868,12 +1874,25 @@ impl Bare {
         let owner = FileLock::create(&directory.join("owner.lock")).unwrap();
         std::fs::write(root.join("A.cpp"), source).unwrap();
         std::fs::write(root.join("in.txt"), "plain\n").unwrap();
-        let compiled = Command::new("g++")
-            .args(["-g", "-O0", "A.cpp", "-o", PROGRAM])
-            .current_dir(&root)
-            .output()
-            .unwrap();
-        assert!(compiled.status.success(), "{compiled:?}");
+        let compile = |arguments: &[&str]| {
+            let compiled = Command::new("g++")
+                .args(["-g", "-O0"])
+                .args(arguments)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(compiled.status.success(), "{compiled:?}");
+        };
+        let objects: Vec<_> = (0..parts.len()).map(|at| format!("{at}.o")).collect();
+        for (part, object) in parts.iter().zip(&objects) {
+            compile(&["-c", part, "A.cpp", "-o", object]);
+        }
+        let mut arguments: Vec<_> = objects.iter().map(String::as_str).collect();
+        if parts.is_empty() {
+            arguments.push("A.cpp");
+        }
+        arguments.extend(["-o", PROGRAM]);
+        compile(&arguments);
         let gdb = adapter::check_environment(AdapterKind::Gdb, "g++", &|| false)
             .unwrap()
             .program;

@@ -6,6 +6,7 @@ CI runs them in Python 3.9, the oldest one in which `values_core.py` has to work
 compiler makes is checked with GDB (`owner_windows_gdb_values_tests.rs`).
 """
 import ast
+import copy
 import json
 import math
 import os
@@ -16,12 +17,13 @@ import unittest
 FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "values_core.py")
 with open(FILE, encoding="utf-8") as _file:
     TEXT = _file.read()
+CODE = compile(TEXT, "atc-values-core", "exec")
 
 
 def load():
     """The shared part, as the launch hook makes it from its text."""
     core = types.ModuleType("atc_values_core")
-    exec(compile(TEXT, "atc-values-core", "exec"), core.__dict__)
+    exec(CODE, core.__dict__)
     return core
 
 
@@ -44,6 +46,17 @@ class Type:
         self.decode = more.get("decode")
         # Only the program knows how many elements there are.
         self.is_changing = more.get("is_changing", False)
+        self.made_from = more.get("bases", ())
+
+    def shape(self):
+        """Everything that a debugger compares."""
+        return (self.sort, self.name, self.size, self.is_signed, self.length,
+                self.inner and self.inner.shape(),
+                [(name, place, kind.shape()) for name, (place, kind) in self.members.items()],
+                [(place, kind.shape()) for place, kind in self.made_from])
+
+    def __eq__(self, other):
+        return self is other or self.shape() == other.shape()
 
     def argument(self, at):
         if at >= len(self.arguments) or not isinstance(self.arguments[at], Type):
@@ -66,6 +79,11 @@ class Type:
             raise TypeError("no class has been asked for its members")
         return self.members.get(name)
 
+    def bases(self):
+        if self.sort != "class":
+            raise TypeError("no class has been asked for its bases")
+        return self.made_from
+
     def decoder(self):
         return self.decode
 
@@ -85,9 +103,29 @@ DOUBLE = Type("float", "double", 8, lambda memory, value: struct.pack("<d", valu
 # `struct` has no format for it, so the debugger reads it.
 LONG_DOUBLE = Type("float", "long double", 16, lambda memory, value: struct.pack("<d8x", value),
                    decode=lambda raw: struct.unpack("<d8x", raw)[0])
-POINTER = Type("pointer", "", 8, lambda memory, value: struct.pack("<Q", value))
+SIZE = integer("unsigned long long", 8, False)
 MAP = Type("class", "std::map<int, int>", 48, lambda memory, value: bytes(48))
 ENUM = Type("other", "Color", 4, lambda memory, value: bytes(4))
+
+
+def pointer(element):
+    return Type("pointer", "", 8, lambda memory, value: struct.pack("<Q", value), element=element)
+
+
+def struct_of(name, size, members=None, bases=()):
+    """A class of the library that no variable has."""
+    return Type("class", name, size, members=members or {}, bases=bases)
+
+
+ALLOCATOR = struct_of("std::allocator<T>", 1)
+
+
+def with_impl(size, members):
+    """What the containers of libstdc++ are made from: the members are in a class that is a base of
+    `_M_impl`, behind the one of the allocator."""
+    data = struct_of("Impl_data", size, members)
+    impl = struct_of("Impl", size, bases=((0, ALLOCATOR), (0, data)))
+    return ((0, struct_of("Base", size, {"_M_impl": (0, impl)})),)
 
 
 def joined(memory, element, values):
@@ -99,13 +137,34 @@ def make_text(memory, value):
     return struct.pack("<2Q16x", memory.put(raw + b"\0"), len(raw))
 
 
-STRING = Type("class", "std::__cxx11::basic_string<char, std::char_traits<char>, "
-              "std::allocator<char> >", 32, make_text)
+STRING_NAME = "std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >"
+
+
+def text_members(character=CHAR, length=SIZE):
+    hider = struct_of("Alloc_hider", 8, {"_M_p": (0, pointer(character))}, ((0, ALLOCATOR),))
+    return {"_M_dataplus": (0, hider), "_M_string_length": (8, length)}
+
+
+STRING = Type("class", STRING_NAME, 32, make_text, members=text_members())
 
 
 def of(template, *arguments):
     names = [it.name if isinstance(it, Type) else str(it) for it in arguments]
     return "%s<%s >" % (template, ", ".join(names))
+
+
+def vector_bases(element, limit=None):
+    place = pointer(element)
+    return with_impl(24, {"_M_start": (0, place), "_M_finish": (8, place),
+                          "_M_end_of_storage": (16, limit or place)})
+
+
+def bits_bases(word=SIZE, offset=UNSIGNED):
+    base = struct_of("Bit_iterator_base", 16, {"_M_p": (0, pointer(word)),
+                                               "_M_offset": (8, offset)})
+    place = struct_of("Bit_iterator", 16, bases=((0, base),))
+    return with_impl(40, {"_M_start": (0, place), "_M_finish": (16, place),
+                          "_M_end_of_storage": (32, pointer(word))})
 
 
 def vector(element):
@@ -120,7 +179,17 @@ def vector(element):
         return struct.pack("<3Q", start, start + len(raw), start + len(raw))
 
     return Type("class", of("std::vector", element), 40 if element is BOOL else 24, make,
-                arguments=(element,))
+                arguments=(element,),
+                bases=bits_bases() if element is BOOL else vector_bases(element))
+
+
+def deque_bases(element, last=None, node=None):
+    place = pointer(element)
+    end = {"_M_cur": (0, place), "_M_first": (8, place), "_M_last": (16, last or place),
+           "_M_node": (24, node or pointer(place))}
+    end = struct_of("Deque_iterator", 32, end)
+    return with_impl(80, {"_M_map": (0, pointer(place)), "_M_map_size": (8, SIZE),
+                          "_M_start": (16, end), "_M_finish": (48, end)})
 
 
 def deque(element):
@@ -144,7 +213,8 @@ def deque(element):
 
         return struct.pack("<10Q", table, pieces + 4, *at(0, skipped), *at(last, behind))
 
-    return Type("class", of("std::deque", element), 80, make, arguments=(element,))
+    return Type("class", of("std::deque", element), 80, make, arguments=(element,),
+                bases=deque_bases(element))
 
 
 def adapter(template, container):
@@ -178,18 +248,87 @@ def array(element, count, **more):
 
 def std_array(element, count):
     return Type("class", of("std::array", element, count), element.size * count or 1,
-                array(element, count).make, align=element.align, arguments=(element, count))
+                array(element, count).make, align=element.align, arguments=(element, count),
+                members={"_M_elems": (0, array(element, count))} if count else {})
 
 
-def bitset(count):
-    size = (count + 63) // 64 * 8 or 1
+def bitset_bases(count, size, word=SIZE):
+    words = size // word.size
+    held = {"_M_w": (0, array(word, words) if words > 1 else word)} if count else {}
+    return ((0, struct_of("Base_bitset", size, held)),)
+
+
+def bitset(count, word=SIZE):
+    size = -(-count // (word.size * 8)) * word.size or 1
     return Type("class", of("std::bitset", count), size, arguments=(count,),
+                bases=bitset_bases(count, size, word),
                 make=lambda memory, text: int(text or "0", 2).to_bytes(size, "little"))
 
 
 def modint(template="static_modint"):
     return Type("class", of("atcoder::" + template, 7), 4, UNSIGNED.make, align=4,
                 members={"_v": (0, UNSIGNED)})
+
+
+def resized(kind, size):
+    """A class with the same members, and something behind them."""
+    kind = copy.copy(kind)
+    kind.name, kind.key, kind.size = kind.name + " own", kind.name + " own", size
+    return kind
+
+
+def told(kind):
+    return "pointer to " + told(kind.inner) if kind.sort == "pointer" else kind.name
+
+
+def others(kind):
+    """What could stand in the place of a type and has its size, each with what is other."""
+    if kind.sort == "pointer":
+        yield "is a number", SIZE
+        for _, other in ((None, FLOAT),) if kind.inner.sort != "pointer" else others(kind.inner):
+            if other.sort != "class":
+                yield "points to " + told(other), pointer(other)
+    elif kind.sort == "array":
+        yield "holds float", array(FLOAT, kind.size // 4)
+        for count in (kind.length - 1, kind.length + 1):
+            yield "has %d" % count, array(kind.inner, count)
+    elif kind.sort == "int":
+        yield "is a fraction", FLOAT if kind.size == 4 else DOUBLE
+        yield "has another size", SHORT
+    else:
+        yield "is a number", SIZE
+    yield "is a class", struct_of("Own", kind.size)
+
+
+def changed(kind, path=""):
+    """A class with one change in a member of it, or in one of a member or of a base, for every such
+    change."""
+    def with_parts(**parts):
+        found = copy.copy(kind)
+        vars(found).update(parts)
+        return found
+
+    for name, (place, inner) in kind.members.items():
+        def with_member(member, name=name):
+            rest = {at: it for at, it in kind.members.items() if at != name}
+            return with_parts(members={**rest, member[0]: member[1]})
+
+        yield path + name + " has another name", with_member((name + "x", (place, inner)))
+        yield path + name + " lies elsewhere", with_member((name, (place + 8, inner)))
+        for what, other in others(inner):
+            yield path + name + " " + what, with_member((name, (place, other)))
+        if inner.sort == "class":
+            for what, other in changed(inner, path + name + "."):
+                yield what, with_member((name, (place, other)))
+    for at, (place, base) in enumerate(kind.made_from):
+        def with_base(place, base, at=at):
+            return with_parts(made_from=(
+                *kind.made_from[:at], (place, base), *kind.made_from[at + 1:]))
+
+        if base is not ALLOCATOR:
+            yield path + base.name + " lies elsewhere", with_base(place + 8, base)
+        for what, other in changed(base, path):
+            yield what, with_base(place, other)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -367,7 +506,7 @@ class Types(unittest.TestCase):
             (pair(INT, pair(LONG, CHAR)), (1, (2, "c")), "(1, (2, 'c'))"))
 
     def test_what_is_not_supported(self):
-        for kind in (MAP, ENUM, POINTER, vector(MAP), deque(POINTER), array(ENUM, 2),
+        for kind in (MAP, ENUM, pointer(INT), vector(MAP), deque(pointer(INT)), array(ENUM, 2),
                      pair(INT, MAP), std_array(MAP, 0), vector(vector(ENUM)),
                      adapter("std::queue", vector(MAP)),
                      Type("class", "Edge", 16), Type("class", "std::vector<int>", 24),
@@ -376,11 +515,9 @@ class Types(unittest.TestCase):
                      Type("class", "std::__debug::vector<int>", 56, arguments=(INT,)),
                      Type("class", "std::basic_string<char>", 8, arguments=(CHAR,)),
                      # Another size than that of the class with this name.
-                     Type("class", "std::vector<int, own>", 32, arguments=(INT,)),
-                     Type("class", "std::deque<int, own>", 88, arguments=(INT,)),
-                     Type("class", "std::bitset<9>", 24, arguments=(9,)),
-                     Type("class", "std::array<int, 3>", 16, arguments=(INT, 3)),
-                     Type("class", "std::vector<bool, own>", 48, arguments=(BOOL,))):
+                     resized(vector(INT), 32), resized(vector(BOOL), 48), resized(STRING, 40),
+                     resized(deque(INT), 88), resized(bitset(9), 24),
+                     resized(std_array(INT, 3), 16)):
             with self.subTest(kind.name):
                 program = Program()
                 program.add("v", kind, raw=bytes(64))
@@ -401,6 +538,7 @@ class Types(unittest.TestCase):
             (array(BOOL, 2), [1, 0], "{1, 0}"),
             (array(CHAR, 5), "ab\0\n~", "'ab··~'@0 of 5"),
             (std_array(INT, 2), [3, 4], "{3, 4}"), (std_array(CHAR, 2), "xy", "'xy'@0 of 2"),
+            (std_array(INT, 0), [], "{}"),
             (deque(INT), [3, 4, 5], "{3, 4, 5}"), (deque(INT), [], "{}"),
             (deque(CHAR), "([", "{'(', '['}"),
             (bitset(8), "00101101", "'00101101'@0 of 8 bits"),
@@ -471,6 +609,125 @@ class Types(unittest.TestCase):
                 first = min(first, size - 7)
                 self.assertIn("[%d@%d,0 " % (size, first) if is_table
                               else "@%d of %d" % (first, size), shown[0])
+
+
+class Members(unittest.TestCase):
+    """Two files that were compiled apart can have classes of the same name and size with something
+    else in them. What was read of such a one would look like a value."""
+    maxDiff = None
+    # A type, a value of it, how that is shown, and which members no reading looks at.
+    READ = (
+        (vector(INT), [1, 2], "{1, 2}", ()),
+        (vector(BOOL), [1, 0], "{1, 0}", ("_M_end_of_storage",)),
+        (STRING, "ab", '"ab"', ()),
+        (deque(INT), [1, 2], "{1, 2}", ()),
+        (bitset(9), "0" * 8 + "1", "'000000001'@0 of 9 bits", ()),
+        (bitset(9, UNSIGNED), "0" * 8 + "1", "'000000001'@0 of 9 bits", ()),
+        (bitset(70), "0" * 69 + "1", "'%s1'@10 of 70 bits" % ("0" * 59), ()),
+        (bitset(70, UNSIGNED), "0" * 69 + "1", "'%s1'@10 of 70 bits" % ("0" * 59), ()),
+        (std_array(INT, 2), [1, 2], "{1, 2}", ()),
+        (pair(INT, INT), (1, 2), "(1, 2)", ()),
+        (adapter("std::queue", deque(INT)), [1, 2], "{1, 2}", ()),
+        (modint(), 5, "5", ()),
+    )
+
+    def test_every_member_that_is_read_is_checked(self):
+        for kind, value, shown, unread in self.READ:
+            tried = 0
+            for what, other in changed(kind):
+                self.assertEqual((other.name, other.size), (kind.name, kind.size))
+                # What the member itself says of these is used: where it is, and what a pair has.
+                if kind.name.startswith("std::pair") and "has another name" not in what \
+                        or kind.name.startswith("atcoder") and "lies elsewhere" in what:
+                    continue
+                tried += 1
+                is_read = what.split(" ")[0].split(".")[-1] not in unread
+                expected = {"this": shown, "other": "unsupported" if is_read else shown}
+                for order in (("this", "other"), ("other", "this")):
+                    with self.subTest(kind.name, what=what, order=order):
+                        program = Program()
+                        raw = kind.make(program.memory, value).ljust(96, b"\0")
+                        for at, name in enumerate(order):  # The first one alone, and then both.
+                            program.add(name, kind if name == "this" else other, raw=raw)
+                            self.assertEqual(program.values(),
+                                             {name: expected[name] for name in order[:at + 1]})
+            self.assertGreater(tried, 1, kind.name)
+
+    def test_the_changes_are_those_that_matter(self):
+        """So that the test above does not lose one of them without a word."""
+        seen = {what for what, _ in changed(vector(INT))}
+        for expected in ("_M_impl is a number", "_M_impl._M_start has another name",
+                         "_M_impl._M_finish lies elsewhere", "_M_impl._M_end_of_storage is a class",
+                         "_M_impl._M_start points to float"):
+            self.assertIn(expected, seen)
+        seen = {what for what, _ in changed(deque(INT))}
+        for expected in ("_M_impl._M_map points to pointer to float",
+                         "_M_impl._M_map_size has another size",
+                         "_M_impl._M_finish._M_node lies elsewhere"):
+            self.assertIn(expected, seen)
+        seen = {what for what, _ in changed(std_array(INT, 2))}
+        self.assertLessEqual({"_M_elems holds float", "_M_elems has 1", "_M_elems has 3"}, seen)
+
+    def test_bits_lie_in_words_without_a_sign(self):
+        small = integer("unsigned short", 2, False)
+        for kind, bases in ((vector(BOOL), bits_bases(LONG)), (vector(BOOL), bits_bases(small)),
+                            (bitset(70), bitset_bases(70, 16, LONG)),
+                            (bitset(70), bitset_bases(70, 16, small))):
+            other = copy.copy(kind)
+            other.made_from = bases
+            value = [1] if kind.size == 40 else "1"
+            program = Program()
+            program.add("v", other, raw=kind.make(program.memory, value))
+            self.assertEqual(program.values(), {"v": "unsupported"})
+
+    def test_members_of_the_same_name_deep_inside(self):
+        """What lies around them is the same."""
+        fake = copy.copy(vector(INT))
+        fake.made_from = vector_bases(FLOAT)
+        for around, value, shown in (
+                (lambda inner: pair(INT, inner), (1, [2]), "(1, {2})"),
+                (vector, [[2]], "[1@0,0 0|1:2]"), (deque, [[2]], "[1@0,0 0|1:2]"),
+                (lambda inner: array(inner, 1), [[2]], "[1@0,0 0|1:2]"),
+                (lambda inner: vector(pair(INT, inner)), [(1, [2])], "{(1, {2})}")):
+            good, bad = around(vector(INT)), around(fake)
+            self.assertEqual((good.name, good.size), (bad.name, bad.size))
+            for order in ("good bad good", "bad good bad", "good", "bad"):
+                with self.subTest(good.name, order=order):
+                    program = Program()
+                    for at, which in enumerate(order.split()):
+                        program.add("v%d" % at, good if which == "good" else bad, value)
+                    self.assertEqual(
+                        list(program.values().values()),
+                        [shown if which == "good" else "unsupported" for which in order.split()])
+
+    def test_a_class_without_a_place_for_a_member_is_none_of_the_library(self):
+        """As a virtual base, whose place only the value tells."""
+        kind = copy.copy(vector(INT))
+        kind.made_from = ()
+        program = Program()
+        program.add("v", kind, raw=bytes(24))
+        self.assertEqual(program.values(), {"v": "unsupported"})
+
+    def test_a_type_is_looked_at_once(self):
+        """Another variable of it, and another object for the same type, need no look at its
+        members."""
+        asked = []
+
+        class Counted(Type):
+            def bases(self):
+                asked.append(self.name)
+                return super().bases()
+
+        first, second = vector(INT), vector(INT)
+        first.__class__ = second.__class__ = Counted
+        program = Program()
+        program.add("a", first, [1])
+        looks = len(asked)
+        self.assertGreater(looks, 0)
+        program.add("b", first, [2])
+        program.add("c", second, [3])
+        self.assertEqual(len(asked), looks)
+        self.assertEqual(program.values(), {"a": "{1}", "b": "{2}", "c": "{3}"})
 
 
 class Views(unittest.TestCase):
@@ -763,6 +1020,27 @@ class Variables(unittest.TestCase):
         program = Program()
         program.add("m", array(MAP, 5, is_changing=True), raw=bytes(240))
         self.assertEqual(program.values(), {"m": "unsupported"})
+
+    def test_a_variable_of_another_block_has_a_type_of_its_own(self):
+        """`if (..) { deque<int> a; } else { stack<int> a; }`: both have the same key."""
+        kinds = ((deque(INT), [1, 2], "{1, 2}"), (vector(LONG), [3], "{3}"), (INT, 7, "7"),
+                 (adapter("std::stack", deque(INT)), [1, 2], "{2, 1} stackedColumns"),
+                 (MAP, 0, "unsupported"), (array(INT, 2), [5, 6], "{5, 6}"))
+        alone = []
+        for kind, value, shown in kinds:
+            program = Program()
+            program.add("a", kind, value)
+            alone.append(program.values()["a"])
+            self.assertEqual(alone[-1], shown)
+        for order in (kinds, kinds[::-1]):
+            program = Program()
+            for at, (kind, value, _) in enumerate(order):
+                program.main.variables.clear()
+                program.add("a", kind, value, block="%d-%d" % (at, at + 1))
+                key, block, _ = program.main.variables[0]
+                self.assertEqual((key, block), ("main()+0|0|a", "%d-%d" % (at, at + 1)))
+                expected = alone[at] if order is kinds else alone[::-1][at]
+                self.assertEqual(program.values(), {"a": expected})
 
     def test_long_names_are_cut(self):
         program = Program()

@@ -42,17 +42,23 @@ MAX_DEPTH = 128
 REFERENCES = (gdb.TYPE_CODE_REF, gdb.TYPE_CODE_RVALUE_REF)
 SORTS = {
     gdb.TYPE_CODE_BOOL: "bool", gdb.TYPE_CODE_INT: "int", gdb.TYPE_CODE_FLT: "float",
-    gdb.TYPE_CODE_STRUCT: "class", gdb.TYPE_CODE_ARRAY: "array",
+    gdb.TYPE_CODE_STRUCT: "class", gdb.TYPE_CODE_ARRAY: "array", gdb.TYPE_CODE_PTR: "pointer",
 }
 
 
 class Kind:
-    """A type of GDB in the form that `core` needs, which asks only for what it needs."""
-    __slots__ = ("type", "sort")
+    """A type of GDB in the form that `core` needs, which asks only for what it needs. GDB makes the
+    list of the members anew whenever it is asked, so that is kept."""
+    __slots__ = ("type", "sort", "listed", "made_from")
 
     def __init__(self, given):
         self.type = given.unqualified().strip_typedefs()
         self.sort = sort_of(self.type)
+        self.listed = self.made_from = None
+
+    def __eq__(self, other):
+        """GDB compares the names, the places, and the types of all members, and so on in these."""
+        return self.type == other.type
 
     @property
     def name(self):
@@ -61,7 +67,7 @@ class Kind:
     @property
     def key(self):
         """Two lambdas of a function are called the same, and so are two classes in it. All of them
-        have the parameters of the function in their names."""
+        have the parameters of the function in their names. To remember one would not help."""
         name = self.type.name or str(self.type)
         return None if ")" in name else name
 
@@ -86,14 +92,33 @@ class Kind:
         first, last = self.type.range()
         return last - first + 1
 
+    def fields(self):
+        if self.listed is None:
+            self.listed = self.type.fields()
+        return self.listed
+
     def member(self, name):
-        for field in self.type.fields():
-            if field.name == name:
-                return field.bitpos // 8, Kind(field.type)
+        for field in self.fields():
+            if field.name == name and not field.is_base_class:
+                place = place_of(field)
+                return None if place is None or field.bitsize else (place, Kind(field.type))
         return None
+
+    def bases(self):
+        if self.made_from is None:
+            places = [(place_of(field), field) for field in self.fields() if field.is_base_class]
+            self.made_from = [
+                (place, Kind(field.type)) for place, field in places if place is not None]
+        return self.made_from
 
     def decoder(self):
         return lambda raw: float(gdb.Value(raw, self.type))
+
+
+def place_of(field):
+    """None of a static member, and of a virtual base, which only the value tells."""
+    place = getattr(field, "bitpos", None)
+    return None if place is None else place // 8
 
 
 def sort_of(kind):

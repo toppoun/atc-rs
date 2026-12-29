@@ -14,6 +14,8 @@ use std::sync::Arc;
 
 #[path = "owner_windows_gdb_containers_tests.rs"]
 mod containers;
+#[path = "owner_windows_gdb_types_tests.rs"]
+mod types;
 
 /// The parts that read the variables, as the hook of the product has them.
 const VALUES: &str = include_str!("adapter/gdb_values.py");

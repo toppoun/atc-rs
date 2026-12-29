@@ -22,16 +22,23 @@ the program knows it at every stop, or None if it cannot be told.
 
 A type (`kind` everywhere here), without its qualifiers and other names:
 
-    sort                  "int", "float", "bool", "char", "class", "array", or "other". A `char` and
-                          a `char8_t` are characters, all others of one byte are integers, and
-                          `char16_t`, `char32_t`, and a union are other ones
+    sort                  "int", "float", "bool", "char", "class", "array", "pointer", or "other". A
+                          `char` and a `char8_t` are characters, all others of one byte are
+                          integers, and `char16_t`, `char32_t`, and a union are other ones
     name                  as the headers of the library write it, or "" without one
     size, is_signed       `is_signed` only of integers
-    key                   what no other type of the program is called, or None if there may be one
+    key                   the name under which its form is remembered, or None if others are likely
+                          to have it too
+    ==                    only true if the members have the same names, places, and types, all the
+                          way down. It may be false for the same type: its form is made again then
     argument(at)          an argument of a template that is a type, and
     number(at)            one that is a number
-    element(), count()    of an array: what lies in it, and how many of them
-    member(name)          the place and the type of a member, or None. Only of a class
+    element(), count()    of an array: what lies in it, and how many of them. `element` also of a
+                          pointer: what it points to
+    member(name)          the place and the type of a member of its own, or None if there is none
+                          that has whole bytes, and a place in every value. Only of a class
+    bases()               the places and the types of the classes that it is made from, as far as
+                          they have a place in every value. Only of a class
     decoder()             what makes a `float` of the bytes of a number that `struct` cannot read
 
 What it cannot tell of a type raises a RuntimeError: that type is not supported then.
@@ -139,17 +146,19 @@ forms = {}
 
 
 def form_of(kind):
-    """The form of a type. Only a name that no other type of the program can have stands for it: two
-    lambdas of a function are called the same, and so are two classes in it. The length of an array
-    can be another one at every stop."""
+    """The form of a type. **No name stands for a type**: files that were compiled apart can have
+    others with the same one. So the type itself is remembered with its form, and one that is not
+    the same goes through all checks again. The length of an array can be another one at every
+    stop."""
     if kind.sort == "array":
         return make_array_form(kind)
     key = kind.key
-    form = forms.get(key)
-    if form is None:
-        form = make_form(kind)
-        if key is not None:
-            forms[key] = form
+    known = forms.get(key)
+    if known is not None and known[0] == kind:
+        return known[1]
+    form = make_form(kind)
+    if key is not None:
+        forms[key] = kind, form
     return form
 
 
@@ -196,6 +205,33 @@ def member(kind, name):
         raise KeyError(name)
     place, inner = found
     return place, form_of(inner)
+
+
+def member_of(kind, name):
+    """The place and the type of a member, which may be one of a class that this one is made from.
+    None without it."""
+    if kind.sort != "class":
+        return None
+    found = kind.member(name)
+    if found is not None:
+        return found
+    for place, base in kind.bases():
+        found = member_of(base, name)
+        if found is not None:
+            return place + found[0], found[1]
+    return None
+
+
+def fits(kind, wanted):
+    """Whether a type has these members. `wanted` has the place of each one, and what its type has
+    to be: a function that tells it, or the members in it, in the same form."""
+    for name, (place, inner) in wanted.items():
+        found = member_of(kind, name)
+        if found is None or found[0] != place:
+            return False
+        if not (fits(found[1], inner) if isinstance(inner, dict) else inner(found[1])):
+            return False
+    return True
 
 
 def shaped(form):
@@ -445,18 +481,79 @@ def split(index, lengths):
 
 ADAPTERS = ("std::queue<", "std::stack<", "std::priority_queue<")
 
+# **Whatever the reading takes for granted of a type is checked here** (`fits`): the bytes of any
+# other one would give values that look right. So whoever reads one more thing adds it. What no type
+# tells is that a piece of a deque has 512 bytes (`in_piece`).
+
+
+def pointer(is_right):
+    """A pointer to such a type."""
+    return lambda kind: kind.sort == "pointer" and kind.size == 8 and is_right(kind.element())
+
+
+def is_word(kind):
+    """What holds single bits."""
+    return kind.sort == "int" and not kind.is_signed and kind.size in (4, 8)
+
+
+# `text_head`.
+TEXT = {
+    "_M_dataplus": (0, {"_M_p": (0, pointer(lambda kind: kind.sort == "char"))}),
+    "_M_string_length": (8, lambda kind: kind.sort == "int" and kind.size == 8),
+}
+# `head`, `lengths_in`.
+BIT_PLACE = {
+    "_M_p": (0, pointer(is_word)),
+    "_M_offset": (8, lambda kind: kind.sort == "int" and kind.size == 4),
+}
+BITS = {"_M_impl": (0, {"_M_start": (0, BIT_PLACE), "_M_finish": (16, BIT_PLACE)})}
+
+
+def vector_of(element):
+    """`head`, `lengths_in`, `Vectors`."""
+    place = pointer(lambda kind: kind == element)
+    return {"_M_impl": (0, {
+        "_M_start": (0, place), "_M_finish": (8, place), "_M_end_of_storage": (16, place)})}
+
+
+def deque_of(element):
+    """`opened_deque`, `lengths_in`, `Deques`, `Pieces`."""
+    place = pointer(lambda kind: kind == element)
+    end = {"_M_cur": (0, place), "_M_first": (8, place), "_M_last": (16, place),
+           "_M_node": (24, pointer(place))}
+    return {"_M_impl": (0, {
+        "_M_map": (0, pointer(place)),
+        "_M_map_size": (8, lambda kind: kind.sort == "int" and kind.size == 8),
+        "_M_start": (16, end), "_M_finish": (48, end)})}
+
+
+def array_of(element, count):
+    """`Run`. One without elements has nothing in it."""
+    return {"_M_elems": (0, lambda kind: kind.sort == "array" and kind.count() == count
+                         and kind.element() == element)} if count else {}
+
+
+def words_of(size, count):
+    """`Bits`. One without bits has nothing in it."""
+    def is_right(kind):
+        if kind.sort == "array":
+            return is_word(kind.element()) and kind.count() * kind.element().size == size
+        return is_word(kind) and kind.size == size
+    return {"_M_w": (0, is_right)} if count else {}
+
 
 def make_library_form(kind):
     name, size = kind.name, kind.size
     if name.startswith("std::vector<"):
-        element = form_of(kind.argument(0))
+        inner = kind.argument(0)
+        element = form_of(inner)
         # A vector<bool> has a packed form of its own.
         if element.form == "bool":
-            return Form("bits", size, "bool", None) if size == 40 else None
-        if element.form == "other" or size != 24:
+            return Form("bits", size, "bool", None) if size == 40 and fits(kind, BITS) else None
+        if element.form == "other" or size != 24 or not fits(kind, vector_of(inner)):
             return None
         return Form("vector", size, element.show, element)
-    if name.startswith("std::__cxx11::basic_string<char,") and size == 32:
+    if name.startswith("std::__cxx11::basic_string<char,") and size == 32 and fits(kind, TEXT):
         return Form("text", size, "text", None)
     if name.startswith("std::pair<"):
         members = [member(kind, "first"), member(kind, "second")]
@@ -465,20 +562,23 @@ def make_library_form(kind):
         look = "late" if any(is_cut_before(form) for _, form in members) else None
         return Form("pair", size, "pair", members, look=look)
     if name.startswith("std::array<"):
-        element, count = form_of(kind.argument(0)), kind.number(1)
+        inner, count = kind.argument(0), kind.number(1)
+        element = form_of(inner)
         # One without elements has a byte all the same.
-        if element.form == "other" or count and size != count * element.size:
+        if element.form == "other" or count and size != count * element.size \
+                or not fits(kind, array_of(inner, count)):
             return None
         return Form("array", size, element.show, element, count)
     if name.startswith("std::deque<"):
-        element = form_of(kind.argument(0))
-        if element.form == "other" or size != 80:
+        inner = kind.argument(0)
+        element = form_of(inner)
+        if element.form == "other" or size != 80 or not fits(kind, deque_of(inner)):
             return None
         return Form("deque", size, element.show, element)
     if name.startswith("std::bitset<"):
         count = kind.number(0)
         # Its words have 32 or 64 bits.
-        if count and not 0 <= size * 8 - count < 64:
+        if count and not 0 <= size * 8 - count < 64 or not fits(kind, words_of(size, count)):
             return None
         return Form("bitset", size, "bool", None, count)
     if name.startswith(ADAPTERS):
