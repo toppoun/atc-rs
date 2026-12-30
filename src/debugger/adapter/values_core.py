@@ -30,7 +30,11 @@ A type (`kind` everywhere here), without its qualifiers and other names:
     key                   the name under which its form is remembered, or None if others are likely
                           to have it too
     ==                    only true if the members have the same names, places, and types, all the
-                          way down. It may be false for the same type: its form is made again then
+                          way down. It has to be true for the same type too, however that was got.
+                          If not, no wrong value is shown, and most forms are only made again. But
+                          a vector (not of `bool`), a deque, and a `std::array` are not supported
+                          then, nor is what holds one: what they point to or hold has to be == to
+                          the argument of the template
     argument(at)          an argument of a template that is a type, and
     number(at)            one that is a number
     element(), count()    of an array: what lies in it, and how many of them. `element` also of a

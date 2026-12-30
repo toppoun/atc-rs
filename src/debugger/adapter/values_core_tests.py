@@ -680,6 +680,17 @@ class Members(unittest.TestCase):
             program.add("v", other, raw=kind.make(program.memory, value))
             self.assertEqual(program.values(), {"v": "unsupported"})
 
+    def test_a_single_word_of_bits_is_as_large_as_the_bitset(self):
+        """All bytes of the bitset are read as its bits. Those behind a smaller one are not."""
+        kind = bitset(9)
+        other = copy.copy(kind)
+        other.made_from = ((0, struct_of("Base_bitset", 8, {"_M_w": (0, UNSIGNED)})),)
+        self.assertEqual((kind.size, UNSIGNED.size), (8, 4))
+        for it, shown in ((kind, "'000000001'@0 of 9 bits"), (other, "unsupported")):
+            program = Program()
+            program.add("b", it, "000000001")
+            self.assertEqual(program.values(), {"b": shown})
+
     def test_members_of_the_same_name_deep_inside(self):
         """What lies around them is the same."""
         fake = copy.copy(vector(INT))
