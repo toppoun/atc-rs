@@ -44,8 +44,17 @@ use super::wording::SYSTEM;
 use super::{adapter, editor};
 
 #[cfg(windows)]
+use super::closing::enter;
+
+#[cfg(windows)]
 #[path = "owner_windows.rs"]
 mod windows;
+
+/// Nothing hears of the end of the terminal on macOS.
+#[cfg(target_os = "macos")]
+fn enter(_: EndHandle) -> io::Result<()> {
+    Ok(())
+}
 
 /// How often the files of the session are looked at.
 const POLL: Duration = Duration::from_millis(20);
@@ -74,9 +83,11 @@ const WAITING_FOR_EARLIER: &str = "waiting for an earlier debug session to end";
 ///
 /// `wake` is called from yet another thread whenever events were added, never while anything
 /// of the session is locked, and never twice at once. It may block or panic without holding up
-/// the session (DBG2_DESIGN.md 5.7). Fails only when a thread cannot be started.
+/// the session (DBG2_DESIGN.md 5.7). Fails only when a thread cannot be started, or on Windows once
+/// the terminal of atc was closed (`closing`).
 pub(crate) fn start(request: StartRequest, wake: Option<Wake>) -> io::Result<SessionHandle> {
-    spawn(request, wake, Limits::default(), |request, preparation| {
+    let limits = Limits::default();
+    spawn_in(enter, request, wake, limits, |request, preparation| {
         let kind =
             adapter::select(request.target.source.language()).map_err(Unprepared::nothing)?;
         let (base, components) = crate::paths::debugger_state_location()
@@ -101,6 +112,20 @@ fn start_with(
         Limits::default(),
         move |request, preparation| prepare_at(request, kind, &base, components, preparation),
     )
+}
+
+/// [`start`] with `work` in place of the whole preparation. It gets whether the session is to end, and
+/// the session is over when it returns.
+#[cfg(all(test, windows))]
+pub(crate) fn start_working(
+    request: StartRequest,
+    work: impl FnOnce(&AtomicBool) + Send + 'static,
+) -> io::Result<SessionHandle> {
+    let limits = Limits::default();
+    spawn_in(enter, request, None, limits, |_, preparation| {
+        work(preparation.cancelled);
+        Err(Unprepared::nothing(DebuggerError::Cancelled))
+    })
 }
 
 /// Reads `source` as it is now, on a thread of its own: returns at once, and nothing ever waits for
@@ -1232,7 +1257,8 @@ impl Publisher {
     }
 }
 
-/// Completes the session if its thread ends without that, also by a panic: this is dropped last.
+/// Completes the session if its thread ends without that, also by a panic: this is dropped after
+/// everything that the session uses.
 struct Departure(Publisher);
 
 impl Drop for Departure {
@@ -1263,9 +1289,24 @@ fn waker(mut wake: Wake) -> io::Result<SyncSender<()>> {
     Ok(sender)
 }
 
-/// Starts the thread of a session, which runs `prepare` and then owns the session that it made.
-/// The entry that tests use to give their own preparation.
+/// [`spawn_in`] for the tests that close no terminal.
+#[cfg(test)]
 fn spawn(
+    request: StartRequest,
+    wake: Option<Wake>,
+    limits: Limits,
+    prepare: impl FnOnce(&StartRequest, &Preparation<'_>) -> Result<Prepared, Unprepared>
+    + Send
+    + 'static,
+) -> io::Result<SessionHandle> {
+    spawn_in(|_| Ok(()), request, wake, limits, prepare)
+}
+
+/// Starts the thread of a session, which runs `prepare` and then owns the session that it made.
+/// `enter` may refuse the session before that. What it returns is dropped on the thread of the
+/// session after everything else of it, however the thread ends.
+fn spawn_in<E: Send + 'static>(
+    enter: impl FnOnce(EndHandle) -> io::Result<E>,
     request: StartRequest,
     wake: Option<Wake>,
     limits: Limits,
@@ -1282,6 +1323,11 @@ fn spawn(
         shared: Arc::clone(&shared),
         wake: wake.map(waker).transpose()?,
     };
+    let end = EndHandle {
+        commands,
+        cancelled: Arc::clone(&cancelled),
+    };
+    let entry = enter(end.clone())?;
     let thread = {
         let request = request.clone();
         let cancelled = Arc::clone(&cancelled);
@@ -1290,6 +1336,8 @@ fn spawn(
         std::thread::Builder::new()
             .name("debugger-session".into())
             .spawn(move || {
+                // Dropped last.
+                let _entry = entry;
                 let _departure = Departure(publisher.clone());
                 publisher.send(Event::Preparing(PrepareStep::Checking));
                 let preparation = Preparation {
@@ -1311,10 +1359,7 @@ fn spawn(
     };
     Ok(SessionHandle {
         request,
-        end: EndHandle {
-            commands,
-            cancelled,
-        },
+        end,
         shared,
         outputs,
         values,
@@ -1436,6 +1481,19 @@ impl Owner {
         launch: Launch,
         limits: Limits,
     ) -> io::Result<SessionHandle> {
+        Self::spawn_in(|_| Ok(()), store, id, directory, locks, launch, limits)
+    }
+
+    #[cfg(test)]
+    fn spawn_in<E: Send + 'static>(
+        enter: impl FnOnce(EndHandle) -> io::Result<E>,
+        store: Store,
+        id: SessionId,
+        directory: SessionDir,
+        locks: Locks,
+        launch: Launch,
+        limits: Limits,
+    ) -> io::Result<SessionHandle> {
         #[cfg(windows)]
         let windows = windows::State::new(&directory)?;
         let prepared = Prepared {
@@ -1448,9 +1506,8 @@ impl Owner {
             #[cfg(windows)]
             windows,
         };
-        spawn(tests_support::request(), None, limits, move |_, _| {
-            Ok(prepared)
-        })
+        let request = tests_support::request();
+        spawn_in(enter, request, None, limits, move |_, _| Ok(prepared))
     }
 
     fn run(mut self) {

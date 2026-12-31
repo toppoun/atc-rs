@@ -16,7 +16,8 @@ use crate::debugger::bridge::{
 };
 use crate::debugger::output::Outputs;
 use crate::debugger::owner::{
-    Action, Launch, Prepared, Publisher, SessionHandle, Shared, read_with, spawn, tests_support,
+    Action, EndHandle, Launch, Prepared, Publisher, SessionHandle, Shared, read_with, spawn,
+    tests_support,
 };
 use crate::debugger::platform::host::{HostProof, HostResult};
 use crate::debugger::platform::test_support::{Helper, Member, hiding, idle_program, quiet};
@@ -166,6 +167,17 @@ impl Fixture {
     }
 
     fn made(temp: tempfile::TempDir, base: PathBuf, limits: Limits, account: Account) -> Self {
+        Self::entered(|_| Ok(()), temp, base, limits, account)
+    }
+
+    /// `enter` is that of `spawn_in`.
+    fn entered<E: Send + 'static>(
+        enter: impl FnOnce(EndHandle) -> io::Result<E>,
+        temp: tempfile::TempDir,
+        base: PathBuf,
+        limits: Limits,
+        account: Account,
+    ) -> Self {
         let work = temp.path().join("work");
         std::fs::create_dir(&work).unwrap();
         let store = store(&base);
@@ -175,7 +187,8 @@ impl Fixture {
             adapter: AdapterKind::Gdb,
             files: HeldFiles::open(&directory).unwrap(),
         };
-        let handle = Owner::spawn(store, id.clone(), directory, locks, launch, limits).unwrap();
+        let made = id.clone();
+        let handle = Owner::spawn_in(enter, store, made, directory, locks, launch, limits).unwrap();
         Self {
             base,
             work,
@@ -2765,3 +2778,9 @@ fn forced_ends_of_the_owner_the_host_or_both_leave_nothing_unknown() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// The end of the terminal.
+
+#[path = "owner_windows_closing_tests.rs"]
+mod closing;

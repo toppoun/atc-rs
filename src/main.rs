@@ -35,6 +35,8 @@ mod settings_store;
 mod source_name;
 mod stress;
 mod template;
+#[cfg(all(test, windows))]
+mod test_console;
 #[cfg(test)]
 mod test_tools;
 mod tui;

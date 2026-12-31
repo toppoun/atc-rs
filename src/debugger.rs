@@ -22,10 +22,14 @@
 //! ```
 //!
 //! What depends on the language is in `prepare`, on the debug adapter in `adapter`, on the
-//! editor in `editor`, and on the operating system in `platform`.
+//! editor in `editor`, and on the operating system in `platform`. What the end of the terminal does
+//! to the sessions of a front end that asks for it is in `closing`.
 
 mod adapter;
 mod bridge;
+// macOS does not hear of it yet.
+#[cfg(windows)]
+mod closing;
 mod editor;
 mod output;
 mod platform;
@@ -43,8 +47,12 @@ mod wording;
 #[cfg(any(target_os = "macos", windows))]
 mod owner;
 
+#[cfg(windows)]
+pub(crate) use closing::end_with_the_terminal;
 #[cfg(target_os = "macos")]
 pub(crate) use owner::group_guard;
+#[cfg(all(test, windows))]
+pub(crate) use owner::start_working;
 #[cfg(any(target_os = "macos", windows))]
 pub(crate) use owner::{SessionHandle, adapter_host, check_request, start, state_answer};
 pub(crate) use types::DebuggerError;

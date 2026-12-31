@@ -3869,6 +3869,8 @@ mod tests {
         )
     }
 
+    #[cfg(windows)]
+    mod closing;
     #[cfg(any(target_os = "macos", windows))]
     mod debugging;
     #[path = "launcher_tests.rs"]

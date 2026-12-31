@@ -109,10 +109,28 @@ pub(crate) trait DebugSession {
     fn force(&self);
 }
 
-struct Debugger;
+/// The debugger of this process.
+pub(crate) struct Debugger {
+    /// Makes the end of the terminal end the sessions first. macOS does not hear of it yet.
+    #[cfg(windows)]
+    pub(crate) end_with_the_terminal: fn() -> io::Result<()>,
+}
+
+impl Default for Debugger {
+    fn default() -> Self {
+        Self {
+            #[cfg(windows)]
+            end_with_the_terminal: debugger::end_with_the_terminal,
+        }
+    }
+}
 
 impl DebugService for Debugger {
     fn start(&self, request: StartRequest) -> io::Result<Box<dyn DebugSession>> {
+        // Only here, so that nothing changes for an atc that debugs nothing. A failure is no reason
+        // not to debug: the end of the terminal then ends atc at once, as it does without this.
+        #[cfg(windows)]
+        let _ = (self.end_with_the_terminal)();
         // The loops look at the hub in every turn, so nothing has to wake them.
         debugger::start(request, None).map(|session| Box::new(session) as _)
     }
@@ -392,7 +410,7 @@ pub(crate) struct DebugHub {
 
 impl Default for DebugHub {
     fn default() -> Self {
-        Self::with_service(Box::new(Debugger))
+        Self::with_service(Box::<Debugger>::default())
     }
 }
 
