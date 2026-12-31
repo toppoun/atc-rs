@@ -402,6 +402,32 @@ back:  if (++i < 5) goto back;
 "#,
     ),
     (
+        "computed",
+        r#"int main() {
+    int s = 0;  // BP
+    void *to[] = {&&on, &&out};
+    for (int i = 0; i < 9; ++i) { s += i; goto *to[i / 7]; on: s += 1; }
+    s += 100;
+    s += 200;
+out:
+    s += 1000;
+    s += 2000;
+    return s == 0;
+}
+"#,
+    ),
+    (
+        "toolong",
+        r#"#define TEN(x) x x x x x x x x x x
+int main() {
+    int s = 0;  // BP
+    for (int i = 0; i < 9; ++i) if (i < 10) s += i; else { TEN(TEN(TEN(s += i * i;))) }
+    s += 100;
+    return s == 0;
+}
+"#,
+    ),
+    (
         "forever",
         r#"int f() {
     int i = 0;  // BP

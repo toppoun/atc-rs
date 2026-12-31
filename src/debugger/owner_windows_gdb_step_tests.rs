@@ -26,6 +26,7 @@ const GDB_STEPS: &str = "def start():\n    pass\n";
 const COUNTED_STEPS: &str = r#"
 chosen, passed = [], [0]
 gdb.atc_chosen, gdb.atc_passed, gdb.atc_recursive = chosen, passed, recursive
+gdb.atc_kept = kept
 PREPARE, STOP = prepare, Mark.stop
 
 
@@ -64,15 +65,23 @@ Channel.tell = counted_tell
 const MARKS: &str = "marks";
 
 /// What everything above has counted, and the breakpoints that GDB has: those of the user with what
-/// belongs to them, and where the internal ones are besides the one of the hook at `main`.
+/// belongs to them, and where the internal ones are besides the one of the hook at `main`, and which
+/// of those GDB did not remove when it was told to.
 const STATE: &str = "python import gdb, json; print(json.dumps({'version': gdb.VERSION, \
     'user': [[b.number, b.enabled, b.condition, b.hit_count, b.ignore_count] \
              for b in gdb.breakpoints() if b.number > 0], \
     'internal': [b.location for b in gdb.breakpoints() \
                  if b.number < 0 and not b.location.endswith('main')], \
+    'kept': [mark.location for mark in getattr(gdb, 'atc_kept', [])], \
     'chosen': getattr(gdb, 'atc_chosen', []), 'passed': getattr(gdb, 'atc_passed', [0])[0], \
     'recursive': len(getattr(gdb, 'atc_recursive', [])), \
     'told': getattr(gdb, 'atc_told', [])}))";
+
+/// What Windows told GDB of last. `ONE_INSTRUCTION` says that one instruction ran, which is how GDB lets
+/// a program go past a breakpoint; a breakpoint itself would be `0x80000003`.
+const NOTICE: &str = "python import gdb; \
+    print(hex(int(gdb.parse_and_eval('$_siginfo.ExceptionCode')) & 0xffffffff))";
+const ONE_INSTRUCTION: &str = "0x80000004";
 
 /// The hook of the product, counted, with `added` behind the part for F10.
 fn product(added: &str) -> String {
@@ -273,8 +282,18 @@ impl Watching {
         stop.unwrap_or_else(|| panic!("no stop after {command}: {:?}", self.stopped.dap.events))
     }
 
-    /// F5 into something that takes long. After a pause, GDB itself may stop the program there once more
-    /// before it runs on (DBG1_WINDOWS_SPEC.md 22.4), which counts as every stop. Whether it did.
+    /// The program stopped once more by itself, after a pause and F5. That may be only because the
+    /// notice that one instruction ran came late (DBG1_WINDOWS_SPEC.md 22.4), and with no mark left that
+    /// could have stopped it, but for those that a test does not let GDB remove.
+    fn assert_is_late_notice(&mut self) {
+        let notice = self.stopped.run(NOTICE).unwrap();
+        assert_eq!(notice.trim(), ONE_INSTRUCTION);
+        let state = self.state();
+        assert_eq!(state["internal"], state["kept"], "{state}");
+    }
+
+    /// F5 into something that takes long. After a pause, the program may stop there once more before it
+    /// runs on (`assert_is_late_notice`), which counts as every stop. Whether it did.
     fn run_on(&mut self, is_paused: bool) -> bool {
         let from = self.told();
         self.send("continue");
@@ -285,6 +304,7 @@ impl Watching {
         assert!(is_paused, "{stop:?}");
         let told = self.told_since(from, 3);
         assert_eq!(told, ["running", "stopped", "values"]);
+        self.assert_is_late_notice();
         self.send("continue");
         assert_eq!(self.stop_within(limit), None);
         true
@@ -709,8 +729,8 @@ const LONGER_FIRSTS: [(&str, &str, &str); 2] = [
 
 /// A pause in the middle of a slow first F10 comes at once and leaves no mark. What the user does
 /// then starts from there: F5 runs to the end, F10 makes one step, and nothing of the program runs
-/// twice or is left out. After F5, GDB may stop once more by itself, as it does with its own F10; the
-/// program is then where it was or behind it.
+/// twice or is left out. After F5, the program may stop once more (`assert_is_late_notice`), as with
+/// GDB's own F10; it is then where it was or behind it.
 fn a_slow_first_f10_is_paused(slow: (&str, &str, &str), of_gdb: (&str, &str, &str)) {
     let bare = Bare::of(SLOW);
     let hooks = [
@@ -757,6 +777,7 @@ fn a_slow_first_f10_is_paused(slow: (&str, &str, &str), of_gdb: (&str, &str, &st
                 watching.send("continue");
                 let mut stop = watching.stop_within(WAIT).expect("a stop");
                 if stop.breakpoints.is_null() {
+                    watching.assert_is_late_notice();
                     again.push(format!("{} in {}", stop.reason, watching.calls()[0].0));
                     watching.send("continue");
                     stop = watching.stop_within(WAIT).expect("a stop");
@@ -844,12 +865,14 @@ const REMEMBERED: &str = "python import gdb, json, os, sys; \
 /// its beginning to its end.
 fn a_slow_first_f10_is_restarted((input, mark, total): (&str, &str, &str)) {
     let machine = Machine::new();
-    let remembered = |adapter: &mut Adapter| -> Value {
-        let asked = json!({"expression": REMEMBERED, "context": "repl"});
+    let run = |adapter: &mut Adapter, command: &str| {
+        let asked = json!({"expression": command, "context": "repl"});
         let answer = adapter.dap.request("evaluate", asked);
         let told = answer["body"]["result"].as_str();
-        let told = told.unwrap_or_else(|| panic!("{answer}"));
-        let told: Vec<Value> = serde_json::from_str(told).unwrap();
+        told.unwrap_or_else(|| panic!("{answer}")).to_owned()
+    };
+    let remembered = |adapter: &mut Adapter| -> Value {
+        let told: Vec<Value> = serde_json::from_str(&run(adapter, REMEMBERED)).unwrap();
         tell_gdb_of_session(&told[0], &told[1]);
         told[2..].iter().cloned().collect()
     };
@@ -899,8 +922,10 @@ fn a_slow_first_f10_is_restarted((input, mark, total): (&str, &str, &str)) {
         let ended = if is_paused {
             let thread = pause(&mut second, thread);
             second.proceed(thread);
-            // It may stop once more by itself.
+            // It may stop once more, as in `assert_is_late_notice`.
             if let Some(again) = second.dap.event_within("stopped", some_time) {
+                assert_eq!(run(&mut second, NOTICE).trim(), ONE_INSTRUCTION);
+                assert_eq!(remembered(&mut second), json!([true, 0, 1]));
                 second.proceed(again["body"]["threadId"].as_i64().unwrap());
             }
             assert_eq!(session.run_to_end(&mut second), 0);
@@ -1004,8 +1029,26 @@ struct Seen {
     /// The breakpoints of the user with what belongs to them, and where the internal ones are.
     user: Value,
     internal: Value,
-    variables: Vec<(String, String)>,
+    variables: Vec<Local>,
 }
+
+/// A variable of the function that stopped.
+#[derive(Debug, Clone, PartialEq)]
+struct Local {
+    name: String,
+    value: String,
+    /// It is declared on the line of the stop or behind it. It may have no value yet, and then this is
+    /// whatever its memory held, so `difference` does not look at it.
+    may_be_unset: bool,
+}
+
+/// The variables of the newest function by the scopes in which GDB's debug adapter tells them, in its
+/// order: the name, and `may_be_unset` of [`Local`]. An argument has its value from the call on.
+const DECLARED: &str = "python import gdb, json; from gdb.FrameDecorator import FrameVars; \
+    here = gdb.newest_frame().find_sal().line; found = FrameVars(gdb.newest_frame()); \
+    print(json.dumps({ \
+    'Arguments': [[one.symbol().name, False] for one in found.fetch_frame_args()], \
+    'Locals': [[one.symbol().name, one.symbol().line >= here] for one in found.fetch_frame_locals()]}))";
 
 /// All stops of a program, and what F10 did.
 struct Walked {
@@ -1053,6 +1096,44 @@ impl Stopped {
         answer
     }
 
+    /// The variables of the newest function, which is that of `frame`.
+    fn locals(&mut self, frame: &Value) -> Vec<Local> {
+        let declared = self.run(DECLARED).unwrap().replace(['\r', '\n'], "");
+        let declared: BTreeMap<String, Vec<(String, bool)>> =
+            serde_json::from_str(&declared).unwrap();
+        let scopes = self.dap.request("scopes", json!({"frameId": frame}));
+        let mut variables = Vec::new();
+        for scope in scopes["body"]["scopes"].as_array().into_iter().flatten() {
+            let Some(declared) = declared.get(scope["name"].as_str().unwrap()) else {
+                continue;
+            };
+            let mut ask = |start: i64, count: i64| {
+                let (mut answer, _) = self.ask(&scope["variablesReference"], (start, count), WAIT);
+                answer["body"]["variables"].take()
+            };
+            // GDB tells none of them if it cannot read one, as a text without a place yet.
+            let found = match ask(0, 0) {
+                Value::Array(found) => found,
+                _ => (0..)
+                    .map(|at| ask(at, 1)[0].clone())
+                    .take(declared.len())
+                    .collect(),
+            };
+            assert_eq!(found.len(), declared.len(), "{declared:?} {found:?}");
+            for (found, (name, may_be_unset)) in found.iter().zip(declared) {
+                // One that hides another one of the same name has a number behind its name.
+                let told = found["name"].as_str().unwrap_or(name);
+                assert_eq!(told.split(" #").next(), Some(name.as_str()));
+                variables.push(Local {
+                    name: told.to_owned(),
+                    value: without_addresses(found["value"].as_str().unwrap_or("unreadable")),
+                    may_be_unset: *may_be_unset,
+                });
+            }
+        }
+        variables
+    }
+
     /// The program as it stands after `key`, or its end.
     fn seen(&mut self, key: &'static str, stop: Option<Stop>) -> Seen {
         let Some(stop) = stop else {
@@ -1071,20 +1152,7 @@ impl Stopped {
         };
         let frames = self.frames();
         let state = self.state();
-        let scopes = json!({"frameId": frames[0]["id"]});
-        let scopes = self.dap.request("scopes", scopes);
-        let mut variables = Vec::new();
-        for scope in scopes["body"]["scopes"].as_array().into_iter().flatten() {
-            if scope["name"] == "Locals" || scope["name"] == "Arguments" {
-                let asked = json!({"variablesReference": scope["variablesReference"]});
-                let answer = self.dap.request("variables", asked);
-                let found = answer["body"]["variables"].as_array().into_iter().flatten();
-                variables.extend(found.map(|one| {
-                    let text = |name: &str| one[name].as_str().unwrap_or("?").to_owned();
-                    (text("name"), without_addresses(&text("value")))
-                }));
-            }
-        }
+        let variables = self.locals(&frames[0]["id"]);
         let name = frames[0]["name"].as_str().unwrap_or("?");
         Seen {
             key,
@@ -1194,11 +1262,12 @@ fn assert_same_stops(programs: &[(String, String)], keys: &[Keys], most: usize) 
             let (mut stops, mut differences) = (0, Vec::new());
             for keys in keys {
                 let run = |hook: &str| walk(&bare, source, hook, *keys, most);
-                let (own, new, difference) = compared(|| run(&hooks[0]), || run(&hooks[1]));
+                let (own, new) = (run(&hooks[0]), run(&hooks[1]));
                 marks += new.marks();
                 stops += own.seen.len();
                 assert!(new.seen.iter().all(|seen| seen.internal == json!([])));
-                differences.extend(difference.map(|what| format!("{name}, {keys:?}, {what}")));
+                let found = difference(&own, &new);
+                differences.extend(found.map(|what| format!("{name}, {keys:?}, {what}")));
             }
             (name.clone(), stops, marks, differences)
         },
@@ -1225,72 +1294,39 @@ fn assert_same_stops(programs: &[(String, String)], keys: &[Keys], most: usize) 
     marks
 }
 
-/// A run with GDB's own steps, one with those of the product, and what is different, if anything is.
-///
-/// A variable that is not initialized yet has whatever its memory held, which is often the same twice
-/// by chance. So where nothing but values are different, both run again, and a value counts only if
-/// each of the two always has its own one.
-fn compared(
-    itself: impl Fn() -> Walked,
-    product: impl Fn() -> Walked,
-) -> (Walked, Walked, Option<String>) {
-    let (mut own, mut new) = (vec![itself()], vec![product()]);
-    let mut found = first_difference(&own, &new);
-    while own.len() < 6 && found.is_some_and(|(_, is_only_values)| is_only_values) {
-        own.push(itself());
-        new.push(product());
-        found = first_difference(&own, &new);
+impl Seen {
+    /// Without the values that nobody can expect (`Local::may_be_unset`). Their names stay.
+    fn expected(&self) -> Self {
+        let mut expected = self.clone();
+        for variable in &mut expected.variables {
+            if variable.may_be_unset {
+                variable.value.clear();
+            }
+        }
+        expected
     }
-    let (own, new) = (own.swap_remove(0), new.swap_remove(0));
-    let difference = if let Some((at, _)) = found {
-        Some(format!(
+}
+
+/// What is different between a run with GDB's own steps and one with those of the product, if anything
+/// is. Each of the two runs once: a value that is wrong only now and then would be right in another
+/// run. A program with a variable that has no value behind its declaration has to give it one.
+fn difference(own: &Walked, new: &Walked) -> Option<String> {
+    let expected = |run: &Walked, at: usize| run.seen.get(at).map(Seen::expected);
+    let stops = 0..own.seen.len().max(new.seen.len());
+    let mut different = stops.filter(|at| expected(own, *at) != expected(new, *at));
+    if let Some(at) = different.next() {
+        return Some(format!(
             "stop {at}\n  before {:?}\n  GDB    {:?}\n  atc    {:?}",
             own.seen.get(at.wrapping_sub(1)).map(|seen| &seen.stop),
             own.seen.get(at),
             new.seen.get(at)
-        ))
-    } else if own.told_breakpoints != new.told_breakpoints {
-        Some(format!(
+        ));
+    }
+    (own.told_breakpoints != new.told_breakpoints).then(|| {
+        format!(
             "the editor heard of the breakpoints {:?}, not {:?}",
             new.told_breakpoints, own.told_breakpoints
-        ))
-    } else {
-        None
-    };
-    (own, new, difference)
-}
-
-/// The first stop that is not as with GDB's own steps, and whether only values of variables are
-/// different there.
-fn first_difference(own: &[Walked], new: &[Walked]) -> Option<(usize, bool)> {
-    let runs = || own.iter().chain(new);
-    let length = runs().map(|run| run.seen.len()).max().unwrap();
-    (0..length).find_map(|at| {
-        let first = own[0].seen.get(at);
-        let is_same = |seen: Option<&Seen>| {
-            let of = |seen: &Seen| {
-                let variables = seen.variables.iter().map(|(name, _)| name.clone());
-                let variables: Vec<_> = variables.collect();
-                (seen.stop.clone(), seen.user.clone(), variables)
-            };
-            seen.map(of) == first.map(of)
-        };
-        if !runs().all(|run| is_same(run.seen.get(at))) {
-            return Some((at, false));
-        }
-        let value = |run: &Walked, one: usize| run.seen[at].variables[one].1.clone();
-        let always = |runs: &[Walked], one: usize| {
-            let first = value(&runs[0], one);
-            runs.iter()
-                .all(|run| value(run, one) == first)
-                .then_some(first)
-        };
-        (0..first?.variables.len())
-            .any(|one| {
-                let own = always(own, one);
-                own.is_some_and(|own| always(new, one).is_some_and(|new| new != own))
-            })
-            .then_some((at, true))
+        )
     })
 }
 
@@ -1650,8 +1686,13 @@ fn gdb_f10_on_any_other_line_is_that_of_gdb() {
         || Bare::of(SCENES),
         |bare, (command, mark, keys)| {
             let press = |hook: &str| pressed(bare, hook, (command, mark), |_| {}, keys);
-            let (_, new, difference) = compared(|| press(&hooks[0]), || press(&hooks[1]));
-            assert_eq!(difference, None, "{command}, {} keys", keys.len());
+            let (own, new) = (press(&hooks[0]), press(&hooks[1]));
+            assert_eq!(
+                difference(&own, &new),
+                None,
+                "{command}, {} keys",
+                keys.len()
+            );
             new.chosen
         },
     );
@@ -1833,8 +1874,8 @@ fn gdb_f10_leaves_the_breakpoints_of_the_user_alone() {
                 assert_eq!(user.as_array().unwrap().len(), breakpoints.len());
             };
             let press = |hook: &str| pressed(bare, hook, ("rounds", "ROUND"), prepare, &keys);
-            let (own, new, difference) = compared(|| press(&hooks[0]), || press(&hooks[1]));
-            assert_eq!(difference, None, "{what}");
+            let (own, new) = (press(&hooks[0]), press(&hooks[1]));
+            assert_eq!(difference(&own, &new), None, "{what}");
             let messages = logged(&new);
             assert_eq!(messages, logged(&own), "{what}");
             assert_eq!(messages.is_empty(), !what.contains("logMessage"), "{what}");
@@ -1881,8 +1922,8 @@ fn gdb_update_an_f10_that_fails_never_goes_on_twice() {
     let mut keys = vec!["next"; 6];
     keys.extend(["stepIn", "next", "stepOut", "continue"]);
     let hook = product(&failing(false));
-    let (_, before, difference) = compared(|| press(&gdb_itself(), &keys), || press(&hook, &keys));
-    assert_eq!(difference, None);
+    let (own, before) = (press(&gdb_itself(), &keys), press(&hook, &keys));
+    assert_eq!(difference(&own, &before), None);
     assert_eq!(marks_and_messages(&before), (2, 0), "{:?}", before.chosen);
 
     // The first stop is the place where it began, told once more.
@@ -1897,16 +1938,12 @@ fn gdb_update_an_f10_that_fails_never_goes_on_twice() {
     let mut with_f10 = vec!["next"];
     with_f10.extend(&keys);
     let hook = product(&failing(true));
-    let after_the_first = || {
-        let mut after = press(&hook, &with_f10);
-        let first = after.seen.remove(0);
-        assert_eq!((&first.stop, first.internal), (&stands, json!([])));
-        // Without what was put in to let it fail.
-        after.told_breakpoints.retain(|(_, number)| *number >= -1);
-        after
-    };
-    let (_, after, difference) = compared(|| press(&gdb_itself(), &keys), after_the_first);
-    assert_eq!(difference, None);
+    let mut after = press(&hook, &with_f10);
+    let first = after.seen.remove(0);
+    assert_eq!((&first.stop, first.internal), (&stands, json!([])));
+    // Without what was put in to let it fail.
+    after.told_breakpoints.retain(|(_, number)| *number >= -1);
+    assert_eq!(difference(&press(&gdb_itself(), &keys), &after), None);
     assert_eq!(marks_and_messages(&after), (3, 1), "{:?}", after.chosen);
 
     // GDB does not even tell where the program is, so for GDB it runs. Nothing more is tried, and Stop
@@ -2242,8 +2279,8 @@ fn gdb_f10_goes_by_the_program_and_not_by_its_source() {
                 };
                 pressed(bare, hook, ("rounds", "ROUND"), change, &keys)
             };
-            let (_, new, difference) = compared(|| press(&gdb_itself()), || press(&product("")));
-            assert_eq!(difference, None, "{what}");
+            let (own, new) = (press(&gdb_itself()), press(&product("")));
+            assert_eq!(difference(&own, &new), None, "{what}");
             assert!(new.marks() >= 1, "{what}: {:?}", new.chosen);
         },
     );
@@ -2280,8 +2317,8 @@ fn gdb_f10_is_that_of_gdb_while_a_variable_is_watched() {
                     &["next", "next", "next"],
                 )
             };
-            let (own, new, difference) = compared(|| press(&gdb_itself()), || press(&product("")));
-            assert_eq!(difference, None, "{command}");
+            let (own, new) = (press(&gdb_itself()), press(&product("")));
+            assert_eq!(difference(&own, &new), None, "{command}");
             assert_eq!(new.chosen[0], *reason, "{command}");
             eprintln!("{command}: {:?}", own.seen[0].stop);
         },
@@ -2308,7 +2345,8 @@ fn gdb_f10_is_that_of_gdb_while_a_variable_is_watched() {
 }
 
 /// More F10 come while one is on its way. GDB takes the next one once the program stands, or refuses
-/// it, as with its own; none of them lets the program run past a stop.
+/// it, as with its own; none of them lets the program run past a stop. The editor hears of the same
+/// breakpoints as with GDB's own, so of none of the marks.
 #[test]
 #[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
 fn gdb_update_an_f10_during_an_f10_is_none() {
@@ -2336,8 +2374,9 @@ fn gdb_update_an_f10_during_an_f10_is_none() {
         let more = stopped.stop_within(Duration::from_millis(300));
         let state = stopped.state();
         assert_eq!(state["internal"], json!([]));
-        eprintln!("{answers:?} {stop:?} {}", state["chosen"]);
-        done.push((answers, stop, mark_at(SCENES, &line), more));
+        let told = stopped.told_breakpoints();
+        eprintln!("{answers:?} {stop:?} {} {told:?}", state["chosen"]);
+        done.push((answers, stop, mark_at(SCENES, &line), more, told));
     }
     assert_eq!(done[0], done[1]);
     assert_eq!((done[1].2.as_str(), &done[1].3), ("WAITED", &None));
@@ -2475,8 +2514,8 @@ fn gdb_f10_on_a_loop_that_returns_stops_where_gdb_itself_does() {
                 };
                 let end = [line_in(RETURNS, "END")];
                 let f10 = |hook: &str| press(hook, &end, "next");
-                let (_, new, difference) = compared(|| f10(&gdb_itself()), || f10(&product("")));
-                assert_eq!(difference, None, "{command} {x}");
+                let (own, new) = (f10(&gdb_itself()), f10(&product("")));
+                assert_eq!(difference(&own, &new), None, "{command} {x}");
                 assert_eq!(new.chosen[0] == MARKS, *has_marks, "{:?}", new.chosen);
 
                 let both = press(&product(""), &[line, next], "stepOut");
@@ -2628,7 +2667,159 @@ fn gdb_the_comparison_finds_a_stop_in_another_call() {
     let bare = Bare::of(source);
     let any_call = product("def calling(_frame):\n    return current.frame\n");
     let run = |hook: &str| walk(&bare, source, hook, Keys::OnlyF10, 60);
-    let (_, _, difference) = compared(|| run(&gdb_itself()), || run(&any_call));
-    eprintln!("{difference:?}");
-    assert!(difference.unwrap().contains("calls"));
+    let found = difference(&run(&gdb_itself()), &run(&any_call));
+    eprintln!("{found:?}");
+    assert!(found.unwrap().contains("calls"));
+}
+
+/// Text for `product`: once in a run, the editor gets the value that a variable had at the stop before,
+/// if there is one that `difference` looks at and that got another value. It says so.
+const ONE_OLD_VALUE: &str = r#"
+from gdb.dap.varref import VariableReference
+
+SHOWN, before, old = VariableReference.to_object, {}, []
+
+
+def shown(self):
+    result = SHOWN(self)
+    known = gdb.lookup_symbol(result.get("name", ""))[0]
+    line = gdb.newest_frame().find_sal().line
+    if old or "value" not in result or known is None or known.is_argument or known.line >= line:
+        return result
+    key = known.symtab.filename, known.line, known.name
+    last = before.setdefault(key, result["value"])
+    before[key] = result["value"]
+    if last != result["value"]:
+        old.append(key)
+        result["value"] = last
+        tell("one old value")
+    return result
+
+
+VariableReference.to_object = shown
+"#;
+
+/// It also finds a single old value of a variable among all stops of a program.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_the_comparison_finds_one_old_value() {
+    let _quiet = quiet();
+    let hooks = [gdb_itself(), product(ONE_OLD_VALUE)];
+    let mixed = side_by_side(
+        &programs_of(&programs::PROGRAMS[..17]),
+        || (),
+        |(), (name, source)| {
+            let bare = Bare::of(source);
+            let run = |hook: &str| walk(&bare, source, hook, Keys::OnlyF10, 60);
+            let (own, new) = (run(&hooks[0]), run(&hooks[1]));
+            let is_mixed = new.output.contains("atc: one old value");
+            let stops = own.seen.iter().zip(&new.seen);
+            let different = stops.filter(|(own, new)| own.expected() != new.expected());
+            assert_eq!(different.count(), usize::from(is_mixed), "{name}");
+            assert_eq!(difference(&own, &new).is_some(), is_mixed, "{name}");
+            is_mixed
+        },
+    );
+    let mixed = mixed.into_iter().filter(|is_mixed| *is_mixed).count();
+    eprintln!("one old value in {mixed} programs, and found in all of them");
+    assert!(mixed >= 10, "{mixed}");
+}
+
+/// F10 on a line whose code does not say where it is left, or is too long to look at, is that of GDB.
+/// Where it stops is compared with the other programs.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_update_f10_is_that_of_gdb_where_the_code_is_unclear() {
+    let _quiet = quiet();
+    let ways = [
+        ("computed", "where a jump leads is not in the code"),
+        ("toolong", "the line has too much code"),
+    ];
+    for (name, reason) in ways {
+        let programs = programs::PROGRAMS.iter();
+        let (_, body) = programs.clone().find(|known| known.0 == name).unwrap();
+        let source = format!("{}{body}", programs::HEAD);
+        let walked = walk(&Bare::of(&source), &source, &product(""), Keys::OnlyF10, 60);
+        eprintln!("{name}: {:?}", walked.chosen);
+        assert_eq!(walked.marks(), 0, "{name}");
+        assert!(walked.chosen.iter().any(|one| one == reason), "{name}");
+    }
+}
+
+/// What a loop on one line declares there. Every F10 on it goes on to the next round.
+const ROUNDS: &str = r#"#include <bits/stdc++.h>
+using namespace std;
+long long f(int a, int b) {
+    long long r = a * 100 + b; // IN
+    return r;
+}
+int main() {
+    long long s = 0; // BEGIN
+    for (int i = 0; i < 4; ++i) s += f(i, 0);
+    for (int i = 1; i < 3; ++i) for (int j = 5; j < 7; ++j) s += f(i, j);
+    for (int i = 0; i < 3; ++i) { int x = i * i + 7; s += f(x, i); }
+    for (int v : {30, 10, 20}) s += f(v, 0);
+    return s == 0;
+}
+"#;
+
+/// The variables that are declared on the line of `ROUNDS` in each of its rounds.
+const ROUNDS_SHOW: [&str; 14] = [
+    "i=0", "i=1", "i=2", "i=3", "i=1 j=5", "i=1 j=6", "i=2 j=5", "i=2 j=6", "i=0 x=7", "i=1 x=8",
+    "i=2 x=11", "v=30", "v=10", "v=20",
+];
+
+/// What is declared on the line where the program stops is left out where stops are compared (`Local`),
+/// also the counter of a loop on one line. In the middle of such a loop, once in the function that it
+/// calls and once behind that call, it has the value of this round and no older one: for atc and for
+/// the editor, and after F10 with marks.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_update_variables_of_a_loop_on_one_line_have_the_values_of_their_round() {
+    let _quiet = quiet();
+    let bare = Bare::of(ROUNDS);
+    let mut watching = Watching::with(&bare, &product(""), "", line_in(ROUNDS, "BEGIN"));
+    watching.set_lines(&bare, &[line_in(ROUNDS, "IN")]);
+    let shown_of_main = |watching: &mut Watching, function: usize| {
+        let values = until("the values of the stop", SOON, || {
+            let snapshot = watching.snapshot();
+            let is_new = snapshot.is_answered && watching.store.stop() == watching.stops;
+            is_new.then_some(snapshot.reading)
+        });
+        let Reading::Current(values) = values else {
+            panic!("{values:?}");
+        };
+        let text = line_text(&values.functions[function]);
+        // `s` is there before every loop.
+        text.strip_prefix("main: s=")
+            .and_then(|text| text.split_once(' '))
+            .unwrap_or_else(|| panic!("{text}"))
+            .1
+            .to_owned()
+    };
+    let mut stops = 0;
+    for wanted in ROUNDS_SHOW {
+        // From behind the call in the round before, or from the line before the loop, to the next one.
+        while watching.press("next").breakpoints.is_null() {
+            assert_eq!(watching.place().1, 1, "{wanted}");
+        }
+        assert_eq!(watching.line(), i64::from(line_in(ROUNDS, "IN")));
+        assert_eq!(shown_of_main(&mut watching, 1), wanted, "in the function");
+        let stop = watching.press("stepOut");
+        assert_eq!(shown_of_main(&mut watching, 0), wanted, "behind the call");
+        let seen = watching.stopped.seen("stepOut", Some(stop));
+        for one in wanted.split(' ') {
+            let (name, value) = one.split_once('=').unwrap();
+            let found = seen.variables.iter().find(|known| known.name == name);
+            let found = found.unwrap_or_else(|| panic!("no {name}: {seen:?}"));
+            assert_eq!(found.value, value, "{name} for the editor, {wanted}");
+            assert!(found.may_be_unset, "{name} is compared elsewhere");
+        }
+        stops += 2;
+    }
+    let chosen = watching.state()["chosen"].clone();
+    let chosen = chosen.as_array().unwrap().iter();
+    let marked = chosen.filter(|one| *one == MARKS).count();
+    eprintln!("{stops} stops in the middle of a loop, {marked} F10 with marks");
+    assert!(marked >= ROUNDS_SHOW.len(), "{marked}");
 }
