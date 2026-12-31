@@ -1237,6 +1237,7 @@ cargo test --locked --all-features --bin atc gdb_ -- --ignored --test-threads=1
 | `gdb_the_end_of_the_owner_ends_the_run_and_a_later_atc_removes_it` | 停止中に所有者（別のプロセス）を強制終了 | ホストが GDB とプログラムを終わらせて証明し、後の atc の `sweep` がセッションを消した |
 | `gdb_the_hook_records_the_program_as_atc_finds_it_and_waits_for_go` | フックだけ（所有者はテスト）: 記録の生成時刻の換算、`go` までの待機、プログラムの環境 | 成功 |
 | `gdb_the_hook_keeps_the_program_before_main_without_a_permission` | 拒否・別の nonce・所有者の消失・答えなし（10 s） | 4 通りとも `failed`、`main` に着かず、続行しても終了コード 1 で終わる |
+| `gdb_values_that_are_missing_are_asked_for_again_and_wrong_ones_fail`（2026-12-31） | フックだけ: 下の「変数の値のテストの聞き直し」が、本物の GDB の答えでも決めたとおりに働く | 成功 |
 | `gdb_a_hook_that_cannot_be_installed_ends_gdb_before_a_program_exists` | 16.4 の設置の失敗 4 通り | GDB は 9 で終わり、プログラムは作られない |
 | `gdb_the_hook_lets_no_other_program_of_the_same_gdb_past_main` | 同じ GDB での 2 つ目のプログラム | `main` より先へ進まない |
 | `gdb_large_containers_do_not_slow_down_a_stop`（2026-12-26） | フックだけ: 各 20 万要素の `map`・`set` と、その仲間・`list`・100 万ビットの `bitset` がある関数で、停止とステップの後の変数一覧が 2 秒以内に届き、行数が正しい。大きすぎる `bitset` は理由の 1 行、2 万要素の `set` は 10 秒以内に全部開く | 成功（直す前は 8.7 秒で失敗） |
@@ -1254,7 +1255,20 @@ cargo test --locked --all-features --bin atc gdb_ -- --ignored --test-threads=1
 | `gdb_measure_one_handle_for_the_input_and_the_output_of_the_host` | N-5（16.10） | 成功（安全側の終了） |
 | `gdb_a_state_directory_that_the_tools_cannot_use_stops_the_start_before_a_session` | 非 ASCII の状態ディレクトリで、GDB の確認の後、セッションを作る前に拒否 | 成功 |
 
-GDB を使わないテスト（同じファイル）: `atc_is_found_in_the_messages_of_cargo`（cargo の出力から `atc.exe` の場所を取り出す）、`a_contest_that_the_tools_cannot_use_is_refused_before_anything_is_made`（非 ASCII と長すぎるパスで、`start_with` が状態ディレクトリにも触れずに拒否）、`a_state_directory_that_the_tools_cannot_use_is_refused`。UNC は単体テスト（`tool_path`）だけで、実際の共有は使っていない。
+**変数の値のテストの聞き直し**: PC が重いと、値を読む時間（20 ms）や `main` を探す時間（15 ms）が足りず、値が `LimitExceeded` になったり、`main` が抜けたりします。製品の決まりどおりの動きなので、次の 3 つのテストは、出るはずのものが抜けたときだけ、同じ停止の同じ要求を出し直します（`values_asking_tests.rs` の `Asking`）。
+
+- `gdb_values_are_those_of_the_thread_that_stopped`
+- `gdb_values_of_large_arrays_follow_the_view_at_one_stop`
+- `gdb_values_with_rows_of_any_length_have_one_end`
+
+決まりは次のとおりです。
+
+- 届いた値は、答えのたびに全部確かめる。違う値が 1 つでもあれば、ほかに抜けがあっても、聞き直さずに失敗にする。
+- 成功にするのは、1 つの答えに全部そろったときだけ。複数の答えを足し合わせない。
+- 上限は、1 つの要求につき続けて 20 回と 5 s、テスト全体で合計 30 s。届いたら、抜けたままのものの名前を出して失敗にする。最初の答えを待つ時間（10 s まで）は入れない。
+- テストごとに、要求の数・聞き直した回数・続けて聞き直した最大の回数・全体の時間を 1 行で出す。成功しても出るので、読み取りが遅くなったことに気付ける。負荷がなければ、聞き直しは 0 回のはず。
+
+GDB を使わないテスト（同じファイル）: `atc_is_found_in_the_messages_of_cargo`（cargo の出力から `atc.exe` の場所を取り出す）、`a_contest_that_the_tools_cannot_use_is_refused_before_anything_is_made`（非 ASCII と長すぎるパスで、`start_with` が状態ディレクトリにも触れずに拒否）、`a_state_directory_that_the_tools_cannot_use_is_refused`。聞き直しの決まりは、GDB なしでも `values_asking_tests.rs` のテストで確かめ、これは両 OS の CI で動く。UNC は単体テスト（`tool_path`）だけで、実際の共有は使っていない。
 
 2 章の表のうち、この検証で製品のバイナリで再現したもの: 0 と 7 の終了、`abort()`、NULL への書き込みの後の Stop、Stop、Restart、DAP の入力が閉じた場合（GDB は 0）、GDB の異常終了、ホストの強制終了、GDB の無応答、子を残すプログラム。所有者の消失は 3.4 の経路で再現した。終わり方の判定と回収の結果は、どの場合も別々に確かめた。
 

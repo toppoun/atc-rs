@@ -4,12 +4,14 @@
 
 use super::*;
 use crate::debugger::platform::values_pipe::{Names, ValuesPipes};
+use crate::debugger::values::asking::{Answer, Asking, Patience};
 use crate::debugger::values::{
-    ArrayPart, Function, Reading, Row, Rows, Shown, ValueStore, Values, ValuesSnapshot,
+    ArrayPart, Function, Question, Reading, Row, Rows, Shown, ValueStore, Values, ValuesSnapshot,
     ValuesStatus, ValuesView, Variable, VariableKey, ViewSize,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 #[path = "owner_windows_gdb_containers_tests.rs"]
@@ -28,6 +30,9 @@ const SOON: Duration = Duration::from_secs(10);
 /// A program that stopped, with the pipes of its variables.
 struct Watching {
     stopped: Stopped,
+    /// How many times it has stopped, as GDB told the editor. It tells atc on its own, and that can
+    /// come later.
+    stops: u64,
     store: Arc<ValueStore>,
     pipes: Option<ValuesPipes>,
     view: ValuesView,
@@ -65,6 +70,7 @@ impl Watching {
         });
         Self {
             stopped,
+            stops: 1,
             store,
             pipes: Some(pipes),
             view,
@@ -107,6 +113,7 @@ impl Watching {
         loop {
             if let Some(event) = dap.event_within("stopped", Duration::from_millis(5)) {
                 *thread = event["body"]["threadId"].as_i64().unwrap();
+                self.stops += 1;
                 return true;
             }
             if dap.events.iter().any(|event| event["event"] == "exited") {
@@ -121,6 +128,63 @@ impl Watching {
         until("the values of the next stop", SOON, || {
             let values = self.values();
             (!Arc::ptr_eq(&values, last)).then_some(values)
+        })
+    }
+
+    /// As `show`, until nothing is missing of what `check` wants to see, which looks at every answer.
+    fn ask(
+        &mut self,
+        asking: &mut Asking,
+        change: impl FnOnce(&mut ValuesView),
+        check: impl Fn(&Answer<'_>),
+    ) -> Arc<Values> {
+        change(&mut self.view);
+        self.store.show(self.view.clone(), Instant::now());
+        let first = self.first_answer(None);
+        asking.complete(&self.store, &self.view, first, &check)
+    }
+
+    /// Goes on with `command`, and the program stops again: as `ask`, for that stop.
+    fn ask_after(
+        &mut self,
+        asking: &mut Asking,
+        command: &str,
+        check: impl Fn(&Answer<'_>),
+    ) -> Arc<Values> {
+        assert!(self.step(command));
+        let first = self.first_answer(None);
+        asking.complete(&self.store, &self.view, first, &check)
+    }
+
+    /// As `ask`, for what comes after `last` at the same stop without another question.
+    fn ask_behind(
+        &self,
+        asking: &mut Asking,
+        last: &Arc<Values>,
+        check: impl Fn(&Answer<'_>),
+    ) -> Arc<Values> {
+        let first = self.first_answer(Some(last));
+        asking.complete(&self.store, &self.view, first, &check)
+    }
+
+    /// The first answer for the newest view at this stop other than `last`, and what it is the answer
+    /// to: both from one look. One for the stop before, which can come as long as GDB has told only the
+    /// editor of this one, is not taken for it.
+    fn first_answer(&self, last: Option<&Arc<Values>>) -> (Question, Arc<Values>) {
+        until("the values", SOON, || {
+            let is_there = self.store.stop() >= self.stops;
+            let snapshot = self.snapshot();
+            assert_ne!(snapshot.status, ValuesStatus::Unavailable);
+            if !is_there || !snapshot.is_answered {
+                return None;
+            }
+            let Reading::Current(values) = snapshot.reading else {
+                panic!("{snapshot:?}");
+            };
+            let of = snapshot.answer_to.unwrap();
+            assert_eq!(of.stop, self.stops, "not the stop that the editor sees");
+            let is_new = last.is_none_or(|last| !Arc::ptr_eq(last, &values));
+            is_new.then_some((of, values))
         })
     }
 
@@ -235,6 +299,31 @@ fn line_text(function: &Function) -> String {
 fn all_text(values: &Values) -> String {
     let functions = values.functions.iter().map(line_text);
     functions.collect::<Vec<_>>().join(" || ")
+}
+
+/// Every variable of a function with its value, in the order in which they come.
+type Wanted<'a> = (&'a str, &'a [(&'a str, &'a str)]);
+
+/// The answer has these functions with these variables and values, and nothing else. What did not come
+/// for want of time is asked for again: values, and `main` if it is one of them.
+fn check_all(answer: &Answer<'_>, wanted: &[Wanted<'_>]) {
+    let functions = &answer.values.functions;
+    assert!(functions.len() <= wanted.len(), "{functions:?}");
+    for (at, (name, variables)) in wanted.iter().enumerate() {
+        let Some(function) = answer.function(at) else {
+            continue;
+        };
+        assert_eq!(function.name.split('(').next(), Some(*name));
+        let names = function.variables.iter().map(|known| known.name.as_str());
+        let names = names.collect::<Vec<_>>();
+        let expected = variables.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+        assert_eq!(names, expected, "{function:?}");
+        for (name, expected) in *variables {
+            if let Some(value) = answer.value(at, name) {
+                assert_eq!(text(value), *expected, "{name} of {}", function.name);
+            }
+        }
+    }
 }
 
 /// Loops, blocks, and declarations of every sort, with the same names again and again.
@@ -1098,11 +1187,15 @@ int main() {
 #[test]
 #[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
 fn gdb_values_of_large_arrays_follow_the_view_at_one_stop() {
+    let mut asking = Asking::new("gdb_values_of_large_arrays_follow_the_view_at_one_stop");
     let _quiet = quiet();
     let bare = Bare::of(LARGE);
     let mut watching = Watching::at(&bare, "", line_in(LARGE, "LOOP"));
-    let values = watching.values();
-    assert_eq!(shown(&values, 0, "counts"), "unsupported");
+    // No type of its kind is ever read, so this is no value that is missing.
+    let check_counts = |answer: &Answer<'_>| {
+        assert_eq!(shown(answer.values, 0, "counts"), "unsupported");
+    };
+    let values = watching.ask(&mut asking, |_| {}, check_counts);
     let key = |name| named(&values, 0, name).key.clone();
     let [a, grid, deep, board] = ["a", "grid", "deep", "board"].map(key);
     let place = |at: u64| {
@@ -1113,63 +1206,93 @@ fn gdb_values_of_large_arrays_follow_the_view_at_one_stop() {
             (board.clone(), part(at % 290, at % 240)),
         ])
     };
-    let check = |values: &Values, at: u64| {
-        let column = (at * 997 % 200_000).min(200_000 - 21);
-        let Shown::Row { first, cells, .. } = &named(values, 0, "a").value else {
-            panic!("{values:?}");
-        };
-        assert_eq!(
-            (*first, cells.len(), &cells[0]),
-            (column, 21, &column.to_string())
-        );
-        let Shown::Table { array, .. } = &named(values, 0, "grid").value else {
-            panic!("{values:?}");
-        };
-        let (row, column) = (at * 7 % 990, at * 3 % 979);
-        assert_eq!((array.first, array.column), (row, column));
-        assert_eq!((array.total, array.rows.len()), (1000, 10));
-        let content = array.rows[9].content.as_ref().unwrap();
-        assert_eq!(
-            content.cells[20],
-            ((row + 9) * 1000 + column + 20).to_string()
-        );
-        let Shown::Table { array, .. } = &named(values, 0, "deep").value else {
-            panic!("{values:?}");
-        };
-        assert_eq!((array.total, array.is_whole), (200_000, true));
-        let first = (at * 991).min(200_000 - 10);
-        assert_eq!(array.first, first);
-        assert_eq!(array.rows[0].indices, [first / 2, first % 2]);
+    let check = |answer: &Answer<'_>, at: u64| {
+        check_counts(answer);
+        if let Some(value) = answer.value(0, "a") {
+            let column = (at * 997 % 200_000).min(200_000 - 21);
+            let Shown::Row { first, cells, .. } = value else {
+                panic!("{value:?}");
+            };
+            assert_eq!(
+                (*first, cells.len(), &cells[0]),
+                (column, 21, &column.to_string())
+            );
+        }
+        if let Some(value) = answer.value(0, "grid") {
+            let Shown::Table { array, .. } = value else {
+                panic!("{value:?}");
+            };
+            let (row, column) = (at * 7 % 990, at * 3 % 979);
+            assert_eq!((array.first, array.column), (row, column));
+            assert_eq!((array.total, array.rows.len()), (1000, 10));
+            let content = array.rows[9].content.as_ref().unwrap();
+            assert_eq!(
+                content.cells[20],
+                ((row + 9) * 1000 + column + 20).to_string()
+            );
+        }
+        if let Some(value) = answer.value(0, "deep") {
+            let Shown::Table { array, .. } = value else {
+                panic!("{value:?}");
+            };
+            assert_eq!((array.total, array.is_whole), (200_000, true));
+            let first = (at * 991).min(200_000 - 10);
+            assert_eq!(array.first, first);
+            assert_eq!(array.rows[0].indices, [first / 2, first % 2]);
+        }
+        if let Some(value) = answer.value(0, "board") {
+            // Never as far as the only character that is another one.
+            let (row, column) = (at % 290, at % 240);
+            let rows = (row..row + 10).map(|row| format!("{row}|300:{}", ".".repeat(60)));
+            let rows = rows.collect::<Vec<_>>().join(" / ");
+            assert_eq!(text(value), format!("#[300@{row},{column} {rows}]"));
+        }
     };
 
     // One after the other. Each reading begins its time anew: together they take many times 20 ms.
     for at in 0..200 {
-        let values = watching.show(|view| view.parts = place(at));
-        check(&values, at);
+        watching.ask(
+            &mut asking,
+            |view| view.parts = place(at),
+            |answer| check(answer, at),
+        );
     }
     // Without waiting for the answers.
     for at in 0..500 {
         watching.view.parts = place(at);
         watching.store.show(watching.view.clone(), Instant::now());
     }
-    check(&watching.values(), 499);
+    watching.ask(&mut asking, |_| {}, |answer| check(answer, 499));
 
     // Beyond the end, the last ones.
     let end = part(u64::MAX, u64::MAX);
-    let values = watching.show(|view| {
-        view.parts = [&a, &grid, &deep, &board]
-            .map(|key| (key.clone(), end))
-            .into();
-    });
     let last = (199_979..200_000).map(|number: u64| number.to_string());
     let last = last.collect::<Vec<_>>().join(", ");
-    assert_eq!(
-        shown(&values, 0, "a"),
-        format!("{{{last}}}@199979 of 200000")
+    watching.ask(
+        &mut asking,
+        |view| {
+            view.parts = [&a, &grid, &deep, &board]
+                .map(|key| (key.clone(), end))
+                .into();
+        },
+        |answer| {
+            check_counts(answer);
+            let text = |name| answer.value(0, name).map(text);
+            if let Some(a) = text("a") {
+                assert_eq!(a, format!("{{{last}}}@199979 of 200000"));
+            }
+            if let Some(grid) = text("grid") {
+                assert!(grid.starts_with("[1000@990,979 990|1000:990979 "), "{grid}");
+            }
+            if let Some(deep) = text("deep") {
+                assert!(deep.ends_with("/ 99999.1|2:7 7]"), "{deep}");
+            }
+            if let Some(board) = text("board") {
+                let end = format!("/ 299|300:{}#]", ".".repeat(59));
+                assert!(board.ends_with(&end), "{board}");
+            }
+        },
     );
-    assert!(shown(&values, 0, "grid").starts_with("[1000@990,979 990|1000:990979 "));
-    assert!(shown(&values, 0, "deep").ends_with("/ 99999.1|2:7 7]"));
-    assert!(shown(&values, 0, "board").ends_with(&format!("/ 299|300:{}#]", ".".repeat(59))));
 
     // Nothing is read while nothing is visible, and at once when it is again.
     watching.view.is_visible = false;
@@ -1184,8 +1307,15 @@ fn gdb_values_of_large_arrays_follow_the_view_at_one_stop() {
     });
     std::thread::sleep(Duration::from_millis(50));
     assert_eq!(watching.snapshot().reading, Reading::Nothing);
-    let values = watching.show(|view| view.is_visible = true);
-    assert_eq!(shown(&values, 0, "i"), "0");
+    watching.ask(
+        &mut asking,
+        |view| view.is_visible = true,
+        |answer| {
+            if let Some(i) = answer.value(0, "i") {
+                assert_eq!(text(i), "0");
+            }
+        },
+    );
 }
 
 fn part(row: u64, column: u64) -> ArrayPart {
@@ -1517,6 +1647,7 @@ int main() {
 #[test]
 #[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
 fn gdb_values_are_those_of_the_thread_that_stopped() {
+    let mut asking = Asking::new("gdb_values_are_those_of_the_thread_that_stopped");
     let _quiet = quiet();
     let bare = Bare::of(PLACES);
     // Before `main`, the program may not run yet, and nothing of it is read.
@@ -1525,15 +1656,18 @@ fn gdb_values_are_those_of_the_thread_that_stopped() {
     let set = json!({"source": {"path": bare.root.join("A.cpp")},
                      "breakpoints": [{"line": line_in(PLACES, "BOTTOM")}]});
     watching.stopped.dap.request("setBreakpoints", set);
-    assert!(watching.step("continue"));
-    let mut last = until("the first values", SOON, || match watching.answer() {
-        Reading::Current(values) => Some(values),
-        _ => None, // The stop before.
-    });
+    // `main` as the source has it: the sum of all calls before the one with this `d`.
+    let whole = |s: &str, d: &str, answer: &Answer<'_>| {
+        check_all(answer, &[("down", DOWN), ("main", &main_with(s, d))]);
+        // Without it, the answer says why (`Answer::function`).
+        assert!(answer.values.functions.len() < 2 || !answer.values.is_too_deep);
+    };
+    let first = |answer: &Answer<'_>| whole("2", "1", answer);
+    let text = "down: d=0 a={1, 2, 3} || \
+                main: done=unsupported other=unsupported a={1, 2, 3} s=2 d=1";
+    let values = watching.ask_after(&mut asking, "continue", first);
+    assert_eq!(all_text(&values), text);
 
-    let near = "down: d=0 a={1, 2, 3} || main: ";
-    assert!(all_text(&last).starts_with(near), "{}", all_text(&last));
-    let text = all_text(&last);
     let threads = watching.stopped.dap.request("threads", json!({}));
     let threads = threads["body"]["threads"].as_array().unwrap().clone();
     let others = threads.iter().map(|thread| thread["id"].as_i64().unwrap());
@@ -1544,33 +1678,128 @@ fn gdb_values_are_those_of_the_thread_that_stopped() {
     for (turn, other) in others.into_iter().enumerate() {
         let trace = json!({"threadId": other});
         watching.stopped.dap.request("stackTrace", trace);
-        let values = watching.show(|view| {
-            view.parts = [(VariableKey::of("none"), part(turn as u64 + 1, 0))].into();
-        });
+        let part = part(turn as u64 + 1, 0);
+        let values = watching.ask(
+            &mut asking,
+            |view| view.parts = [(VariableKey::of("none"), part)].into(),
+            first,
+        );
         assert_eq!(all_text(&values), text);
     }
 
     // The editor changes a variable and calls a function.
     let values = watching.values();
     watching.evaluate("d = 0");
-    let values = watching.next_values(&values);
+    let values = watching.ask_behind(&mut asking, &values, first);
     assert_eq!(all_text(&values), text);
     assert_eq!(watching.evaluate("twice(21)"), "42");
-    let values = watching.next_values(&values);
+    let values = watching.ask_behind(&mut asking, &values, first);
     assert_eq!(all_text(&values), text);
     assert!(matches!(
         watching.snapshot().status,
         ValuesStatus::Stopped(_)
     ));
 
-    last = values;
-    for is_found in [true, true, false, false] {
-        assert!(watching.step("continue"));
-        last = watching.next_values(&last);
-        assert_eq!(last.is_too_deep, !is_found);
-        assert_eq!(last.functions.len(), if is_found { 2 } else { 1 });
-        assert_eq!(line_text(&last.functions[0]), "down: d=0 a={1, 2, 3}");
+    // Below 100 calls, 127, 200, and 5,000. In the last two, `main` is rightly not there.
+    for main in [Some(("4", "100")), Some(("5055", "127")), None, None] {
+        let values = watching.ask_after(&mut asking, "continue", |answer| match main {
+            Some((s, d)) => whole(s, d, answer),
+            None => {
+                check_all(answer, &[("down", DOWN)]);
+                assert!(answer.values.is_too_deep);
+            }
+        });
+        assert_eq!(values.is_too_deep, main.is_none());
+        let functions = if main.is_some() { 2 } else { 1 };
+        assert_eq!(values.functions.len(), functions);
+        assert_eq!(line_text(&values.functions[0]), "down: d=0 a={1, 2, 3}");
     }
+}
+
+/// The variables of `down` in `PLACES` in its last call.
+const DOWN: &[(&str, &str)] = &[("d", "0"), ("a", "{1, 2, 3}")];
+
+/// Those of `main` in its loop.
+fn main_with<'a>(s: &'a str, d: &'a str) -> [(&'a str, &'a str); 5] {
+    [
+        ("done", "unsupported"),
+        ("other", "unsupported"),
+        ("a", "{1, 2, 3}"),
+        ("s", s),
+        ("d", d),
+    ]
+}
+
+/// How the tests above ask, with a GDB that reads as told: what stays missing fails, what is missing
+/// once is asked for again, and a wrong value fails at once also if another one is missing beside it.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_that_are_missing_are_asked_for_again_and_wrong_ones_fail() {
+    let _quiet = quiet();
+    let bare = Bare::of(PLACES);
+    let at = |core: &str, values: &str| {
+        let hook = adapter::gdb_launch_hook_with_values(
+            &format!("{VALUES_CORE}\n{core}"),
+            &format!("{VALUES}\n{values}"),
+        );
+        Watching::with(&bare, &hook, "", line_in(PLACES, "BOTTOM"))
+    };
+    let check = |answer: &Answer<'_>| {
+        check_all(answer, &[("down", DOWN), ("main", &main_with("2", "1"))]);
+    };
+    let fails = |watching: &mut Watching, asking: &mut Asking| {
+        let asked = AssertUnwindSafe(|| watching.ask(asking, |_| {}, check));
+        let reason = catch_unwind(asked).expect_err("a failure");
+        *reason.downcast::<String>().unwrap()
+    };
+    // `a` of both functions never comes, and `d` of `down` is `d`.
+    let without_a = |d: &str| {
+        format!(
+            "RIGHT = shown\n\n\ndef shown(function, key, known, reader):\n    \
+             if known.name == 'a':\n        return LIMIT_EXCEEDED\n    \
+             value = RIGHT(function, key, known, reader)\n    \
+             return value if function.is_main else value.replace('\"0\"', '\"{d}\"')\n"
+        )
+    };
+
+    let mut asking = Asking::new("a wrong value, and another one that is missing");
+    let mut watching = at(&without_a("1"), "");
+    let reason = fails(&mut watching, &mut asking);
+    assert!(reason.contains("d of down("), "{reason}");
+    assert!(!reason.contains("missing"), "{reason}");
+    assert_eq!(asking.again, 0);
+    drop(watching);
+
+    let mut asking = Asking::new("values that never come");
+    let mut watching = at(&without_a("0"), "");
+    let reason = fails(&mut watching, &mut asking);
+    assert!(reason.contains("still missing: a of down("), "{reason}");
+    assert!(reason.contains(", a of main("), "{reason}");
+    assert!(reason.contains("too often"), "{reason}");
+    assert_eq!(asking.again, Patience::OF_A_TEST.times);
+    // The same without that limit.
+    let patience = Patience {
+        times: u32::MAX,
+        one: Duration::from_millis(300),
+        ..Patience::OF_A_TEST
+    };
+    let mut asking = Asking::with("values that do not come for a time", patience);
+    let reason = fails(&mut watching, &mut asking);
+    assert!(reason.contains("still missing: a of down("), "{reason}");
+    assert!(!reason.contains("too often"), "{reason}");
+    assert!(asking.again > 0);
+    drop(watching);
+
+    // The search for `main` gives up the first time.
+    let once = "FIND, LOOKS = find_frames, []\n\n\ndef find_frames():\n    \
+                stopped, main, is_cut = FIND()\n    LOOKS.append(main)\n    \
+                return (stopped, None, True) if len(LOOKS) == 1 else (stopped, main, is_cut)\n";
+    let mut asking = Asking::new("main, which is missing once");
+    let mut watching = at("", once);
+    let values = watching.ask(&mut asking, |_| {}, check);
+    assert_eq!(values.functions.len(), 2);
+    assert!(!values.is_too_deep);
+    assert!(asking.again >= 1);
 }
 
 /// Whatever is wrong with the text that reads the variables, the hook leaves its mark, and the program
@@ -1964,6 +2193,7 @@ fn gdb_values_that_are_folded_are_not_read() {
 #[test]
 #[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
 fn gdb_values_with_rows_of_any_length_have_one_end() {
+    let mut asking = Asking::new("gdb_values_with_rows_of_any_length_have_one_end");
     let _quiet = quiet();
     let bare = Bare::of(CHANGES);
     let mut watching = Watching::at(&bare, "", line_in(CHANGES, "CHANGES"));
@@ -1972,35 +2202,47 @@ fn gdb_values_with_rows_of_any_length_have_one_end() {
     let (g, board, wide) = (key("G"), key("board"), key("wide"));
     for row in [0, 17, 38, 45, 1000] {
         for column in [0, 7, 19, 30, 1000] {
-            let values = watching.show(|view| {
-                view.parts = [
-                    (g.clone(), part(row, column)),
-                    (board.clone(), part(0, column)),
-                ]
-                .into();
-            });
-            let Shown::Table { array, .. } = &named(&values, 0, "G").value else {
-                panic!("{values:?}");
+            let check_g = |value: &Shown| {
+                let Shown::Table { array, .. } = value else {
+                    panic!("{value:?}");
+                };
+                let place = (row.min(40), column.min(40 - 21));
+                assert_eq!((array.first, array.column), place);
+                assert_eq!(
+                    (array.longest, array.columns, array.rows.len()),
+                    (40, 21, 10)
+                );
+                for (at, read) in array.rows.iter().enumerate() {
+                    let index = place.0 + at as u64;
+                    let content = read.content.as_ref().unwrap();
+                    assert_eq!(content.length, index % 40 + 1);
+                    let first = content.cells.first();
+                    let expected =
+                        (content.length > place.1).then(|| (index * 100 + place.1).to_string());
+                    assert_eq!(first, expected.as_ref());
+                }
             };
-            let place = (row.min(40), column.min(40 - 21));
-            assert_eq!((array.first, array.column), place);
-            assert_eq!(
-                (array.longest, array.columns, array.rows.len()),
-                (40, 21, 10)
+            watching.ask(
+                &mut asking,
+                |view| {
+                    view.parts = [
+                        (g.clone(), part(row, column)),
+                        (board.clone(), part(0, column)),
+                    ]
+                    .into();
+                },
+                |answer| {
+                    if let Some(value) = answer.value(0, "G") {
+                        check_g(value);
+                    }
+                    if let Some(value) = answer.value(0, "board") {
+                        let Shown::Board(array) = value else {
+                            panic!("{value:?}");
+                        };
+                        assert_eq!((array.longest, array.column, array.columns), (3, 0, 3));
+                    }
+                },
             );
-            for (at, read) in array.rows.iter().enumerate() {
-                let index = place.0 + at as u64;
-                let content = read.content.as_ref().unwrap();
-                assert_eq!(content.length, index % 40 + 1);
-                let first = content.cells.first();
-                let expected =
-                    (content.length > place.1).then(|| (index * 100 + place.1).to_string());
-                assert_eq!(first, expected.as_ref());
-            }
-            let Shown::Board(array) = &named(&values, 0, "board").value else {
-                panic!("{values:?}");
-            };
-            assert_eq!((array.longest, array.column, array.columns), (3, 0, 3));
         }
     }
 
@@ -2009,19 +2251,35 @@ fn gdb_values_with_rows_of_any_length_have_one_end() {
         rows: 1000,
         ..ArrayPart::default()
     };
-    let values = watching.show(|view| {
-        view.size = ViewSize::of_area(1200);
-        view.parts = [(wide.clone(), all)].into();
-        view.order = vec![wide.clone()];
-    });
-    assert_eq!(shown(&values, 0, "wide"), "over the limit");
-    assert_eq!(shown(&values, 0, "n"), "1");
-    let dp = shown(&values, 0, "dp");
-    assert!(dp.starts_with("[200@0,0 0|200:3 3 "), "{dp}");
+    watching.ask(
+        &mut asking,
+        |view| {
+            view.size = ViewSize::of_area(1200);
+            view.parts = [(wide.clone(), all)].into();
+            view.order = vec![wide.clone()];
+        },
+        |answer| {
+            // Rightly not there, so it is not asked for again.
+            assert_eq!(shown(answer.values, 0, "wide"), "over the limit");
+            if let Some(n) = answer.value(0, "n") {
+                assert_eq!(text(n), "1");
+            }
+            if let Some(dp) = answer.value(0, "dp").map(text) {
+                assert!(dp.starts_with("[200@0,0 0|200:3 3 "), "{dp}");
+            }
+        },
+    );
     // Most of them are not too many.
     let most = ArrayPart { rows: 700, ..all };
-    let values = watching.show(|view| view.parts = [(wide, most)].into());
-    assert!(shown(&values, 0, "wide").starts_with("#[1000@0,0 0|1200:...."));
+    watching.ask(
+        &mut asking,
+        |view| view.parts = [(wide, most)].into(),
+        |answer| {
+            if let Some(wide) = answer.value(0, "wide").map(text) {
+                assert!(wide.starts_with("#[1000@0,0 0|1200:...."));
+            }
+        },
+    );
 }
 
 /// Two arrays with 3 dimensions of which only one can be counted in the time that a stop has.

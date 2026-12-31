@@ -910,5 +910,8 @@ fn view_line(view: &ValuesView, number: u64) -> Vec<u8> {
 }
 
 #[cfg(test)]
+#[path = "values_asking_tests.rs"]
+pub(super) mod asking;
+#[cfg(test)]
 #[path = "values_tests.rs"]
 mod tests;
