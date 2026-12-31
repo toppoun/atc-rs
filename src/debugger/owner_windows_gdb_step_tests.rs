@@ -2746,9 +2746,12 @@ fn gdb_update_f10_is_that_of_gdb_where_the_code_is_unclear() {
     }
 }
 
-/// What a loop on one line declares there. Every F10 on it goes on to the next round.
+/// What a loop on one line declares there. Every F10 on it goes on to the next round. The forms that atc
+/// does not show in the middle of the loop, as a `string` in the head of a `for ( )`, are not in it
+/// (chapter 21.7 of DBG1_WINDOWS_SPEC.md).
 const ROUNDS: &str = r#"#include <bits/stdc++.h>
 using namespace std;
+vector<string> words = {"abc", "de"};
 long long f(int a, int b) {
     long long r = a * 100 + b; // IN
     return r;
@@ -2759,14 +2762,33 @@ int main() {
     for (int i = 1; i < 3; ++i) for (int j = 5; j < 7; ++j) s += f(i, j);
     for (int i = 0; i < 3; ++i) { int x = i * i + 7; s += f(x, i); }
     for (int v : {30, 10, 20}) s += f(v, 0);
+    for (int i = 0; i < 3; ++i) { string t(i + 1, 'x'); s += f(t.size(), i); }
+    for (string t : words) s += f(t.size(), 0);
     return s == 0;
 }
 "#;
 
 /// The variables that are declared on the line of `ROUNDS` in each of its rounds.
-const ROUNDS_SHOW: [&str; 14] = [
-    "i=0", "i=1", "i=2", "i=3", "i=1 j=5", "i=1 j=6", "i=2 j=5", "i=2 j=6", "i=0 x=7", "i=1 x=8",
-    "i=2 x=11", "v=30", "v=10", "v=20",
+const ROUNDS_SHOW: [&str; 19] = [
+    "i=0",
+    "i=1",
+    "i=2",
+    "i=3",
+    "i=1 j=5",
+    "i=1 j=6",
+    "i=2 j=5",
+    "i=2 j=6",
+    "i=0 x=7",
+    "i=1 x=8",
+    "i=2 x=11",
+    "v=30",
+    "v=10",
+    "v=20",
+    "i=0 t=\"x\"",
+    "i=1 t=\"xx\"",
+    "i=2 t=\"xxx\"",
+    "t=\"abc\"",
+    "t=\"de\"",
 ];
 
 /// What is declared on the line where the program stops is left out where stops are compared (`Local`),
