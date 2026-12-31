@@ -37,10 +37,14 @@ pub(in crate::debugger) struct Patience {
 }
 
 impl Patience {
-    /// With 32 processes on 16 processors that never pause, one question was asked again once at most
-    /// and took 31 ms at most. There can be 200 of them in a test, hence the last limit.
+    /// With 32 processes on 16 processors that never pause, 1 of 2,256 questions was asked again 3
+    /// times in a row, 6 of them twice, and none more often. 5 leaves room for that, and is still few
+    /// enough to notice a slow reading: when GDB took three times as long, up to 13 were needed.
+    ///
+    /// The limits of time only end a test whose answers do not come: a question took 219 ms at most.
+    /// There can be 200 of them in a test, hence the last one.
     pub(in crate::debugger) const OF_A_TEST: Self = Self {
-        times: 20,
+        times: 5,
         one: Duration::from_secs(5),
         all: Duration::from_secs(30),
     };
@@ -723,9 +727,32 @@ fn an_answer_to_another_question_is_none() {
 fn what_stays_missing_fails_after_so_many_times() {
     for (first, what) in [(without_a(), "a of down()"), (without_main(), "main")] {
         let outcome = ask(first.clone(), |_, view| vec![answer(view, first.clone())]);
-        let why = format!("still missing: {what}. Asked 20 times again in 0ns: too often");
-        outcome.assert_failed(&why, 20);
-        assert_eq!(outcome.asking.most, 20);
+        let why = format!("still missing: {what}. Asked 5 times again in 0ns: too often");
+        outcome.assert_failed(&why, 5);
+        assert_eq!(outcome.asking.most, 5);
+    }
+}
+
+/// What the fifth time brings still counts. If something is missing then too, nobody asks a sixth time,
+/// although everything would be there.
+#[test]
+fn the_fifth_time_is_the_last_one() {
+    for lacking in [without_a, without_main] {
+        let with_fifth = |fifth: fn() -> Value| {
+            ask(lacking(), move |again, view| {
+                let values = match again {
+                    1..=4 => lacking(),
+                    5 => fifth(),
+                    _ => whole(),
+                };
+                vec![answer(view, values)]
+            })
+        };
+        let outcome = with_fifth(whole);
+        outcome.assert_whole();
+        let Asking { again, most, .. } = outcome.asking;
+        assert_eq!((again, most, outcome.views.len()), (5, 5, 6));
+        with_fifth(lacking).assert_failed("too often", 5);
     }
 }
 
@@ -779,7 +806,7 @@ fn a_test_says_what_it_needed() {
     let mut played = Played::new();
     let Patience { times, one, all } = played.asking.patience;
     let seconds = Duration::from_secs;
-    assert_eq!((times, one, all), (20, seconds(5), seconds(30)));
+    assert_eq!((times, one, all), (5, seconds(5), seconds(30)));
     let asking = &mut played.asking;
     (asking.questions, asking.again, asking.most) = (204, 80, 2);
     *played.time.lock().unwrap() = Duration::from_millis(1234);

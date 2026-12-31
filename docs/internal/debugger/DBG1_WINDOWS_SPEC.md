@@ -1240,6 +1240,7 @@ cargo test --locked --all-features --bin atc gdb_ -- --ignored --test-threads=1
 | `gdb_that_hangs_ends_with_its_test_however_that_ends`（2026-12-31） | フックだけ: 起動を断られて止まり、さらに無応答にした GDB（全スレッドを停止）が、テストの通常の失敗・タイムアウト・例外・強制終了のどれでも残らない | 4 通りとも、GDB もプログラムも終わった |
 | `gdb_with_the_hook_ends_once_its_input_ends`（2026-12-31） | フックだけ: 起動の 0・50・300・1000 ms 後に標準入力と標準出力を閉じると、GDB が自分で終わる | 成功（17.2 と 18.1。約 0.1 s 以内） |
 | `gdb_values_that_are_missing_are_asked_for_again_and_wrong_ones_fail`（2026-12-31） | フックだけ: 下の「変数の値のテストの聞き直し」が、本物の GDB の答えでも決めたとおりに働く | 成功 |
+| `gdb_values_beside_a_thread_that_does_not_run_in_time_fail_with_the_reason`（2026-12-31） | フックだけ: `gdb_values_are_those_of_the_thread_that_stopped` のプログラムは、もう 1 つのスレッドが動き始めたのを確かめてから `main` を先へ進める。期限（10 s。ここでは 300 ms）までに動き始めないと、プログラムが理由を書いて終わり、テストがその理由で失敗する | 成功（17.2 と 18.1） |
 | `gdb_a_hook_that_cannot_be_installed_ends_gdb_before_a_program_exists` | 16.4 の設置の失敗 4 通り | GDB は 9 で終わり、プログラムは作られない |
 | `gdb_the_hook_lets_no_other_program_of_the_same_gdb_past_main` | 同じ GDB での 2 つ目のプログラム | `main` より先へ進まない |
 | `gdb_large_containers_do_not_slow_down_a_stop`（2026-12-26） | フックだけ: 各 20 万要素の `map`・`set` と、その仲間・`list`・100 万ビットの `bitset` がある関数で、停止とステップの後の変数一覧が 2 秒以内に届き、行数が正しい。大きすぎる `bitset` は理由の 1 行、2 万要素の `set` は 10 秒以内に全部開く | 成功（直す前は 8.7 秒で失敗） |
@@ -1271,8 +1272,8 @@ cargo test --locked --all-features --bin atc gdb_ -- --ignored --test-threads=1
 
 - 届いた値は、答えのたびに全部確かめる。違う値が 1 つでもあれば、ほかに抜けがあっても、聞き直さずに失敗にする。
 - 成功にするのは、1 つの答えに全部そろったときだけ。複数の答えを足し合わせない。
-- 上限は、1 つの要求につき続けて 20 回と 5 s、テスト全体で合計 30 s。届いたら、抜けたままのものの名前を出して失敗にする。最初の答えを待つ時間（10 s まで）は入れない。
-- テストごとに、要求の数・聞き直した回数・続けて聞き直した最大の回数・全体の時間を 1 行で出す。成功しても出るので、読み取りが遅くなったことに気付ける。負荷がなければ、聞き直しは 0 回のはず。
+- 上限は、1 つの要求につき続けて 5 回と 5 s、テスト全体で合計 30 s。届いたら、抜けたままのものの名前を出して失敗にする。最初の答えを待つ時間（10 s まで）は入れない。
+- テストごとに、要求の数・聞き直した回数・続けて聞き直した最大の回数・全体の時間を 1 行で出す。成功しても出る。負荷なしなら聞き直しは 0 回。0 でなければ、読み取りが遅くなった疑いがある。
 
 GDB を使わないテスト（同じファイル）: `atc_is_found_in_the_messages_of_cargo`（cargo の出力から `atc.exe` の場所を取り出す）、`a_contest_that_the_tools_cannot_use_is_refused_before_anything_is_made`（非 ASCII と長すぎるパスで、`start_with` が状態ディレクトリにも触れずに拒否）、`a_state_directory_that_the_tools_cannot_use_is_refused`、`a_program_that_cannot_join_the_job_of_its_test_is_ended`（テストの Job に入れられなかったプログラムだけを終わらせ、テストを失敗にする）。聞き直しの決まりは、GDB なしでも `values_asking_tests.rs` のテストで確かめ、これは両 OS の CI で動く。UNC は単体テスト（`tool_path`）だけで、実際の共有は使っていない。
 

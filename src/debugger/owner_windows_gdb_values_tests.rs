@@ -30,9 +30,13 @@ const SOON: Duration = Duration::from_secs(10);
 /// A program that stopped, with the pipes of its variables.
 struct Watching {
     stopped: Stopped,
-    /// How many times it has stopped, as GDB told the editor. It tells atc on its own, and that can
-    /// come later.
+    /// The number that the stop has for atc: how many times the program was let go on (`step`), and
+    /// one for the first stop. Not how many stops GDB told the editor of: a function that it calls for
+    /// the editor ends with one as well, which is none for atc. GDB tells atc of a stop on its own, and
+    /// that can come later than what it tells the editor.
     stops: u64,
+    /// Where the program writes its errors.
+    errors: PathBuf,
     store: Arc<ValueStore>,
     pipes: Option<ValuesPipes>,
     view: ValuesView,
@@ -71,6 +75,7 @@ impl Watching {
         Self {
             stopped,
             stops: 1,
+            errors: bare.root.join("err.txt"),
             store,
             pipes: Some(pipes),
             view,
@@ -151,7 +156,13 @@ impl Watching {
         command: &str,
         check: impl Fn(&Answer<'_>),
     ) -> Arc<Values> {
-        assert!(self.step(command));
+        if !self.step(command) {
+            let errors = std::fs::read(&self.errors).unwrap_or_default();
+            panic!(
+                "the program ended without another stop: {}",
+                super::text(&errors)
+            );
+        }
         let first = self.first_answer(None);
         asking.complete(&self.store, &self.view, first, &check)
     }
@@ -182,7 +193,7 @@ impl Watching {
                 panic!("{snapshot:?}");
             };
             let of = snapshot.answer_to.unwrap();
-            assert_eq!(of.stop, self.stops, "not the stop that the editor sees");
+            assert_eq!(of.stop, self.stops, "not the stop after the last step");
             let is_new = last.is_none_or(|last| !Arc::ptr_eq(last, &values));
             is_new.then_some((of, values))
         })
@@ -1617,6 +1628,11 @@ fn gdb_values_of_what_is_not_constructed_yet_do_no_harm() {
 }
 
 /// Calls below calls, a thread beside the one that stops, and a constructor before `main`.
+///
+/// `main` goes on only once the other thread has run. The system tells a debugger of a new thread
+/// first, and lets the thread run only after the debugger has answered, so GDB knows it from then on.
+/// On a busy PC, `main` could otherwise come to its first stop before that. If the thread does not run
+/// in time, the program says so and ends.
 const PLACES: &str = r#"#include <bits/stdc++.h>
 using namespace std;
 struct Early { vector<int> held; Early() : held(2, 1) {
@@ -1629,9 +1645,21 @@ int down(int d, vector<int>& a) {
     return down(d - 1, a) + x;
 }
 int twice(int k) { return 2 * k; }
+atomic<bool> other_runs = false;
+void wait_for_other() {
+    auto end = chrono::steady_clock::now() + chrono::seconds(10);
+    while (!other_runs) {
+        if (chrono::steady_clock::now() > end) {
+            fputs("the other thread did not run in time", stderr);
+            _Exit(9);
+        }
+        this_thread::sleep_for(chrono::milliseconds(1));
+    }
+}
 int main() {
     atomic<bool> done = false;
-    thread other([&] { while (!done) this_thread::sleep_for(chrono::milliseconds(1)); });
+    thread other([&] { other_runs = true; while (!done) this_thread::sleep_for(chrono::milliseconds(1)); });
+    wait_for_other();
     vector<int> a = {1, 2, 3};
     int s = twice(1);
     for (int d : {1, 100, 127, 200, 5000}) s += down(d, a);
@@ -1640,6 +1668,17 @@ int main() {
     return s == 0;
 }
 "#;
+
+/// The program of `PLACES` at its stop before `main`, with the next ones at the end of its calls.
+fn before_main(bare: &Bare) -> Watching {
+    // Before `main`, the program may not run yet, and nothing of it is read.
+    let mut watching = Watching::at(bare, "", line_in(PLACES, "EARLY"));
+    assert_eq!(watching.answer(), Reading::Failed);
+    let set = json!({"source": {"path": bare.root.join("A.cpp")},
+                     "breakpoints": [{"line": line_in(PLACES, "BOTTOM")}]});
+    watching.stopped.dap.request("setBreakpoints", set);
+    watching
+}
 
 /// `main` is found below 127 calls, and below more atc hears that it was not looked for any further.
 /// The editor may look at another thread, change a variable, or have a function called: the
@@ -1650,12 +1689,7 @@ fn gdb_values_are_those_of_the_thread_that_stopped() {
     let mut asking = Asking::new("gdb_values_are_those_of_the_thread_that_stopped");
     let _quiet = quiet();
     let bare = Bare::of(PLACES);
-    // Before `main`, the program may not run yet, and nothing of it is read.
-    let mut watching = Watching::at(&bare, "", line_in(PLACES, "EARLY"));
-    assert_eq!(watching.answer(), Reading::Failed);
-    let set = json!({"source": {"path": bare.root.join("A.cpp")},
-                     "breakpoints": [{"line": line_in(PLACES, "BOTTOM")}]});
-    watching.stopped.dap.request("setBreakpoints", set);
+    let mut watching = before_main(&bare);
     // `main` as the source has it: the sum of all calls before the one with this `d`.
     let whole = |s: &str, d: &str, answer: &Answer<'_>| {
         check_all(answer, &[("down", DOWN), ("main", &main_with(s, d))]);
@@ -1714,6 +1748,31 @@ fn gdb_values_are_those_of_the_thread_that_stopped() {
         assert_eq!(values.functions.len(), functions);
         assert_eq!(line_text(&values.functions[0]), "down: d=0 a={1, 2, 3}");
     }
+}
+
+/// The test above with a thread that never says that it runs, and less time for it: the program does
+/// not wait for ever, and the test fails with the reason.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_beside_a_thread_that_does_not_run_in_time_fail_with_the_reason() {
+    let mut asking = Asking::new("a thread that does not run in time");
+    let _quiet = quiet();
+    let mut source = PLACES.to_owned();
+    for (old, new) in [
+        ("other_runs = true; ", ""),
+        ("chrono::seconds(10)", "chrono::milliseconds(300)"),
+    ] {
+        assert_eq!(source.matches(old).count(), 1, "{old}");
+        source = source.replace(old, new);
+    }
+    let bare = Bare::of(source);
+    let mut watching = before_main(&bare);
+    let nothing = |_: &Answer<'_>| unreachable!("there is no other stop");
+    let asked = AssertUnwindSafe(|| watching.ask_after(&mut asking, "continue", nothing));
+    let reason = catch_unwind(asked).expect_err("a failure");
+    let reason = reason.downcast::<String>().unwrap();
+    let wanted = "without another stop: the other thread did not run in time";
+    assert!(reason.contains(wanted), "{reason}");
 }
 
 /// The variables of `down` in `PLACES` in its last call.
