@@ -187,6 +187,16 @@ window keeps the debug session whose Restart GDB never answered: both are limits
 (DBG1_WINDOWS_SPEC.md 18.8 and 18.9). They still require that atc ends as described and that
 nothing is left.
 
+`gdb_the_console_of_the_watch_is_closed` and the other checks whose names have `the_watch` close the
+terminal of the TUI (`atc watch`) while it debugs: a console window of the run (`conpty.py`), the
+integrated terminal as with its trash can, from PowerShell and from Git Bash, and the whole window.
+Each round requires that atc ended within 4 s, that nothing is left, and that the next debugging
+starts. The states are those of `WATCH_STATES`: while it prepares, runs, or is stopped, right after
+`q`, `Esc`, a second `D`, Stop, or Restart, while a normal test or a Stress Test runs, and with a GDB
+that hangs. In `gdb_the_watch_is_closed_while_nobody_answers` the adapter host and VS Code's extension
+host hang as well: atc ends within the 4 s, and the next one must refuse to start meanwhile. Run them
+also with a directory on `PATH` that has an `iconv.exe` (`--report` tells whether there was one).
+
 ## Which processes the checks may touch
 
 The checks end, pause, continue, signal, or look into a process only when the system itself proves that

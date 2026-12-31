@@ -38,6 +38,7 @@ from ownership import NotOwned
 from vsix import vsix
 
 if WINDOWS:
+    import conpty
     import winproc
 else:
     import macproc
@@ -1495,6 +1496,227 @@ def gdb_the_window_with_atc_in_its_terminal_is_closed(place, options):
         cli.finish()
     note("window with atc in its terminal closed",
          {"stderr in the terminal": text_of(err), "sessions": old, "next atc": cli.stderr(), "after": place.sessions()})
+
+
+# ---- The Watch in a terminal that is closed while it debugs.
+
+# What atc may take from the end of its terminal to its own end. Windows ends it after about 5 s.
+CLOSE_LIMIT = 4.0
+# What Windows ends a program with whose console was closed.
+CONSOLE_CLOSED = 0xC000013A
+# What the Watch and its debugging run: the debugger, and the normal tests and the Stress Test of `WatchRound`.
+WATCHING = DEBUGGING + r"|[\\/]E\.exe|A_gen\.py"
+WATCH_STATES = ("preparing", "running", "stopped", "quit", "escape", "reserved", "stop", "restart", "tests", "stress",
+                "hung")
+
+
+class ConsoleOfTheWatch:
+    """The Watch in a console window of the run itself, as a terminal of its own has it."""
+
+    def __init__(self, place, editor):
+        self.console = conpty.Console([place.atc, "watch"], place.contest, place.environment())
+        place.watcher.add(self.console.pid)
+        self.type = self.console.type
+
+    def close(self, owner):
+        ended = self.console.close()
+        expect(ended is not None, "atc did not end")
+        expect(ended[1] == CONSOLE_CLOSED, "exit code", ended[1])
+        return ended[0]
+
+
+class TerminalOfTheWatch:
+    """The Watch in the integrated terminal of the window, started from a shell as a user starts it."""
+
+    def __init__(self, place, editor, shell="powershell", close="workbench.action.terminal.kill"):
+        self.place, self.editor, self.command = place, editor, close
+        if shell == "bash":
+            # An interactive one, which then starts the Watch by what is typed.
+            index = editor.step("terminal", shellPath=git_bash(), shellArgs=["--login", "-i"], cwd=place.contest)
+            time.sleep(4)
+            editor.step("send", index=index, text='"%s" watch\r' % place.atc.replace("\\", "/"))
+        else:
+            path = os.path.join(os.environ["SystemRoot"], "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+            index = editor.step("terminal", shellPath=path, cwd=place.contest,
+                                shellArgs=["-NoLogo", "-NoProfile", "-Command", '& "%s" watch' % place.atc])
+        self.type = lambda text: editor.step("send", index=index, text=text)
+        self.show = lambda: editor.step("command", name="workbench.action.terminal.focus")
+
+    def close(self, owner):
+        """With VS Code's own command. The window may be gone before it can answer."""
+        self.show()
+        time.sleep(0.3)
+        closed = time.monotonic()
+        with contextlib.suppress(CheckError):
+            self.editor.step("command", name=self.command, limit=1)
+        until("atc to end", lambda: owner not in self.place.watcher.alive(), 20)
+        return time.monotonic() - closed
+
+
+def git_bash():
+    return os.path.join(os.environ.get("ProgramFiles", ""), "Git", "bin", "bash.exe")
+
+
+def save_again(place, problem):
+    with open(os.path.join(place.contest, problem + ".cpp"), "a", encoding="utf-8", newline="") as file:
+        file.write("\n")
+
+
+def watch_until(place, editor, terminal, state):
+    """The Watch in `terminal` debugs, and is in `state` now. Returns the process of the Watch."""
+    path = r"[\\/]".join(re.escape(part) for part in re.split(r"[\\/]", place.atc))
+    owner = place.watcher.key(r'^"?(?i:%s)"?\s+watch\s*$' % path, 30)
+    problem = "E" if state == "running" else "A"
+    # The Watch shows a problem once it sees it saved. Its normal tests are over before the debugging.
+    tests = r"g\+\+|cc1plus|[\\/]%s\.exe" % problem
+    for _ in range(5):
+        time.sleep(2)
+        save_again(place, problem)
+        with contextlib.suppress(CheckError):
+            until("the normal tests", lambda: place.watcher.alive(tests), 4)
+            break
+    until("the end of the normal tests", lambda: not place.watcher.alive(tests), 60)
+    time.sleep(1.5)
+    editor.step("clear")
+    source = os.path.join(place.contest, "A.cpp")
+    editor.step("breakpoint", file=source, line=marker(source, "loop"))
+    stops = editor.stop_count()
+    # Only a sample can be debugged. Until one is chosen, the first key only opens the problem.
+    for key in ("D", "\x1b[B", "D"):
+        terminal.type(key)
+        with contextlib.suppress(CheckError):
+            until("a session", place.sessions, 4 if key == "D" else 0.3)
+            break
+    else:
+        raise CheckError("the Watch did not start to debug")
+    if state == "preparing":
+        expect(not place.watcher.alive(r"gdb\.exe"), "it was not preparing any more")
+        return owner
+    if state == "running":
+        until("the program", lambda: place.watcher.alive(r"program\\main\.exe"), 60)
+        time.sleep(1)
+        expect(editor.stop_count() == stops, "the program stopped")
+        return owner
+    editor.wait_stop(stops + 1)
+    if state in ("quit", "escape", "reserved"):
+        terminal.type({"quit": "q", "escape": "\x1b", "reserved": "D"}[state])
+    elif state in ("stop", "restart"):
+        editor.press(state)
+    elif state == "tests":
+        save_again(place, "E")
+        until("a normal test", lambda: place.watcher.alive(r"[\\/]E\.exe"), 30)
+    elif state == "stress":
+        terminal.type("S")
+        until("the Stress Test", lambda: place.watcher.alive(r"A_gen\.py"), 30)
+    elif state == "hung":
+        expect(winproc.suspend(place.watcher.key(r"gdb\.exe")), "GDB could not be suspended")
+    return owner
+
+
+def watch_place(place):
+    """A Stress Test that is still at its first case when the terminal is closed."""
+    place.write(os.path.join(place.contest, "A_gen.py"), "import time\ntime.sleep(8)\nprint(1, 1)\n")
+    place.write(os.path.join(place.contest, "A_brute.py"), "print(0)\n")
+
+
+def close_the_watch(place, editor, terminal, state, name):
+    owner = watch_until(place, editor, terminal, state)
+    if state in ("quit", "escape", "reserved"):
+        time.sleep(0.1)  # Until atc has read the key. Both then happen at about the same time.
+    seconds = round(terminal.close(owner), 2)
+    note("the Watch was closed", {"how": name, "state": state, "atc ended after (s)": seconds,
+                                  "files right after": place.sessions(), "iconv": shutil.which("iconv")})
+    expect(seconds <= CLOSE_LIMIT, "atc took too long", state, seconds)
+
+
+def expect_the_next_one(place, options, editor=None):
+    """Nothing of an earlier session keeps the next one from starting."""
+    if editor:
+        editor.step("clear")
+    editor, cli = debugging(place, options, editor=editor)
+    editor.step("clear")
+    editor.press("continue")
+    finished(place, editor, cli)
+
+
+def close_in_every_state(place, options, start, name, states=WATCH_STATES):
+    """Each round is also the proof that the next debugging starts after the one before."""
+    watch_place(place)
+    editor = Editor(place, options)
+    for state in states:
+        try:
+            close_the_watch(place, editor, start(place, editor), state, name)
+            until("the debug session to end in the window", lambda: editor.step("state")["session"] is None, 20)
+            place.expect_nothing_left(pattern=WATCHING)
+        except CheckError as error:
+            raise CheckError("%s, %s: %s" % (name, state, error)) from error
+    expect_the_next_one(place, options, editor)
+
+
+@windows_check
+def gdb_the_console_of_the_watch_is_closed(place, options):
+    """The Watch debugs in a console window of its own, which is closed in every state."""
+    close_in_every_state(place, options, ConsoleOfTheWatch, "console")
+
+
+@windows_check
+def gdb_the_terminal_of_the_watch_is_closed(place, options):
+    """The same in the integrated terminal of the window, which is closed as with its trash can."""
+    close_in_every_state(place, options, TerminalOfTheWatch, "terminal")
+
+
+@windows_check
+def gdb_the_terminal_of_the_watch_in_git_bash_is_closed(place, options):
+    """Git Bash is another shell in between, and always has an `iconv.exe` on its PATH."""
+    if not os.path.exists(git_bash()):
+        raise Inconclusive("Git Bash is not installed")
+    close_in_every_state(place, options, lambda *where: TerminalOfTheWatch(*where, shell="bash"), "Git Bash",
+                         ("stopped", "running", "reserved"))
+
+
+@windows_check
+def gdb_the_window_with_the_watch_in_its_terminal_is_closed(place, options):
+    """The window that has the Watch in its terminal is closed: atc, the adapter host, and VS Code's
+    side of the debugging go at about the same time."""
+    watch_place(place)
+    for state, shell in (("stopped", "powershell"), ("running", "powershell"), ("tests", "powershell"),
+                         ("stopped", "bash")):
+        if shell == "bash" and not os.path.exists(git_bash()):
+            continue
+        editor = Editor(place, options)
+        terminal = TerminalOfTheWatch(place, editor, shell, "workbench.action.closeWindow")
+        close_the_watch(place, editor, terminal, state, "window, " + shell)
+        editor.process.wait(30)
+        place.expect_nothing_left(pattern=WATCHING)
+    expect_the_next_one(place, options)
+
+
+@windows_check
+def gdb_the_watch_is_closed_while_nobody_answers(place, options):
+    """The adapter host and the window's side of the debugging both hang, so nobody ends the program: atc
+    ends in time all the same, and neither it nor the next one takes the session for one that has ended
+    (INVARIANTS.md 5, known limit 2)."""
+    editor = Editor(place, options)
+    terminal = ConsoleOfTheWatch(place, editor)
+    owner = watch_until(place, editor, terminal, "stopped")
+    session = session_directory(place)
+    window = place.watcher.recorded(editor.step("pid"))
+    with suspended(place, window), suspended(place, place.watcher.key(host_of(place))):
+        seconds = round(terminal.close(owner), 2)
+        expect(3 < seconds <= CLOSE_LIMIT, "atc did not end at its limit", seconds)
+        expect(place.watcher.alive(r"program\\main\.exe"), "the program ended; this shows nothing")
+        expect(not os.path.exists(os.path.join(session, "reclaimed.json")), "atc took it for ended")
+        cli = place.start()
+        expect(cli.finish(60) != 0 and "started (process" not in cli.stderr(), "the next one started", cli.stderr())
+        expect(os.path.isdir(session), "the next atc removed the session")
+    place.expect_nothing_left(files=False, pattern=WATCHING)
+    note("the Watch was closed", {"how": "console", "state": "nobody answers", "atc ended after (s)": seconds,
+                                  "files right after": place.sessions(), "iconv": shutil.which("iconv"),
+                                  "next atc": cli.stderr()})
+    if not shutil.which("iconv"):
+        # With it, the host cannot prove the end, and the next one is refused until the files are removed.
+        until("the debug session to end in the window", lambda: editor.step("state")["session"] is None, 20)
+        expect_the_next_one(place, options, editor)
 
 
 @windows_check

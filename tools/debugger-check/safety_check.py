@@ -859,7 +859,7 @@ class Sources(unittest.TestCase):
                       "gdb_the_owner_is_killed": {"cli.process.kill"}, "gdb_measure_ends_and_restarts": {"worker.kill"},
                       "suspended": {"winproc.suspend", "winproc.resume", "place.hold"}, "main": {"place.hold"},
                       "gdb_restart_without_an_answer": {"winproc.suspend"},
-                      "gdb_stop_without_an_answer": {"winproc.suspend"},
+                      "gdb_stop_without_an_answer": {"winproc.suspend"}, "watch_until": {"winproc.suspend"},
                       "gdb_ends_that_nobody_asked_for": {"winproc.terminate"},
                       "gdb_the_owner_and_the_host_are_killed_together": {"winproc.terminate_all"},
                       "gdb_the_extension_host_is_killed": {"winproc.terminate"},

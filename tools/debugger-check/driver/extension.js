@@ -58,6 +58,8 @@ const steps = {
     terminals.push(vscode.window.createTerminal({ name: "atc check", shellPath, shellArgs, cwd }));
     return terminals.length - 1;
   },
+  // Keys that a user presses in it.
+  send: ({ index, text }) => terminals[index].sendText(text, false),
   closeTerminal: ({ index }) => terminals[index].dispose(),
   terminalPid: ({ index }) => terminals[index].processId,
   state: () => ({
