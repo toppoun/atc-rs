@@ -21,8 +21,9 @@ wraps it), and every adapter runs one generation of the program. It
 6. gives what GDB writes more room, so that many breakpoints do not hang it. Where that cannot be
    done, GDB is used as it is, with a line in the debug console that says so,
 7. starts the part that reads the variables for the screen of atc (`gdb_values.py` with
-   `values_core.py`). It comes last, and nothing above depends on it: if it cannot start, there are
-   only no variables.
+   `values_core.py`), and the one that makes F10 fast on a loop that is written on one line
+   (`gdb_step.py`). They come last, and nothing above depends on them: if one cannot start, there
+   are only no variables, or F10 stays as slow there as GDB is.
 
 A breakpoint of the user at the same place still stops, and so do breakpoints in constructors,
 which run before `main`. The answer is looked for only once `main` is reached, so a long stop
@@ -795,6 +796,25 @@ def start_values(launch):
 
 
 # ---------------------------------------------------------------------------------------------
+# F10 on a loop that is written on one line.
+
+
+def start_steps():
+    """Starts `gdb_step.py`, in a space of its own as the variables. Its text comes as STEPS from the
+    wrapper. Without it GDB steps itself, and the program is debugged as before."""
+    try:
+        space = {"__name__": "atc_steps"}
+        exec(compile(bytes.fromhex(STEPS).decode("utf-8"), "atc-steps", "exec"), space)
+        space["start"]()
+    except BaseException as error:  # noqa: BLE001 - see above
+        try:
+            gdb.write("atc: F10 on a loop written on one line stays slow: %s\n" % describe(error),
+                      gdb.STDERR)
+        except BaseException:  # noqa: BLE001
+            pass
+
+
+# ---------------------------------------------------------------------------------------------
 
 
 def install():
@@ -812,6 +832,7 @@ def install():
         launch.gate = Gate(launch)
         gdb.events.new_thread.connect(launch.created)
         start_values(launch)
+        start_steps()
         # The very last step. GDB goes on when it cannot read this file at all, so the command after
         # it ends GDB unless it finds this mark of the request (`INSTALLED` in `gdb.rs`).
         setattr(gdb, MARK, session.nonce)

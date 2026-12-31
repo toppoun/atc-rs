@@ -16,6 +16,8 @@ use std::sync::Arc;
 
 #[path = "owner_windows_gdb_containers_tests.rs"]
 mod containers;
+#[path = "owner_windows_gdb_step_tests.rs"]
+mod steps;
 #[path = "owner_windows_gdb_types_tests.rs"]
 mod types;
 
