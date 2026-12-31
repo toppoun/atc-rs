@@ -1236,7 +1236,7 @@ cargo test --locked --all-features --bin atc gdb_ -- --ignored --test-threads=1
 | `gdb_a_crash_of_gdb_or_its_host_and_a_hung_gdb_are_reclaimed` | GDB の異常終了（0xC0000005）、エディタが DAP の入力を閉じる（GDB は 0 で終わる）、ホストの強制終了、GDB の無応答（全スレッドを停止）と atc からの終了 | それぞれ `AdapterFailed`（-1073741819）・`Finished`・`HostLost`・`Requested`（約 5.1 s）。すべて完全回収 |
 | `gdb_a_redirection_that_fails_keeps_the_program_from_main` | 16.6 | `LaunchFailed`・完全回収 |
 | `gdb_a_stream_that_another_process_opened_first_keeps_the_program_from_main` | 16.6 | 失敗の終了・完全回収 |
-| `gdb_the_end_of_the_owner_ends_the_run_and_a_later_atc_removes_it` | 停止中に所有者（別のプロセス）を強制終了 | ホストが GDB とプログラムを終わらせて証明し、後の atc の `sweep` がセッションを消した |
+| `gdb_the_end_of_the_owner_ends_the_run_and_a_later_atc_removes_it` | 停止中に所有者（別のプロセス）を強制終了 | ホストが GDB とプログラムを終わらせて証明し、後の atc の `sweep` がセッションを消した。**PATH に `iconv.exe` がないとき（PowerShell から流したとき）の結果。** Git Bash のように PATH にあると失敗する: GDB が起動の直後に `iconv -l` を実行し、約 9 ms で終わるので、ホストの記録に入らず、全部終わったと証明できない（2026-12-31 に確認） |
 | `gdb_the_hook_records_the_program_as_atc_finds_it_and_waits_for_go` | フックだけ（所有者はテスト）: 記録の生成時刻の換算、`go` までの待機、プログラムの環境 | 成功 |
 | `gdb_the_hook_keeps_the_program_before_main_without_a_permission` | 拒否・別の nonce・所有者の消失・答えなし（10 s）。続行（`continue`）の答えが成功であること | 4 通りとも `failed`、`main` に着かず、続行しても終了コード 1 で終わる。**GDB 17.2 では、GDB の不具合でときどき失敗する**（下の「GDB 17.2 の不具合」）。18.1 では起きていない |
 | `gdb_that_hangs_ends_with_its_test_however_that_ends`（2026-12-31） | フックだけ: 起動を断られて止まり、さらに無応答にした GDB（全スレッドを停止）が、テストの通常の失敗・タイムアウト・例外・強制終了のどれでも残らない | 4 通りとも、GDB もプログラムも終わった |
