@@ -99,7 +99,7 @@ pub(super) use windows::{
 
 #[cfg(all(test, windows))]
 pub(super) use windows::{
-    job::tests::{Debugged, restrict},
+    job::tests::{Debugged, restrict, try_assign},
     job::{Ending, job_name},
     pipe::pipe_name,
     pipe::tests::{Observed, observe},

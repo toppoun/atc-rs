@@ -25,11 +25,14 @@
 //! Only the tests whose names start with `gdb_` need any of this. The others here run everywhere.
 
 use super::*;
+use crate::debugger::bridge::ProcessId;
 use crate::debugger::bridge::{AdapterProcess, AdapterResult, EditorEvent, EditorNotice, Go, STOP};
 use crate::debugger::owner::tests_support::published;
 use crate::debugger::owner::{SessionHandle, read_source, start_with};
-use crate::debugger::platform::pipe_name;
-use crate::debugger::platform::test_support::quiet;
+use crate::debugger::platform::test_support::{
+    Helper, Member, idle_program, quiet, system_program,
+};
+use crate::debugger::platform::{Ending, job_name, pipe_name, try_assign};
 use crate::debugger::types::{Completion, EndKind, EndReason, Event, SourceContent, StartRequest};
 use crate::model::{Contest, Problem, Sample};
 use crate::source_name::SourceName;
@@ -39,6 +42,7 @@ use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::num::NonZeroUsize;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::OnceLock;
@@ -1839,8 +1843,61 @@ fn breakpoints((path, lines): &Breakpoints) -> Value {
     json!({"source": {"path": path}, "breakpoints": lines})
 }
 
+/// The job of a test that starts GDB itself. GDB is in it, and so is all that GDB starts.
+///
+/// This process has the only handle to it. So whatever is in it ends with this value, also after a
+/// failure of the test, and if the test program itself is ended, the system does it.
+struct TestJob(Job);
+
+impl TestJob {
+    fn new() -> Self {
+        let name = job_name(&SessionId::random().unwrap(), AdapterInstanceId(1));
+        Self(Job::create(&name).unwrap())
+    }
+
+    /// Takes a program that this test has just started. If it cannot, it ends the program, which it
+    /// still holds, and fails, unless the program has ended by itself.
+    fn take(&self, child: &mut Child) {
+        let Err(error) = try_assign(&self.0, child) else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline {
+            if child.try_wait().unwrap().is_some() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("the program cannot be put into the job of the test: {error}");
+    }
+
+    fn contains(&self, process: &Process) -> bool {
+        self.0.contains(process).unwrap()
+    }
+}
+
+impl Drop for TestJob {
+    fn drop(&mut self) {
+        let ending = self.0.end(&|| Ok(true), END_LIMIT);
+        if ending == Ending::Confirmed {
+            return;
+        }
+        let told = format!("what this test started may still run: {ending:?}");
+        if std::thread::panicking() {
+            // Another panic would end the test program, and nobody would hear of the first one.
+            eprintln!("{told}");
+        } else {
+            panic!("{told}");
+        }
+    }
+}
+
 /// A session as far as the hook sees it, and a program built for debugging.
 struct Bare {
+    /// The first field: whatever runs in the temporary directory ends before that is removed.
+    job: TestJob,
     /// The temporary directory in the form for tools.
     root: PathBuf,
     directory: PathBuf,
@@ -1897,6 +1954,7 @@ impl Bare {
             .unwrap()
             .program;
         Self {
+            job: TestJob::new(),
             temp,
             root,
             directory,
@@ -1928,8 +1986,16 @@ impl Bare {
         self.gdb_with(&file, environment)
     }
 
-    /// GDB with whatever has the path `file`, started as the host starts it.
+    /// GDB with whatever has the path `file`, started as the host starts it, but put into the job only
+    /// afterwards. If this process is ended in between, GDB ends by itself, since its standard input
+    /// does. It has no program by then: that is started only when the editor asks for it.
     fn gdb_with(&self, file: &Path, environment: &[(OsString, OsString)]) -> (Child, Dap) {
+        let mut child = self.start(file, environment);
+        let dap = Dap::new(child.stdin.take().unwrap(), child.stdout.take().unwrap());
+        (child, dap)
+    }
+
+    fn start(&self, file: &Path, environment: &[(OsString, OsString)]) -> Child {
         let mut child = Command::new(&self.gdb)
             .args(adapter::gdb_arguments(file))
             .env_remove("PATH")
@@ -1940,8 +2006,8 @@ impl Bare {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let dap = Dap::new(child.stdin.take().unwrap(), child.stdout.take().unwrap());
-        (child, dap)
+        self.job.take(&mut child);
+        child
     }
 
     /// Starts the program, with its streams in files of the temporary directory.
@@ -2087,6 +2153,12 @@ fn gdb_the_hook_reads_the_answer_while_its_move_still_holds_it() {
 
 /// Without the permission of the owner the program never gets past the start of main: the hook
 /// records why, ends the program, and keeps it stopped, also when the user goes on.
+///
+/// **GDB 17.2 fails this now and then**, mostly on a busy PC, for a mistake of its own: it says that the
+/// program goes on, and never says that the program has ended, although it has. While it steps past
+/// the breakpoint at main, it only waits for news of one thread, and those of the end can come from
+/// another one. It then waits for ever, and only the job of the test ends it (`TestJob`). That was
+/// never seen with GDB 18.1.
 #[test]
 #[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
 fn gdb_the_hook_keeps_the_program_before_main_without_a_permission() {
@@ -2117,7 +2189,8 @@ fn gdb_the_hook_keeps_the_program_before_main_without_a_permission() {
         // The user goes on. The program was told to end while GDB held it, and it ends as soon as
         // GDB lets it go, without running any further.
         let thread = stopped["body"]["threadId"].as_i64().unwrap();
-        dap.send("continue", json!({"threadId": thread}));
+        let continued = dap.request("continue", json!({"threadId": thread}));
+        assert_eq!(continued["success"], true, "{case}: {continued}");
         let exited = dap.event("exited");
         eprintln!("{case}: {} ({})", failed.message, exited["body"]);
         assert!(
@@ -2128,6 +2201,180 @@ fn gdb_the_hook_keeps_the_program_before_main_without_a_permission() {
         let _ = gdb.kill();
         let _ = gdb.wait();
     }
+}
+
+/// GDB that keeps a program at the start of main, which the test has refused, and that is suspended.
+/// So neither of them ends by itself any more, as GDB otherwise does once its standard input ends.
+struct Stuck {
+    dap: Dap,
+    _gdb: Child,
+    bare: Bare,
+    /// Both of them, GDB first.
+    processes: [ProcessId; 2],
+}
+
+impl Stuck {
+    fn new() -> Self {
+        let bare = Bare::new();
+        let (gdb, mut dap) = bare.gdb(&adapter::gdb_launch_hook(), &bare.environment());
+        bare.launch(&mut dap);
+        let program = Process::find(bare.launched().process).unwrap().unwrap();
+        bare.go(&bare.nonce, false, "refused by the test");
+        until("the reason", WAIT, || bare.record::<Failed>("failed"));
+        dap.event("stopped");
+        let debugger = Process::with_number(i32::try_from(gdb.id()).unwrap());
+        let debugger = debugger.unwrap().unwrap();
+        // Otherwise nothing would end them after the next step.
+        assert!(bare.job.contains(&debugger) && bare.job.contains(&program));
+        suspend(&debugger);
+        Self {
+            dap,
+            _gdb: gdb,
+            bare,
+            processes: [debugger.id(), program.id()],
+        }
+    }
+
+    /// Handles to both that stay when this is gone.
+    fn hold(processes: [ProcessId; 2]) -> [Process; 2] {
+        let held = processes.map(|id| Process::find(id).unwrap().unwrap());
+        assert!(held.iter().all(|process| !process.has_ended().unwrap()));
+        held
+    }
+}
+
+/// However a test ends, GDB and its program end with it, also a GDB that hangs: after a check that
+/// fails, an answer that does not come in time, and an error, and if the test program is ended.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_that_hangs_ends_with_its_test_however_that_ends() {
+    let _quiet = quiet();
+    // With what the failure says.
+    type Case = (&'static str, &'static str, fn(&mut Stuck));
+    let failures: [Case; 3] = [
+        ("a check", "as told", |_| assert_eq!(1, 2, "as told")),
+        ("no answer", "timed out waiting for the threads", |stuck| {
+            let asked = stuck.dap.send("threads", json!({}));
+            let answer = Duration::from_millis(10);
+            until("the threads", Duration::from_millis(300), || {
+                stuck.dap.response_within(asked, answer)
+            });
+        }),
+        ("an error", "NotFound", |stuck| {
+            std::fs::read(stuck.bare.root.join("nothing")).unwrap();
+        }),
+    ];
+    for (case, wanted, fail) in failures {
+        let mut held = None;
+        let failed = catch_unwind(AssertUnwindSafe(|| {
+            let mut stuck = Stuck::new();
+            held = Some(Stuck::hold(stuck.processes));
+            fail(&mut stuck);
+        }));
+        let reason = failed.expect_err(case);
+        let reason = reason.downcast::<String>().unwrap();
+        assert!(reason.contains(wanted), "{case}: {reason}");
+        for process in held.unwrap() {
+            assert!(process.has_ended().unwrap(), "{case}: {:?}", process.id());
+        }
+    }
+
+    // The test program is ended: nothing of it runs any more that could clean up. This one is another
+    // process, in a job around that of its test. So nothing would be left if its own did not work, but
+    // that has to be seen first.
+    let temp = tempfile::tempdir().unwrap();
+    let around = TestJob::new();
+    let mut command = Helper::command(module_path!(), "bare_helper_with_a_gdb_that_hangs");
+    command
+        .env(HELPER_BASE, temp.path())
+        .env("TMP", temp.path())
+        .env("TEMP", temp.path());
+    let mut helper = Member::start(&around.0, &command);
+    let processes = serde_json::from_str(&helper.expect("GDB hangs: ")).unwrap();
+    let held = Stuck::hold(processes);
+    assert!(held.iter().all(|process| around.contains(process)));
+    assert!(!helper.process.has_ended().unwrap());
+    terminate(&helper.process, 1);
+    assert!(helper.process.wait(WAIT).unwrap());
+    for process in &held {
+        let has_ended = process.wait(END_LIMIT).unwrap();
+        assert!(has_ended, "after the end of its test: {:?}", process.id());
+    }
+}
+
+/// A test with a GDB that hangs, in a process that can be ended. Its temporary files are where the test
+/// that started it says. Does nothing when run by itself.
+#[test]
+#[ignore = "launched as a child process by gdb tests"]
+fn bare_helper_with_a_gdb_that_hangs() {
+    if std::env::var_os(HELPER_BASE).is_none() {
+        return;
+    }
+    let stuck = Stuck::new();
+    let processes = serde_json::to_string(&stuck.processes).unwrap();
+    println!("GDB hangs: {processes}");
+    let _ = std::io::stdin().read_to_end(&mut Vec::new());
+}
+
+/// GDB with the hook ends by itself once nobody has the other ends of its streams, however far it has
+/// come with its start. That is all that ends it if the test program is ended before GDB is in the
+/// job of the test (`Bare::gdb_with`).
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_with_the_hook_ends_once_its_input_ends() {
+    let _quiet = quiet();
+    let bare = Bare::new();
+    let hook = bare.root.join("hook.py");
+    std::fs::write(&hook, adapter::gdb_launch_hook()).unwrap();
+    for after in [0, 50, 300, 1000] {
+        let mut gdb = bare.start(&hook, &bare.environment());
+        std::thread::sleep(Duration::from_millis(after));
+        assert!(gdb.try_wait().unwrap().is_none(), "it ended too early");
+        drop((gdb.stdin.take(), gdb.stdout.take()));
+        let began = Instant::now();
+        let status = until("the end of GDB", WAIT, || gdb.try_wait().unwrap());
+        eprintln!(
+            "closed after {after} ms: {status}, {:?} later",
+            began.elapsed()
+        );
+    }
+}
+
+/// What a test starts and cannot put into its job is ended, and nothing else is. The programs here
+/// only wait.
+#[test]
+fn a_program_that_cannot_join_the_job_of_its_test_is_ended() {
+    let _quiet = quiet();
+    let start = |job: &TestJob| {
+        let mut child = idle_program().spawn().unwrap();
+        job.take(&mut child);
+        let process = Process::with_number(i32::try_from(child.id()).unwrap());
+        let process = process.unwrap().unwrap();
+        assert!(job.contains(&process) && !process.has_ended().unwrap());
+        (child, process)
+    };
+    let (one, other) = (TestJob::new(), TestJob::new());
+    let (mut child, process) = start(&one);
+    let (_kept, kept) = start(&other);
+    // It is in a job already, and that has not everything that the other one has.
+    let refused = catch_unwind(AssertUnwindSafe(|| other.take(&mut child)));
+    let reason = refused.expect_err("a failure");
+    let reason = reason.downcast::<String>().unwrap();
+    assert!(reason.contains("cannot be put into the job"), "{reason}");
+    assert!(process.has_ended().unwrap());
+    assert!(!kept.has_ended().unwrap());
+    drop((one, other));
+    assert!(kept.has_ended().unwrap());
+
+    // One that has ended by itself is no failure of the job. The test looks for its end anyway.
+    let mut command = Command::new(system_program("cmd.exe"));
+    let mut child = command.args(["/d", "/c", "exit 3"]).spawn().unwrap();
+    let process = Process::with_number(i32::try_from(child.id()).unwrap());
+    if let Some(process) = process.unwrap() {
+        assert!(process.wait(WAIT).unwrap());
+    }
+    TestJob::new().take(&mut child);
+    assert_eq!(child.wait().unwrap().code(), Some(3));
 }
 
 /// A hook that cannot be installed for any reason ends GDB with exit code 9 before it reads the
@@ -2290,9 +2537,9 @@ fn gdb_a_hook_that_cannot_end_a_program_ends_gdb_also_without_a_record() {
             case == "not ended",
             "{case}"
         );
-        // The system ends the program with its debugger. Nothing depends on that: atc's job of the
-        // adapter proves the end, which these tests leave out. A program that went on would have
-        // reached main.
+        // The system ends the program with its debugger. In a session nothing depends on that: atc's
+        // job of the adapter proves the end. Here it is only looked at, and the job of the test ends
+        // nothing before `bare` is gone. A program that went on would have reached main.
         if let Some(program) = program {
             let ended = program.wait(WAIT).unwrap();
             if !ended {

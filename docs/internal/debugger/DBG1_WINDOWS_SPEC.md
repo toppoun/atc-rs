@@ -1236,7 +1236,9 @@ cargo test --locked --all-features --bin atc gdb_ -- --ignored --test-threads=1
 | `gdb_a_stream_that_another_process_opened_first_keeps_the_program_from_main` | 16.6 | 失敗の終了・完全回収 |
 | `gdb_the_end_of_the_owner_ends_the_run_and_a_later_atc_removes_it` | 停止中に所有者（別のプロセス）を強制終了 | ホストが GDB とプログラムを終わらせて証明し、後の atc の `sweep` がセッションを消した |
 | `gdb_the_hook_records_the_program_as_atc_finds_it_and_waits_for_go` | フックだけ（所有者はテスト）: 記録の生成時刻の換算、`go` までの待機、プログラムの環境 | 成功 |
-| `gdb_the_hook_keeps_the_program_before_main_without_a_permission` | 拒否・別の nonce・所有者の消失・答えなし（10 s） | 4 通りとも `failed`、`main` に着かず、続行しても終了コード 1 で終わる |
+| `gdb_the_hook_keeps_the_program_before_main_without_a_permission` | 拒否・別の nonce・所有者の消失・答えなし（10 s）。続行（`continue`）の答えが成功であること | 4 通りとも `failed`、`main` に着かず、続行しても終了コード 1 で終わる。**GDB 17.2 では、GDB の不具合でときどき失敗する**（下の「GDB 17.2 の不具合」）。18.1 では起きていない |
+| `gdb_that_hangs_ends_with_its_test_however_that_ends`（2026-12-31） | フックだけ: 起動を断られて止まり、さらに無応答にした GDB（全スレッドを停止）が、テストの通常の失敗・タイムアウト・例外・強制終了のどれでも残らない | 4 通りとも、GDB もプログラムも終わった |
+| `gdb_with_the_hook_ends_once_its_input_ends`（2026-12-31） | フックだけ: 起動の 0・50・300・1000 ms 後に標準入力と標準出力を閉じると、GDB が自分で終わる | 成功（17.2 と 18.1。約 0.1 s 以内） |
 | `gdb_values_that_are_missing_are_asked_for_again_and_wrong_ones_fail`（2026-12-31） | フックだけ: 下の「変数の値のテストの聞き直し」が、本物の GDB の答えでも決めたとおりに働く | 成功 |
 | `gdb_a_hook_that_cannot_be_installed_ends_gdb_before_a_program_exists` | 16.4 の設置の失敗 4 通り | GDB は 9 で終わり、プログラムは作られない |
 | `gdb_the_hook_lets_no_other_program_of_the_same_gdb_past_main` | 同じ GDB での 2 つ目のプログラム | `main` より先へ進まない |
@@ -1255,6 +1257,10 @@ cargo test --locked --all-features --bin atc gdb_ -- --ignored --test-threads=1
 | `gdb_measure_one_handle_for_the_input_and_the_output_of_the_host` | N-5（16.10） | 成功（安全側の終了） |
 | `gdb_a_state_directory_that_the_tools_cannot_use_stops_the_start_before_a_session` | 非 ASCII の状態ディレクトリで、GDB の確認の後、セッションを作る前に拒否 | 成功 |
 
+**GDB を直接起動するテストの後片付け**: ホストを通さず GDB を直接起動するテスト（表の「フックだけ」と、変数の値のテスト。`Bare`）は、起動した GDB をすぐに、そのテストだけの Job（`TestJob`）に入れます。テストが終わると、失敗したときも含めて `Job::end` で中を空にし、終わったことを確かめられなければテストを失敗にします。テストのプロセスごと強制終了されたときは、Job のハンドルが閉じて、Windows が中のプロセスを終わらせます。起動してから Job に入れるまでの短い間に強制終了されたときだけは、GDB が標準入力の終わりで自分で終わることに頼ります。このとき、プログラムはまだ作られていません。
+
+**GDB 17.2 の不具合**: 起動を断られたプログラムを続行すると、GDB 17.2 は、続行に成功と答えたまま、プログラムの終わりをいつまでも知らせないことがあります。`main` の停止位置を越える間、GDB は 1 つのスレッドの通知だけを待ちますが、終わりの通知は別のスレッドから届くことがあるためです。PC が重いほど起きやすく、`gdb_the_hook_keeps_the_program_before_main_without_a_permission` はこのとき、終わりを待つ所で時間切れになります。残った GDB は、上の Job が終わらせます。製品のセッションで同じように固まっても、atc がアダプタごと終わらせるので、約 5 s でデバッグが終わり、プロセスは残りません（2026-12-31 に確認）。
+
 **変数の値のテストの聞き直し**: PC が重いと、値を読む時間（20 ms）や `main` を探す時間（15 ms）が足りず、値が `LimitExceeded` になったり、`main` が抜けたりします。製品の決まりどおりの動きなので、次の 3 つのテストは、出るはずのものが抜けたときだけ、同じ停止の同じ要求を出し直します（`values_asking_tests.rs` の `Asking`）。
 
 - `gdb_values_are_those_of_the_thread_that_stopped`
@@ -1268,7 +1274,7 @@ cargo test --locked --all-features --bin atc gdb_ -- --ignored --test-threads=1
 - 上限は、1 つの要求につき続けて 20 回と 5 s、テスト全体で合計 30 s。届いたら、抜けたままのものの名前を出して失敗にする。最初の答えを待つ時間（10 s まで）は入れない。
 - テストごとに、要求の数・聞き直した回数・続けて聞き直した最大の回数・全体の時間を 1 行で出す。成功しても出るので、読み取りが遅くなったことに気付ける。負荷がなければ、聞き直しは 0 回のはず。
 
-GDB を使わないテスト（同じファイル）: `atc_is_found_in_the_messages_of_cargo`（cargo の出力から `atc.exe` の場所を取り出す）、`a_contest_that_the_tools_cannot_use_is_refused_before_anything_is_made`（非 ASCII と長すぎるパスで、`start_with` が状態ディレクトリにも触れずに拒否）、`a_state_directory_that_the_tools_cannot_use_is_refused`。聞き直しの決まりは、GDB なしでも `values_asking_tests.rs` のテストで確かめ、これは両 OS の CI で動く。UNC は単体テスト（`tool_path`）だけで、実際の共有は使っていない。
+GDB を使わないテスト（同じファイル）: `atc_is_found_in_the_messages_of_cargo`（cargo の出力から `atc.exe` の場所を取り出す）、`a_contest_that_the_tools_cannot_use_is_refused_before_anything_is_made`（非 ASCII と長すぎるパスで、`start_with` が状態ディレクトリにも触れずに拒否）、`a_state_directory_that_the_tools_cannot_use_is_refused`、`a_program_that_cannot_join_the_job_of_its_test_is_ended`（テストの Job に入れられなかったプログラムだけを終わらせ、テストを失敗にする）。聞き直しの決まりは、GDB なしでも `values_asking_tests.rs` のテストで確かめ、これは両 OS の CI で動く。UNC は単体テスト（`tool_path`）だけで、実際の共有は使っていない。
 
 2 章の表のうち、この検証で製品のバイナリで再現したもの: 0 と 7 の終了、`abort()`、NULL への書き込みの後の Stop、Stop、Restart、DAP の入力が閉じた場合（GDB は 0）、GDB の異常終了、ホストの強制終了、GDB の無応答、子を残すプログラム。所有者の消失は 3.4 の経路で再現した。終わり方の判定と回収の結果は、どの場合も別々に確かめた。
 

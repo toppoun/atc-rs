@@ -70,10 +70,21 @@ fn editor_job(limits: u32) -> Job {
 }
 
 fn assign(job: &Job, process: &impl std::os::windows::io::AsRawHandle) {
+    try_assign(job, process).unwrap();
+}
+
+/// Puts a process that runs already into the job. What it starts from then on is in it as well.
+pub(in crate::debugger) fn try_assign(
+    job: &Job,
+    process: &impl std::os::windows::io::AsRawHandle,
+) -> io::Result<()> {
     // SAFETY: plain system call on open handles.
     let assigned =
         unsafe { AssignProcessToJobObject(job.handle.as_raw_handle(), process.as_raw_handle()) };
-    assert_ne!(assigned, 0, "{}", io::Error::last_os_error());
+    if assigned == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// How many processes ever were in the job, and how many it counts as active.
