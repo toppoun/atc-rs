@@ -7004,6 +7004,11 @@ mod tests {
                 .get("abc480")
                 .is_some_and(|contest| matches!(contest.samples, SampleCheck::Verifying { .. }))
         );
+        // The turn that applies the verdict admits the save of `abc483`, or leaves it to the
+        // next turn when its admission slice has run out. No other save is left either way.
+        assert_eq!(waiting(&index) as u64 + accepted(&index), 1);
+
+        index.settle_admissions();
         assert_eq!(waiting(&index), 0);
         assert_eq!(accepted(&index), 1);
         assert_eq!(latest(&index).target.scope.contest_id(), "abc483");
