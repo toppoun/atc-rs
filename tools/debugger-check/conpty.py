@@ -5,10 +5,13 @@ well. Nothing here ends a process, by a number or a name.
 
 Nothing is opened or started when this module is imported.
 """
+import codecs
 import ctypes
+import re
 import subprocess
 import threading
 import time
+import unicodedata
 from ctypes import wintypes
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -66,8 +69,86 @@ def _pipe():
     return reading, writing
 
 
+class Screen:
+    """What a console window shows: the characters that its output puts there. Colors and the like are
+    left out, and only what moves the cursor or removes characters is followed."""
+
+    PART = re.compile(r"\x1b\[([?>=<]?)([\d;:]*)[ !\"$']*([@-~])|\x1b[\]P_^X][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()*+#%].|\x1b[^\[\]P_^X]|"
+                      r"[\x00-\x1a\x1c-\x1f\x7f]|[^\x00-\x1f\x7f]+")
+
+    def __init__(self, columns, rows):
+        self.columns, self.count, self.lock = columns, rows, threading.Lock()
+        self.cells, self.row, self.column, self.rest = self.blank(), 0, 0, ""
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+
+    def blank(self):
+        return [[" "] * self.columns for _ in range(self.count)]
+
+    def rows(self):
+        with self.lock:
+            return ["".join(row).rstrip() for row in self.cells]
+
+    def feed(self, data):
+        with self.lock:
+            text, at = self.rest + self.decoder.decode(data), 0
+            while at < len(text):
+                part = self.PART.match(text, at)
+                if not part:  # The rest of it has not come yet.
+                    break
+                at = part.end()
+                if part[3]:
+                    if not part[1]:
+                        self.command(part[3], [int(n or 0) for n in part[2].replace(":", ";").split(";")])
+                elif part[0][0] >= " " and part[0] != "\x7f":
+                    self.put(part[0])
+                elif part[0] == "\r":
+                    self.column = 0
+                elif part[0] == "\n":
+                    self.down()
+                elif part[0] == "\b":
+                    self.column = max(self.column - 1, 0)
+            self.rest = text[at:]
+
+    def down(self):
+        if self.row + 1 < self.count:
+            self.row += 1
+        else:
+            self.cells = self.cells[1:] + [[" "] * self.columns]
+
+    def put(self, text):
+        for character in text:
+            width = 2 if unicodedata.east_asian_width(character) in "WF" else 1
+            if self.column + width > self.columns:
+                self.column = 0
+                self.down()
+            self.cells[self.row][self.column:self.column + width] = [character] + [""] * (width - 1)
+            self.column += width
+
+    def command(self, name, numbers):
+        first = numbers[0]
+        row, line, count = self.row, self.cells[self.row], max(first, 1)
+        if name in "Hf":
+            self.row, self.column = count - 1, max(numbers[1] if len(numbers) > 1 else 1, 1) - 1
+        elif name in "ABCDEFGd":
+            self.row = {"A": row - count, "F": row - count, "B": row + count, "E": row + count, "d": count - 1}.get(name, row)
+            self.column = {"C": self.column + count, "D": self.column - count, "G": count - 1, "E": 0, "F": 0}.get(name, self.column)
+        elif name == "J":
+            for other in range(self.count):
+                if first >= 2 or (other < row if first else other > row):
+                    self.cells[other] = [" "] * self.columns
+        if name in "JK" and first < 2 or name == "K":
+            start, end = (self.column, self.columns) if first == 0 else (0, self.column + 1 if first == 1 else self.columns)
+            line = self.cells[self.row]
+            line[start:end] = [" "] * (min(end, self.columns) - start)
+        elif name == "X":
+            end = min(self.column + count, self.columns)
+            line[self.column:end] = [" "] * (end - self.column)
+        self.row, self.column = min(max(self.row, 0), self.count - 1), min(max(self.column, 0), self.columns)
+
+
 class Console:
-    """A console window that runs `arguments`. `pid` is the program, which this holds until the end."""
+    """A console window that runs `arguments`. `pid` is the program, which this holds until the end, and
+    `screen` is what the window shows."""
 
     def __init__(self, arguments, cwd, environment):
         console_input, self._input = _pipe()
@@ -94,13 +175,14 @@ class Console:
                                   cwd, ctypes.byref(startup), ctypes.byref(made)))
         _close(made.thread)
         self.pid, self._process = made.pid, wintypes.HANDLE(made.process)
+        self.screen = Screen(*SIZE)
         # What is written has to be read, or the program waits.
         threading.Thread(target=self._drain, daemon=True).start()
 
     def _drain(self):
         buffer, count = ctypes.create_string_buffer(65536), wintypes.DWORD()
         while _read(self._output, buffer, len(buffer), ctypes.byref(count), None) and count.value:
-            pass
+            self.screen.feed(buffer.raw[:count.value])
 
     def type(self, text):
         data, count = text.encode(), wintypes.DWORD()

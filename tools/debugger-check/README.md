@@ -197,6 +197,11 @@ that hangs. In `gdb_the_watch_is_closed_while_nobody_answers` the adapter host a
 host hang as well: atc ends within the 4 s, and the next one must refuse to start meanwhile. Run them
 also with a directory on `PATH` that has an `iconv.exe` (`--report` tells whether there was one).
 
+`gdb_large_containers_in_the_watch` reads the variables from the screen of the Watch (`conpty.Screen`)
+while it debugs containers with 200000 nodes each (`sources/nodes.cpp`), and moves them with the mouse.
+It requires that their start and a new `i` do not wait for their end, that no value of another stop is
+shown, and that a Stop while the ends are looked for leaves nothing. `--report` has the times.
+
 ## Which processes the checks may touch
 
 The checks end, pause, continue, signal, or look into a process only when the system itself proves that

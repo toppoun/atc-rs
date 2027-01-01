@@ -1723,6 +1723,120 @@ def gdb_the_watch_is_closed_while_nobody_answers(place, options):
         expect_the_next_one(place, options, editor)
 
 
+class Pictures:
+    """Every picture of the variables in the Watch, as (when, {name: value}), from the screen of its
+    console. Half a picture is none: only what two looks in a row show counts."""
+
+    LOOK = 0.005
+
+    def __init__(self, screen):
+        self.screen, self.seen, self.ended = screen, [], threading.Event()
+        threading.Thread(target=self.look, daemon=True).start()
+
+    def look(self):
+        before = None
+        while not self.ended.wait(self.LOOK):
+            rows = self.screen.rows()
+            if rows == before:
+                shown = {name: value for row in rows for name, value in
+                         re.findall(r"(?:^|│)[ ▼] (\w+) =(.*?)│", row) + re.findall(r" {4}(i) = (-?\d+)", row)}
+                shown = {name: value.strip() for name, value in shown.items()}
+                if not self.seen or self.seen[-1][1] != shown:
+                    self.seen.append((time.monotonic(), shown))
+            before = rows
+
+    def now(self):
+        return self.seen[-1][1] if self.seen else {}
+
+    def place_of(self, name):
+        """(column, row) of the value, which the mouse can take hold of."""
+        return next((row.index(" %s =" % name) + 6, number) for number, row in enumerate(self.screen.rows())
+                    if re.search(r"│[ ▼] %s =" % name, row))
+
+
+@windows_check
+def gdb_large_containers_in_the_watch(place, options):
+    """The Watch shows containers with 200000 nodes each: their start at once, and their end a moment
+    later. After a step the new `i` is there before the ends are, which are never old ones. A Stop while
+    they are looked for ends it all."""
+    place.write_source("A.cpp", "nodes.cpp")
+    editor = Editor(place, options)
+    terminal = ConsoleOfTheWatch(place, editor)
+    pictures = Pictures(terminal.console.screen)
+    owner = watch_until(place, editor, terminal, "stopped")
+    starts = {"s": "{0, 1, 2, ", "m": "{0: 0, 1: 1, ", "u": "{199999: 199999, "}
+    until("the starts", lambda: all(pictures.now().get(name, "").startswith(start) for name, start in starts.items()), 10)
+    expect(pictures.now().get("i") == "1", "i", pictures.now())
+
+    def mouse(kind, column, row, end="M"):
+        terminal.type("\x1b[<%d;%d;%d%s" % (kind, column + 1, row + 1, end))
+        time.sleep(0.05)
+
+    def ends(i):
+        return {"s": ", %d}" % (1000000 + i), "m": "199999: %d}" % i, "u": ": %d}" % i}
+
+    def are_there(i):
+        return pictures.now().get("i") == str(i) and all(pictures.now()[name].endswith(end) for name, end in ends(i).items())
+
+    times = {"to the end (ms)": [], "a new i after F10 (ms)": [], "all ends after F10 (ms)": []}
+    for name in starts:
+        column, row = pictures.place_of(name)
+        mouse(35, column, row)
+        mouse(0, column, row)
+        mouse(32, column + 20, row)
+        mouse(32, conpty.SIZE[0] - 1, row)
+        began = time.monotonic()
+        mouse(0, conpty.SIZE[0] - 1, row, "m")
+        until("the end of " + name, lambda: pictures.now().get(name, "").endswith(ends(1)[name]), 10)
+        times["to the end (ms)"].append(round((pictures.seen[-1][0] - began) * 1000))
+    expect(any("Loading…" in shown.get("s", "") for _, shown in pictures.seen), "no Loading… was shown", pictures.seen)
+    mouse(35, 0, 0)
+
+    since = len(pictures.seen)
+    for i in range(2, 6):
+        # Two steps: from the line that changes everything, and back to it.
+        began = time.monotonic()
+        editor.press("stepOver")
+        until("i = %d" % i, lambda: pictures.now().get("i") == str(i), 10, 0.005)
+        times["a new i after F10 (ms)"].append(round((next(at for at, shown in pictures.seen if shown.get("i") == str(i))
+                                                      - began) * 1000))
+        until("the ends of turn %d" % i, lambda: are_there(i), 10, 0.005)
+        times["all ends after F10 (ms)"].append(round((pictures.seen[-1][0] - began) * 1000))
+        count = editor.stop_count()
+        editor.press("stepOver")
+        until("the stop", lambda: editor.stop_count() > count, 10)
+        until("the ends again", lambda: are_there(i), 10)
+    # Nobody waits for the ends this time.
+    for _ in range(10):
+        count = editor.stop_count()
+        editor.press("stepOver")
+        until("the stop", lambda: editor.stop_count() > count, 10, 0.005)
+    until("the ends of the last turn", lambda: are_there(10), 10)
+    early = 0
+    for _, shown in pictures.seen[since:]:
+        if "i" not in shown:  # Running...
+            continue
+        right = ends(int(shown["i"]))
+        there = {name: shown.get(name, "") for name in right}
+        expect(all(value in ("", "Loading…") or value.endswith(right[name]) for name, value in there.items()),
+               "a value of another stop", shown)
+        early += not all(there.values()) or "Loading…" in there.values()
+    expect(early > 0, "no new i came before the ends", pictures.seen[since:])
+
+    debugger = list(place.watcher.alive(r"gdb\.exe").values())
+    editor.press("stepOver")
+    until("the ends to be looked for", lambda: pictures.now().get("i") == "11" and not are_there(11), 10, 0.005)
+    began = time.monotonic()
+    editor.press("stop")
+    until("the debug session to end in the window", lambda: editor.step("state")["session"] is None, 20)
+    place.expect_nothing_left(pattern=DEBUGGING)
+    note("large containers", {**times, "pictures": len(pictures.seen), "with a new i before the ends": early, "GDB": debugger,
+                              "nothing left after Stop (ms)": round((time.monotonic() - began) * 1000)})
+    pictures.ended.set()
+    terminal.close(owner)
+    place.expect_nothing_left(pattern=WATCHING)
+
+
 @windows_check
 def gdb_refusals_reach_the_terminal(place, options):
     """An atc that VS Code cannot find, unsaved changes, and a configuration that atc did not ask for."""
