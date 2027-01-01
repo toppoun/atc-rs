@@ -8,6 +8,7 @@ compiler makes is checked with GDB (`owner_windows_gdb_values_tests.rs`).
 import ast
 import bisect
 import copy
+import itertools
 import json
 import math
 import os
@@ -44,8 +45,8 @@ def load():
 
         setattr(owner, name, watched)
 
-    for owner, name in ((core.Reader, "told"), (core.Tree, "begin"), (core.Tree, "step"),
-                        (core.Tree, "close")):
+    watch(core.Reader, "told")
+    for owner, name in itertools.product((core.Tree, core.Table), ("begin", "step", "close")):
         watch(owner, name)
     return core
 
@@ -120,7 +121,7 @@ INT, LONG, WIDE = integer("int", 4), integer("long long", 8), integer("__int128"
 SHORT, UNSIGNED = integer("short", 2), integer("unsigned int", 4, False)
 SIGNED_CHAR = integer("signed char", 1)
 BOOL = Type("bool", "bool", 1, lambda memory, value: bytes([value]))
-CHAR = Type("char", "char", 1, lambda memory, value: value.encode("latin-1"))
+CHAR = Type("char", "char", 1, lambda memory, value: value.encode("latin-1"), is_signed=True)
 FLOAT = Type("float", "float", 4, lambda memory, value: struct.pack("<f", value))
 DOUBLE = Type("float", "double", 8, lambda memory, value: struct.pack("<d", value))
 # `struct` has no format for it, so the debugger reads it.
@@ -286,6 +287,84 @@ def set_of(element, template="std::set", **more):
 
 def map_of(key, value, template="std::map", **more):
     return tree(template, pair(key, value), key, value, **more)
+
+
+NEXT = pointer(struct_of("std::__detail::_Hash_node_base", 8))  # Its member is such a pointer.
+BY_REST = struct_of("std::__detail::_Mod_range_hashing", 1)
+
+
+def hash_of(kind, name="std::hash"):
+    return Type("class", of(name, kind), 1, arguments=(kind,))
+
+
+def hash_number(key, value):
+    """What `std::hash` makes of a number, and that is the number itself. None for any other key."""
+    if key.sort in ("int", "bool") and key.size <= 8:
+        return value % (1 << 64)
+    return struct.unpack("b", value.encode("latin-1"))[0] % (1 << 64) if key is CHAR else None
+
+
+def table(template, element, key, *more, hashed=None, is_kept=None, state=0, room=1, by=BY_REST):
+    """An unordered set, or a map, whose `element` is a pair. The library keeps the number of each key
+    in its node, `is_kept`, if it can take long to make it, or if that can fail. What makes it has
+    `state` bytes. There are at least `room` buckets."""
+    if is_kept is None:
+        is_kept = hashed is not None or key.sort not in ("int", "bool", "char", "float")
+    hashed = hashed or hash_of(key)
+    value_at = aligned(8, element)
+    number_at = -(-(value_at + element.size) // 8) * 8
+
+    def make(memory, values):
+        """The list has the elements in this order. So the same keys have to stand together."""
+        keys = [value[0] if more else value for value in values]
+        numbers = [hash_number(key, one) for one in keys]
+        count = max(room, len(keys))
+        if hashed.name.startswith("std::hash") and None not in numbers:
+            while len(list(itertools.groupby(number % count for number in numbers))) != len(
+                    {number % count for number in numbers}):
+                count += 1
+        else:  # Any numbers will do. Two keys have a bucket together.
+            ranks = itertools.accumulate((a != b for a, b in zip(keys, keys[1:])), initial=0)
+            numbers = [(rank * 12345 % 4099 * count + rank // 2) % (1 << 64) for rank in ranks]
+        buckets = [number % count for number in numbers]
+        nodes = []
+        for value, number in zip(values, numbers):
+            raw = (bytes(value_at) + element.make(memory, value)).ljust(number_at, b"\0")
+            nodes.append(memory.put(raw + struct.pack("<Q", number) if is_kept else raw))
+        places = memory.put(bytes(8 * count))
+        for node, following in zip(nodes, nodes[1:]):
+            memory.poke(node, struct.pack("<Q", following))
+
+        def placed(start):
+            """The container is known to be here now. A bucket leads to the node before its first."""
+            memory.poke(start, struct.pack("<Q", places))
+            before, last = start + 16, None
+            for node, bucket in zip(nodes, buckets):
+                if bucket != last:
+                    memory.poke(places + 8 * bucket, struct.pack("<Q", before))
+                before, last = node, bucket
+
+        return bytes(state) + memory.later(placed) + struct.pack(
+            "<3Q24x", count, nodes[0] if nodes else 0, len(nodes))
+
+    first = struct_of("std::__detail::_Hash_node_base", 8, {"_M_nxt": (0, NEXT)})
+    traits = Type("class", "std::__detail::_Hashtable_traits", 1, arguments=(int(is_kept),))
+    held = Type("class", of("std::_Hashtable", key, element, hashed, by, int(is_kept)), state + 56,
+                members={"_M_buckets": (state, pointer(NEXT)), "_M_bucket_count": (state + 8, SIZE),
+                         "_M_before_begin": (state + 16, first),
+                         "_M_element_count": (state + 24, SIZE)},
+                arguments=(key, element, ALLOCATOR, ALLOCATOR, ALLOCATOR, hashed, by, ALLOCATOR,
+                           ALLOCATOR, traits))
+    return Type("class", of(template, key, *more, hashed), state + 56, make, arguments=(key, *more),
+                members={"_M_h": (0, held)})
+
+
+def unordered_set(element, template="std::unordered_set", **more):
+    return table(template, element, element, **more)
+
+
+def unordered_map(key, value, template="std::unordered_map", **more):
+    return table(template, pair(key, value), key, value, **more)
 
 
 def adapter(template, container):
@@ -811,6 +890,53 @@ class Types(unittest.TestCase):
             (set_of(LONG_DOUBLE), [0.5], "{0.5}"), (set_of(modint()), [5], "{5}"),
             (set_of(bitset(3)), ["101", "011"], "#[2@0,0 0|3:101 / 1|3:011] bits"))
 
+    def test_hash_tables(self):
+        """In the order of the program as well, with every way in which the number of a key is known."""
+        own, quick = hash_of(INT, "Mixed"), hash_of(INT, "Quick")
+        wide = array(LONG, 50)
+        self.check(
+            (unordered_set(INT), [3, 1, 2], "{3, 1, 2}"), (unordered_set(INT), [], "{}"),
+            (unordered_set(INT), [-5, 0, 2147483647], "{-5, 0, 2147483647}"),
+            (unordered_set(integer("unsigned long long", 8, False)), [(1 << 64) - 1, 7],
+             "{18446744073709551615, 7}"),
+            (unordered_set(INT, "std::unordered_multiset"), [2, 2, 1, 1, 1], "{2, 2, 1, 1, 1}"),
+            (unordered_set(CHAR), "a\xff", "{'a', '\ufffd'}"), (unordered_set(BOOL), [1, 0], "{1, 0}"),
+            (unordered_set(STRING), ["b", "aa", ""], '{"b", "aa", ""}'),
+            (unordered_set(DOUBLE), [0.5, 2.25], "{0.5, 2.25}"),
+            (unordered_set(LONG_DOUBLE), [0.5], "{0.5}"), (unordered_set(WIDE), [1 << 70], "{%d}" % (1 << 70)),
+            (unordered_set(INT, hashed=own), [3, 1], "{3, 1}"),
+            (unordered_set(INT, hashed=own, state=8), [3, 1], "{3, 1}"),
+            (unordered_set(INT, hashed=quick, is_kept=False), [3, 1], "{3, 1}"),
+            # The number of another type: it is not that of this key.
+            (unordered_set(INT, hashed=hash_of(DOUBLE), is_kept=False), [3, 1], "{3, 1}"),
+            (unordered_map(INT, STRING), [(3, "x"), (1, "y")], '{3: "x", 1: "y"}'),
+            (unordered_map(INT, INT, "std::unordered_multimap"), [(1, 2), (1, 1), (4, 0)],
+             "{1: 2, 1: 1, 4: 0}"),
+            (unordered_map(CHAR, WIDE), [("a", 1 << 62)], "{'a': 4611686018427387904}"),
+            (unordered_map(pair(INT, CHAR), CHAR), [((1, "c"), "d")], "{(1, 'c'): 'd'}"),
+            (unordered_map(STRING, wide), [("a", [7] * 50)], '[1@0,0 "a"|50:%s] keys' % " ".join("7" * 40)))
+
+    def test_containers_with_hash_tables_in_them(self):
+        few = unordered_set(INT)
+        rows = vector(vector(INT))
+        self.check(
+            (vector(few), [[1], [], [3, 2]], "[3@0,0 0|1:1 / 1|0: / 2|2:3 2]"),
+            (array(few, 2), [[1], [2]], "[2@0,0 0|1:1 / 1|1:2]"),
+            (unordered_set(vector(INT), hashed=hash_of(INT, "Own")), [[1, 2], [3]],
+             "[2@0,0 0|2:1 2 / 1|1:3]"),
+            (unordered_map(INT, vector(INT)), [(5, [1, 2]), (7, [])], "[2@0,0 5|2:1 2 / 7|0:] keys"),
+            (unordered_map(STRING, vector(CHAR)), [("a", "xyz")], '#[1@0,0 "a"|3:xyz] keys'),
+            (unordered_map(INT, few, "std::unordered_multimap"), [(5, [1]), (5, [2])],
+             "[2@0,0 5|1:1 / 5|1:2] keys"),
+            (unordered_map(INT, rows), [(5, [[1], []]), (6, []), (7, [[2]])],
+             "[4@0,0 5.0|1:1 / 5.1|0: / 6.|0: / 7.0|1:2] keys"),
+            (unordered_map(INT, map_of(INT, rows)), [(1, []), (2, [(3, []), (4, [[5]])])],
+             "[3@0,0 1..|0: / 2.3.|0: / 2.4.0|1:5] keys"),
+            (map_of(INT, unordered_map(INT, vector(INT))), [(1, [(2, [3]), (4, [])]), (5, [])],
+             "[3@0,0 1.2|1:3 / 1.4|0: / 5.|0:] keys"),
+            (pair(few, unordered_map(INT, few)), ([1], [(2, [3])]), "({1}, {2: {3}})"),
+            (vector(tuple_of(INT, few)), [(1, [2]), (3, [])], "{(1, {2}), (3, {})}"))
+
     def test_containers_with_sets_and_maps_in_them(self):
         few, pairs = set_of(INT), map_of(INT, INT)
         self.check(
@@ -916,6 +1042,8 @@ class Members(unittest.TestCase):
         (modint(), 5, "5", ()),
         (set_of(INT), [1, 2], "{1, 2}", ()),
         (map_of(INT, vector(INT)), [(1, [2])], "[1@0,0 1|1:2] keys", ()),
+        (unordered_set(INT), [2, 1], "{2, 1}", ()),
+        (unordered_map(STRING, vector(INT)), [("a", [2])], '[1@0,0 "a"|1:2] keys', ()),
     )
 
     def test_every_member_that_is_read_is_checked(self):
@@ -926,7 +1054,7 @@ class Members(unittest.TestCase):
                 # What the member itself says of these is used: where it is, and what a pair has.
                 if kind.name.startswith("std::pair") and "has another name" not in what \
                         or kind.name.startswith("atcoder") and "lies elsewhere" in what \
-                        or re.search("(_M_t|Tree_header|_M_t._M_impl) lies elsewhere", what):
+                        or re.search("(_M_t|Tree_header|_M_t._M_impl|_M_h) lies elsewhere", what):
                     continue
                 tried += 1
                 is_read = what.split(" ")[0].split(".")[-1] not in unread
@@ -955,6 +1083,14 @@ class Members(unittest.TestCase):
             self.assertIn(expected, seen)
         seen = {what for what, _ in changed(std_array(INT, 2))}
         self.assertLessEqual({"_M_elems holds float", "_M_elems has 1", "_M_elems has 3"}, seen)
+
+    def test_a_number_leads_to_its_bucket_as_in_the_library(self):
+        """Another way is another class. Nobody could check the nodes, so none is shown."""
+        for by, shown in ((BY_REST, "{3, 1}"), (struct_of("Mask_range_hashing", 1), "unsupported"),
+                          (struct_of("std::__detail::_Mask_range_hashing", 1), "unsupported")):
+            program = Program()
+            program.add("s", unordered_set(INT, by=by), [3, 1])
+            self.assertEqual(program.values(), {"s": shown})
 
     def test_bits_lie_in_words_without_a_sign(self):
         small = integer("unsigned short", 2, False)
@@ -1509,7 +1645,8 @@ class Draw:
             lambda it: tuple_of(self.kind(depth - 1), it, self.kind(0)), tuple_of,
             lambda it: adapter("std::stack", deque(it)), lambda it: adapter("std::queue", deque(it)),
             lambda it: adapter("std::priority_queue", vector(it)), set_of,
-            lambda it: map_of(self.kind(depth - 1), it), lambda it: map_of(it, self.kind(depth - 1)))
+            lambda it: map_of(self.kind(depth - 1), it), lambda it: map_of(it, self.kind(depth - 1)),
+            unordered_set, lambda it: unordered_map(self.kind(depth - 1), it))
         # An array of characters has no quotes, and is drawn with a dot for each of some others.
         return vector(inner) if inner is CHAR else make(inner)
 
@@ -1533,9 +1670,20 @@ class Draw:
         count = kind.arguments[1] if kind.name.startswith("std::array") else \
             self.one_of(0, 1, 2, 3, 12)
         element = kind.arguments[0]
-        if kind.name.startswith("std::map"):
+        if kind.name.startswith(MAPS):
             element = pair(*kind.arguments)
-        return [self.value(element) for _ in range(count)]
+        return with_other_keys(kind, [self.value(element) for _ in range(count)])
+
+
+MAPS = "std::map", "std::unordered_map"
+
+
+def with_other_keys(kind, values):
+    """Without what an unordered container has no second time."""
+    if not kind.name.startswith("std::unordered"):
+        return values
+    is_map = kind.name.startswith(MAPS)
+    return list({repr(value[0] if is_map else value): value for value in values}.values())
 
 
 def written(core, kind, value):
@@ -1554,7 +1702,7 @@ def written(core, kind, value):
     if kind.sort == "int" or not isinstance(value, list):  # Also a bitset and a modint.
         return str(value)
     element = kind.arguments[0]
-    if kind.name.startswith("std::map"):
+    if kind.name.startswith(MAPS):
         return "{%s}" % ", ".join("%s: %s" % tuple(
             written(core, it, one) for it, one in zip(kind.arguments, both)) for both in value)
     value = value[::-1] if kind.name.startswith("std::stack") else value
@@ -2177,10 +2325,258 @@ class Nodes(unittest.TestCase):
         self.assertTrue(shown["n"].startswith("[51+@0,0 1.0.|0: / 1.1.0|1:1 / 1.2.|0:"), shown["n"])
 
 
+class HashTables(unittest.TestCase):
+    """The same of a hash table. No node of it leads back to another one, so whether one belongs there
+    is told by its number alone."""
+    maxDiff = None
+    program, check_states = Nodes.program, Nodes.check_states
+    # Those that are checked on the way, and those of which nobody knows the numbers.
+    KNOWN = {"number": unordered_set(INT), "kept": unordered_set(INT, hashed=hash_of(INT, "Mixed")),
+             "long": unordered_map(INT, array(LONG, 100), hashed=hash_of(INT, "Mixed"))}
+    UNKNOWN = {"quick": unordered_set(INT, hashed=hash_of(INT, "Quick"), is_kept=False),
+               "fraction": unordered_set(DOUBLE)}
+
+    def values(self, kind, count):
+        return [(at, [at] * 100) for at in range(count)] if len(kind.arguments) == 2 \
+            else list(range(count))
+
+    def nodes(self, program, name="s"):
+        """Where its nodes are, in the order of the list."""
+        start = place_of(program, name)
+        node, = struct.unpack("<Q", program.memory.read(start + 16, 8))
+        found = []
+        while node:
+            found.append(node)
+            node, = struct.unpack("<Q", program.memory.read(node, 8))
+        return found
+
+    def test_any_part_of_any_number_of_elements_is_found(self):
+        for what, kind in {**self.KNOWN, **self.UNKNOWN}.items():
+            if what == "long":
+                continue  # A table, see below.
+            for count in (1, 40, 199, 200, 201, 999, 1000, 1001, 4000):
+                program = self.program()
+                program.add("s", kind, range(count))
+                stop = Stop(program)
+                for first in (0, 30, 170, 980, count - 40, count // 2, 0):
+                    first = max(0, min(first, count - 40))
+                    shown = [stop.ask(seen="s", parts={program.key("s"): [0, 12, first]}),
+                             *stop.rest()]
+                    self.check_states([it["s"] for it in shown], "{}@%d of %d coming" % (first, count),
+                                      shown_part(range(count), first, 40))
+
+    def test_large_elements_are_not_read_on_the_way(self):
+        program = self.program()
+        program.add("s", self.KNOWN["long"], self.values(self.KNOWN["long"], 1500))
+        stop = Stop(program)
+        shown = [stop.ask(seen="s", columns=2, parts={program.key("s"): [1400, 1, 0]}),
+                 *stop.rest()][-1]["s"]
+        self.assertEqual(shown, "[1500@1400,0 1400|100:1400 1400] keys")
+        self.assertLessEqual(max(size for _, size in program.memory.reads), 64)
+
+    def test_what_cannot_be_checked_waits_for_the_end(self):
+        """However few there are, and however far the end is."""
+        for what, kind in self.UNKNOWN.items():
+            for count in (300, 900, 4000):
+                with self.subTest(what, count=count):
+                    program = self.program(cost=2e-5)
+                    program.add("s", kind, range(count))
+                    program.add("i", INT, 7)
+                    stop = Stop(program)
+                    shown = [stop.ask(seen="si"), *stop.rest()]
+                    for state in shown:
+                        known = next(iter(stop.known.walks.values()))
+                        self.assertEqual(state["i"], "7")
+                    self.assertEqual([it["s"] for it in shown], [
+                        "{}@0 of %d coming" % count, shown_part(range(count), 0, 40)])
+                    self.assertEqual((known.end, len(known.nodes)), ("done", count))
+
+    def test_what_cannot_be_checked_is_over_the_limit_after_it(self):
+        program = self.program(cost=2e-5, MAX_SECONDS=0.01)
+        program.add("s", self.UNKNOWN["quick"], range(4000))
+        program.add("t", self.KNOWN["number"], range(4000))
+        stop = Stop(program)
+        shown = [stop.ask(seen="st"), *stop.rest()]
+        self.check_states([it["s"] for it in shown], "{}@0 of 4000 coming",
+                          "{}@0 of 4000 limitExceeded")
+        self.assertEqual({it["t"] for it in shown}, {shown_part(range(4000), 0, 40)})
+
+    def test_what_cannot_be_checked_is_led_to_by_its_buckets(self):
+        """Also if there are far more buckets. Of another list with as many nodes none is, but no bucket
+        leads to those of the last one, so nobody finds out whether they are the right ones."""
+        for what, room in itertools.product(self.UNKNOWN, (1, 40000)):
+            template = self.UNKNOWN[what]
+            kind = unordered_set(template.arguments[0], hashed=hash_of(INT, "Quick"), is_kept=False,
+                                 room=room)
+            for count in (1, 2, 150, 900):
+                program = self.program()
+                for name in "st":
+                    program.add(name, kind, range(count))
+                right, start = shown_part(range(count), 0, 3), place_of(program, "s")
+                self.assertEqual(self.states(program)[-1], right)
+                nodes, others = self.nodes(program), self.nodes(program, "t")
+                buckets, size = struct.unpack("<2Q", program.memory.read(start, 16))
+                wrong = [(buckets, 0), (buckets, others[0]),
+                         (buckets + 8 * (size - 1), nodes[-1]), (buckets + 8 * (size // 2), 1),
+                         (start, place_of(program, "t")), (start + 8, size + 1)]
+                if count > 2:
+                    wrong += [(start + 16, others[0]), (nodes[0], others[1]), (nodes[-6], others[-5])]
+                for place, new in wrong:
+                    before = program.memory.read(place, 8)
+                    program.memory.poke(place, struct.pack("<Q", new))
+                    with self.subTest(what, room=room, count=count, place=place - start, new=new):
+                        self.check_states(
+                            self.states(program), "{}@0 of %d coming" % count, "unreadable")
+                    program.memory.poke(place, before)
+
+    def large(self, count, **changes):
+        """Some with far more buckets than nodes, as after `reserve`. Here what is read takes a time
+        for each byte, so mostly that of the buckets counts: 26 ms for each of them."""
+        program = self.program(**changes)
+
+        def read(address, size):
+            program.clock.now += 1e-6 + 3e-9 * size
+            return program.memory.read(address, size)
+
+        program.read = read
+        for name, kind in (("s", INT), ("t", DOUBLE), ("u", INT)):
+            hashed = hash_of(INT, "Quick") if kind is INT else None
+            program.add(name, unordered_set(kind, hashed=hashed, is_kept=False, room=1 << 20),
+                        range(count))
+        program.add("i", INT, 7)
+        return program
+
+    def test_far_more_buckets_than_nodes_come_in_short_pieces(self):
+        """Nobody waits for all of them, and nothing of them is kept."""
+        for count in (0, 3, 1000):
+            program = self.large(count)
+            stop, right = Stop(program), shown_part(range(count), 0, 40)
+            states = [stop.ask(seen="stui")]
+            spent, pieces = program.clock.now, 0
+            while stop.known.is_waiting():
+                start, pieces = program.clock.now, pieces + 1
+                states.append(stop.piece())
+                self.assertLess(program.clock.now - start, 0.006)
+            spent = program.clock.now - spent
+            for name in "stu":
+                self.check_states([it[name] for it in states if it],
+                                  "{}@0 of %d coming" % count, right)
+            self.assertEqual({it["i"] for it in states if it}, {"7"})
+            self.assertEqual(pieces > 15, count > 0)
+            self.assertLess(abs(spent - stop.known.worked_near), 0.005)
+            for walk in stop.known.walks.values():
+                self.assertLess(walk.weight(), 20000)
+
+    def test_far_more_buckets_than_nodes_are_over_the_limit_together(self):
+        """They go on where they were when somebody asks again, and only with values that are right."""
+        program = self.large(1000, NEAR_SECONDS=0.03)
+        stop, right = Stop(program), shown_part(range(1000), 0, 40)
+        states = []
+        for _ in range(8):
+            states += [stop.ask(seen="stui"), *stop.rest()]
+        self.assertIn("{}@0 of 1000 limitExceeded", [it["u"] for it in states])
+        for state in states:
+            self.assertEqual(state["i"], "7")
+            for name in "stu":
+                self.assertIn(state[name], (right, "{}@0 of 1000 coming",
+                                            "{}@0 of 1000 limitExceeded"))
+        self.assertEqual({states[-1][name] for name in "stu"}, {right})
+
+    def test_one_without_a_start_is_looked_at_again_and_again(self):
+        for what, kind in {**self.KNOWN, **self.UNKNOWN}.items():
+            program = self.program()
+            program.add("s", kind, self.values(kind, 5))
+            program.add("i", INT, 7)
+            program.memory.poke(place_of(program, "s") + 8, bytes(8))  # No buckets at all.
+            stop = Stop(program)
+            for _ in range(3):
+                self.assertEqual([stop.ask(seen="si"), *stop.rest()], [{"s": "unreadable", "i": "7"}])
+
+    def test_one_wrong_word_shows_nothing_else(self):
+        """Each way from one node to the next, each bucket, each number, and the container itself: what
+        is shown is right, or it goes away."""
+        for what, kind in self.KNOWN.items():
+            number_at = {"number": 8, "kept": 16, "long": 816}[what]
+            width = 4 if what == "number" else 8
+            for count in (150, 700, 1500):
+                program = self.program()
+                program.add("s", kind, self.values(kind, count))
+                start, nodes = place_of(program, "s"), self.nodes(program)
+                buckets, size = struct.unpack("<2Q", program.memory.read(start, 16))
+                right = self.states(program)[-1]
+                for at, place in itertools.product(
+                        (0, 1, 45, count - 2, count - 1),
+                        ("next", "number", "bucket", "buckets", "size", "first", "total")):
+                    if (what, place) == ("number", "number"):
+                        continue  # That is the element itself.
+                    node = nodes[at]
+                    number = int.from_bytes(program.memory.read(node + number_at, width), "little")
+                    where = {"next": node, "number": node + number_at, "buckets": start,
+                             "bucket": buckets + 8 * (number % size), "size": start + 8,
+                             "first": start + 16, "total": start + 24}[place]
+                    before = program.memory.read(where, 8)
+                    for new in (0, node, nodes[(at + 7) % count], nodes[-1], 1 << 50, count // 2):
+                        raw = struct.pack("<Q", new)
+                        if raw == before:
+                            continue
+                        program.memory.poke(where, raw)
+                        states = self.states(program)
+                        program.memory.poke(where, before)
+                        with self.subTest(what, count=count, at=at, place=place, new=new):
+                            # Past the first one of two in a bucket. Only their number tells that.
+                            is_past = place == "first" and new == nodes[1] and what != "number"
+                            self.check_wrong(states, right, count, place, new, is_past)
+
+    def test_a_way_back_in_a_bucket_is_found(self):
+        """All its nodes have the same number, so nothing else tells where the way leads."""
+        kind = unordered_set(INT, "std::unordered_multiset")
+        for values, first, last in (
+                ([0, 1, 2, *[7] * 30, *range(3, 7), *range(8, 2000)], 3, 33),
+                ([*[7] * 1200, *range(7)], 0, 1200)):
+            program = self.program()
+            program.add("s", kind, values)
+            nodes = self.nodes(program)
+            right = self.states(program)
+            self.assertEqual(right, [shown_part(values, 0, 3)])
+            for at in (first, first + 1, first + 2, first + 9, last - 2, last - 1):
+                for to in (first, first + 1, at - 1, at):
+                    if not first <= to <= at:
+                        continue
+                    before = program.memory.read(nodes[at], 8)
+                    program.memory.poke(nodes[at], struct.pack("<Q", nodes[to]))
+                    with self.subTest(at=at, to=to):
+                        end = {program.key("s"): [0, 12, 1100]}
+                        stop = Stop(program)
+                        shown = [stop.ask(seen="s", parts=end, columns=3), *stop.rest()]
+                        # Nobody needs to come by a way back behind what is shown.
+                        allowed = {"unreadable"} if at < 1100 else {
+                            "unreadable", shown_part(values, 1100, 3)}
+                        self.assertIn(shown[-1]["s"], allowed)
+                    program.memory.poke(nodes[at], before)
+
+    def states(self, program):
+        stop = Stop(program)
+        return [it["s"] for it in (stop.ask(seen="s", columns=3), *stop.rest())]
+
+    def check_wrong(self, states, right, count, place, new, is_past):
+        """`right` is what is there without the change."""
+        cells = right.split("@0", 1)[0] if right.startswith("{") else right.split(" ", 1)[1]
+        for state in states:
+            self.assertTrue(cells in state or state == "unreadable" or "coming" in state
+                            or is_past and count > 200, state)
+        if place == "total" and new > 1000:
+            return  # As of a large container, of which nobody looks at the end.
+        if count <= 1000:  # Nothing is left that is not right as a whole.
+            self.assertIn(states[-1], ("unreadable", right))
+            if place in ("next", "first", "buckets", "total"):
+                self.assertEqual(states[-1], "unreadable")
+
+
 def rows_of(core, kind, value):
     """All rows of an array, each as what stands before it and its elements. None for one value."""
     name = kind.name.split("<")[0]
-    if kind.sort == "array" or name in ("std::array", "std::vector", "std::deque", "std::set"):
+    if kind.sort == "array" or name in (
+            "std::array", "std::vector", "std::deque", "std::set", "std::unordered_set"):
         inner = kind.inner if kind.sort == "array" else kind.arguments[0]
         if inner.sort in ("int", "class") and not is_array(inner):
             return [((), ["%s" % written(core, inner, it) for it in value])]
@@ -2200,13 +2596,13 @@ def rows_of(core, kind, value):
 
 def is_array(kind):
     return kind.sort == "array" or kind.name.startswith(
-        ("std::array", "std::vector", "std::deque", "std::set", "std::map"))
+        ("std::array", "std::vector", "std::deque", "std::set", "std::unordered_set", *MAPS))
 
 
 def depth_of(kind):
     """How many things stand before each of its rows."""
     inner = kind.inner if kind.sort == "array" else kind.arguments[-1] \
-        if kind.name.startswith("std::map") else kind.arguments[0]
+        if kind.name.startswith(MAPS) else kind.arguments[0]
     return 1 + depth_of(inner) if is_array(inner) else 0
 
 
@@ -2220,7 +2616,8 @@ class Tables(unittest.TestCase):
         inner = self.kind(draw, depth - 1)
         return draw.one_of(
             vector, deque, set_of, lambda it: array(it, 2), lambda it: std_array(it, 2),
-            lambda it: map_of(INT, it), lambda it: map_of(LONG, it))(inner)
+            lambda it: map_of(INT, it), lambda it: map_of(LONG, it), unordered_set,
+            lambda it: unordered_map(INT, it))(inner)
 
     def value(self, draw, kind):
         if not is_array(kind):
@@ -2230,9 +2627,11 @@ class Tables(unittest.TestCase):
             inner = kind.inner if kind.sort == "array" else kind.arguments[0]
             return [self.value(draw, inner) for _ in range(2)]
         count = draw.one_of(0, 0, 1, 2, 5)
-        if kind.name.startswith("std::map"):
-            return [(draw.below(1000), self.value(draw, kind.arguments[1])) for _ in range(count)]
-        return [self.value(draw, kind.arguments[0]) for _ in range(count)]
+        if kind.name.startswith(MAPS):
+            found = [(draw.below(1000), self.value(draw, kind.arguments[1])) for _ in range(count)]
+        else:
+            found = [self.value(draw, kind.arguments[0]) for _ in range(count)]
+        return with_other_keys(kind, found)
 
     def test_rows_of_any_containers(self):
         draw = Draw(7)
@@ -2261,7 +2660,7 @@ class Tables(unittest.TestCase):
                 "%s|%d:%s" % (".".join(path), len(cells), " ".join(cells[column:]))
                 for path, cells in here))
             self.assertEqual(shown.replace(" keys", ""), wanted, (kind.name, value))
-            self.assertEqual(shown.endswith(" keys"), kind.name.startswith("std::map"))
+            self.assertEqual(shown.endswith(" keys"), kind.name.startswith(MAPS))
         self.assertGreater(tables, 500)
         self.assertGreater(bare, 30)
 

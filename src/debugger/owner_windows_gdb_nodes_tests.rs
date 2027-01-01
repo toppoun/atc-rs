@@ -1,7 +1,8 @@
-//! The same for the containers whose elements lie in nodes of their own: `set`, `multiset`, `map`, and
-//! `multimap`. GDB has to go from one node to the next, and remembers where they are as long as the
-//! memory is the same. So these tests look at what comes while GDB still goes on, at what is left of
-//! that after every change, and at nodes that hold something else than the type says.
+//! The same for the containers whose elements lie in nodes of their own: `set`, `multiset`, `map`,
+//! `multimap`, and the `unordered` ones. GDB has to go from one node to the next, and remembers where
+//! they are as long as the memory is the same. So these tests look at what comes while GDB still goes
+//! on, at what is left of that after every change, and at nodes that hold something else than the type
+//! says.
 
 use super::containers::DEBUG_HEADER;
 use super::*;
@@ -79,6 +80,38 @@ impl Watching {
     }
 }
 
+/// The same program with a hash table for each `set` and `map`. What makes them keeps the order.
+fn hashed(source: &str) -> String {
+    let mut text = source.to_string();
+    for (from, to) in [
+        ("multiset<", "MS<"),
+        ("multimap<", "MM<"),
+        ("set<", "unordered_set<"),
+        ("map<", "unordered_map<"),
+        ("bitunordered_set<", "bitset<"),
+        ("MS<", "unordered_multiset<"),
+        ("MM<", "unordered_multimap<"),
+    ] {
+        text = text.replace(from, to);
+    }
+    assert_ne!(text, source);
+    text
+}
+
+/// `of<C>(n)` has the elements 3 * k in this order, whatever the number of them, and a map has each of
+/// them as its key and its value. A hash table has a new element at its start if there is room.
+const OF: &str = r#"#include <bits/stdc++.h>
+using namespace std;
+template <class C> C of(int n) {
+    C c;
+    if constexpr (requires { c.reserve(n); }) c.reserve(n);
+    for (int k = n; k--;) {
+        if constexpr (requires { typename C::mapped_type; }) c.emplace_hint(c.begin(), 3 * k, 3 * k); else c.insert(c.begin(), 3 * k);
+    }
+    return c;
+}
+"#;
+
 /// The elements of an array on one line, each as its number of the turn or whatever else it is, and
 /// where the first one of them is. `None` as long as none is there.
 fn numbers_of(shown: &Shown) -> Option<(u64, Vec<i64>)> {
@@ -124,10 +157,21 @@ template <> struct Make<string> { static string of() { return string(R(4), char(
 template <class A, class B> struct Make<pair<A, B>> { static pair<A, B> of() { A a = Make<A>::of(); return {a, Make<B>::of()}; } };
 template <class... A> struct Make<tuple<A...>> { static tuple<A...> of() { return tuple<A...>{Make<A>::of()...}; } };
 template <class T, size_t N> struct Make<array<T, N>> { static array<T, N> of() { array<T, N> a; for (auto& x : a) x = Make<T>::of(); return a; } };
+struct H { template <class T> size_t operator()(const T& x) const { ostringstream text; atc_debug::detail::print_value(text, x); return hash<string>()(text.str()); } };
+namespace std {
+template <class T> bool operator<(const unordered_set<T, H>& a, const unordered_set<T, H>& b) { return a.size() < b.size(); }
+template <class T> bool operator<(const unordered_multiset<T, H>& a, const unordered_multiset<T, H>& b) { return a.size() < b.size(); }
+template <class A, class B> bool operator<(const unordered_map<A, B, H>& a, const unordered_map<A, B, H>& b) { return a.size() < b.size(); }
+template <class A, class B> bool operator<(const unordered_multimap<A, B, H>& a, const unordered_multimap<A, B, H>& b) { return a.size() < b.size(); }
+}
 #define ROWS(C, PUT) template <class T> struct Make<C<T>> { static C<T> of() { C<T> c; for (int n = R(4); n--;) c.PUT(Make<T>::of()); return c; } };
-ROWS(vector, push_back) ROWS(deque, push_front) ROWS(queue, push) ROWS(stack, push) ROWS(set, insert) ROWS(multiset, insert)
+template <class T> using US = unordered_set<T, H>;
+template <class T> using UMS = unordered_multiset<T, H>;
+template <class A, class B> using UM = unordered_map<A, B, H>;
+template <class A, class B> using UMM = unordered_multimap<A, B, H>;
+ROWS(vector, push_back) ROWS(deque, push_front) ROWS(queue, push) ROWS(stack, push) ROWS(set, insert) ROWS(multiset, insert) ROWS(US, insert) ROWS(UMS, insert)
 #define MAPS(C) template <class A, class B> struct Make<C<A, B>> { static C<A, B> of() { C<A, B> c; for (int n = R(4); n--;) { A a = Make<A>::of(); c.emplace(a, Make<B>::of()); } return c; } };
-MAPS(map) MAPS(multimap)
+MAPS(map) MAPS(multimap) MAPS(UM) MAPS(UMM)
 template <class T> void look() {
     T x = Make<T>::of();
     SAY(x)
@@ -136,8 +180,8 @@ template <class T> void look() {
 int main() {
 "#;
 
-/// Each with one place for its elements.
-const OUTER: [&str; 12] = [
+/// Each with one place for its elements. The last ones are the hash tables.
+const OUTER: [&str; 16] = [
     "vector<#>",
     "deque<#>",
     "queue<#>",
@@ -150,6 +194,10 @@ const OUTER: [&str; 12] = [
     "multimap<string, #>",
     "pair<#, int>",
     "tuple<int, #, string>",
+    "US<#>",
+    "UMS<#>",
+    "UM<int, #>",
+    "UMM<string, #>",
 ];
 
 /// The text of a whole value as the header of atc writes it. What is too long ends with `…`.
@@ -202,14 +250,26 @@ fn is_said(shown: &str, said: &str) -> bool {
 #[test]
 #[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
 fn gdb_values_of_every_container_in_another_are_those_of_the_debug_header() {
+    check_every_container(|outer, inner| outer < 12 && inner < 12);
+}
+
+/// The same with a hash table in it, or around it.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_of_every_hash_table_in_another_are_those_of_the_debug_header() {
+    check_every_container(|outer, inner| outer >= 12 || inner >= 12);
+}
+
+fn check_every_container(is_wanted: impl Fn(usize, usize) -> bool) {
     let _quiet = quiet();
     let mut types = Vec::new();
-    for outer in OUTER {
-        for inner in OUTER {
+    for (at, outer) in OUTER.iter().enumerate() {
+        for (_, inner) in (OUTER.iter().enumerate()).filter(|(inner, _)| is_wanted(at, *inner)) {
             let element = ["int", "string"][types.len() % 2];
             types.push(outer.replace('#', &inner.replace('#', element)));
         }
     }
+
     // Each of them twice: one can be empty by chance.
     let looks = types
         .iter()
@@ -244,7 +304,7 @@ fn gdb_values_of_every_container_in_another_are_those_of_the_debug_header() {
         whole += u32::from(compared(&function.variables[0].value, &function.name));
     }
     eprintln!("{whole} of {} without `…`", types.len() * 2);
-    assert!(whole > 200);
+    assert!(whole as usize > types.len() * 3 / 2);
 }
 
 /// What tells containers of the same elements apart: the order, what counts as the same, and types
@@ -334,16 +394,8 @@ fn gdb_values_of_sets_and_maps_have_the_order_of_a_loop() {
     );
 }
 
-/// The element `k` of each is 3 * k, whatever the number of them.
-const COUNTS: &str = r#"#include <bits/stdc++.h>
-using namespace std;
-template <class C> C of(int n) {
-    C c;
-    for (int k = 0; k < n; k++) {
-        if constexpr (is_same_v<C, map<int, int>>) c.emplace_hint(c.end(), 3 * k, 3 * k); else c.insert(c.end(), 3 * k);
-    }
-    return c;
-}
+/// Of each number of elements at which something else is done, one more, and one less. Behind [`OF`].
+const COUNTS: &str = r#"
 int main() {
     auto s1 = of<set<int>>(1), s40 = of<set<int>>(40), s200 = of<set<int>>(200), s201 = of<set<int>>(201), s1000 = of<set<int>>(1000), s1001 = of<set<int>>(1001), s30000 = of<set<int>>(30000);
     auto t201 = of<multiset<int>>(201), t1000 = of<multiset<int>>(1000), t1001 = of<multiset<int>>(1001); auto m200 = of<map<int, int>>(200), m201 = of<map<int, int>>(201), m1000 = of<map<int, int>>(1000), m1001 = of<map<int, int>>(1001), m30000 = of<map<int, int>>(30000);
@@ -369,9 +421,19 @@ fn are_from(first: u64, cells: &[String]) -> bool {
 #[test]
 #[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
 fn gdb_values_of_any_number_of_nodes_are_found_everywhere() {
+    check_any_number(&format!("{OF}{COUNTS}"));
+}
+
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_of_any_number_of_hashed_elements_are_found_everywhere() {
+    check_any_number(&hashed(&format!("{OF}{COUNTS}")));
+}
+
+fn check_any_number(source: &str) {
     let _quiet = quiet();
-    let bare = Bare::of(COUNTS);
-    let mut watching = Watching::at(&bare, "", line_in(COUNTS, "COUNTS"));
+    let bare = Bare::of(source);
+    let mut watching = Watching::at(&bare, "", line_in(source, "COUNTS"));
     let first = watching.values();
     let variables = &first.functions[0].variables;
     let names = variables.iter().filter_map(|known| {
@@ -418,9 +480,33 @@ fn gdb_values_of_any_number_of_nodes_are_found_everywhere() {
 #[test]
 #[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
 fn gdb_values_of_many_rows_of_nodes_are_never_over_the_limit() {
+    check_many_rows(&format!("{OF}{COUNTS}"));
+}
+
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_of_many_rows_of_hash_tables_are_never_over_the_limit() {
+    check_many_rows(&hashed(&format!("{OF}{COUNTS}")));
+}
+
+/// Nothing of these is there before all of it was looked at, and that is in time as well.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_of_many_rows_that_cannot_be_checked_are_never_over_the_limit() {
+    let counts = hashed(COUNTS).replace("_set<int>", "_set<int, Quick>");
+    let counts = counts.replace("_map<int, int>", "_map<int, int, Quick>");
+    // A larger one that is not on the screen would be awaited for ever.
+    let counts = counts
+        .replace("(1001)", "(1000)")
+        .replace("(30000)", "(1000)");
+    let quick = "struct Quick { size_t operator()(int x) const noexcept { return x; } };";
+    check_many_rows(&format!("{OF}{quick}{counts}"));
+}
+
+fn check_many_rows(source: &str) {
     let _quiet = quiet();
-    let bare = Bare::of(COUNTS);
-    let mut watching = Watching::at(&bare, "", line_in(COUNTS, "COUNTS"));
+    let bare = Bare::of(source);
+    let mut watching = Watching::at(&bare, "", line_in(source, "COUNTS"));
     let first = watching.values();
     let keys = ["rows", "keyed"].map(|name| (name, named(&first, 0, name).key.clone()));
     for turn in 0..3 {
@@ -449,17 +535,14 @@ fn gdb_values_of_many_rows_of_nodes_are_never_over_the_limit() {
 }
 
 /// A set that takes long to go through, and something that runs for a while.
-const LONG_WAY: &str = r#"#include <bits/stdc++.h>
-using namespace std;
+const LONG_WAY: &str = r#"
 long long sink;
 void spin(int ms) {
     auto end = chrono::steady_clock::now() + chrono::milliseconds(ms);
     while (chrono::steady_clock::now() < end) sink++;
 }
 int main() {
-    set<int> s, near;
-    for (int k = 0; k < 600000; k++) s.insert(s.end(), 3 * k);
-    for (int k = 0; k < 300; k++) near.insert(near.end(), 3 * k);
+    auto s = of<set<int>>(600000), near = of<set<int>>(300);
     vector<int> v = {1, 2, 3};
     for (int i = 0; i < 100000; i++) {
         v[0] = i;  // LONG_WAY
@@ -475,9 +558,19 @@ int main() {
 #[test]
 #[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
 fn gdb_values_that_are_still_coming_hold_nothing_up() {
+    check_long_way(&format!("{OF}{LONG_WAY}"));
+}
+
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_of_hash_tables_that_are_still_coming_hold_nothing_up() {
+    check_long_way(&hashed(&format!("{OF}{LONG_WAY}")));
+}
+
+fn check_long_way(source: &str) {
     let _quiet = quiet();
-    let bare = Bare::of(LONG_WAY);
-    let line = line_in(LONG_WAY, "LONG_WAY");
+    let bare = Bare::of(source);
+    let line = line_in(source, "LONG_WAY");
     let mut slowest = Duration::ZERO;
     for run in 0..2 {
         // The second one is a Restart: GDB was ended while it went on.
@@ -566,9 +659,12 @@ fn gdb_values_that_are_still_coming_hold_nothing_up() {
 }
 
 /// The first element of `s`, the first value of `m`, and the element 15000 of `far` have the number that
-/// was given last, `turn`. Each change makes new nodes.
+/// was given last, `turn`. Each change makes new nodes. In a hash table the element beside the one of
+/// `far` keeps its place.
 const CHANGED: &str = r#"#include <bits/stdc++.h>
 using namespace std;
+struct H { size_t operator()(int x) const { return x / 1000; } };
+template <class... C> void reserve(int n, C&... c) { if constexpr ((requires { c.reserve(n); } && ...)) (c.reserve(n), ...); }
 set<int> s, far; map<int, int> m; vector<set<int>> rows(3);
 int *first, *inside, *value;
 int change(int to) {
@@ -578,8 +674,9 @@ int change(int to) {
     return to;
 }
 int main() {
-    for (int k = 0; k < 20000; k++) far.insert(far.end(), 1000 * k);
-    for (int k = 0; k < 600; k++) { s.insert(1000 * k); m[1000 * k] = 1000 * k; for (auto& row : rows) row.insert(1000 * k); }
+    reserve(20001, far); reserve(600, s, rows[0], rows[1], rows[2]); reserve(600, m);
+    for (int k = 20000; k--;) { if (k == 15000) far.insert(far.begin(), 15000999); far.insert(far.begin(), 1000 * k); }
+    for (int k = 600; k--;) { s.insert(1000 * k); m[1000 * k] = 1000 * k; for (auto& row : rows) row.insert(1000 * k); }
     inside = const_cast<int*>(&*far.find(15000000)); change(0);
     set<int>&a = s, &b = far; map<int, int>& c = m; vector<set<int>>& d = rows;
     int turn = 0, sum = 0;
@@ -598,9 +695,20 @@ int main() {
 #[test]
 #[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
 fn gdb_values_of_nodes_are_forgotten_at_every_change() {
+    check_changes(CHANGED);
+}
+
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_of_hash_tables_are_forgotten_at_every_change() {
+    let source = hashed(CHANGED).replace("_set<int>", "_set<int, H>");
+    check_changes(&source.replace("_map<int, int>", "_map<int, int, H>"));
+}
+
+fn check_changes(source: &str) {
     let _quiet = quiet();
-    let bare = Bare::of(CHANGED);
-    let mut watching = Watching::at(&bare, "", line_in(CHANGED, "CHANGED"));
+    let bare = Bare::of(source);
+    let mut watching = Watching::at(&bare, "", line_in(source, "CHANGED"));
     let first = watching.values();
     let keys = ["a", "b", "c", "d"].map(|name| named(&first, 0, name).key.clone());
     let address = |watching: &mut Watching, name: &str| {
@@ -685,7 +793,7 @@ fn gdb_values_of_nodes_are_forgotten_at_every_change() {
                 // To the line behind `change(given);`.
                 while {
                     assert!(watching.step("next"));
-                    watching.line() != i64::from(line_in(CHANGED, "CHANGED")) + 2
+                    watching.line() != i64::from(line_in(source, "CHANGED")) + 2
                 } {}
                 wanted = [given; 4];
             }
@@ -724,15 +832,10 @@ fn gdb_values_of_nodes_are_forgotten_at_every_change() {
 }
 
 /// More to look through than GDB has the time for, if that is shorter than in the product.
-const LIMITS: &str = r#"#include <bits/stdc++.h>
-using namespace std;
-set<int> of(int n) {
-    set<int> c; for (int k = 0; k < n; k++) c.insert(c.end(), 3 * k);
-    return c;
-}
+const LIMITS: &str = r#"
 int main() {
-    set<int> small = of(200), large = of(1001), middle = of(900), far = of(400000); vector<int> v(300); iota(v.begin(), v.end(), 0);
-    vector<set<int>> rows(30, of(900));
+    auto small = of<set<int>>(200), large = of<set<int>>(1001), middle = of<set<int>>(900), far = of<set<int>>(400000); vector<int> v(300); iota(v.begin(), v.end(), 0);
+    vector<set<int>> rows(30, middle);
     long long sum = 0;
     for (int i = 0; i < 1000; i++) {
         sum += i;  // LIMITS
@@ -746,10 +849,20 @@ int main() {
 #[test]
 #[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
 fn gdb_values_that_are_not_checked_in_time_go_away() {
+    check_not_in_time(&format!("{OF}{LIMITS}"));
+}
+
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_of_hash_tables_that_are_not_checked_in_time_go_away() {
+    check_not_in_time(&hashed(&format!("{OF}{LIMITS}")));
+}
+
+fn check_not_in_time(source: &str) {
     let _quiet = quiet();
-    let bare = Bare::of(LIMITS);
+    let bare = Bare::of(source);
     let hook = hook_with(&[("NEAR_SECONDS = 0.5\n", "NEAR_SECONDS = 0.01\n")]);
-    let mut watching = Watching::with(&bare, &hook, "", line_in(LIMITS, "LIMITS"));
+    let mut watching = Watching::with(&bare, &hook, "", line_in(source, "LIMITS"));
     let first = watching.every_answer(|_| {});
     let keys = ["rows", "small", "large"].map(|name| named(&first, 0, name).key.clone());
     let [rows, small, large] = &keys;
@@ -821,9 +934,10 @@ fn gdb_values_that_are_not_checked_in_time_go_away() {
 #[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
 fn gdb_values_near_the_start_need_none_of_the_time_for_those_far_away() {
     let _quiet = quiet();
-    let bare = Bare::of(LIMITS);
+    let source = format!("{OF}{LIMITS}");
+    let bare = Bare::of(&source);
     let hook = hook_with(&[("MAX_SECONDS = 5.0\n", "MAX_SECONDS = 0.05\n")]);
-    let mut watching = Watching::with(&bare, &hook, "", line_in(LIMITS, "LIMITS"));
+    let mut watching = Watching::with(&bare, &hook, "", line_in(&source, "LIMITS"));
     let first = watching.every_answer(|_| {});
     let keys = ["far", "large", "middle", "small", "rows"];
     let keys = keys.map(|name| named(&first, 0, name).key.clone());
@@ -870,20 +984,16 @@ fn gdb_values_near_the_start_need_none_of_the_time_for_those_far_away() {
 }
 
 /// One node of `s`, of `one[1]`, and of `near` is wrong, and the program did not notice it.
-const WRONG: &str = r#"#include <bits/stdc++.h>
-using namespace std;
-set<int> of(int n) {
-    set<int> c; for (int k = 0; k < n; k++) c.insert(c.end(), 3 * k);
-    return c;
-}
-void spoil(set<int>& c, int at) {
-    auto node = reinterpret_cast<uintptr_t*>(const_cast<int*>(&*next(c.begin(), at))) - 4;
-    node[1] ^= 64;  // The one above it.
+const WRONG: &str = r#"
+template <class C> void spoil(C& c, int at) {
+    auto behind = reinterpret_cast<uintptr_t*>(const_cast<int*>(&*next(c.begin(), at)));
+    if constexpr (requires { c.bucket_count(); }) behind[-1] ^= 64;  // The next one.
+    else behind[-3] ^= 64;  // The one above it.
 }
 int called = 0;
 int call() { return ++called; }
 int main() {
-    set<int> s = of(9000), right = of(9000), near = of(800); vector<set<int>> one(3, of(9000)); set<int>& same = s; int n = 5;
+    auto s = of<set<int>>(9000), right = s, near = of<set<int>>(800); vector<set<int>> one(3, s); set<int>& same = s; int n = 5;
     spoil(s, 5000); spoil(one[1], 5000); spoil(near, 700);
     _Exit(s.size() + right.size() + near.size() + one.size() + same.size() + n + call() == 0);  // WRONG
 }
@@ -895,9 +1005,19 @@ int main() {
 #[test]
 #[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
 fn gdb_values_of_a_container_with_a_wrong_node_go_away_for_good() {
+    check_wrong_node(&format!("{OF}{WRONG}"));
+}
+
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_of_a_hash_table_with_a_wrong_node_go_away_for_good() {
+    check_wrong_node(&hashed(&format!("{OF}{WRONG}")));
+}
+
+fn check_wrong_node(source: &str) {
     let _quiet = quiet();
-    let bare = Bare::of(WRONG);
-    let mut watching = Watching::at(&bare, "", line_in(WRONG, "WRONG"));
+    let bare = Bare::of(source);
+    let mut watching = Watching::at(&bare, "", line_in(source, "WRONG"));
     let first = watching.every_answer(|_| {});
     let keys = ["s", "right", "one", "near"].map(|name| named(&first, 0, name).key.clone());
     let [s, right, one, near] = &keys;
@@ -985,8 +1105,9 @@ long long sink;
 void quiet(int now) noexcept {
     sink += now;  // LEFT_OVER
 }
-void put(set<int>& s, map<int, int>& m, multiset<int>& t, int n) noexcept {
-    for (int k = 0; k < n; k++) { int it = turns * 10000 + k; s.insert(s.end(), it); m.emplace_hint(m.end(), it, it); t.insert(t.end(), it); }
+template <class S, class M, class T> void put(S& s, M& m, T& t, int n) noexcept {
+    if constexpr (requires { s.reserve(n); }) s.reserve(n), m.reserve(n), t.reserve(n);
+    for (int k = n; k--;) { int it = turns * 10000 + k; s.insert(s.begin(), it); m.emplace_hint(m.begin(), it, it); t.insert(t.begin(), it); }
 }
 void waste(int n) noexcept {
     multiset<int> z; for (int k = 0; k < n; k++) z.insert(-9);
@@ -1028,9 +1149,23 @@ int main() {
 #[test]
 #[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
 fn gdb_values_of_nodes_that_an_earlier_variable_left_are_not_shown() {
+    let (right, empty, wrong) = check_left_over(LEFT_OVER);
+    assert!(right > 100 && empty > 50 && wrong > 50);
+}
+
+/// The end of a hash table leaves an empty one, or one whose buckets are gone.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_of_hash_tables_that_an_earlier_variable_left_are_not_shown() {
+    let (right, empty, _) = check_left_over(&hashed(LEFT_OVER));
+    assert!(right > 100 && empty > 50);
+}
+
+/// How many were right, empty, and unreadable.
+fn check_left_over(source: &str) -> (u32, u32, u32) {
     let _quiet = quiet();
-    let bare = Bare::of(LEFT_OVER);
-    let mut watching = Watching::at(&bare, "", line_in(LEFT_OVER, "LEFT_OVER"));
+    let bare = Bare::of(source);
+    let mut watching = Watching::at(&bare, "", line_in(source, "LEFT_OVER"));
     let (mut now, mut right, mut wrong, mut empty) = (1_i64, 0, 0, 0);
     for turn in 0..400 {
         let mut check = |values: &Values| {
@@ -1080,7 +1215,7 @@ fn gdb_values_of_nodes_that_an_earlier_variable_left_are_not_shown() {
         watching.store.show(view, Instant::now());
         watching.every_answer(check);
         // Out of `quiet`, the program stops in the middle of a line.
-        let is_in = watching.line() == i64::from(line_in(LEFT_OVER, "LEFT_OVER"));
+        let is_in = watching.line() == i64::from(line_in(source, "LEFT_OVER"));
         let command = if is_in && turn % 2 == 0 {
             "stepOut"
         } else {
@@ -1089,7 +1224,7 @@ fn gdb_values_of_nodes_that_an_earlier_variable_left_are_not_shown() {
         assert!(watching.step(command));
     }
     eprintln!("{right} of their own turn, {empty} empty, {wrong} unreadable");
-    assert!(right > 100 && empty > 50 && wrong > 50);
+    (right, empty, wrong)
 }
 
 /// Functions that the editor calls, and one that a breakpoint calls.
@@ -1201,7 +1336,8 @@ using namespace std;
 int main() {
     int i = 7;
     set<int> a = {1}; multiset<int> b = {1}; map<int, int> c = {{1, 2}}; multimap<int, int> d = {{1, 2}};
-    return a.size() + b.size() + c.size() + d.size() == i;  // CHECKED
+    unordered_set<int> e = {1}; unordered_map<int, int> f = {{1, 2}};
+    return a.size() + b.size() + c.size() + d.size() + e.size() + f.size() == i;  // CHECKED
 }
 "#;
 
@@ -1213,6 +1349,352 @@ fn gdb_values_of_checked_nodes_are_unsupported() {
     let watching = Watching::at(&bare, "", line_in(CHECKED, "CHECKED"));
     assert_eq!(
         line_text(&watching.values().functions[0]),
-        "main: i=7 a=unsupported b=unsupported c=unsupported d=unsupported"
+        "main: i=7 a=unsupported b=unsupported c=unsupported d=unsupported e=unsupported f=unsupported"
     );
+}
+
+/// Hash tables whose order the program says itself, with every way in which GDB can check them, and what
+/// only looks like one. Behind [`SAY`].
+const HASHED: &str = r##"
+struct Mixed { size_t operator()(long long x) const { return x * 0x9e3779b97f4a7c15 >> 7; } };
+struct Quick { size_t operator()(long long x) const noexcept { return x * 0x9e3779b97f4a7c15 >> 7; } };
+struct Seeded { size_t seed = 5; size_t operator()(int x) const { return x ^ seed; } };
+struct OfPair { size_t operator()(const pair<int, int>& x) const { return x.first * 1000003ll + x.second; } };
+struct Point { int x, y; bool operator==(const Point&) const = default; };
+template <> struct std::hash<Point> { size_t operator()(const Point& p) const noexcept { return p.x * 31 + p.y; } };
+struct Digit { bool operator()(int a, int b) const { return a % 10 == b % 10; } };
+struct LastDigit { size_t operator()(int a) const { return a % 10; } };
+enum Color { red, green }; enum class Shade : unsigned char { dark, light };
+template <class T> T filled(T c, int n) { for (int k = 0; k < n; k++) c.insert(k * 7919 % 100003 - 50000); return c; }
+int main() {
+    unordered_set<int> s = {3, 1, 2, -5}, empty, one = {7}, reserved; reserved.reserve(5000); reserved = {5, 6}; unordered_set<long long> wide = {1ll << 40, -1, 0}; unordered_set<unsigned long long> highest = {~0ull, 1}; unordered_set<char> letters = {'b', 'a', '\n'}, high = {'\xfe'}; unordered_set<unsigned char> bytes = {200, 3}; unordered_set<short> shorts = {-3, 300}; unordered_set<bool> flags = {true, false};
+    unordered_set<string> texts = {"ccc", "a", "", "bb"}; unordered_set<double> parts = {.5, -1e9, 0}; unordered_set<float> floats = {.25f}; unordered_set<__int128> huge = {5, -7};
+    unordered_set<long long, Mixed> mixed = {5, 1, 2}; unordered_set<long long, Quick> quick = {5, 1, 2}; unordered_set<int, Seeded> seeded = {9, 8}; unordered_set<pair<int, int>, OfPair> pairs = {{1, 2}, {0, 5}}; unordered_set<int, LastDigit, Digit> digits = {31, 22, 13, 43}; auto lambda = [](int x) { return size_t(x / 2); }; unordered_set<int, decltype(lambda)> by_lambda({1, 2, 3, 4}, 10, lambda); unordered_set<int, size_t (*)(int)> by_function({1, 2}, 10, [](int x) { return size_t(-x); });
+    unordered_multiset<int> same = {2, 1, 2, 2, 1}; unordered_multiset<string> same_texts = {"x", "y", "x"}; unordered_multiset<long long, Quick> same_quick = {4, 4, 9};
+    unordered_map<int, int> m = {{2, 20}, {1, 10}}; unordered_map<string, int> names = {{"a", 1}, {"b", 2}, {"a\"b", 3}}; unordered_multimap<int, char> many = {{1, 'z'}, {1, 'a'}, {0, 'q'}}; unordered_map<char, string> words = {{'k', "v"}, {'\t', ""}}; unordered_map<long long, double, Mixed> weights = {{1ll << 50, .5}, {3, 2}}; unordered_map<int, bool> none; unordered_map<double, int> from_parts = {{.5, 1}};
+    unordered_map<int, vector<int>> lists = {{5, {1, 2}}, {6, {}}, {-1, {3}}}; unordered_map<string, unordered_set<int>> sets = {{"x", {2, 1}}, {"", {}}}; map<int, unordered_map<int, int>> nested = {{1, {{2, 3}, {4, 5}}}, {7, {}}}; vector<unordered_map<int, int>> rows = {{{2, 1}}, {}, {{3, 0}, {4, 0}}};
+    auto grown = filled(unordered_set<int>(), 15); auto grown_mixed = filled(unordered_set<int, Mixed>(), 15); auto grown_quick = filled(unordered_set<int, Quick>(), 15); auto erased = filled(unordered_set<int>(), 30); auto erased_quick = filled(unordered_set<int, Quick>(), 30); for (int k = 0; k < 20; k++) erased.erase(erased.begin()), erased_quick.erase(next(erased_quick.begin(), k % 7)); unordered_map<int, int, Quick> roomy; roomy.reserve(1 << 18); roomy[5] = 6; roomy[-7] = 8; unordered_set<double> cleared = {1, 2}; cleared.clear(); cleared.insert(.25); auto many_same = filled(unordered_multiset<int>(), 8); many_same.insert({-50000, -50000});
+    SAY(s) SAY(empty) SAY(one) SAY(reserved) SAY(wide) SAY(highest) SAY(letters) SAY(shorts) SAY(texts) SAY(parts) SAY(floats) SAY(huge) SAY(mixed) SAY(quick) SAY(seeded) SAY(pairs) SAY(digits) SAY(by_lambda) SAY(by_function)
+    SAY(same) SAY(same_texts) SAY(same_quick) SAY(m) SAY(names) SAY(many) SAY(words) SAY(weights) SAY(none) SAY(from_parts) SAY(lists) SAY(sets) SAY(nested) SAY(rows) SAY(grown) SAY(grown_mixed) SAY(grown_quick) SAY(erased) SAY(erased_quick) SAY(roomy) SAY(cleared) SAY(many_same)
+    unordered_map<int, vector<vector<int>>> grids = {{3, {}}, {1, {{1, 2}, {3}}}}; unordered_map<Point, int> points = {{{1, 2}, 3}}; unordered_set<int*> pointers; unordered_set<Color> colors = {red}; unordered_map<Shade, int> shades; unordered_set<int>& reference = s; const unordered_map<int, int>& constant = m; unordered_set<int>* pointer = &s; unordered_set<int>::iterator place = s.begin(); auto [from, to] = *one.begin() == 7 ? pair(1, 2) : pair(3, 4);
+    return pointer->size() + *place + reference.size() + constant.size() + pointers.size() + points.size() + shades.size() + colors.size() + grids.size() + from + to == 0;  // HASHED
+}
+"##;
+
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_of_hash_tables_have_the_order_of_a_loop() {
+    let _quiet = quiet();
+    let source = with_header(HASHED);
+    let bare = Bare::of(&source);
+    let mut watching = Watching::at(&bare, "", line_in(&source, "HASHED"));
+    let said = std::fs::read_to_string(&watching.errors).unwrap();
+    let mut asking = Asking::new("hash tables of any kind");
+    let others = [
+        ("bytes", "{3, 200}"),
+        ("flags", "{0, 1}"),
+        ("high", "{'\u{fffd}'}"),
+        ("grids", "[3@0,0 1.0|2:1 2 / 1.1|1:3 / 3.|0:]"),
+        ("points", "unsupported"),
+        ("pointers", "unsupported"),
+        ("colors", "unsupported"),
+        ("shades", "unsupported"),
+        ("pointer", "unsupported"),
+        ("place", "unsupported"),
+    ];
+    let size = ViewSize::of_area(200);
+    let compared = std::cell::Cell::new(0);
+    watching.ask(
+        &mut asking,
+        |view| view.size = size,
+        |answer| {
+            compared.set(0);
+            for line in said.lines() {
+                let (name, said) = line.split_once(' ').unwrap();
+                if let Some(value) = answer.value(0, name) {
+                    let shown = said_of(value);
+                    assert_eq!(shown, said, "{name}");
+                    compared.set(compared.get() + 1);
+                }
+                let same = [("s", "reference"), ("m", "constant")];
+                for (_, other) in same.iter().filter(|(of, _)| *of == name) {
+                    if let Some(value) = answer.value(0, other) {
+                        assert_eq!(said_of(value), said, "{other}");
+                    }
+                }
+            }
+            for (name, wanted) in others {
+                if let Some(value) = answer.value(0, name) {
+                    assert_eq!(text(value), wanted, "{name}");
+                }
+            }
+        },
+    );
+    assert_eq!(compared.get(), said.lines().count());
+}
+
+/// Nobody can check the nodes of these on the way, and one of each kind has a wrong one near its start.
+/// Behind [`OF`].
+const NEVER_EARLY: &str = r#"
+struct Quick { size_t operator()(int x) const noexcept { return x; } };
+template <class C> void spoil(C& c, int at, int to) {
+    auto next_of = [&](int at) { return reinterpret_cast<uintptr_t*>(const_cast<typename C::key_type*>(&*next(c.begin(), at))) - 1; };
+    *next_of(at) = (uintptr_t)next_of(to);
+}
+int main() {
+    using Q = unordered_set<int, Quick>; using D = unordered_set<double>;
+    Q quick = of<Q>(30000), few = of<Q>(300), wrong_quick = quick, wrong_few = few; D parts, wrong_parts; for (int k = 0; k < 30000; k++) parts.insert(k); wrong_parts = parts;
+    vector<Q> rows(40, of<Q>(200)), wrong(40, of<Q>(1000)); int n = 5;
+    spoil(wrong_quick, 2, 20000); spoil(wrong_few, 2, 100); spoil(wrong_parts, 2, 20000); for (auto& it : wrong) spoil(it, 2, 0);
+    _Exit(quick.size() + few.size() + parts.size() + rows.size() + n == 0);  // NEVER_EARLY
+}
+"#;
+
+/// Of those the first elements come after the last one was looked at, whatever the number of them, and
+/// also if many small ones leave no time. So no other element is there at any moment.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_of_hash_tables_that_cannot_be_checked_come_late_or_never() {
+    let _quiet = quiet();
+    let source = format!("{OF}{NEVER_EARLY}");
+    let bare = Bare::of(&source);
+    let names = [
+        "quick",
+        "few",
+        "parts",
+        "rows",
+        "wrong_quick",
+        "wrong_few",
+        "wrong_parts",
+        "wrong",
+    ];
+    /// Whether all of it that can come is there. Nothing else ever is, and nothing of a wrong one.
+    fn is_done(values: &Values, name: &str) -> bool {
+        let is_wrong = name.starts_with("wrong");
+        if let Shown::Table { array, .. } = &named(values, 0, name).value {
+            let rows = array
+                .rows
+                .iter()
+                .map(|row| match (&row.content, row.missing) {
+                    (Some(content), None) if !is_wrong => {
+                        assert!(are_from(0, &content.cells), "{name}: {row:?}");
+                        true
+                    }
+                    (None, None) if is_wrong => true,
+                    (None, Some(Missing::Coming)) => false,
+                    _ => panic!("{name}: {row:?}"),
+                });
+            return rows.filter(|is_done| !is_done).count() == 0;
+        }
+        let value = shown(values, 0, name);
+        if value.starts_with("{}@0 of ") && value.ends_with(" Coming") {
+            return false;
+        }
+        // Nobody knows the order of fractions, but that there are no two of the same.
+        if is_wrong {
+            assert_eq!(value, "unreadable", "{name}");
+        } else if name == "parts" {
+            let (_, cells) = numbers_of(&named(values, 0, name).value).unwrap();
+            assert_eq!(
+                cells
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len(),
+                cells.len()
+            );
+        } else {
+            assert!(value.starts_with("{0, 3, 6, 9, "), "{name}: {value}");
+        }
+        true
+    }
+    for together in [true, false] {
+        let mut watching = Watching::at(&bare, "", line_in(&source, "NEVER_EARLY"));
+        let (_, first) = watching.first_answer(None);
+        let keys = names.map(|name| (name, named(&first, 0, name).key.clone()));
+        let looks = keys.chunks(if together { keys.len() } else { 1 });
+        let mut waited = 0;
+        for look in looks {
+            let parts = look.iter().map(|(_, key)| (key, 0, 40, 0));
+            watching.look_at(&parts.collect::<Vec<_>>());
+            let (_, mut last) = watching.first_answer(None);
+            until("all of them", SOON, || {
+                if let Reading::Current(values) = watching.snapshot().reading {
+                    last = values;
+                }
+                assert_eq!(shown(&last, 0, "n"), "5");
+                let is_done = names.map(|name| (name, is_done(&last, name)));
+                let is_there = (is_done.iter())
+                    .filter(|(name, _)| look.iter().any(|(it, _)| it == name))
+                    .all(|(_, is_done)| *is_done);
+                waited += u32::from(!is_there);
+                is_there.then_some(())
+            });
+        }
+        assert!(waited > 0);
+    }
+}
+
+/// What tells at every turn what a loop goes through: the name, the turn, how many there are, and the
+/// first ones.
+const TOLD: &str = r#"#include <bits/stdc++.h>
+using namespace std;
+struct Quick { size_t operator()(int x) const noexcept { return (unsigned)x * 0x9e3779b97f4a7c15 >> 7; } };
+template <class C> void say(const string& name, int turn, const C& c) {
+    ostringstream line; line << name << ' ' << turn << ' ' << c.size(); int left = 21;
+    for (auto& x : c) {
+        if (!left--) break;
+        if constexpr (requires { x.second; }) line << '|' << x.first << ": " << x.second; else line << '|' << x;
+    }
+    cerr << line.str() + '\n';
+}
+template <class C> void add(C& c, int n) {
+    static int made = 0;
+    while ((int)c.size() < n) { int x = made++ * 7919ll % 100003; if constexpr (requires { typename C::mapped_type; }) c.emplace(x, -x); else c.insert(x); }
+}
+"#;
+
+/// Everything that changes the form of a hash table, one thing at each turn, with 999, 1000 and 1001
+/// elements among them. Those with an `r` have room for a million. Behind [`TOLD`].
+const SHAPES: &str = r#"
+template <class C> void change(C& c, C& o, int turn) {
+    auto less = [&](int n) { while ((int)c.size() > n) c.erase(c.begin()); };
+    switch (turn) {
+    case 1: add(c, 1); break;
+    case 2: add(c, 999); break;
+    case 3: case 7: add(c, 1000); break;
+    case 4: add(c, 1001); break;
+    case 5: less(1000); break;
+    case 6: less(999); break;
+    case 8: add(c, 1001); break;
+    case 9: c.erase(next(c.begin(), 500)); break;
+    case 10: add(o, 3); swap(c, o); break;
+    case 11: c.swap(o); break;
+    case 12: o = std::move(c); break;
+    case 13: add(c, 2); break;
+    case 14: c = C(std::move(o)); break;
+    case 15: add(o, 1); break;
+    case 16: c.rehash(0); break;
+    case 17: c.rehash(20000); break;
+    case 18: c.max_load_factor(0.25); c.rehash(0); break;
+    case 19: less(300); break;
+    case 20: c.max_load_factor(50); c.rehash(0); break;
+    case 21: add(c, 1000); break;
+    case 22: c.clear(); break;
+    case 23: add(c, 5); break;
+    case 24: o = c; break;
+    case 25: { C all; add(all, 995); c.merge(all); break; }
+    case 26: c.insert(c.extract(c.begin())); break;
+    case 27: c.reserve(1 << 20); break;
+    case 28: add(c, 1001); break;
+    case 29: less(0); break;
+    }
+}
+int main() {
+    unordered_set<int> a, a2, ra, ra2; unordered_set<int, Quick> q, q2, rq, rq2; unordered_set<double> d, d2, rd, rd2;
+    unordered_map<int, int, Quick> m, m2, rm, rm2; unordered_multiset<int, Quick> t, t2; unordered_map<double, int> f, f2;
+    ra.reserve(1 << 20); rq.reserve(1 << 20); rd.reserve(1 << 20); rm.reserve(1 << 20);
+    for (int i = 0; i < 30; i++) {
+#define TURN(x) change(x, x##2, i); say(#x, i, x); say(#x "2", i, x##2);
+        TURN(a) TURN(ra) TURN(q) TURN(rq) TURN(d) TURN(rd) TURN(m) TURN(rm) TURN(t) TURN(f)
+        cerr << "end " << i << " 0\n";  // SHAPES
+    }
+}
+"#;
+
+/// Ordinary ones with far more buckets than elements: 33 MiB for each. Behind [`TOLD`].
+const ROOMY: &str = r#"
+template <class C> C roomy(int n) { C c; c.max_load_factor(0.25); c.reserve(1 << 20); add(c, n); return c; }
+int main() {
+    auto q0 = roomy<unordered_set<int, Quick>>(0), q3 = roomy<unordered_set<int, Quick>>(3), q1000 = roomy<unordered_set<int, Quick>>(1000);
+    auto d0 = roomy<unordered_set<double>>(0), d3 = roomy<unordered_set<double>>(3), d1000 = roomy<unordered_set<double>>(1000);
+    vector<unordered_set<int, Quick>> rows(4, q1000);
+    for (int i = 0; i < 12; i++) {
+        say("q0", i, q0); say("q3", i, q3); say("q1000", i, q1000); say("d0", i, d0); say("d3", i, d3); say("d1000", i, d1000); for (int k = 0; k < 4; k++) say("rows." + to_string(k), i, rows[k]);
+        cerr << "end " << i << " 0\n";  // ROOMY
+    }
+}
+"#;
+
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_of_hash_tables_are_right_after_everything_that_changes_their_form() {
+    assert_eq!(check_told(SHAPES, "SHAPES", 30), 20);
+}
+
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_of_hash_tables_with_far_too_many_buckets_are_there_in_time() {
+    assert_eq!(check_told(ROOMY, "ROOMY", 12), 10);
+}
+
+/// At every turn all that the program has told is there in the end, and nothing else ever, while `i` is
+/// there at once. Returns how many containers that were at each turn.
+fn check_told(program: &str, place: &str, turns: u32) -> usize {
+    let _quiet = quiet();
+    let source = format!("{TOLD}{program}");
+    let bare = Bare::of(&source);
+    let mut watching = Watching::at(&bare, "", line_in(&source, place));
+    let mut compared = 0;
+    for turn in 0..turns {
+        let said = std::fs::read_to_string(&watching.errors).unwrap();
+        let said = said.lines().filter_map(|line| {
+            let mut cells = line.split('|').map(String::from);
+            let start = cells.next().unwrap();
+            let mut start = start.split(' ');
+            let name = start.next().unwrap().to_string();
+            let is_now = start.next().unwrap() == turn.to_string();
+            let length = start.next().unwrap().parse::<u64>().unwrap();
+            is_now.then(|| (name, (length, cells.collect::<Vec<_>>())))
+        });
+        let said = said.collect::<BTreeMap<_, _>>();
+        let keys = (watching.first_answer(None).1.functions[0].variables.iter())
+            .map(|known| known.key.clone())
+            .collect::<Vec<_>>();
+        let parts = keys.iter().map(|key| (key, 0, 5, 0));
+        watching.look_at(&parts.collect::<Vec<_>>());
+        // After half a second of work what is not there yet would be over the limit.
+        let last = watching.every_answer(|values| {
+            assert_eq!(shown(values, 0, "i"), turn.to_string());
+            compared = 0;
+            let mut compare = |name: &str, length: u64, cells: &[String]| {
+                let (all, wanted) = &said[name];
+                assert_eq!((length, cells), (*all, &wanted[..]), "{name} at {turn}");
+                compared += 1;
+            };
+            for variable in &values.functions[0].variables {
+                let name = &*variable.name;
+                match &variable.value {
+                    Shown::Row {
+                        missing: Some(Missing::Coming),
+                        ..
+                    } => {}
+                    Shown::Row {
+                        length,
+                        first: 0,
+                        cells,
+                        missing: None,
+                        ..
+                    } => compare(name, *length, cells),
+                    Shown::Table { array, .. } => {
+                        for (at, row) in array.rows.iter().enumerate() {
+                            match (&row.content, row.missing) {
+                                (Some(row), None) => {
+                                    compare(&format!("{name}.{at}"), row.length, &row.cells);
+                                }
+                                (None, Some(Missing::Coming)) => {}
+                                other => panic!("{name} at {turn}: {other:?}"),
+                            }
+                        }
+                    }
+                    Shown::One { .. } if name == "i" => {}
+                    other => panic!("{name} at {turn}: {other:?}"),
+                }
+            }
+        });
+        assert!(!is_coming(&last));
+        if turn + 1 < turns {
+            assert!(watching.step("continue"));
+        }
+    }
+    compared
 }

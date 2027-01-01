@@ -27,7 +27,7 @@ A type (`kind` everywhere here), without its qualifiers and other names:
                           integers, and `char16_t`, `char32_t`, and a union are other ones
     name                  as the headers of the library write it, or "" without one
     size, align           in bytes. `align` only of what lies in the nodes of a container
-    is_signed             only of integers
+    is_signed             only of integers and characters
     key                   the name under which its form is remembered, or None if others are likely
                           to have it too
     ==                    only true if the members have the same names, places, and types, all the
@@ -154,7 +154,7 @@ class Absent(TooMuch):
 #   array              the same: an array of C, or a `std::array`
 #   bits               None (`vector<bool>`)
 #   bitset             None
-#   tree               the form of its elements: a set, or a map, which has an `entry` in each node.
+#   tree, hash         the form of its elements: a set, or a map, which has an `entry` in each node.
 #                      If the values of a map are arrays, `detail` is the form of a value, and every
 #                      element is a row with its key before it
 #   entry              like a `pair`, and written as `key: value`
@@ -172,7 +172,7 @@ class Absent(TooMuch):
 #                      lengths of the `array`s that lie in each of its elements
 #   row                the form of such a row
 #   marks              what atc is told besides the value (`Marks` in `values.rs`)
-#   nodes              how the nodes of a `tree` lie
+#   nodes              how the nodes of a `tree` or a `hash` lie
 #   key                the place and the form of the key in an element that is a row
 Form = collections.namedtuple(
     "Form", "form size show detail count is_backward is_heap look levels row marks nodes key",
@@ -180,8 +180,10 @@ Form = collections.namedtuple(
 
 # `start` is where the part of the container begins that leads to the nodes, and `count_at` where it
 # says how many they are. An element with `size` bytes lies at `value_at` in its node, and what the
-# `detail` of the form stands for lies at `at` in that.
-Nodes = collections.namedtuple("Nodes", "start count_at value_at size at")
+# `detail` of the form stands for lies at `at` in that. `code` is where a node of a `hash` has the
+# number that tells its place in the table, how many bytes that has, and whether it has a sign. It is
+# None if only the program knows that number.
+Nodes = collections.namedtuple("Nodes", "start count_at value_at size code at")
 
 INTEGERS = {
     (1, True): "b", (1, False): "B", (2, True): "h", (2, False): "H",
@@ -189,7 +191,7 @@ INTEGERS = {
 }
 FLOATS = {4: "f", 8: "d"}
 
-WALKED = ("tree",)
+WALKED = ("tree", "hash")
 ARRAYS = ("vector", "bits", "array", "deque", "bitset") + WALKED
 # The elements are where the array itself is, and its type tells how many there are.
 INLINE = ("array", "bitset")
@@ -703,23 +705,120 @@ class Tree(Walk):
             raise Broken
 
 
+NO_BUCKETS = bytes(1024)  # A part of a table that leads to nothing, as most of a far too large one.
+
+
+class Table(Walk):
+    """A hash table. One list leads through all nodes, those of one bucket stand together, and the
+    bucket leads to the node before its first one. **Nothing but that tells a wrong way from the right
+    one**, as no node leads back. So for every node it is checked that it is where its number says. If
+    nobody knows the number, nothing is shown before the end is found and the count is right. A few
+    nodes could fit by chance, so of a small one all buckets are looked at as well."""
+    __slots__ = ("buckets", "bucket_count", "bucket", "before", "following", "mark", "gone", "until",
+                 "head", "looked_at", "led_to")
+
+    def begin(self, read, start):
+        self.buckets, self.bucket_count, self.following, total = \
+            struct.unpack("<4Q", read(start, 32))
+        if total > MAX_BYTES or not 0 < self.bucket_count <= MAX_BYTES \
+                or (total == 0) != (self.following == 0):
+            raise Broken
+        self.total = total
+        self.bucket, self.before = None, start + 16
+        self.head, self.looked_at, self.led_to = start + 16, 0, set()
+
+    def fail(self):
+        super().fail()
+        self.led_to = set()
+
+    def weight(self):
+        return super().weight() + 100 * len(self.led_to)
+
+    def needed(self, until):
+        return self.total if self.form.nodes.code is None else super().needed(until)
+
+    def step(self, read, count):
+        code = self.form.nodes.code
+        end = 8 if code is None else code[0] + code[1]
+        size = self.bytes_of(end if end <= 2 * MAX_BESIDE else 8)  # The number can lie far behind.
+        for _ in range(count):
+            node = self.following
+            if not node or node % 8:
+                raise Broken
+            raw = read(node, size)
+            if code is not None:
+                place, width, is_signed = code
+                held = raw[place:end] if end <= size else read(node + place, width)
+                self.check(read, node, int.from_bytes(held, "little", signed=is_signed))
+            elif len(self.nodes) + 1 == self.total <= SMALL and not self.are_checked(read):
+                return  # The last node, and with it all of them, comes after all buckets.
+            self.add(node, raw)
+            self.before = node
+            self.following, = struct.unpack_from("<Q", raw)
+
+    def check(self, read, node, number):
+        """Whether `node`, which has this number, belongs there. In a bucket, where the numbers tell
+        nothing more, one of its nodes is marked, and later and later ones: a way back comes by it."""
+        bucket = (number & (1 << 64) - 1) % self.bucket_count
+        if bucket != self.bucket:
+            before, = struct.unpack("<Q", read(self.buckets + 8 * bucket, 8))
+            if before != self.before:
+                raise Broken
+            self.bucket, self.mark, self.gone, self.until = bucket, node, 0, 1
+        elif node == self.mark:
+            raise Broken
+        else:
+            self.gone += 1
+            if self.gone == self.until:
+                self.mark, self.gone, self.until = node, 0, 2 * self.until
+
+    def are_checked(self, read):
+        """Looks at some more of the buckets, and says whether those were the last ones. One leads to the
+        start, and the others to nothing, or to a node before another one: all of these are known."""
+        count = min(self.bucket_count - self.looked_at, 8192)  # There can be far more than nodes.
+        raw = read(self.buckets + 8 * self.looked_at, 8 * count)
+        for at in range(0, len(raw), len(NO_BUCKETS)):
+            part = raw[at:at + len(NO_BUCKETS)]
+            if part != NO_BUCKETS:
+                self.led_to.update(array.array("Q", part))
+        self.looked_at += count
+        if len(self.led_to) > self.total + 1:
+            raise Broken
+        if self.looked_at < self.bucket_count:
+            return False
+        if self.head not in self.led_to or not self.led_to <= {0, self.head, *self.nodes}:
+            raise Broken
+        self.led_to = set()
+        return True
+
+    def close(self):
+        if self.following:
+            raise Broken
+
+
+WALKS = {"tree": Tree, "hash": Table}
+
+
 # ---------------------------------------------------------------------------------------------
 # The containers of libstdc++ (GCC, 64 bits): how they are told, and how they lie in the memory.
 # Everything that only this library has is here.
 
 ADAPTERS = ("std::queue<", "std::stack<", "std::priority_queue<")
 TREES = ("std::set<", "std::multiset<", "std::map<", "std::multimap<")
+TABLES = ("std::unordered_set<", "std::unordered_multiset<", "std::unordered_map<",
+          "std::unordered_multimap<")
 
 
 def hides_types(name):
     """Whether a type with this name can be another one although all its members are the same, and the
-    members of those: what lies in the nodes of a tree is none of them."""
-    return any(tree in name for tree in TREES)
+    members of those: what lies in the nodes of a tree or of a hash table is none of them."""
+    return any(nodes in name for nodes in TREES + TABLES)
 
 
 # **Whatever the reading takes for granted of a type is checked here** (`fits`): the bytes of any
 # other one would give values that look right. So whoever reads one more thing adds it. What no type
-# tells is that a piece of a deque has 512 bytes (`in_piece`).
+# tells is that a piece of a deque has 512 bytes (`in_piece`), and how an element lies in a node and
+# its number behind it (`walked_form`, `code_of`).
 
 
 def pointer(is_right):
@@ -788,6 +887,10 @@ COLOR = (0, lambda kind: kind.sort == "other" and kind.size == 4)
 TREE = {"_M_header": (0, {"_M_color": COLOR, "_M_parent": (8, LINK), "_M_left": (16, LINK),
                           "_M_right": (24, LINK)}),
         "_M_node_count": (32, is_size)}
+# `Table`.
+NEXT = pointer(lambda kind: kind.sort == "class" and kind.name == "std::__detail::_Hash_node_base")
+TABLE = {"_M_buckets": (0, pointer(NEXT)), "_M_bucket_count": (8, is_size),
+         "_M_before_begin": (16, {"_M_nxt": (0, NEXT)}), "_M_element_count": (24, is_size)}
 
 
 def make_library_form(kind):
@@ -835,6 +938,8 @@ def make_library_form(kind):
                              is_heap=name.startswith("std::priority_queue<"))
     if name.startswith(TREES):
         return make_tree_form(kind)
+    if name.startswith(TABLES):
+        return make_table_form(kind)
     return None
 
 
@@ -856,6 +961,31 @@ def make_tree_form(kind):
     return walked_form(kind, "tree", tree.argument(1), 32, start, start + 32)
 
 
+def make_table_form(kind):
+    """As above, for what makes the numbers."""
+    place, table = needed(kind, "_M_h")
+    start, _ = needed(table, "_M_buckets")
+    # Another way from a number to its bucket is another class.
+    if not fits(table, {name: (start + part, inner) for name, (part, inner) in TABLE.items()}) \
+            or table.argument(6).name != "std::__detail::_Mod_range_hashing":
+        return None
+    start += place
+    return walked_form(kind, "hash", table.argument(1), 8, start, start + 24, code_of(table))
+
+
+def code_of(table):
+    """`Nodes.code`, with a place that counts from the element. The library keeps the number behind
+    the element if it can take long to make. Otherwise it is only known if the element is a number, or
+    has one as its key, of which `std::hash` makes that number itself."""
+    key, inner, hashed = table.argument(0), table.argument(1), table.argument(5)
+    if table.argument(9).number(0):
+        return -(-inner.size // 8) * 8, 8, False
+    if key.sort in ("int", "char", "bool") and key.size <= 8 \
+            and hashed.name.startswith("std::hash<") and hashed.argument(0) == key:
+        return 0, key.size, key.sort != "bool" and key.is_signed
+    return None
+
+
 def needed(kind, name):
     found = member_of(kind, name)
     if found is None:
@@ -863,7 +993,7 @@ def needed(kind, name):
     return found
 
 
-def walked_form(kind, form, inner, behind, start, count_at):
+def walked_form(kind, form, inner, behind, start, count_at, code=None):
     """`Walk`. Each element of the type `inner` lies `behind` so many bytes in its node."""
     element, key, at = form_of(inner), None, 0
     if element.form == "other":
@@ -874,7 +1004,10 @@ def walked_form(kind, form, inner, behind, start, count_at):
             element, at = value, place
         else:
             element, key = record(inner.size, element.detail, "entry"), None
-    nodes = Nodes(start, count_at, -(-behind // inner.align) * inner.align, inner.size, at)
+    value_at = -(-behind // inner.align) * inner.align
+    if code is not None:
+        code = (value_at + code[0], *code[1:])
+    nodes = Nodes(start, count_at, value_at, inner.size, code, at)
     return Form(form, kind.size, element.show, element, nodes=nodes, key=key)
 
 
@@ -1934,7 +2067,7 @@ class Known:
         at = (address, form.form, *form.nodes[:-1])
         walk = self.walks.get(at)
         if walk is None:
-            walk = self.walks[at] = Tree(read, address, form)
+            walk = self.walks[at] = WALKS[form.form](read, address, form)
             walk.is_unsure = at in self.unsure
             if at in self.wrong:
                 walk.fail()
