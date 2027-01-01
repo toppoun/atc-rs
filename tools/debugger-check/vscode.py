@@ -1518,11 +1518,12 @@ class ConsoleOfTheWatch:
         place.watcher.add(self.console.pid)
         self.type = self.console.type
 
-    def close(self, owner):
+    def close(self, owner, codes=(CONSOLE_CLOSED,)):
+        """Returns the seconds until atc had ended, and its exit code, which must be one of `codes`."""
         ended = self.console.close()
         expect(ended is not None, "atc did not end")
-        expect(ended[1] == CONSOLE_CLOSED, "exit code", ended[1])
-        return ended[0]
+        expect(ended[1] in codes, "exit code", ended[1])
+        return ended
 
 
 class TerminalOfTheWatch:
@@ -1542,15 +1543,16 @@ class TerminalOfTheWatch:
         self.type = lambda text: editor.step("send", index=index, text=text)
         self.show = lambda: editor.step("command", name="workbench.action.terminal.focus")
 
-    def close(self, owner):
-        """With VS Code's own command. The window may be gone before it can answer."""
+    def close(self, owner, codes=()):
+        """With VS Code's own command. The window may be gone before it can answer. The exit code is not
+        known here: atc is a child of the shell."""
         self.show()
         time.sleep(0.3)
         closed = time.monotonic()
         with contextlib.suppress(CheckError):
             self.editor.step("command", name=self.command, limit=1)
         until("atc to end", lambda: owner not in self.place.watcher.alive(), 20)
-        return time.monotonic() - closed
+        return time.monotonic() - closed, None
 
 
 def git_bash():
@@ -1623,8 +1625,10 @@ def close_the_watch(place, editor, terminal, state, name):
     owner = watch_until(place, editor, terminal, state)
     if state in ("quit", "escape", "reserved"):
         time.sleep(0.1)  # Until atc has read the key. Both then happen at about the same time.
-    seconds = round(terminal.close(owner), 2)
-    note("the Watch was closed", {"how": name, "state": state, "atc ended after (s)": seconds,
+    # After `q` atc also ends by itself once it has cleaned up, and that may come first.
+    seconds, code = terminal.close(owner, (CONSOLE_CLOSED, 0) if state == "quit" else (CONSOLE_CLOSED,))
+    seconds = round(seconds, 2)
+    note("the Watch was closed", {"how": name, "state": state, "atc ended after (s)": seconds, "exit code": code,
                                   "files right after": place.sessions(), "iconv": shutil.which("iconv")})
     expect(seconds <= CLOSE_LIMIT, "atc took too long", state, seconds)
 
@@ -1702,7 +1706,7 @@ def gdb_the_watch_is_closed_while_nobody_answers(place, options):
     session = session_directory(place)
     window = place.watcher.recorded(editor.step("pid"))
     with suspended(place, window), suspended(place, place.watcher.key(host_of(place))):
-        seconds = round(terminal.close(owner), 2)
+        seconds = round(terminal.close(owner)[0], 2)
         expect(3 < seconds <= CLOSE_LIMIT, "atc did not end at its limit", seconds)
         expect(place.watcher.alive(r"program\\main\.exe"), "the program ended; this shows nothing")
         expect(not os.path.exists(os.path.join(session, "reclaimed.json")), "atc took it for ended")

@@ -145,10 +145,18 @@ fn no_session_starts_once_the_terminal_was_closed() {
 
 /// Order 3: a session that starts while the terminal closes is refused, or it is on the list and
 /// ends. None runs without being on it.
+///
+/// The terminal closes a bit later after a refusal and a bit earlier after a start. So the two stay
+/// close to each other and both outcomes happen, however fast the machine is. How often is only
+/// printed, since nothing promises it.
 #[test]
 fn a_start_at_the_same_time_is_refused_or_ended() {
+    const ROUNDS: usize = 300;
+    const STEP: Duration = Duration::from_micros(5);
+
     let mut refused = 0;
-    for _ in 0..300 {
+    let mut later = Duration::ZERO;
+    for _ in 0..ROUNDS {
         let sessions = Sessions::leaked();
         let both = Barrier::new(2);
         let ended = Arc::new(AtomicUsize::new(0));
@@ -156,6 +164,11 @@ fn a_start_at_the_same_time_is_refused_or_ended() {
         let (in_time, handle) = std::thread::scope(|scope| {
             let closing = scope.spawn(|| {
                 both.wait();
+                // Too short to sleep.
+                let start = Instant::now();
+                while start.elapsed() < later {
+                    std::hint::spin_loop();
+                }
                 sessions.close(WAIT)
             });
             both.wait();
@@ -170,10 +183,16 @@ fn a_start_at_the_same_time_is_refused_or_ended() {
         assert_eq!(sessions.count(), 0);
         // With the end of the terminal, not only with the handle.
         assert_eq!(ended.load(Ordering::SeqCst), usize::from(handle.is_ok()));
-        refused += usize::from(handle.is_err());
+        if handle.is_err() {
+            refused += 1;
+            later += STEP;
+        } else {
+            later = later.saturating_sub(STEP);
+        }
         assert_refuses(sessions);
     }
-    eprintln!("{refused} of 300 were refused");
+    let started = ROUNDS - refused;
+    eprintln!("{refused} starts were refused, {started} sessions started and were ended");
 }
 
 /// The same without relying on luck: a session is on the list when its thread begins, and stays
