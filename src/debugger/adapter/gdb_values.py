@@ -16,9 +16,14 @@ variables with these parts. One line of JSON is one message; `values.rs` has the
 - Every reading has a limit for its time and for what it takes, so that a step and a Stop never wait
   for a large array. What does not fit is told apart from what cannot be read, and atc says what is
   read first.
+- To go through the nodes of a large container can take longer than that. What is missing then comes
+  in pieces (`Channel.piece`), each of which GDB does like any other thing that it has to do. **What
+  was found out for that counts as long as nothing changes the memory**: every event that can do so
+  drops it (`Channel.forget`).
 - Each pipe has a thread of its own, which waits while atc does not read or write. GDB never does.
-- Every reading gives one answer, also if it fails, with the number of the stop and of the view that
-  it is for, so that atc never takes an old one for a new one.
+- Every reading gives an answer, also if it fails, with the number of the stop and of the view that
+  it is for, so that atc never takes an old one for a new one. A piece only gives one if something
+  new is there.
 """
 import bisect
 import collections
@@ -35,6 +40,11 @@ READ_SECONDS = 0.020
 WALK_SECONDS = 0.015
 # How many calls lie between the stop and `main`, at most, for `main` to be found.
 MAX_DEPTH = 128
+# How long GDB goes from node to node at once, and how long it is left alone between two pieces.
+PIECE_SECONDS = 0.004
+GAP_SECONDS = 0.001
+# atc gives up on what is missing if it hears nothing for 10 s. So often it is told that GDB is busy.
+SIGN_SECONDS = 1.0
 
 # ---------------------------------------------------------------------------------------------
 # Types.
@@ -74,6 +84,10 @@ class Kind:
     @property
     def size(self):
         return self.type.sizeof
+
+    @property
+    def align(self):
+        return self.type.alignof
 
     @property
     def is_signed(self):
@@ -357,11 +371,17 @@ class Channel:
         self.is_calling = False  # The user lets GDB call a function of the program.
         self.is_posted = False  # A reading will come.
         self.thread = None  # The one that stopped.
-        # What is not sent yet: the newest state and the newest values of it.
+        self.known = None  # Of `core`. Only GDB's own thread has it.
+        # What is not sent yet: the newest state, the newest values of it, and a sign of life.
         self.changed = threading.Condition()
         self.state = None
         self.values = None
+        self.sign = None
+        self.told_at = 0.0
         self.is_over = False
+        # When GDB goes on with what is missing in the last answer. None if nothing is.
+        self.pacing = threading.Condition()
+        self.due = None
         # The program does not inherit them.
         self.view_pipe = os.open(view, os.O_RDONLY | os.O_BINARY)
         try:
@@ -371,9 +391,11 @@ class Channel:
             raise
 
     def start(self):
+        self.known = core.Known()
         threads = [
             gdb.Thread(target=self.receive, name="atc-view", daemon=True),
-            gdb.Thread(target=self.send, name="atc-values", daemon=True)]
+            gdb.Thread(target=self.send, name="atc-values", daemon=True),
+            gdb.Thread(target=self.pace, name="atc-pace", daemon=True)]
         gdb.events.stop.connect(self.on_stop)
         gdb.events.cont.connect(self.on_continue)
         gdb.events.exited.connect(self.on_exit)
@@ -407,12 +429,12 @@ class Channel:
         try:
             while True:
                 with self.changed:
-                    while not (self.is_over or self.state or self.values):
+                    while not (self.is_over or self.state or self.values or self.sign):
                         self.changed.wait()
                     if self.is_over:
                         return
-                    messages = self.state, self.values
-                    self.state = self.values = None
+                    messages = self.state, self.values, self.sign
+                    self.state = self.values = self.sign = None
                 for message in messages:
                     line = (message or "").encode("ascii")
                     while line:
@@ -429,6 +451,35 @@ class Channel:
             self.is_over = True
             self.view = None
             self.changed.notify_all()
+        with self.pacing:
+            self.pacing.notify_all()
+
+    def pace(self):
+        """Has GDB go on with what is missing, and do in between whatever else it has to do."""
+        while True:
+            with self.pacing:
+                while self.due is None and not self.is_over:
+                    # The user can call a function that takes any time, and nothing is read meanwhile.
+                    self.pacing.wait(SIGN_SECONDS if self.is_calling else None)
+                    if self.is_calling:
+                        self.tell_sign()
+                due = self.due
+            if self.is_over:
+                return
+            time.sleep(max(0.0, due - time.perf_counter()))  # `wait` can be 15 ms late on Windows.
+            with self.pacing:
+                if self.due != due:
+                    continue
+                self.due = None
+            gdb.post_event(self.piece)
+
+    def tell_sign(self):
+        """GDB is at work, so what is missing can still come. Any thread may tell that."""
+        if self.is_stopped and time.perf_counter() >= self.told_at + SIGN_SECONDS:
+            with self.changed:
+                self.sign = core.dumps({"working": self.stop}) + "\n"
+                self.told_at = time.perf_counter()
+                self.changed.notify_all()
 
     # GDB's own thread. An event handler that raised would only make GDB print something.
 
@@ -437,9 +488,10 @@ class Channel:
         take yet stands for all before it."""
         with self.changed:
             if state is not None:
-                self.state, self.values = core.dumps(state) + "\n", None
+                self.state, self.values, self.sign = core.dumps(state) + "\n", None, None
             else:
                 self.values = values
+            self.told_at = time.perf_counter()
             self.changed.notify_all()
 
     def post(self):
@@ -448,7 +500,14 @@ class Channel:
             self.is_posted = True
             gdb.post_event(self.read)
 
+    def forget(self, known=None):
+        """The memory is another one from now on. `known` has what still counts at the same stop."""
+        self.known = known or core.Known()
+        with self.pacing:
+            self.due = None
+
     def on_stop(self, _event):
+        self.forget()
         self.stop += 1
         self.is_stopped = True
         self.is_calling = False
@@ -458,19 +517,25 @@ class Channel:
 
     def on_continue(self, _event):
         if self.is_stopped and not self.is_calling:
+            self.forget()
             self.is_stopped = False
             self.tell(state={"running": self.stop})
 
     def on_exit(self, _event):
+        self.forget()
         self.is_stopped = False
         self.tell(state={"exited": self.stop})
 
     def on_call(self, event):
+        self.forget(self.known.again())
         self.is_calling = isinstance(event, gdb.InferiorCallPreEvent)
+        with self.pacing:
+            self.pacing.notify_all()
         if not self.is_calling:  # It may have changed any variable.
             self.post()
 
     def on_change(self, _event):
+        self.forget(self.known.again())
         self.post()
 
     def read(self):
@@ -479,26 +544,51 @@ class Channel:
         if view is None or not view.is_visible or not self.is_stopped or self.is_calling:
             return
         of = {"stop": self.stop, "view": view.number}
-        try:
-            line = self.read_in_thread(view, of)
-        except BaseException:  # noqa: BLE001 - atc waits for an answer
-            line = None
-        if line is None or len(line) > core.MAX_LINE:
-            line = core.dumps({"failed": of}) + "\n"
-        self.tell(values=line)
+        self.tell(values=self.tried(lambda: self.known.answer(Layer(), view, of), of))
+        self.plan()
 
-    def read_in_thread(self, view, of):
+    def plan(self):
+        if self.known.is_waiting():
+            with self.pacing:
+                self.due = time.perf_counter() + GAP_SECONDS
+                self.pacing.notify_all()
+
+    def piece(self):
+        """A part of what is missing in the last answer."""
+        view, known = self.view, self.known
+        # Otherwise another reading comes, or what was asked for is not wanted any more.
+        if view is None or view is not known.view or not self.is_stopped or self.is_calling:
+            return
+        line = self.tried(lambda: known.go_on(Layer(), PIECE_SECONDS), known.of)
+        if line is None:
+            self.tell_sign()
+        else:
+            self.tell(values=line)
+        self.plan()
+
+    def tried(self, read, of):
+        """What `read` gives: a message, or None if nothing is new."""
+        try:
+            line = self.in_thread(read)
+            if line is None or len(line) <= core.MAX_LINE:
+                return line
+        except BaseException:  # noqa: BLE001 - atc waits for an answer
+            pass
+        self.forget(self.known.again())
+        return core.dumps({"failed": of}) + "\n"
+
+    def in_thread(self, read):
         """Reads from the thread that stopped. The editor may have made GDB look at another one, and
         gets back what it had."""
         if not self.is_permitted():
             raise RuntimeError("the program may not run yet")
         selected = gdb.selected_thread()
         if self.thread is None or selected is not None and selected.num == self.thread.num:
-            return core.collect(Layer(), view, of)
+            return read()
         frame = gdb.selected_frame()
         try:
             self.thread.switch()
-            return core.collect(Layer(), view, of)
+            return read()
         finally:
             selected.switch()
             frame.select()

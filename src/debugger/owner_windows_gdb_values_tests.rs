@@ -16,6 +16,8 @@ use std::sync::Arc;
 
 #[path = "owner_windows_gdb_containers_tests.rs"]
 mod containers;
+#[path = "owner_windows_gdb_nodes_tests.rs"]
+mod nodes;
 #[path = "owner_windows_gdb_step_tests.rs"]
 mod steps;
 #[path = "owner_windows_gdb_types_tests.rs"]
@@ -509,16 +511,16 @@ const ONE_LINE_SHOW: &str = "\
 14 main: r=4 i=1
 22 main: r=4
 17 main: r=4
-22 main: r=4 m=unsupported
-17 main: r=4 m=unsupported
-18 main: r=4 m=unsupported
-19 main: r=4 m=unsupported i=0 s=\"a\" c=1
-20 main: r=5 m=unsupported i=0 s=\"a\" c=1
-18 main: r=5 m=unsupported i=0 s=? c=1
-20 main: r=5 m=unsupported i=0 s=? c=1
-18 main: r=5 m=unsupported i=0 s=? c=1
-21 main: r=5 m=unsupported
-22 main: r=5 m=unsupported
+22 main: r=4 m=?
+17 main: r=4 m=?
+18 main: r=4 m={\"a\": 1}
+19 main: r=4 m={\"a\": 1} i=0 s=\"a\" c=1
+20 main: r=5 m={\"a\": 1} i=0 s=\"a\" c=1
+18 main: r=5 m={\"a\": 1} i=0 s=? c=1
+20 main: r=5 m={\"a\": 1} i=0 s=? c=1
+18 main: r=5 m={\"a\": 1} i=0 s=? c=1
+21 main: r=5 m={\"a\": 1}
+22 main: r=5 m={\"a\": 1}
 ";
 
 /// Functions and blocks that end in every way. Every element of every array is 7 for as long as it
@@ -624,17 +626,17 @@ const ENDS_SHOW: &str = "\
 32 heads: n=6 in=unsupported s=\"777\"
 38 heads: n=6 in=unsupported
 33 heads: n=6 in=unsupported
-38 heads: n=6 in=unsupported m=unsupported
-33 heads: n=6 in=unsupported m=unsupported
-34 heads: n=6 in=unsupported m=unsupported
-35 heads: n=6 in=unsupported m=unsupported s=\"77777777777777777777\" c=7
-36 heads: n=13 in=unsupported m=unsupported s=\"77777777777777777777\" c=7
-34 heads: n=13 in=unsupported m=unsupported s=? c=7
-36 heads: n=13 in=unsupported m=unsupported s=? c=7
-34 heads: n=13 in=unsupported m=unsupported s=? c=7
-37 heads: n=13 in=unsupported m=unsupported
-38 heads: n=13 in=unsupported m=unsupported
-37 heads: n=13 in=unsupported m=unsupported
+38 heads: n=6 in=unsupported m=?
+33 heads: n=6 in=unsupported m=?
+34 heads: n=6 in=unsupported m={\"77777777777777777777\":…}
+35 heads: n=6 in=unsupported m={\"77777777777777777777\":…} s=\"77777777777777777777\" c=7
+36 heads: n=13 in=unsupported m={\"77777777777777777777\":…} s=\"77777777777777777777\" c=7
+34 heads: n=13 in=unsupported m={\"77777777777777777777\":…} s=? c=7
+36 heads: n=13 in=unsupported m={\"77777777777777777777\":…} s=? c=7
+34 heads: n=13 in=unsupported m={\"77777777777777777777\":…} s=? c=7
+37 heads: n=13 in=unsupported m={\"77777777777777777777\":…}
+38 heads: n=13 in=unsupported m={\"77777777777777777777\":…}
+37 heads: n=13 in=unsupported m=?
 41 operator: x=1
 41 operator: x=1
 42 operator: x=1 v={7, 7, 7, 7, 7, 7}
@@ -989,15 +991,18 @@ fn gdb_values_stay_until_they_are_destroyed() {
 #[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
 fn gdb_values_stay_while_a_loop_inside_goes_on() {
     let _quiet = quiet();
-    let around = [" s=\"abc\"", " cnt=unsupported"];
     let mut shown = String::new();
+    let mut counts = Vec::new();
     for line in steps(AROUND, 8).lines() {
         let (number, rest) = line.split_once(" main: dp=[").unwrap();
-        let rest = rest.split_once(']').unwrap().1;
-        let rest = (around.iter()).fold(rest.to_owned(), |rest, known| rest.replace(known, ""));
+        let rest = rest.split_once("] s=\"abc\" cnt={").unwrap().1;
+        let (count, rest) = rest.split_once('}').unwrap();
         writeln!(shown, "{number}{rest}").unwrap();
+        counts.push(count.to_owned());
     }
     assert_eq!(shown, AROUND_SHOW);
+    counts.dedup();
+    assert_eq!(counts, ["", r#""ab": 7"#, r#""ab": 7, "bc": 7"#]);
 }
 
 /// A whole loop on one line is one place for GDB. In the function that it calls, the variables of the
@@ -1177,8 +1182,8 @@ fn gdb_values_have_the_form_of_the_debug_header() {
         ("arr", "{0, 0}"),
         ("edge", "unsupported"),
         ("ptr", "unsupported"),
-        ("mp", "unsupported"),
-        ("st", "unsupported"),
+        ("mp", "{}"),
+        ("st", "{}"),
         ("edges", "unsupported"),
         ("color", "unsupported"),
         ("x", "1"),
@@ -1219,9 +1224,11 @@ fn gdb_values_of_large_arrays_follow_the_view_at_one_stop() {
     let _quiet = quiet();
     let bare = Bare::of(LARGE);
     let mut watching = Watching::at(&bare, "", line_in(LARGE, "LOOP"));
-    // No type of its kind is ever read, so this is no value that is missing.
     let check_counts = |answer: &Answer<'_>| {
-        assert_eq!(shown(answer.values, 0, "counts"), "unsupported");
+        if let Some(value) = answer.value(0, "counts") {
+            let counts = (0..21).map(|r| format!("{r}: {r}")).collect::<Vec<_>>();
+            assert_eq!(text(value), format!("{{{}}}@0 of 1000", counts.join(", ")));
+        }
     };
     let values = watching.ask(&mut asking, |_| {}, check_counts);
     let key = |name| named(&values, 0, name).key.clone();
@@ -1980,8 +1987,8 @@ fn gdb_values_with_a_broken_shared_part_change_nothing_else() {
         VALUES_CORE.replace(place, &format!("{place}{added}"))
     };
     let every_reading = with(
-        "def collect(layer, view, of):\n",
-        "    raise ValueError(\"no reading\")\n",
+        "    def answer(self, layer, view, of):\n",
+        "        raise ValueError(\"no reading\")\n",
     );
     let one_type = with(
         "def make_library_form(kind):\n",
@@ -2006,7 +2013,7 @@ fn gdb_values_with_a_broken_shared_part_change_nothing_else() {
                 let values = watching.values();
                 assert_eq!(shown(&values, 0, "numbers"), "unreadable");
                 assert_eq!(shown(&values, 0, "command"), "\"plain\"");
-                assert_eq!(shown(&values, 0, "unique"), "unsupported");
+                assert_eq!(shown(&values, 0, "unique"), "{5, 6}");
             }
         };
         let mut watching = start();

@@ -147,7 +147,7 @@ fn gdb_values_of_containers_have_the_order_of_the_screen() {
         ("es", "unsupported"),
         ("de", "unsupported"),
         ("pointers", "unsupported"),
-        ("maps", "unsupported"),
+        ("maps", "[2@0,0 0|0: / 1|0:]"),
         ("texts", "unsupported"),
     ];
     let shown = (values.functions[0].variables.iter())
@@ -1083,7 +1083,7 @@ fn gdb_values_of_a_large_table_of_long_texts_are_all_there() {
 }
 
 /// What a program writes with this header of atc is what the screen has to show.
-const DEBUG_HEADER: &str = include_str!("../../assets/debug.hpp");
+pub(super) const DEBUG_HEADER: &str = include_str!("../../assets/debug.hpp");
 
 /// Behind [`DEBUG_HEADER`]. The program says what each of the variables behind `SAY` holds.
 const TUPLES: &str = r#"

@@ -6,6 +6,7 @@ CI runs them in Python 3.9, the oldest one in which `values_core.py` has to work
 compiler makes is checked with GDB (`owner_windows_gdb_values_tests.rs`).
 """
 import ast
+import bisect
 import copy
 import json
 import math
@@ -28,18 +29,24 @@ def load():
     core = types.ModuleType("atc_values_core")
     exec(CODE, core.__dict__)
     core.mistakes = []
-    told = core.Reader.told
 
-    def watched(*arguments):
-        try:
-            return told(*arguments)
-        except (core.TooMuch, core.Unreadable, core.Broken):
-            raise
-        except Exception as error:
-            core.mistakes.append(error)
-            raise
+    def watch(owner, name):
+        does = getattr(owner, name)
 
-    core.Reader.told = watched
+        def watched(*arguments):
+            try:
+                return does(*arguments)
+            except (core.TooMuch, core.Unreadable, core.Broken):
+                raise
+            except Exception as error:
+                core.mistakes.append(error)
+                raise
+
+        setattr(owner, name, watched)
+
+    for owner, name in ((core.Reader, "told"), (core.Tree, "begin"), (core.Tree, "step"),
+                        (core.Tree, "close")):
+        watch(owner, name)
     return core
 
 
@@ -120,6 +127,7 @@ DOUBLE = Type("float", "double", 8, lambda memory, value: struct.pack("<d", valu
 LONG_DOUBLE = Type("float", "long double", 16, lambda memory, value: struct.pack("<d8x", value),
                    decode=lambda raw: struct.unpack("<d8x", raw)[0])
 SIZE = integer("unsigned long long", 8, False)
+# Without any member, so it is none of the library.
 MAP = Type("class", "std::map<int, int>", 48, lambda memory, value: bytes(48))
 ENUM = Type("other", "Color", 4, lambda memory, value: bytes(4))
 
@@ -231,6 +239,53 @@ def deque(element):
 
     return Type("class", of("std::deque", element), 80, make, arguments=(element,),
                 bases=deque_bases(element))
+
+
+LINK = pointer(struct_of("std::_Rb_tree_node_base", 32))  # Its members are pointers to itself.
+TREE_HEADER = struct_of("std::_Rb_tree_node_base", 32, {
+    "_M_color": (0, ENUM), "_M_parent": (8, LINK), "_M_left": (16, LINK), "_M_right": (24, LINK)})
+
+
+def tree(template, element, *arguments, compare=8):
+    """A set, or a map, whose `element` is a pair. What compares the elements takes so many bytes."""
+    value_at = -(-32 // element.align) * element.align
+
+    def make(memory, values):
+        """The elements lie in the tree in this order."""
+        raws = [bytes(value_at) + element.make(memory, value) for value in values]
+        nodes = [memory.put(raw) for raw in raws]
+
+        def built(first, end, above):
+            if first == end:
+                return 0
+            at = (first + end) // 2
+            left, right = (built(*part, nodes[at]) for part in ((first, at), (at + 1, end)))
+            memory.poke(nodes[at], struct.pack("<4Q", 1, above, left, right))
+            return nodes[at]
+
+        def placed(header):
+            """The container is known to be here now."""
+            root = built(0, len(nodes), header)
+            memory.poke(header + 8, struct.pack(
+                "<4Q", root, nodes[0] if nodes else header, nodes[-1] if nodes else header,
+                len(nodes)))
+
+        return bytes(compare) + memory.later(placed) + bytes(32)
+
+    counted = struct_of("Tree_header", 40, {"_M_header": (0, TREE_HEADER), "_M_node_count": (32, SIZE)})
+    impl = struct_of("Tree_impl", compare + 40, bases=((0, ALLOCATOR), (compare, counted)))
+    held = Type("class", "std::_Rb_tree", compare + 40, members={"_M_impl": (0, impl)},
+                arguments=(arguments[0], element))
+    return Type("class", of(template, *arguments), compare + 40, make, arguments=arguments,
+                members={"_M_t": (0, held)})
+
+
+def set_of(element, template="std::set", **more):
+    return tree(template, element, element, **more)
+
+
+def map_of(key, value, template="std::map", **more):
+    return tree(template, pair(key, value), key, value, **more)
 
 
 def adapter(template, container):
@@ -391,21 +446,41 @@ class Memory:
     def __init__(self, core):
         self.core = core
         self.parts = []
+        self.starts = []
         self.reads = []
+        self.waiting = {}
 
     def put(self, raw):
         start = 0x10000 if not self.parts else (sum(self.parts[-1][:2]) + 0x1000) // 64 * 64
-        self.parts.append((start, len(raw), raw))
+        self.parts.append((start, len(raw), bytearray(raw)))
+        self.starts.append(start)
+        for found in re.finditer(b"\xa7\xc0\xde....\0", raw, re.DOTALL) if self.waiting else ():
+            self.waiting[found.group()](start + found.start())
         return start
+
+    def later(self, placed):
+        """8 bytes of a value. Once they have a place, `placed` is told that."""
+        mark = b"\xa7\xc0\xde" + struct.pack("<I", len(self.waiting)) + b"\0"
+        self.waiting[mark] = placed
+        return mark
+
+    def part(self, address, size):
+        at = bisect.bisect_right(self.starts, address) - 1
+        start, length, raw = self.parts[at] if at >= 0 else (0, 0, None)
+        if address + size > start + length:
+            raise self.core.Unreadable
+        return raw, address - start
+
+    def poke(self, address, raw):
+        held, at = self.part(address, len(raw))
+        held[at:at + len(raw)] = raw
 
     def read(self, address, size):
         self.reads.append((address, size))
         if address + size > 1 << 64:
             raise OverflowError("no program has such a place")
-        for start, length, raw in self.parts:
-            if start <= address and address + size <= start + length:
-                return raw[address - start:address - start + size]
-        raise self.core.Unreadable
+        raw, at = self.part(address, size)
+        return bytes(raw[at:at + size])
 
 
 class Clock:
@@ -462,7 +537,7 @@ class Program:
         self.core = core or load()
         self.core.time = self.clock = Clock()
         self.memory = Memory(self.core)
-        self.read = self.memory.read
+        self.cost = 0  # How long it takes to read something.
         self.main = Function(self, "main", True)
         self.shown = [self.main]
         self.is_cut = False
@@ -472,6 +547,10 @@ class Program:
         self.clock.now += self.walk
         return self.shown, self.is_cut
 
+    def read(self, address, size):
+        self.clock.now += self.cost
+        return self.memory.read(address, size)
+
     def add(self, name, kind, value=None, raw=None, **more):
         return self.main.add(name, kind, value, raw, **more)
 
@@ -480,10 +559,16 @@ class Program:
 
     def answer(self, **view):
         """The whole message for a view."""
+        return self.told(self.core.Known().answer(self, self.view(**view), {"stop": 3, "view": 1}))
+
+    def view(self, **view):
         asked = {"view": 1, "visible": True, "order": [], "folded": [], "parts": {}, "rows": 12,
                  "columns": 40, "board": 60, "text": 60}
         asked.update(view)
-        line = self.core.collect(self, self.core.View(json.dumps(asked)), {"stop": 3, "view": 1})
+        return self.core.View(json.dumps(asked))
+
+    def told(self, line):
+        """What is in a message."""
         mistakes = [it for it in self.core.mistakes if not isinstance(it, self.expected)]
         assert not mistakes, mistakes
         assert line.endswith("\n") and line.isascii() and line.count("\n") == 1
@@ -493,11 +578,51 @@ class Program:
 
     def values(self, **view):
         """Every variable of `main` as a text (`text`)."""
-        main = self.answer(**view)["functions"][-1]
-        return {it["name"]: text(it["value"], it.get("marks", ())) for it in main["variables"]}
+        return texts(self.answer(**view))
 
     def part(self, name, row, rows, column=None):
         return {"parts": {self.key(name): [row, rows, column]}}
+
+
+class Stop:
+    """What atc gets while the program stands: an answer, and another one whenever a piece of the rest
+    has something new, as `gdb_values.py` has them."""
+
+    def __init__(self, program):
+        self.program, self.known, self.pieces = program, program.core.Known(), 0
+
+    def ask(self, seen=(), **view):
+        """`seen` has the names of what is on the screen, or also which rows: (the first, how many)."""
+        seen = seen if isinstance(seen, dict) else {name: (0, 1000) for name in seen}
+        view["seen"] = {self.program.key(name): rows for name, rows in seen.items()}
+        return texts(self.program.told(
+            self.known.answer(self.program, self.program.view(**view), {"stop": 3, "view": 1})))
+
+    def piece(self, seconds=0.004):
+        """None if nothing is new."""
+        self.pieces += 1
+        line = self.known.go_on(self.program, seconds)
+        return None if line is None else texts(self.program.told(line))
+
+    def rest(self, most=3000):
+        """Every answer that comes, until nothing is missing that will come."""
+        found = []
+        for _ in range(most):
+            if not self.known.is_waiting():
+                return found
+            told = self.piece()
+            if told is not None:
+                found.append(told)
+        raise AssertionError("it goes on for ever")
+
+    def change(self):
+        """Somebody changes the memory."""
+        self.known = self.known.again()
+
+
+def texts(values):
+    return {it["name"]: text(it["value"], it.get("marks", ()))
+            for it in values["functions"][-1]["variables"]}
 
 
 def text(value, marks=()):
@@ -505,6 +630,8 @@ def text(value, marks=()):
     if isinstance(value, str):
         return value
     (name, it), = value.items()
+    if name == "coming":
+        return "%s coming" % it
     if name == "one":
         told = it["text"]
     elif name == "folded":
@@ -515,11 +642,14 @@ def text(value, marks=()):
         told = "{%s}" % ", ".join(it["cells"])
         if len(it["cells"]) != it["length"]:
             told += "@%d of %d" % (it["first"], it["length"])
+        if "missing" in it:
+            assert not it["cells"]
+            told += " " + it["missing"]
     else:
         rows, separator = (it, "") if name == "board" else (it["array"], " ")
         told = " / ".join("%s|%s" % (
-            ".".join(map(str, row["at"])),
-            "?" if row["content"] is None
+            ".".join(["" if at is None else str(at) for at in row["at"]]),
+            "?" + row.get("missing", "") if row["content"] is None
             else "%d:%s" % (row["content"]["length"], separator.join(row["content"]["cells"])))
             for row in rows["rows"])
         more = "" if rows["whole"] else "+"
@@ -667,6 +797,84 @@ class Types(unittest.TestCase):
             (tuple_of(bitset(100), bitset(100), INT), (far, far, 7),
              "(\u2026%s, \u2026%s, 7)" % ("1" * 25, "1" * 26)))
 
+    def test_sets_and_maps(self):
+        """In the order of the program, and the same key more than once."""
+        by_length = set_of(STRING, compare=32)  # What compares can have a state.
+        self.check(
+            (set_of(INT), [1, 2, 3], "{1, 2, 3}"), (set_of(INT), [], "{}"),
+            (set_of(INT, "std::multiset"), [1, 1, 2], "{1, 1, 2}"),
+            (by_length, ["b", "aa"], '{"b", "aa"}'), (set_of(CHAR), "ab", "{'a', 'b'}"),
+            (map_of(INT, STRING), [(3, "x"), (1, "y")], '{3: "x", 1: "y"}'),
+            (map_of(INT, INT, "std::multimap"), [(1, 2), (1, 1)], "{1: 2, 1: 1}"),
+            (map_of(CHAR, WIDE), [("a", 1 << 62)], "{'a': 4611686018427387904}"),
+            (map_of(pair(INT, CHAR), tuple_of(INT, LONG)), [((1, "c"), (2, 3))], "{(1, 'c'): (2, 3)}"),
+            (set_of(LONG_DOUBLE), [0.5], "{0.5}"), (set_of(modint()), [5], "{5}"),
+            (set_of(bitset(3)), ["101", "011"], "#[2@0,0 0|3:101 / 1|3:011] bits"))
+
+    def test_containers_with_sets_and_maps_in_them(self):
+        few, pairs = set_of(INT), map_of(INT, INT)
+        self.check(
+            (vector(few), [[1], [], [2, 3]], "[3@0,0 0|1:1 / 1|0: / 2|2:2 3]"),
+            (deque(pairs), [[(1, 2)], []], "[2@0,0 0|1:1: 2 / 1|0:]"),
+            (array(few, 2), [[1], [2]], "[2@0,0 0|1:1 / 1|1:2]"),
+            (std_array(array(few, 2), 1), [[[1], [2]]], "[2@0,0 0.0|1:1 / 0.1|1:2]"),
+            (vector(vector(few)), [[[1], []], [[2]]], "[3@0,0 0.0|1:1 / 0.1|0: / 1.0|1:2]"),
+            (adapter("std::stack", deque(few)), [[1], [2]], "[2@0,0 0|1:2 / 1|1:1] stackedRows"),
+            (set_of(few), [[1], [1, 2]], "[2@0,0 0|1:1 / 1|2:1 2]"),
+            (set_of(vector(INT)), [[1, 2], [3]], "[2@0,0 0|2:1 2 / 1|1:3]"),
+            (set_of(vector(CHAR)), ["ab", "c"], "#[2@0,0 0|2:ab / 1|1:c]"),
+            (vector(set_of(CHAR)), ["ab"], "[1@0,0 0|2:'a' 'b']"),
+            (set_of(STRING), ["a", "b"], '{"a", "b"}'),
+            (pair(INT, few), (1, [2, 3]), "(1, {2, 3})"),
+            (pair(few, pairs), ([1], [(2, 3)]), "({1}, {2: 3})"),
+            (tuple_of(INT, map_of(STRING, vector(INT))), (1, [("a", [1, 2]), ("b", [])]),
+             '(1, {"a": {1, 2}, "b": {}})'),
+            (vector(pair(INT, few)), [(1, [2]), (3, [])], "{(1, {2}), (3, {})}"),
+            (set_of(pair(few, INT)), [([1], 2)], "{({1}, 2)}"),
+            (map_of(few, INT), [([1, 2], 3)], "{{1, 2}: 3}"),
+            (map_of(INT, pair(INT, few)), [(1, (2, [3]))], "{1: (2, {3})}"))
+
+    def test_a_map_of_arrays_has_a_row_for_every_key(self):
+        few = map_of(INT, vector(INT))
+        self.check(
+            (few, [(5, [1, 2]), (7, [])], "[2@0,0 5|2:1 2 / 7|0:] keys"),
+            (map_of(STRING, STRING), [("a", "x")], '{"a": "x"}'),
+            (map_of(STRING, vector(CHAR)), [("a", "xyz")], '#[1@0,0 "a"|3:xyz] keys'),
+            (map_of(CHAR, set_of(INT)), [("a", [1])], "[1@0,0 'a'|1:1] keys"),
+            (map_of(INT, map_of(INT, INT)), [(1, [(2, 3)])], "[1@0,0 1|1:2: 3] keys"),
+            (map_of(INT, array(INT, 2)), [(1, [2, 3])], "[1@0,0 1|2:2 3] keys"),
+            (map_of(INT, adapter("std::stack", deque(INT))), [(1, [2, 3])],
+             "[1@0,0 1|2:3 2] stackedColumns keys"),
+            (map_of(pair(INT, set_of(INT)), vector(INT)), [((1, [2]), [3])],
+             "[1@0,0 (1, {2})|1:3] keys"),
+            (map_of(STRING, vector(INT)), [("x" * 40, [3])], '[1@0,0 "%s\u2026|1:3] keys' % ("x" * 22)),
+            # Only the first thing before a row is a key here.
+            (vector(few), [[(5, [1])], [(6, [2])]], "[2@0,0 0.5|1:1 / 1.6|1:2]"),
+            (set_of(few), [[(5, [1])]], "[1@0,0 0.5|1:1]"),
+            (map_of(INT, array(vector(INT), 2)), [(4, [[1], []])], "[2@0,0 4.0|1:1 / 4.1|0:] keys"))
+
+    def test_a_key_without_any_row_has_one_of_its_own(self):
+        """Or nobody would see that it is there."""
+        rows, deeper = vector(vector(INT)), map_of(INT, map_of(INT, vector(INT)))
+        self.check(
+            (map_of(INT, rows), [(5, [[1], []]), (6, []), (7, [[2]])],
+             "[4@0,0 5.0|1:1 / 5.1|0: / 6.|0: / 7.0|1:2] keys"),
+            (map_of(INT, array(rows, 2)), [(5, [[], [[1]]]), (6, [[], []])],
+             "[2@0,0 5.1.0|1:1 / 6..|0:] keys"),
+            (map_of(INT, vector(BOOL)), [(5, []), (6, [1])], "[2@0,0 5|0: / 6|1:1] keys"),
+            (map_of(INT, vector(vector(BOOL))), [(5, [])], "[1@0,0 5.|0:] keys"),
+            (map_of(INT, vector(vector(CHAR))), [(5, []), (6, ["a"])], "#[2@0,0 5.|0: / 6.0|1:a] keys"),
+            (deeper, [(1, [(2, [3]), (4, [])]), (5, []), (6, [(7, [8])])],
+             "[4@0,0 1.2|1:3 / 1.4|0: / 5.|0: / 6.7|1:8] keys"),
+            (map_of(INT, map_of(INT, rows)), [(1, []), (2, [(3, []), (4, [[5]])]), (6, [(7, [])])],
+             "[4@0,0 1..|0: / 2.3.|0: / 2.4.0|1:5 / 6.7.|0:] keys"),
+            (map_of(INT, vector(deeper)), [(1, [[], [(2, [])]]), (3, [])],
+             "[2@0,0 1.1.2.|0: / 3...|0:] keys"),
+            (vector(map_of(INT, rows)), [[(1, [])], [], [(2, [[3]])]],
+             "[2@0,0 0.1.|0: / 2.2.0|1:3]"),
+            # Nobody misses an array without a row.
+            (vector(vector(rows)), [[[], [[1]]], []], "[1@0,0 0.1.0|1:1]"))
+
     def test_large_deques(self):
         """The elements lie in many pieces, and every part of them is found."""
         for element, size in ((INT, 1000), (pair(LONG, LONG), 100), (array(LONG, 70), 9)):
@@ -706,6 +914,8 @@ class Members(unittest.TestCase):
         (tuple_of(INT, vector(INT), INT), (1, [2], 3), "(1, {2}, 3)", ()),
         (adapter("std::queue", deque(INT)), [1, 2], "{1, 2}", ()),
         (modint(), 5, "5", ()),
+        (set_of(INT), [1, 2], "{1, 2}", ()),
+        (map_of(INT, vector(INT)), [(1, [2])], "[1@0,0 1|1:2] keys", ()),
     )
 
     def test_every_member_that_is_read_is_checked(self):
@@ -715,7 +925,8 @@ class Members(unittest.TestCase):
                 self.assertEqual((other.name, other.size), (kind.name, kind.size))
                 # What the member itself says of these is used: where it is, and what a pair has.
                 if kind.name.startswith("std::pair") and "has another name" not in what \
-                        or kind.name.startswith("atcoder") and "lies elsewhere" in what:
+                        or kind.name.startswith("atcoder") and "lies elsewhere" in what \
+                        or re.search("(_M_t|Tree_header|_M_t._M_impl) lies elsewhere", what):
                     continue
                 tried += 1
                 is_read = what.split(" ")[0].split(".")[-1] not in unread
@@ -723,8 +934,8 @@ class Members(unittest.TestCase):
                 for order in (("this", "other"), ("other", "this")):
                     with self.subTest(kind.name, what=what, order=order):
                         program = Program()
-                        raw = kind.make(program.memory, value).ljust(96, b"\0")
                         for at, name in enumerate(order):  # The first one alone, and then both.
+                            raw = kind.make(program.memory, value).ljust(96, b"\0")
                             program.add(name, kind if name == "this" else other, raw=raw)
                             self.assertEqual(program.values(),
                                              {name: expected[name] for name in order[:at + 1]})
@@ -798,7 +1009,11 @@ class Members(unittest.TestCase):
                 (lambda inner: pair(INT, inner), (1, [2]), "(1, {2})"),
                 (vector, [[2]], "[1@0,0 0|1:2]"), (deque, [[2]], "[1@0,0 0|1:2]"),
                 (lambda inner: array(inner, 1), [[2]], "[1@0,0 0|1:2]"),
-                (lambda inner: vector(pair(INT, inner)), [(1, [2])], "{(1, {2})}")):
+                (lambda inner: vector(pair(INT, inner)), [(1, [2])], "{(1, {2})}"),
+                (set_of, [[2]], "[1@0,0 0|1:2]"),
+                (lambda inner: map_of(INT, inner), [(1, [2])], "[1@0,0 1|1:2] keys"),
+                (lambda inner: map_of(pair(INT, inner), INT), [((1, [2]), 3)], "{(1, {2}): 3}"),
+                (lambda inner: deque(set_of(pair(INT, inner))), [[(1, [2])]], "[1@0,0 0|1:(1, {2})]")):
             good, bad = around(vector(INT)), around(fake)
             self.assertEqual((good.name, good.size), (bad.name, bad.size))
             for order in ("good bad good", "bad good bad", "good", "bad"):
@@ -895,15 +1110,21 @@ class Views(unittest.TestCase):
                 ("b", vector(vector(BOOL)), [[1] * 70, [0] * 70]),
                 ("c", vector(vector(vector(INT))), [[[1]]]), ("m", array(array(INT, 3), 2),
                                                               [[1, 2, 3], [4, 5, 6]]),
-                ("i", INT, 7), ("p", pair(INT, vector(INT)), (1, [2]))):
+                ("i", INT, 7), ("p", pair(INT, vector(INT)), (1, [2])),
+                ("t", set_of(INT), [1, 2]), ("ts", set_of(STRING), ["a"]),
+                ("tt", vector(set_of(INT)), [[1, 2], [3, 4]]),
+                ("tv", map_of(INT, vector(INT)), [(1, [2])])):
             program.add(name, kind, value)
         keys = [key for key, _, _ in program.main.variables]
-        elements = [address for address, size, _ in program.memory.parts if size == 8]
+        elements = [address for address, size, raw in program.memory.parts
+                    if size == 8 or size > 32 and raw.startswith(struct.pack("<Q", 1))]  # Or a node.
         program.memory.reads.clear()
         self.assertEqual(program.values(folded=keys), {
             "a": "folded [3]", "g": "folded [2, 2]", "u": "folded [2, None]",
             "s": "folded [2, 2]", "d": "folded [2, 3]", "b": "folded [2, 70]",
-            "c": "folded [1, None]", "m": "folded [2, 3]", "i": "7", "p": "(1, {2})"})
+            "c": "folded [1, None]", "m": "folded [2, 3]", "i": "7", "p": "(1, {2})",
+            "t": "folded [2]", "ts": "folded [1]", "tt": "folded [2, 2]",
+            "tv": "folded [1, None]"})
         self.assertFalse(set(elements) & {address for address, _ in program.memory.reads})
         # A function that is folded only tells how many variables it has.
         program.memory.reads.clear()
@@ -1287,7 +1508,8 @@ class Draw:
             lambda it: pair(it, self.kind(depth - 1)), lambda it: pair(self.kind(depth - 1), it),
             lambda it: tuple_of(self.kind(depth - 1), it, self.kind(0)), tuple_of,
             lambda it: adapter("std::stack", deque(it)), lambda it: adapter("std::queue", deque(it)),
-            lambda it: adapter("std::priority_queue", vector(it)))
+            lambda it: adapter("std::priority_queue", vector(it)), set_of,
+            lambda it: map_of(self.kind(depth - 1), it), lambda it: map_of(it, self.kind(depth - 1)))
         # An array of characters has no quotes, and is drawn with a dot for each of some others.
         return vector(inner) if inner is CHAR else make(inner)
 
@@ -1310,7 +1532,10 @@ class Draw:
             return self.below(7)
         count = kind.arguments[1] if kind.name.startswith("std::array") else \
             self.one_of(0, 1, 2, 3, 12)
-        return [self.value(kind.arguments[0]) for _ in range(count)]
+        element = kind.arguments[0]
+        if kind.name.startswith("std::map"):
+            element = pair(*kind.arguments)
+        return [self.value(element) for _ in range(count)]
 
 
 def written(core, kind, value):
@@ -1329,6 +1554,9 @@ def written(core, kind, value):
     if kind.sort == "int" or not isinstance(value, list):  # Also a bitset and a modint.
         return str(value)
     element = kind.arguments[0]
+    if kind.name.startswith("std::map"):
+        return "{%s}" % ", ".join("%s: %s" % tuple(
+            written(core, it, one) for it, one in zip(kind.arguments, both)) for both in value)
     value = value[::-1] if kind.name.startswith("std::stack") else value
     return "%s{%s}" % ("heap " if kind.name.startswith("std::priority_queue") else "", ", ".join(
         str(it) if element is BOOL else written(core, element, it) for it in value))
@@ -1500,6 +1728,542 @@ class Variables(unittest.TestCase):
         program = Program()
         program.add("x" * 300, INT, 7)
         self.assertEqual(program.values(), {"x" * 199 + "\u2026": "7"})
+
+
+# ---------------------------------------------------------------------------------------------
+# Containers of nodes, piece by piece.
+
+
+def place_of(program, name):
+    return next(known.address for _, _, known in program.main.variables if known.name == name)
+
+
+def nodes_of(program, address):
+    """Where the nodes of a tree are, in its order. `address` is that of the container."""
+    def below(node):
+        if node:
+            _, _, left, right = struct.unpack("<4Q", program.memory.read(node, 32))
+            yield from below(left)
+            yield node
+            yield from below(right)
+
+    return list(below(struct.unpack("<Q", program.memory.read(address + 16, 8))[0]))
+
+
+def shown_part(values, first, count, most=40):
+    """A part of a set of numbers, as `text` has it."""
+    part = values[first:first + min(most, count)]
+    more = "" if len(part) == len(values) else "@%d of %d" % (first, len(values))
+    return "{%s}%s" % (", ".join(map(str, part)), more)
+
+
+class Nodes(unittest.TestCase):
+    """What a container of nodes shows while somebody goes from one node to the next."""
+    maxDiff = None
+    # Each way to break a node, or the container itself.
+    WRONG = {
+        "above": lambda memory, node: memory.poke(node + 8, struct.pack("<Q", node)),
+        "color": lambda memory, node: memory.poke(node, b"\7"),
+        "filled": lambda memory, node: memory.poke(node, b"\xcd" * 32),
+        "freed": lambda memory, node: memory.poke(node, struct.pack("<2Q", 1 << 40, 0)),
+        "no left one": lambda memory, node: memory.poke(node + 16, bytes(8)),
+        "no right one": lambda memory, node: memory.poke(node + 24, bytes(8)),
+        "no place": lambda memory, node: memory.poke(node + 24, struct.pack("<Q", 1 << 50)),
+    }
+
+    def program(self, cost=1e-6, **limits):
+        """One where each look at the memory takes `cost`, with other limits than the real ones."""
+        program = Program()
+        program.cost = cost
+        for name, limit in limits.items():
+            self.assertTrue(hasattr(program.core, name))
+            setattr(program.core, name, limit)
+        return program
+
+    def check_states(self, states, *ends):
+        """What is shown of one variable comes in this order. Any of it can be missing, but not the
+        last one."""
+        at = 0
+        for state in states:
+            self.assertIn(state, ends[at:], states)
+            at = ends.index(state, at)
+        self.assertEqual(states[-1], ends[-1], states)
+
+    def test_any_part_of_any_number_of_elements_is_found(self):
+        for count in (1, 2, 39, 40, 41, 199, 200, 201, 202, 999, 1000, 1001, 4000):
+            program = self.program()
+            numbers = [3 * at for at in range(count)]
+            program.add("s", set_of(INT), numbers)
+            program.add("m", map_of(INT, INT), [(at, at) for at in numbers])
+            stop = Stop(program)
+            for first in (0, 30, 170, 980, count - 40, count // 2, 0):
+                first = max(0, min(first, count - 40))
+                parts = {program.key(name): [0, 12, first] for name in "sm"}
+                shown = [stop.ask(seen="sm", parts=parts), *stop.rest()]
+                coming = "{}@%d of %d coming" % (first, count)
+                value = shown_part(numbers, first, 40)
+                self.check_states([it["s"] for it in shown], coming, value)
+                value = value.replace("{", "").split("}")[0]
+                value = ", ".join("%s: %s" % (it, it) for it in value.split(", "))
+                self.assertIn("{%s}" % value, shown[-1]["m"])
+
+    def test_no_more_is_read_than_is_needed(self):
+        program = self.program()
+        program.add("s", set_of(INT), range(4000))
+        stop = Stop(program)
+        program.memory.reads.clear()
+        self.assertEqual(stop.ask(seen="s")["s"], shown_part(range(4000), 0, 40))
+        self.assertFalse(stop.known.is_waiting())
+        self.assertLess(len(program.memory.reads), 60)
+        # Where somebody was already, only the elements themselves are read, or nothing.
+        parts = {program.key("s"): [0, 12, 3000]}
+        stop.ask(seen="s", parts=parts)
+        stop.rest()
+        program.memory.reads.clear()
+        self.assertEqual(stop.ask(seen="s", parts=parts)["s"], shown_part(range(4000), 3000, 40))
+        self.assertLessEqual(len(program.memory.reads), 41)
+        program.memory.reads.clear()
+        self.assertEqual(stop.ask(seen="s")["s"], shown_part(range(4000), 0, 40))
+        self.assertLessEqual(len(program.memory.reads), 1)
+
+    def test_small_values_never_wait(self):
+        program = self.program(cost=1e-5)
+        for at in range(6):
+            program.add("s%d" % at, set_of(INT), range(900))
+            program.add("v%d" % at, vector(set_of(INT)), [range(300)] * 20)
+        program.add("i", INT, 7)
+        program.add("a", vector(INT), [1, 2])
+        stop = Stop(program)
+        seen = [known.name for _, _, known in program.main.variables]
+        shown = [stop.ask(seen=seen), *stop.rest()]
+        self.assertGreater(len(shown), 3)
+        for it in shown:
+            self.assertEqual((it["i"], it["a"]), ("7", "{1, 2}"))
+        self.assertNotIn("coming", str(shown[-1]))
+        self.assertNotIn("limit", str(shown[-1]))
+
+    def test_nothing_goes_on_if_nothing_is_missing(self):
+        """Also with containers that are wrong from the start."""
+        program = self.program()
+        program.add("a", vector(INT), [1, 2])
+        program.add("s", set_of(INT), range(150))
+        program.add("e", set_of(INT), [])
+        program.add("b", set_of(INT), raw=b"\xcd" * 48)
+        program.add("z", set_of(INT), raw=bytes(48))
+        program.add("v", vector(set_of(INT)), [[1]])
+        program.add("far", set_of(INT), range(4000))
+        stop = Stop(program)
+        for _ in range(2):
+            shown = stop.ask(seen="asebzv", parts={program.key("far"): [0, 12, 3000]})
+            self.assertEqual((shown["b"], shown["z"], shown["e"]), ("unreadable", "unreadable", "{}"))
+            self.assertFalse(stop.known.is_waiting())
+            # Nobody goes far for what is not on the screen.
+            self.assertEqual(shown["far"], "{}@3000 of 4000 coming")
+        stop.ask(seen=["far"], parts={program.key("far"): [0, 12, 3000]})
+        self.assertTrue(stop.known.is_waiting())
+        self.assertEqual(stop.rest()[-1]["far"], shown_part(range(4000), 3000, 40))
+
+    def test_what_is_wrong_is_never_shown_of_a_small_one(self):
+        """With up to `WHOLE` elements everything is looked at first."""
+        for how, spoil in self.WRONG.items():
+            for at in (0, 70, 150, 199):
+                with self.subTest(how, at=at):
+                    program = self.program(cost=2e-5)
+                    program.add("s", set_of(INT), range(200))
+                    node = nodes_of(program, place_of(program, "s"))[at]
+                    before = program.memory.read(node, 32)
+                    spoil(program.memory, node)
+                    if program.memory.read(node, 32) == before:
+                        continue  # There was none.
+                    stop = Stop(program)
+                    shown = [stop.ask(seen="s"), *stop.rest()]
+                    self.check_states(
+                        [it["s"] for it in shown], "{}@0 of 200 coming", "unreadable")
+
+    def test_what_is_wrong_goes_away_once_that_is_known(self):
+        """Up to `SMALL` elements, the first ones are there before the last ones were looked at."""
+        value = shown_part(range(700), 0, 40)
+        for how, spoil in self.WRONG.items():
+            program = self.program()
+            program.add("s", set_of(INT), range(700))
+            program.add("w", set_of(INT), range(700))
+            program.add("i", INT, 7)
+            nodes = nodes_of(program, place_of(program, "s"))
+            spoil(program.memory, next(node for node in nodes[500:] if struct.unpack(
+                "<Q", program.memory.read(node + (24 if "right" in how else 16), 8))[0]))
+            stop = Stop(program)
+            shown = [stop.ask(seen="siw"), *stop.rest()]
+            with self.subTest(how):
+                self.assertEqual(shown[0]["s"], value)
+                self.check_states([it["s"] for it in shown], value, "unreadable")
+                self.assertEqual({(it["i"], it["w"]) for it in shown}, {("7", value)})
+
+    def test_the_container_itself_is_checked(self):
+        """The number of its nodes, and which is the first and the last one."""
+        for count in (100, 700):
+            for what, place, new in (
+                    ("one more", 40, count + 1), ("one less", 40, count - 1), ("none", 40, 0),
+                    ("no root", 16, 0), ("another first", 24, 64), ("another last", 32, 64),
+                    ("far too many", 40, 1 << 40)):
+                with self.subTest(what, count=count):
+                    program = self.program()
+                    program.add("s", set_of(INT), range(count))
+                    program.memory.poke(place_of(program, "s") + place, struct.pack("<Q", new))
+                    stop = Stop(program)
+                    shown = [stop.ask(seen="s"), *stop.rest()]
+                    self.assertEqual(shown[-1]["s"], "unreadable")
+                    if count == 100:
+                        self.assertEqual({it["s"] for it in shown}, {"unreadable"})
+
+    def test_what_was_wrong_stays_away_until_the_next_stop(self):
+        program = self.program(MAX_KEPT=0, MAX_WALKS=0)  # Also if nobody remembers the nodes.
+        program.add("s", set_of(INT), range(4000))
+        program.add("r", set_of(INT), raw=b"")
+        program.main.variables[-1][2].address = place_of(program, "s")  # A reference to it.
+        program.add("v", vector(set_of(INT)), [range(4000), range(3000)])
+        program.add("i", INT, 7)
+        self.WRONG["color"](program.memory, nodes_of(program, place_of(program, "s"))[3500])
+        rows = struct.unpack("<Q", program.memory.read(place_of(program, "v"), 8))[0]
+        self.WRONG["color"](program.memory, nodes_of(program, rows)[3500])
+        start, other = shown_part(range(4000), 0, 40), " ".join(map(str, range(40)))
+        both = "[2@0,0 0|4000:%s / 1|3000:%s]" % (other, other)
+        stop = Stop(program)
+        seen = ["s", "r", "v", "i"]
+        end = {program.key(name): [0, 12, 3950] for name in "sv"}
+        for _ in range(2):
+            self.assertEqual(stop.ask(seen=seen), {"s": start, "r": start, "v": both, "i": "7"})
+            self.assertEqual(stop.rest(), [])
+            shown = [stop.ask(seen=seen, parts=end), *stop.rest()]
+            # The other name of it does not wait for anything, and loses what it shows as well.
+            self.check_states([it["r"] for it in shown], start, "unreadable")
+            self.check_states([it["s"] for it in shown], "{}@3950 of 4000 coming", "unreadable")
+            self.assertEqual(shown[-1]["v"], "[2@0,3950 0|? / 1|3000:]")
+            gone = {"s": "unreadable", "r": "unreadable", "v": "[2@0,0 0|? / 1|3000:%s]" % other,
+                    "i": "7"}
+            for does in (lambda: None, stop.change, lambda: stop.ask(seen=["i"], folded=[
+                    program.key(name) for name in "srv"]), lambda: stop.ask(), stop.change):
+                does()
+                self.assertEqual([stop.ask(seen=seen), *stop.rest()][-1], gone)
+            stop = Stop(program)  # The next stop.
+
+    def test_a_change_is_seen_at_once(self):
+        program = self.program()
+        program.add("s", set_of(INT), range(700))
+        stop = Stop(program)
+        stop.ask(seen="s")
+        stop.rest()
+        first = nodes_of(program, place_of(program, "s"))[0]
+        program.memory.poke(first + 32, struct.pack("<i", -5))
+        stop.change()
+        self.assertTrue(stop.ask(seen="s")["s"].startswith("{-5, 1, 2"))
+
+    # How much is looked at, and when that is over.
+
+    def test_what_nobody_could_verify_is_not_shown_for_long(self):
+        """The time for near nodes ends before all rows were looked at. Those that were keep their
+        values, the others lose them, and nothing comes back before all of it was looked at."""
+        program = self.program(NEAR_SECONDS=0.02)
+        program.add("v", vector(set_of(INT)), [range(at, at + 700) for at in range(40)])
+        program.add("s", set_of(INT), range(700))
+        program.add("few", set_of(INT), range(150))
+        program.add("many", set_of(INT), range(4000))
+        program.add("a", vector(INT), [1, 2])
+        program.add("i", INT, 7)
+        stop = Stop(program)
+        names = ["v", "s", "few", "many", "a", "i"]
+        others = {"few": shown_part(range(150), 0, 40), "many": shown_part(range(4000), 0, 40),
+                  "a": "{1, 2}", "i": "7"}
+        values = ["%d|700:%s" % (at, " ".join(map(str, range(at, at + 40)))) for at in range(40)]
+        lost = ["%d|?limitExceeded" % at for at in range(40)]
+        coming = ["%d|?coming" % at for at in range(40)]
+
+        def rows(shown):
+            return shown["v"].split(" ", 1)[1][:-1].split(" / ")
+
+        def verified():
+            """Which rows are known to be right."""
+            starts = [start for (start, *_), walk in stop.known.walks.items() if walk.end == "done"]
+            first = struct.unpack("<Q", program.memory.read(place_of(program, "v"), 8))[0]
+            return [first + 48 * at in starts for at in range(40)]
+
+        def go_through(states, before):
+            """Each row, from one answer to the next."""
+            for state in states:
+                for name, value in others.items():
+                    self.assertEqual(state[name], value)
+                for at, row in enumerate(rows(state)):
+                    allowed = {coming[at], values[at], lost[at]}
+                    if before[at] == lost[at]:
+                        allowed = {lost[at]}
+                    elif before[at] == values[at]:
+                        allowed.remove(coming[at])
+                    self.assertIn(row, allowed)
+                    before[at] = row
+            self.assertFalse(stop.known.is_waiting())
+            self.assertEqual(before, [
+                value if is_right else none
+                for value, none, is_right in zip(values, lost, verified())])
+
+        first = stop.ask(seen=names, rows=40)
+        self.assertIn(values[0], rows(first))  # There before all of it was looked at.
+        last = list(coming)
+        go_through([first, *stop.rest()], last)
+        had = [row in lost for row in last]
+        self.assertTrue(any(had) and not all(had), last)
+        # Asked again, those go on and get their values once they are verified, never before.
+        for does in (lambda: None, stop.change, lambda: None, lambda: None, lambda: None):
+            does()
+            states = [stop.ask(seen=names, rows=40), *stop.rest()]
+            for state in states[:-1]:
+                for at, row in enumerate(rows(state)):
+                    self.assertFalse(had[at] and row == values[at] and not verified()[at])
+            had = [it and not right for it, right in zip(had, verified())]
+        self.assertFalse(any(had))
+        self.assertEqual(rows(states[-1]), values)
+
+    def test_what_cannot_be_verified_goes_also_when_all_time_is_over(self):
+        program = self.program(cost=1e-5, MAX_SECONDS=0.0, NEAR_SECONDS=0.0)
+        program.add("s", set_of(INT), range(700))
+        program.add("far", set_of(INT), range(4000))
+        program.add("i", INT, 7)
+        stop = Stop(program)
+        shown = [stop.ask(seen=["s", "far", "i"], parts={program.key("far"): [0, 12, 3000]}),
+                 *stop.rest()]
+        value = shown_part(range(700), 0, 40)
+        self.assertEqual(shown[0]["s"], value)
+        self.assertEqual(shown[-1], {
+            "s": "{}@0 of 700 limitExceeded", "far": "{}@3000 of 4000 limitExceeded", "i": "7"})
+        # The start of the large one is there all the same.
+        shown = [stop.ask(seen=["far"]), *stop.rest()]
+        self.assertEqual(shown[-1]["far"], shown_part(range(4000), 0, 40))
+
+    def test_what_is_on_the_screen_is_verified_first(self):
+        program = self.program(cost=1e-5)
+        program.add("v", vector(set_of(INT)), [range(700)] * 30)
+        program.add("w", set_of(INT), range(700))
+        program.add("u", set_of(INT), range(700))
+        stop = Stop(program)
+        program.core.WALK_SECONDS = 1.0  # So that all of them are shown at once.
+        stop.ask(seen={"v": (10, 5), "u": (0, 1)}, rows=30)
+        first = struct.unpack("<Q", program.memory.read(place_of(program, "v"), 8))[0]
+        seen = {first + 48 * at for at in range(10, 15)} | {place_of(program, "u")}
+        found = []
+        while stop.known.is_waiting():
+            stop.piece()
+            found += [at for (at, *_), walk in stop.known.walks.items()
+                      if walk.end == "done" and at not in found]
+        self.assertEqual(set(found[:6]), seen)
+        self.assertEqual(len(found), 32)
+
+    def test_near_ones_come_before_far_ones(self):
+        program = self.program(cost=1e-5)
+        program.add("far", set_of(INT), range(4000))
+        program.add("v", vector(set_of(INT)), [range(900)] * 8)
+        program.add("other", set_of(INT), range(1500))
+        stop = Stop(program)
+        parts = {program.key("far"): [0, 12, 3900], program.key("other"): [0, 12, 1400],
+                 program.key("v"): [0, 12, 800]}
+        shown = [stop.ask(seen=["far", "v", "other"], parts=parts), *stop.rest()]
+
+        def when(name):
+            return next(at for at, it in enumerate(shown) if "coming" not in it[name])
+
+        # And of the far ones, the one that needs less.
+        self.assertLess(when("v"), when("other"))
+        self.assertLess(when("other"), when("far"))
+
+    def test_rows_come_one_after_another_and_stay_where_they_are(self):
+        program = self.program(cost=1e-5, PART_SECONDS=0.01)
+        sizes = [3000, 2900, 30, 4000, 3000]
+        program.add("v", vector(set_of(INT)), [range(size) for size in sizes])
+        program.add("i", INT, 7)
+        stop = Stop(program)
+        shown = [stop.ask(seen="vi", parts={program.key("v"): [0, 12, 2950]}), *stop.rest()]
+        self.assertGreater(len(shown), 3)
+        there = []
+        for state in shown:
+            self.assertTrue(state["v"].startswith("[5@0,2950 "), state["v"])
+            self.assertEqual(state["i"], "7")
+            there.append(sum("coming" not in row for row in state["v"].split(" / ")))
+        self.assertEqual(there, sorted(there))
+        self.assertGreater(len(set(there)), 2)
+        self.assertEqual(shown[-1]["v"], "[5@0,2950 0|3000:%s / 1|2900: / 2|30: / 3|4000:%s / 4|3000:%s]" % (
+            " ".join(map(str, range(2950, 2990))), " ".join(map(str, range(2950, 2990))),
+            " ".join(map(str, range(2950, 2990)))))
+
+    def test_rows_whose_length_is_not_known_yet_stay_where_they_are(self):
+        """The first ones are shorter than the place that is asked for. No number is larger than any
+        array, also if that is the end of one of which atc does not know the length."""
+        program = self.program(cost=1e-4, SMALL=50, WHOLE=10)
+        program.add("m", map_of(INT, vector(INT)), [
+            (at, range(3 if at < 45 else 400)) for at in range(4000)])
+        for column, expected in (
+                (None, "[4000@40,0 "), (300, "[4000@40,300 "), (0, "[4000@40,0 "),
+                ((1 << 64) - 1, "[4000@40,0 "), ((1 << 64) - 41, "[4000@40,0 ")):
+            stop = Stop(program)
+            shown = stop.ask(seen="m", parts={program.key("m"): [40, 12, column]})
+            self.assertIn("coming", shown["m"], column)
+            self.assertTrue(shown["m"].startswith(expected), (column, shown["m"]))
+            last = max(0, min(column or 0, 400 - 40))
+            self.assertTrue(stop.rest()[-1]["m"].startswith("[4000@40,%d " % last), column)
+
+    def test_one_variable_has_a_limit_for_its_nodes(self):
+        """A start behind it is there, and so is one that is not too far."""
+        program = self.program(MAX_NODES=9000)
+        program.add("v", vector(set_of(INT)), [range(4000)] * 4)
+        program.add("s", set_of(INT), range(4000))
+        program.add("large", set_of(INT), range(9100))
+        stop = Stop(program)
+        parts = {program.key("v"): [0, 12, 3960], program.key("s"): [0, 12, 3960],
+                 program.key("large"): [0, 12, 9050]}
+        shown = [stop.ask(seen=["v", "s", "large"], parts=parts), *stop.rest()][-1]
+        self.assertEqual([it.split(" ")[0] for it in shown["v"][:-1].split(" ", 1)[1].split(" / ")],
+                         ["0|4000:3960", "1|4000:3960", "2|?limitExceeded", "3|?limitExceeded"])
+        self.assertEqual(shown["s"], shown_part(range(4000), 3960, 40))
+        self.assertEqual(shown["large"], "{}@9050 of 9100 limitExceeded")
+        self.assertEqual([stop.ask(seen=["large"]), *stop.rest()][-1]["large"],
+                         shown_part(range(9100), 0, 40))
+
+    def test_what_is_kept_has_a_limit(self):
+        """Whoever looks at many of them, and comes back, sees all of them, and every walk ends."""
+        for limits in ({"MAX_KEPT": 100000}, {"MAX_WALKS": 30}, {"MAX_KEPT": 0}):
+            program = self.program(SMALL=50, WHOLE=10, **limits)
+            program.add("v", vector(set_of(INT)), [range(at, at + 51 + at % 3) for at in range(300)])
+            stop = Stop(program)
+            for first in [*range(0, 300, 40), 260, 130, 0, 0, 290, 20]:
+                for column in (0, 30):
+                    shown = [stop.ask(seen={"v": (first, 20)}, rows=20, columns=20, parts={
+                        program.key("v"): [first, 20, column]}), *stop.rest()][-1]["v"]
+                    here = min(first, 280)
+                    self.assertEqual(shown, "[300@%d,%d %s]" % (here, column, " / ".join(
+                        "%d|%d:%s" % (at, 51 + at % 3, " ".join(
+                            map(str, range(at + column, at + column + 20))))
+                        for at in range(here, here + 20))))
+                    known = stop.known
+                    unused = [it for it in known.walks.values() if it not in known.used]
+                    self.assertEqual(known.kept, sum(it.weight() for it in unused))
+                    self.assertEqual(len(unused), len(known.walks) - len(known.used))
+                    self.assertLessEqual(known.kept, program.core.MAX_KEPT)
+                    self.assertLessEqual(len(unused), program.core.MAX_WALKS)
+                    self.assertGreaterEqual(len(known.used), 20)  # Whatever the limit is.
+
+    def test_no_answer_is_too_long(self):
+        program = self.program(cost=1e-5, MAX_LINE=12000)
+        for name in "abcdef":
+            program.add(name, vector(set_of(STRING)), [
+                ["%s%d %s" % (name, at, "x" * 30) for at in range(300)]] * 6)
+        program.add("i", INT, 7)
+        stop = Stop(program)
+        lengths = []
+        told = program.told
+        program.told = lambda line: (lengths.append(len(line)), told(line))[1]
+        shown = [stop.ask(seen="abcdefi", columns=20), *stop.rest()]
+        self.assertGreater(len(shown), 2)
+        self.assertLessEqual(max(lengths), 12000)
+        self.assertGreater(max(lengths), 8000)
+        self.assertEqual({it["i"] for it in shown}, {"7"})
+        self.assertIn("limitExceeded", shown[-1].values())
+
+    def test_keys_are_counted_as_far_as_they_are_near(self):
+        """What was not counted is no key without a row, and the last ones are found all the same."""
+        program = self.program(SMALL=50, WHOLE=10)
+        rows = [(at, [[at]] * (at % 3)) for at in range(80)]
+        program.add("m", map_of(INT, vector(vector(INT))), rows)
+        few = [(1, [(at, [[at]] * (at % 2)) for at in range(70)]), (2, [])]
+        program.add("n", map_of(INT, map_of(INT, vector(vector(INT)))), few)
+        stop = Stop(program)
+        shown = [stop.ask(seen="mn", parts={program.key("m"): [1000, 2, 0]}), *stop.rest()][-1]
+        self.assertTrue(shown["m"].startswith("[66+@64,0 48.|0: / 49.0|1:49]"), shown["m"])
+        self.assertTrue(shown["n"].startswith("[51+@0,0 1.0.|0: / 1.1.0|1:1 / 1.2.|0:"), shown["n"])
+
+
+def rows_of(core, kind, value):
+    """All rows of an array, each as what stands before it and its elements. None for one value."""
+    name = kind.name.split("<")[0]
+    if kind.sort == "array" or name in ("std::array", "std::vector", "std::deque", "std::set"):
+        inner = kind.inner if kind.sort == "array" else kind.arguments[0]
+        if inner.sort in ("int", "class") and not is_array(inner):
+            return [((), ["%s" % written(core, inner, it) for it in value])]
+        found = []
+        for at, one in enumerate(value):
+            found += [((str(at), *path), cells) for path, cells in rows_of(core, inner, one)]
+        return found
+    key, inner = kind.arguments
+    if not is_array(inner):
+        return [((), ["%s: %s" % (written(core, key, a), written(core, inner, b)) for a, b in value])]
+    found = []
+    for at, one in value:
+        rows = rows_of(core, inner, one) or [(("",) * depth_of(inner), [])]
+        found += [((written(core, key, at), *path), cells) for path, cells in rows]
+    return found
+
+
+def is_array(kind):
+    return kind.sort == "array" or kind.name.startswith(
+        ("std::array", "std::vector", "std::deque", "std::set", "std::map"))
+
+
+def depth_of(kind):
+    """How many things stand before each of its rows."""
+    inner = kind.inner if kind.sort == "array" else kind.arguments[-1] \
+        if kind.name.startswith("std::map") else kind.arguments[0]
+    return 1 + depth_of(inner) if is_array(inner) else 0
+
+
+class Tables(unittest.TestCase):
+    """Any containers in each other, compared with what this file makes of the values by itself."""
+    maxDiff = None
+
+    def kind(self, draw, depth):
+        if depth == 0:
+            return draw.one_of(INT, LONG, pair(INT, INT))
+        inner = self.kind(draw, depth - 1)
+        return draw.one_of(
+            vector, deque, set_of, lambda it: array(it, 2), lambda it: std_array(it, 2),
+            lambda it: map_of(INT, it), lambda it: map_of(LONG, it))(inner)
+
+    def value(self, draw, kind):
+        if not is_array(kind):
+            return tuple(draw.below(100) for _ in range(2)) if kind.sort == "class" \
+                else draw.below(1000)
+        if kind.sort == "array" or kind.name.startswith("std::array"):
+            inner = kind.inner if kind.sort == "array" else kind.arguments[0]
+            return [self.value(draw, inner) for _ in range(2)]
+        count = draw.one_of(0, 0, 1, 2, 5)
+        if kind.name.startswith("std::map"):
+            return [(draw.below(1000), self.value(draw, kind.arguments[1])) for _ in range(count)]
+        return [self.value(draw, kind.arguments[0]) for _ in range(count)]
+
+    def test_rows_of_any_containers(self):
+        draw = Draw(7)
+        tables = bare = 0
+        for _ in range(900):
+            program = Program()
+            kind = self.kind(draw, draw.one_of(1, 2, 3, 4))
+            value = self.value(draw, kind)
+            program.add("v", kind, value)
+            expected = rows_of(program.core, kind, value)
+            stop = Stop(program)
+            first, column = draw.one_of((0, None), (0, None), (draw.below(40), draw.below(4)))
+            part = {} if column is None and first == 0 else {program.key("v"): [first, 12, column]}
+            shown = [stop.ask(seen="v", parts=part), *stop.rest()][-1]["v"]
+            if depth_of(kind) == 0:
+                cells = expected[0][1]
+                self.assertTrue(shown.startswith("{%s}" % ", ".join(cells)), (kind.name, shown))
+                continue
+            tables += 1
+            bare += any("" in path for path, _ in expected)
+            first = min(first, max(0, len(expected) - 12))
+            here = expected[first:first + 12]
+            longest = max([len(cells) for _, cells in expected], default=0)
+            column = min(column or 0, max(0, longest - 40))
+            wanted = "[%d@%d,%d %s]" % (len(expected), first, column, " / ".join(
+                "%s|%d:%s" % (".".join(path), len(cells), " ".join(cells[column:]))
+                for path, cells in here))
+            self.assertEqual(shown.replace(" keys", ""), wanted, (kind.name, value))
+            self.assertEqual(shown.endswith(" keys"), kind.name.startswith("std::map"))
+        self.assertGreater(tables, 500)
+        self.assertGreater(bare, 30)
 
 
 class Source(unittest.TestCase):

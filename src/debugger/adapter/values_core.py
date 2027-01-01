@@ -26,7 +26,8 @@ A type (`kind` everywhere here), without its qualifiers and other names:
                           `char` and a `char8_t` are characters, all others of one byte are
                           integers, and `char16_t`, `char32_t`, and a union are other ones
     name                  as the headers of the library write it, or "" without one
-    size, is_signed       `is_signed` only of integers
+    size, align           in bytes. `align` only of what lies in the nodes of a container
+    is_signed             only of integers
     key                   the name under which its form is remembered, or None if others are likely
                           to have it too
     ==                    only true if the members have the same names, places, and types, all the
@@ -92,6 +93,27 @@ MAX_LINE = 1024 * 1024
 MAX_NAME = 200
 # How many rows are looked at between two looks at the clock.
 CLOCK_EVERY = 1024
+# How long a reading itself goes from node to node (`Walk`). What is not found by then comes in
+# pieces (`Known.go_on`).
+WALK_SECONDS = 0.003
+# So many nodes are near: whatever needs no more of them comes before what is far. Their elements are
+# kept beside them, if none has more bytes than this.
+SMALL = 1000
+MAX_BESIDE = 128
+# A container with so many elements is looked at as a whole before anything of it is shown. One with
+# more of them, up to `SMALL`, is looked at as a whole right after that.
+WHOLE = 200
+# The most nodes of one variable, and how long GDB goes to far ones at one stop, in all.
+MAX_NODES = 1000000
+MAX_SECONDS = 5.0
+# The same for near ones, for each view. They have to be there also when that time is over.
+NEAR_SECONDS = 0.5
+# How many bytes of walks are kept that the last answer did not need, and how many of them: to let
+# one go takes time, and F10 waits for all of them. What it needs always stays, so every one ends.
+MAX_KEPT = 32 << 20
+MAX_WALKS = 4000
+# So long after a message nobody tells of single rows.
+PART_SECONDS = 0.05
 
 
 class Broken(Exception):
@@ -105,6 +127,15 @@ class TooMuch(Exception):
 
 class Unreadable(Exception):
     """The program has no such memory."""
+
+
+class Absent(TooMuch):
+    """Nobody went so far in a container of nodes. `why` is `coming` if somebody will, or does when
+    it is on the screen, and `limitExceeded` if not."""
+
+    def __init__(self, why):
+        super().__init__(why)
+        self.why = why
 
 
 # ---------------------------------------------------------------------------------------------
@@ -123,6 +154,10 @@ class Unreadable(Exception):
 #   array              the same: an array of C, or a `std::array`
 #   bits               None (`vector<bool>`)
 #   bitset             None
+#   tree               the form of its elements: a set, or a map, which has an `entry` in each node.
+#                      If the values of a map are arrays, `detail` is the form of a value, and every
+#                      element is a row with its key before it
+#   entry              like a `pair`, and written as `key: value`
 #   other              None: not supported
 #
 # The rest is only for arrays. A stack, a queue, and a priority_queue have the form of the
@@ -137,9 +172,16 @@ class Unreadable(Exception):
 #                      lengths of the `array`s that lie in each of its elements
 #   row                the form of such a row
 #   marks              what atc is told besides the value (`Marks` in `values.rs`)
+#   nodes              how the nodes of a `tree` lie
+#   key                the place and the form of the key in an element that is a row
 Form = collections.namedtuple(
-    "Form", "form size show detail count is_backward is_heap look levels row marks",
-    defaults=(0, False, False, None, (), None, ""))
+    "Form", "form size show detail count is_backward is_heap look levels row marks nodes key",
+    defaults=(0, False, False, None, (), None, "", None, None))
+
+# `start` is where the part of the container begins that leads to the nodes, and `count_at` where it
+# says how many they are. An element with `size` bytes lies at `value_at` in its node, and what the
+# `detail` of the form stands for lies at `at` in that.
+Nodes = collections.namedtuple("Nodes", "start count_at value_at size at")
 
 INTEGERS = {
     (1, True): "b", (1, False): "B", (2, True): "h", (2, False): "H",
@@ -147,9 +189,12 @@ INTEGERS = {
 }
 FLOATS = {4: "f", 8: "d"}
 
-ARRAYS = ("vector", "bits", "array", "deque", "bitset")
+WALKED = ("tree",)
+ARRAYS = ("vector", "bits", "array", "deque", "bitset") + WALKED
 # The elements are where the array itself is, and its type tells how many there are.
 INLINE = ("array", "bitset")
+# For these, where they are tells more than their bytes: the nodes of a tree lead back to it.
+PLACED = INLINE + WALKED
 
 forms = {}
 
@@ -161,7 +206,7 @@ def form_of(kind):
     stop."""
     if kind.sort == "array":
         return make_array_form(kind)
-    key = kind.key
+    key = None if hides_types(kind.name) else kind.key
     known = forms.get(key)
     if known is not None and known[0] == kind:
         return known[1]
@@ -249,7 +294,7 @@ def shaped(form):
         return form.detail is not None and form.detail.form in ARRAYS
 
     levels, row = [], form
-    if form.detail is not None and form.detail.form == "text":
+    if form.detail is not None and form.detail.form == "text" and form.form not in WALKED:
         levels, row = [(form, ())], form.detail
     while row.form in ARRAYS and has_arrays(row):
         outer, row, lengths = row, row.detail, []
@@ -259,7 +304,7 @@ def shaped(form):
         levels.append((outer, tuple(lengths)))
     if levels:
         has_characters = row.form in ("text", "bitset") or row.detail is not None \
-            and row.detail.form == "char"
+            and row.detail.form == "char" and row.form not in WALKED
         look = "board" if has_characters else "table"
     elif row.form == "bitset" or row.form == "array" and row.detail.form == "char":
         look = "line"
@@ -270,6 +315,7 @@ def shaped(form):
         "bits": row.form == "bitset",
         "stackedRows": any(outer.is_backward for outer, _ in levels),
         "stackedColumns": row.is_backward,
+        "keys": form.key is not None,
     }
     marks = {name: True for name, is_there in marks.items() if is_there}
     return form._replace(look=look, levels=tuple(levels), row=row,
@@ -344,6 +390,10 @@ class Run:
     def all(self):
         """The bytes of all elements, in any order."""
         return self.raw(0, self.length)
+
+
+# In the place of the rows of a key that has none (`mark_keys`).
+NOTHING = Run(None, 0, 0, 1)
 
 
 class Pieces:
@@ -443,6 +493,56 @@ class Flat:
     raw, places = Pieces.raw, Pieces.places
 
 
+class Steps:
+    """The elements of a container of nodes. Whoever needs some of them goes there first
+    (`Reader.reach`), which can fail for now."""
+    __slots__ = ("take", "reader", "walk", "form", "length", "size")
+    pieces = 0
+
+    def __init__(self, reader, walk, form):
+        self.take, self.reader, self.walk, self.form = reader.bytes_at, reader, walk, form
+        self.length, self.size = walk.total, form.detail.size
+
+    def is_beside(self):
+        """Whether all of them are known without another look at the memory."""
+        return len(self.walk.beside) == self.length * self.form.nodes.size
+
+    def bytes_in(self, first, count, at, size):
+        """The bytes of what lies at `at` in each of these elements."""
+        if not count:
+            return b""
+        walk, nodes = self.walk, self.form.nodes
+        self.reader.reach(walk, first + count)
+        start, end = first * nodes.size, (first + count) * nodes.size
+        if end <= len(walk.beside):
+            return b"".join([walk.beside[here:here + size]
+                             for here in range(start + at, end + at, nodes.size)])
+        at += nodes.value_at
+        return b"".join([self.take(node + at, size) for node in walk.nodes[first:first + count]])
+
+    def raw(self, first, count):
+        return self.bytes_in(first, count, self.form.nodes.at, self.size)
+
+    def places(self, first, count):
+        if not count:
+            return []
+        self.reader.reach(self.walk, first + count)
+        at = self.form.nodes.value_at + self.form.nodes.at
+        return [node + at for node in self.walk.nodes[first:first + count]]
+
+    def all(self):
+        return self.raw(0, self.length)
+
+    def name(self, index):
+        """What stands before the row that this element is."""
+        if self.form.key is None:
+            return index
+        place, form = self.form.key
+        raw = self.bytes_in(index, 1, place, form.size)
+        place += self.walk.nodes[index] + self.form.nodes.value_at
+        return self.reader.text(raw, form, MAX_CELL_TEXT, place)
+
+
 class Bits:
     """Single bits, eight in a byte."""
     __slots__ = ("take", "start", "length", "is_backward")
@@ -476,6 +576,13 @@ def flat(elements, lengths, form):
     return Flat(elements.take, elements, each, form.size)
 
 
+def is_near(elements):
+    """Whether all of them can be looked at without going from node to node."""
+    if isinstance(elements, Flat):
+        elements = elements.outer
+    return not isinstance(elements, Steps) or elements.is_beside()
+
+
 def split(index, lengths):
     """The index in every dimension of what is at `index` there."""
     if not lengths:
@@ -488,10 +595,127 @@ def split(index, lengths):
 
 
 # ---------------------------------------------------------------------------------------------
+# The way through the nodes of a container.
+
+
+class Walk:
+    """The nodes of one container, in the order in which the program has them: **only where they
+    are**, and the bytes of the first elements (`beside`). Somebody goes on with it until there are
+    as many as are needed, which can take many pieces.
+
+    It counts for one state of the memory, and whoever holds it drops it with that (`Known`). `total`
+    is how many nodes the container says to have. `end` is None while there are more, `done` if all
+    were found and fit together, and `unreadable` if something does not."""
+    __slots__ = ("nodes", "beside", "total", "end", "form", "is_unsure", "turn")
+
+    def __init__(self, read, address, form):
+        self.nodes, self.beside, self.total = array.array("Q"), bytearray(), 0
+        self.end, self.form, self.turn = None, form, 0
+        # Something of it was shown, and there was no time for the rest (`Known.doubt`).
+        self.is_unsure = False
+        try:
+            self.begin(read, address + form.nodes.start)
+        except (Broken, Unreadable):
+            self.fail()
+        if not self.total and self.end is None:
+            self.end = "done"
+
+    def weight(self):
+        """About how many bytes it takes."""
+        return 800 + 8 * len(self.nodes) + len(self.beside)
+
+    def fail(self):
+        """Nothing of it counts any more, and nobody looks at it again."""
+        self.end = "unreadable"
+        self.nodes, self.beside = array.array("Q"), bytearray()
+
+    def needed(self, until):
+        """How many nodes have to be known before the first `until` elements are shown."""
+        return self.total if self.total <= WHOLE or self.is_unsure else until
+
+    def go(self, read, until, deadline):
+        """Goes on until there are `until` nodes, or as far as the time allows."""
+        until = min(until, self.total)
+        try:
+            while self.end is None and len(self.nodes) < until:
+                self.step(read, min(until - len(self.nodes), 32))
+                if len(self.nodes) == self.total:
+                    self.close()
+                    self.end = "done"
+                elif time.perf_counter() > deadline:
+                    break
+        except Exception:  # noqa: BLE001 - whoever waits for it gets an end
+            self.fail()
+
+    def bytes_of(self, least):
+        """How many bytes of a node are read: also the element if that is kept."""
+        nodes = self.form.nodes
+        is_kept = len(self.nodes) < SMALL and nodes.size <= MAX_BESIDE
+        return max(least, nodes.value_at + nodes.size) if is_kept else least
+
+    def add(self, node, raw):
+        nodes = self.form.nodes
+        if len(self.nodes) < SMALL and nodes.size <= MAX_BESIDE:
+            self.beside += raw[nodes.value_at:nodes.value_at + nodes.size]
+        self.nodes.append(node)
+
+
+class Tree(Walk):
+    """A red-black tree, from the left to the right. Each node leads back to the one above it, and the
+    container tells the first and the last one: what was never constructed hardly fits to that."""
+    __slots__ = ("stack", "deepest", "header", "root", "first", "last")
+
+    def begin(self, read, header):
+        self.stack, self.header = [], header
+        self.root, self.first, self.last, total = struct.unpack("<4Q", read(header + 8, 32))
+        if total > MAX_BYTES or (total == 0) != (self.root == 0) \
+                or not total and (self.first != header or self.last != header):
+            raise Broken
+        self.total = total
+        self.deepest = 2 * (total + 1).bit_length() + 1  # No such tree is deeper.
+
+    def down(self, read, node, above):
+        """To the first node below this one. Those on the way come after it."""
+        stack, size = self.stack, self.bytes_of(32)
+        while node:
+            raw = read(node, size)
+            color, back, left, right = struct.unpack_from("<4Q", raw)
+            if back != above or color & 0xffffffff > 1 or left and left == right \
+                    or node % 8 or len(stack) > self.deepest:
+                raise Broken
+            stack.append((node, right, raw))
+            above, node = node, left
+
+    def step(self, read, count):
+        if not self.nodes:
+            self.down(read, self.root, self.header)
+            if self.stack[-1][0] != self.first:
+                raise Broken
+        for _ in range(count):
+            if not self.stack:
+                raise Broken
+            node, right, raw = self.stack.pop()
+            self.add(node, raw)
+            self.down(read, right, node)
+
+    def close(self):
+        if self.stack or self.nodes[-1] != self.last:
+            raise Broken
+
+
+# ---------------------------------------------------------------------------------------------
 # The containers of libstdc++ (GCC, 64 bits): how they are told, and how they lie in the memory.
 # Everything that only this library has is here.
 
 ADAPTERS = ("std::queue<", "std::stack<", "std::priority_queue<")
+TREES = ("std::set<", "std::multiset<", "std::map<", "std::multimap<")
+
+
+def hides_types(name):
+    """Whether a type with this name can be another one although all its members are the same, and the
+    members of those: what lies in the nodes of a tree is none of them."""
+    return any(tree in name for tree in TREES)
+
 
 # **Whatever the reading takes for granted of a type is checked here** (`fits`): the bytes of any
 # other one would give values that look right. So whoever reads one more thing adds it. What no type
@@ -554,6 +778,18 @@ def words_of(size, count):
     return {"_M_w": (0, is_right)} if count else {}
 
 
+def is_size(kind):
+    return kind.sort == "int" and kind.size == 8 and not kind.is_signed
+
+
+# `Tree`.
+LINK = pointer(lambda kind: kind.sort == "class" and kind.name == "std::_Rb_tree_node_base")
+COLOR = (0, lambda kind: kind.sort == "other" and kind.size == 4)
+TREE = {"_M_header": (0, {"_M_color": COLOR, "_M_parent": (8, LINK), "_M_left": (16, LINK),
+                          "_M_right": (24, LINK)}),
+        "_M_node_count": (32, is_size)}
+
+
 def make_library_form(kind):
     name, size = kind.name, kind.size
     if name.startswith("std::vector<"):
@@ -597,14 +833,49 @@ def make_library_form(kind):
             return None
         return held._replace(size=size, is_backward=name.startswith("std::stack<"),
                              is_heap=name.startswith("std::priority_queue<"))
+    if name.startswith(TREES):
+        return make_tree_form(kind)
     return None
 
 
-def record(size, members):
-    if any(form.form == "other" for _, form in members):
+def record(size, members, form="pair"):
+    if any(inner.form == "other" for _, inner in members):
         return None
-    look = "late" if any(is_cut_before(form) for _, form in members) else None
-    return Form("pair", size, "pair", members, look=look)
+    look = "late" if any(is_cut_before(inner) for _, inner in members) else None
+    return Form(form, size, "pair", members, look=look)
+
+
+def make_tree_form(kind):
+    """What compares the elements lies before the rest, and can have any size."""
+    place, tree = needed(kind, "_M_t")
+    at, impl = needed(tree, "_M_impl")
+    start, _ = needed(impl, "_M_header")
+    if not fits(impl, {name: (start + part, inner) for name, (part, inner) in TREE.items()}):
+        return None
+    start += place + at
+    return walked_form(kind, "tree", tree.argument(1), 32, start, start + 32)
+
+
+def needed(kind, name):
+    found = member_of(kind, name)
+    if found is None:
+        raise KeyError(name)
+    return found
+
+
+def walked_form(kind, form, inner, behind, start, count_at):
+    """`Walk`. Each element of the type `inner` lies `behind` so many bytes in its node."""
+    element, key, at = form_of(inner), None, 0
+    if element.form == "other":
+        return None
+    if kind.name.split("<", 1)[0].endswith("map"):
+        key, (place, value) = element.detail
+        if value.form in ARRAYS:
+            element, at = value, place
+        else:
+            element, key = record(inner.size, element.detail, "entry"), None
+    nodes = Nodes(start, count_at, -(-behind // inner.align) * inner.align, inner.size, at)
+    return Form(form, kind.size, element.show, element, nodes=nodes, key=key)
 
 
 def heads_of(kind, at=0):
@@ -665,6 +936,9 @@ def lengths_in(elements, form):
     if form.form in INLINE:
         return {form.count}
     words, width = array.array("Q", elements.all()), form.size // 8
+    if form.form in WALKED:
+        found = set(words[form.nodes.count_at // 8::width])
+        return found if max(found) <= MAX_BYTES else None
     if form.form == "text":
         found = set(words[1::width])
         return found if max(found) <= MAX_BYTES else None
@@ -689,6 +963,31 @@ def lengths_in(elements, form):
     if any(not 0 <= length <= MAX_BYTES or length % size for length in found):
         return None
     return {length // size for length in found}
+
+
+class Walks:
+    """Containers of nodes that are elements of one array, in the form of `Vectors`."""
+    __slots__ = ("reader", "elements", "form", "count", "counts")
+    weight = 0
+
+    def __init__(self, reader, elements, count, form):
+        self.reader, self.elements, self.form, self.count = reader, elements, form, count
+        words = array.array("Q", elements.raw(0, count))
+        self.counts = words[form.nodes.count_at // 8::form.size // 8]
+        if count and max(self.counts) > MAX_BYTES:
+            raise Broken
+
+    def length(self):
+        return sum(self.counts)
+
+    def lengths(self, first, end):
+        return list(self.counts[first:end])
+
+    def near(self, total, wanted):
+        return 0, 0
+
+    def open(self, at):
+        return self.reader.open(self.elements.places(at, 1)[0], self.form)
 
 
 class Vectors:
@@ -840,17 +1139,22 @@ def part(length, first, most, is_bitset=False):
 
 
 class Reader:
-    """One reading. `read` is that of the layer, `view` what atc asked for, and `room` how many
-    bytes of the message are left for the values."""
+    """One reading. `read` is that of the layer, `room` how many bytes of the message are left for the
+    values, and `known` what is known of the nodes. Nobody goes from one to another after
+    `walk_until`, nor to one that is further than `most` (`put_off` is the nearest of those)."""
 
-    def __init__(self, read, view, deadline, room):
-        self.read = read
-        self.view = view
-        self.deadline = deadline
+    def __init__(self, read, known, deadline, walk_until, room):
+        self.read, self.known, self.view = read, known, known.view
+        self.deadline, self.walk_until = deadline, walk_until
         self.room = room
         self.cells = MAX_CELLS
         self.counted = MAX_COUNTED
         self.reads = MAX_READS
+        self.most, self.put_off = MAX_NODES, None
+        # The variable that is read, which of the rows that are read of it are on the screen, and
+        # whether that is read now which is there.
+        self.key, self.seen_rows, self.is_seen = None, range(0), False
+        self.far = {}  # How many nodes it needs of each container where it goes far.
 
     def bytes_at(self, address, size):
         if not size:
@@ -867,6 +1171,52 @@ class Reader:
         self.cells -= cells
         self.counted -= counted
 
+    def reach(self, walk, until):
+        """Goes as far as the first `until` elements need, or says why they are not there."""
+        known, needed = self.known, walk.needed(until)
+        known.uses.setdefault(self.key, set()).add(walk)
+        has_room = needed <= SMALL or self.goes_far(walk, needed)
+        if walk.end is None and len(walk.nodes) < needed:
+            rank = self.rank(needed)
+            if rank is None:
+                raise Absent("coming")
+            if not has_room or known.is_over(needed):
+                raise Absent("limitExceeded")
+            if needed > self.most:
+                self.put_off = min(needed, self.put_off or needed)
+            elif time.perf_counter() < self.walk_until:
+                walk.go(self.read, needed, self.walk_until)
+                if walk.end == "unreadable":
+                    known.spoil(walk, self.key)
+            if walk.end is None and len(walk.nodes) < needed:
+                known.waiting.setdefault(self.key, []).append((walk, needed, rank))
+                raise Absent("coming")
+        if walk.end == "unreadable":
+            raise Broken
+        if walk.end is None and walk.total <= SMALL:
+            # Nobody knows yet whether the rest fits to that, and it is not shown for long then.
+            if known.is_over(walk.total):
+                walk.is_unsure = True
+                raise Absent("limitExceeded")
+            known.checks[walk] = known.checks.get(walk, False) or self.is_seen
+
+    def rank(self, needed):
+        """When somebody goes there, the least one first (`Known.work`). None if nobody does before it
+        is on the screen: atc asks again then."""
+        if self.is_seen:
+            return 0 if needed <= SMALL else 4
+        if self.key in self.view.seen:  # Another row.
+            return 2 if needed <= SMALL else 5
+        return 6 if needed <= SMALL else None
+
+    def goes_far(self, walk, needed):
+        """Whether there are nodes left for that. What does not fit takes none."""
+        others = sum([nodes for it, nodes in self.far.items() if it is not walk])
+        if others + needed > MAX_NODES:
+            return False
+        self.far[walk] = max(needed, self.far.get(walk, 0))
+        return True
+
     def told(self, address, form, key):
         """The value at `address` for the message. Every value is measured on its own, so that one
         with long texts leaves the others their place. **No variable gets all that is left**: one
@@ -874,6 +1224,7 @@ class Reader:
         cells, counted, reads = self.cells, self.counted, self.reads
         given = cells * 8 // 9, counted * 8 // 9, reads // 2
         self.cells, self.counted, self.reads = given
+        self.key, self.is_seen, self.far = key, key in self.view.seen, {}
         has_fitted = False
         try:
             text = self.variable(address, form, key)
@@ -893,9 +1244,10 @@ class Reader:
         if form.form not in ARRAYS:
             raw = self.piece(address, form.size)
             self.spend()
-            return dumps({"one": {"kind": form.show, "text": self.text(raw, form, self.view.text)}})
+            return dumps({"one": {
+                "kind": form.show, "text": self.text(raw, form, self.view.text, address)}})
         # Of what lies in itself, only the part that is visible is read.
-        held = address if form.form in INLINE else self.bytes_at(address, form.size)
+        held = address if form.form in PLACED else self.bytes_at(address, form.size)
         if key in self.view.folded:
             return dumps({"folded": self.lengths(held, form)})
         asked = self.view.parts.get(key, self.view.part)
@@ -913,13 +1265,18 @@ class Reader:
             raise TooMuch
         return self.bytes_at(address, size)
 
-    # What an array has in it. `held` is what is known of the array: where it is if it has its
-    # elements in itself (`INLINE`), and otherwise its own bytes. In a pair, all of it was read, and
-    # `held` has the bytes of both.
+    # What an array has in it. `held` is what is known of the array: where it is (`PLACED`), and
+    # otherwise its own bytes. In a pair, all of it was read, and `held` has the bytes of what lies in
+    # itself as well.
 
     def open(self, held, form):
         """The elements of an array, or the characters of a string."""
         name = form.form
+        if name in WALKED:
+            walk = self.known.walk_at(self.bytes_at, held, form)
+            if walk.end == "unreadable":
+                raise Broken
+            return Steps(self, walk, form)
         if name in INLINE:
             take, start = self.bytes_at, held
             if isinstance(held, bytes):
@@ -938,7 +1295,7 @@ class Reader:
 
     def heads(self, elements, form, first, count):
         """What `open` needs of `count` arrays that are elements themselves, from `first` on."""
-        if form.form in INLINE:
+        if form.form in PLACED:
             return elements.places(first, count)
         held, size = elements.raw(first, count), form.size
         return [held[at * size:(at + 1) * size] for at in range(count)]
@@ -950,11 +1307,11 @@ class Reader:
         self.spend()
         elements = self.open(held, form)
         length, inner = elements.length, form.detail
-        if inner is None or inner.form not in ARRAYS + ("text",) or length == 0:
+        if not form.levels or length == 0:
             return [length]
         if inner.detail is not None and inner.detail.form in ARRAYS:
             return [length, None]
-        if inner.form not in INLINE and length > MAX_LENGTHS:
+        if inner.form not in INLINE and length > MAX_LENGTHS or form.form in WALKED:
             return [length, None]
         try:
             found = lengths_in(elements, inner)
@@ -968,7 +1325,8 @@ class Reader:
         places = places()
         if form.form in INLINE:
             return form.count if places is None or any(rows.length for rows in places) else 0
-        if places is None or sum([rows.length for rows in places]) > MAX_LENGTHS:
+        if places is None or sum([rows.length for rows in places]) > MAX_LENGTHS \
+                or not all(map(is_near, places)):
             return None
         self.spend()
         longest = 0
@@ -985,11 +1343,12 @@ class Reader:
 
     # One value as a text.
 
-    def text(self, raw, form, most):
-        """One value, in at most `most` characters."""
-        return cut(self.whole_text(raw, form, most), most)
+    def text(self, raw, form, most, at=None):
+        """One value, in at most `most` characters. `at` is where it is, if that tells more than its
+        bytes (`needs_place`)."""
+        return cut(self.whole_text(raw, form, most, None, at), most)
 
-    def whole_text(self, raw, form, room, aim=None):
+    def whole_text(self, raw, form, room, aim, at):
         """One value. **What has no `room` is not looked at**, however deep it lies: the text has more
         characters than that then, and only so many of them count. What is cut at its left
         (`is_cut_before`) gets `aim` characters, or else the whole room."""
@@ -1008,14 +1367,19 @@ class Reader:
             return quoted(raw, "'")
         if name == "modint":
             return str(struct.unpack_from("<I", raw, detail)[0])
-        if name == "pair":
-            return self.record_text(raw, form, room, aim)
+        if name in ("pair", "entry"):
+            return self.record_text(raw, form, room, aim, at)
         if name == "text":
             start, length = text_head(raw)
             # No character has more than 4 bytes, so there is enough to be cut.
-            return quoted(self.bytes_at(start, min(length, 4 * room)), '"')
+            length = min(length, 4 * room)
+            if at is not None and at <= start and start + length <= at + len(raw):
+                return quoted(raw[start - at:start - at + length], '"')  # A short one is in itself.
+            return quoted(self.bytes_at(start, length), '"')
         # A container in a pair.
         self.spend()
+        if name in PLACED and needs_place(form):
+            raw = at
         elements = self.open(raw, form)
         length = elements.length
         before = "heap {" if form.is_heap else "{"
@@ -1040,44 +1404,56 @@ class Reader:
             if first == end or len(text) > room:
                 break
             held = elements.raw(first, end - first)
-            for at in range(first, end):
-                if at:
+            places = self.places_of(elements, detail, first, end - first)
+            for index, place in enumerate(places):
+                if first + index:
                     text += ", "
+                if form.key is not None:
+                    text += elements.name(first + index) + ": "
                 if len(text) > room:
                     break
-                one = held[(at - first) * size:(at - first + 1) * size]
-                text += self.whole_text(one, detail, room - len(text)) if most is None \
-                    else self.text(one, detail, most)
+                one = held[index * size:(index + 1) * size]
+                text += self.whole_text(one, detail, room - len(text), None, place) \
+                    if most is None else self.text(one, detail, most, place)
         return text + "}"
 
-    def record_text(self, raw, form, room, aim):
+    def places_of(self, elements, form, first, count):
+        """Where these elements are, for `text`."""
+        return elements.places(first, count) if needs_place(form) else [None] * count
+
+    def record_text(self, raw, form, room, aim, at):
         """The members of a pair, one behind the other. What is cut at its left gets the room that the
         others leave, so they come first."""
         members = form.detail
+        before, between, after = ("", ": ", "") if form.form == "entry" else ("(", ", ", ")")
+
+        def member(place, inner, room, aim):
+            return self.whole_text(raw[place:place + inner.size], inner, room, aim,
+                                   None if at is None else at + place)
+
         if form.look is None:  # None of them is cut at its left.
-            text = "("
+            text = before
             for index, (place, inner) in enumerate(members):
                 if index:
-                    text += ", "
+                    text += between
                 if len(text) > room:  # Nobody will see it, as below.
                     break
-                text += self.whole_text(raw[place:place + inner.size], inner, room - len(text))
-            return text + ")"
+                text += member(place, inner, room - len(text), None)
+            return text + after
         texts = [""] * len(members)
         late = [is_cut_before(inner) for _, inner in members]
         waiting = sum(late)
-        around = 2 * len(members)  # Everything that is not in a member.
+        around = len(before + after) + 2 * (len(members) - 1)
         for index in sorted(range(len(members)), key=late.__getitem__):
-            place, inner = members[index]
-            left = room - 1 - 2 * index - sum(map(len, texts[:index]))
+            left = room - len(before) - 2 * index - sum(map(len, texts[:index]))
             if left < 0:  # Nobody will see it. The text is too long already, so it is cut.
                 continue
             wanted = None
             if late[index]:
                 wanted = max(2, (aim - around - sum(map(len, texts))) // waiting)
                 waiting -= 1
-            texts[index] = self.whole_text(raw[place:place + inner.size], inner, left, wanted)
-        return "(%s)" % ", ".join(texts)
+            texts[index] = member(*members[index], left, wanted)
+        return before + between.join(texts) + after
 
     def cells_of(self, elements, form, first, count, most=MAX_CELL_TEXT):
         """The texts of `count` elements of an array with this form."""
@@ -1093,7 +1469,9 @@ class Reader:
             return [str(number) for number in numbers]
         if element.form == "bool":  # As in a vector<bool>.
             return [str(byte) for byte in held]
-        return [self.text(held[at * size:(at + 1) * size], element, most) for at in range(count)]
+        places = self.places_of(elements, element, first, count)
+        return [self.text(held[at * size:(at + 1) * size], element, most, place)
+                for at, place in enumerate(places)]
 
     # What atc gets of an array.
 
@@ -1103,8 +1481,12 @@ class Reader:
         length = elements.length
         first, count = part(length, asked.column, self.view.columns)
         self.spend(cells=count)
-        cells = self.cells_of(elements, form, first, count)
-        return {"row": {"kind": form.show, "length": length, "first": first, "cells": cells}}
+        told = {"kind": form.show, "length": length, "first": first, "cells": []}
+        try:
+            told["cells"] = self.cells_of(elements, form, first, count)
+        except Absent as error:
+            told["missing"] = error.why
+        return {"row": told}
 
     def line(self, held, form, asked):
         """One whose elements are characters without anything between them."""
@@ -1120,18 +1502,32 @@ class Reader:
         strings has a string in each row."""
         total, whole, first, heads, places = self.rows(held, form, asked.row, asked.rows)
         row = form.row
+        if self.is_seen:
+            seen = self.view.seen[self.key]
+            self.seen_rows = range(seen.start - first, seen.stop - first)
+        else:
+            self.seen_rows = range(0)
         found, lengths = [], []
         for indices, held in heads:
-            try:
-                elements = self.open(held, row)
-                lengths.append(elements.length)
-            except Broken:
-                elements = None
+            elements = held
+            if held is not NOTHING and not isinstance(held, Absent):
+                try:
+                    elements = self.open(held, row)
+                except Broken:
+                    elements = None
             found.append((indices, elements))
+            if is_there(elements):
+                lengths.append(elements.length)
         # Nobody has to look for the longest one again if all of them are here.
         longest = self.longest(places, row) if len(lengths) < total else None
         if longest is None:
             longest = max(lengths, default=0)
+            is_missing = any(isinstance(row, Absent) for _, row in found)
+            if is_missing and asked.column is not None and asked.column < MAX_BYTES:
+                # It can be longer than the others, so the screen stays where it is. Whoever asks from
+                # further on wants the end of an array that is not known yet.
+                longest = max(longest, asked.column + (
+                    self.view.board if form.look == "board" else self.view.columns))
         shape = {"total": total, "whole": whole, "first": first}
         if form.look == "board":
             return {"board": {**shape, **self.board_rows(found, row, asked.column, longest)}}
@@ -1151,7 +1547,7 @@ class Reader:
         read = self.columns_of(form, column, most, longest)
         column = read["column"]
         self.spend(cells=elements_from(found, column, most))
-        return {**read, "rows": self.contents(found, form, column, most, self.cells_of)}
+        return {**read, "rows": self.contents(found, form, column, most, self.cells_of, [])}
 
     def board_rows(self, found, form, column, longest):
         most = self.view.board
@@ -1161,21 +1557,29 @@ class Reader:
         # read, so that the time is there for the others.
         if self.room < elements_from(found, column, most):
             raise TooMuch
-        return {**read, "rows": self.contents(found, form, column, most, characters_of)}
+        return {**read, "rows": self.contents(found, form, column, most, characters_of, "")}
 
-    def contents(self, found, form, column, most, cells):
-        """The rows with the part that is read. One that cannot be read leaves the others."""
-        rows = []
-        for indices, row in found:
-            content = None
-            if row is not None:
+    def contents(self, found, form, column, most, cells, nothing):
+        """The rows with the part that is read, those on the screen first. One that is not there
+        leaves the others. `nothing` is what `cells` gives of a row without elements there."""
+        rows = [None] * len(found)
+        for at in sorted(range(len(found)), key=lambda at: at not in self.seen_rows):
+            indices, row = found[at]
+            rows[at] = told = {"at": indices, "content": None}
+            if isinstance(row, Absent):
+                told["missing"] = row.why
+            elif row is not None:
                 self.spend()
+                self.is_seen = at in self.seen_rows
+                count = max(0, min(most, row.length - column))
                 try:
-                    count = max(0, min(most, row.length - column))
-                    content = {"length": row.length, "cells": cells(row, form, column, count)}
+                    told["content"] = {
+                        "length": row.length,
+                        "cells": cells(row, form, column, count) if count else nothing}
+                except Absent as error:
+                    told["missing"] = error.why
                 except (Broken, Unreadable):
                     pass
-            rows.append({"at": indices, "content": content})
         return rows
 
     def rows(self, held, form, first, most):
@@ -1188,26 +1592,53 @@ class Reader:
         (_, lengths), *deeper = form.levels
         row = form.row
         inner = [kind for kind, _ in deeper] + [row]
-        elements = flat(self.open(held, form), lengths, inner[0])
+        outer = self.open(held, form)
+        elements = flat(outer, lengths, inner[0])
         if not deeper:
             total = elements.length
             first, count = part(total, first, most)
-            heads = self.heads(elements, row, first, count)
-            heads = [(split(at, lengths), held) for at, held in enumerate(heads, first)]
+            try:
+                heads = self.heads(elements, row, first, count)
+            except Absent as error:  # Nobody knows their keys either.
+                nameless = (None,) * (1 + len(lengths))
+                return total, True, first, [(nameless, error)] * count, lambda: None
+            heads = [(named([(outer, split(at, lengths))]), held)
+                     for at, held in enumerate(heads, first)]
             return total, True, first, heads, lambda: [elements]
-        level = [((), elements)]  # The arrays of one dimension.
+        groups, whole, has_key = [Group([], outer, elements)], True, False
         for at, (kind, within) in enumerate(deeper[:-1]):
-            level = [(indices + split(index, lengths), flat(child, within, inner[at + 1]))
-                     for indices, elements in level
-                     for index, child in enumerate(self.children(elements, kind))]
-            lengths = within
-        return self.chosen_rows(level, lengths, *deeper[-1], row, first, most)
+            has_key = has_key or form.levels[at][0].key is not None
+            below = []
+            for group in groups:
+                if group.outer is None:
+                    below.append(group)
+                    continue
+                children = self.children(group.elements, kind)
+                below += [Group(group.path + [(group.outer, split(index, lengths))], child,
+                                flat(child, within, inner[at + 1]))
+                          for index, child in enumerate(children)]
+                is_whole = len(children) == group.elements.length
+                whole = whole and is_whole
+                if has_key and not (children and is_whole):
+                    below.append(Group(group.path, is_whole=is_whole))
+            groups, lengths = below, within
+        return self.chosen_rows(groups, lengths, form, first, most, whole)
+
+    def countable(self, elements):
+        """How many of these elements are looked at to count the rows in them. All of them, but of a
+        large container of nodes only the near ones: nobody goes through all of it for that."""
+        steps = elements.outer if isinstance(elements, Flat) else elements
+        if not isinstance(steps, Steps) or steps.length <= SMALL:
+            return elements.length
+        return SMALL * (elements.length // steps.length)
 
     def children(self, elements, form):
         """Opens every one of the containers that are these elements."""
-        count, size = elements.length, form.size
+        count, size = self.countable(elements), form.size
         each = 1 if form.form == "vector" else OPEN_WEIGHT
         self.spend(counted=count * each + elements.pieces * PIECE_WEIGHT)
+        if form.form in PLACED:
+            return [self.open(place, form) for place in elements.places(0, count)]
         held = elements.raw(0, count)
         found = []
         for first in range(0, count, CLOCK_EVERY):
@@ -1216,69 +1647,176 @@ class Reader:
                       for at in range(first, min(count, first + CLOCK_EVERY))]
         return found
 
-    def chosen_rows(self, level, lengths, form, within, row, first, most):
-        """The rows from `first` on, of containers with this `form` that are the elements of
-        `level`. Only those are told apart: there can be 100,000 arrays above them, so the others
-        are only counted."""
+    def chosen_rows(self, groups, lengths, form, first, most, whole):
+        """The rows from `first` on, which lie in the containers that are the elements of `groups`.
+        Only those are told apart: there can be 100,000 arrays above them, so the others are only
+        counted.
+
+        **No key of a map is left out**: one without any row gets one of its own."""
+        (inner, within), row = form.levels[-1], form.row
         each = math.prod(within)  # So many rows are in each element of a container.
-        sort = Vectors if form.form == "vector" else Deques
-        counted = []
-        whole = True
-        for indices, elements in level:
-            count = elements.length
+        sort = Vectors if inner.form == "vector" else Deques
+        for at, group in enumerate(groups):
+            if group.outer is None:
+                continue
+            elements = group.elements
+            count = self.countable(elements)
             try:
-                self.spend(counted=count * form.size // 24 + elements.pieces * PIECE_WEIGHT)
+                self.spend(counted=count * inner.size // 24 + elements.pieces * PIECE_WEIGHT)
             except TooMuch:
-                if not counted:
+                if not at:
                     raise
+                groups[at:] = [Group(group.path, is_whole=False)]
                 whole = False
                 break
-            held = sort(self.bytes_at, elements.raw(0, count), form)
-            counted.append((indices, held, held.length() * each))
-        total = sum([rows for *_, rows in counted])
+            held = Walks(self, elements, count, inner) if inner.form in WALKED \
+                else sort(self.bytes_at, elements.raw(0, count), inner)
+            group.count_rows(held, each, math.prod(lengths), count == elements.length)
+            whole = whole and group.is_whole
+        mark_keys(groups)
+        total = sum([group.rows for group in groups])
         first, most = part(total, first, most)
         found = []
         before = 0  # The rows of the arrays that were passed.
-        for indices, held, rows in counted:
-            if rows and before + rows > first and len(found) < most:
-                at, here = held.near(rows // each, (first - before) // each)
-                here = before + here * each
-                some = 16  # Mostly the first ones are enough.
-                while at < held.count and len(found) < most:
-                    end = min(held.count, at + some)
-                    self.spend(counted=(end - at) * held.weight)
-                    sizes = [length * each for length in held.lengths(at, end)]
-                    if here + sum(sizes) <= first:
-                        here += sum(sizes)
-                        sizes = []
-                    for outer, size in enumerate(sizes, at):
-                        if size and here + size > first and len(found) < most:
-                            skipped = max(0, first - here)
-                            taken = min(size - skipped, most - len(found))
-                            inside = flat(held.open(outer), within, row)
-                            place = indices + split(outer, lengths)
-                            heads = self.heads(inside, row, skipped, taken)
-                            found += [(place + split(index, within), head)
+        for group in groups:
+            held, rows = group.held, group.rows
+            if not rows or before + rows <= first or len(found) >= most:
+                before += rows
+                continue
+            if group.key is not None:
+                found.append((group.key, held))
+                before += rows
+                continue
+            at, here = held.near(rows // each, (first - before) // each) if group.sizes is None \
+                else (0, 0)
+            here = before + here * each
+            some = 16  # Mostly the first ones are enough.
+            while at < held.count and len(found) < most:
+                end = min(held.count, at + some)
+                self.spend(counted=(end - at) * held.weight)
+                sizes = [length * each for length in held.lengths(at, end)] \
+                    if group.sizes is None else group.sizes[at:end]
+                if here + sum(sizes) <= first:
+                    here += sum(sizes)
+                    sizes = []
+                for index, size in enumerate(sizes, at):
+                    if size and here + size > first and len(found) < most:
+                        place = split(index, lengths)
+                        if index in group.bare:
+                            found.append((group.path + [(group.outer, place[:1])], NOTHING))
+                            here += size
+                            continue
+                        skipped = max(0, first - here)
+                        taken = min(size - skipped, most - len(found))
+                        child = held.open(index)
+                        place = group.path + [(group.outer, place)]
+                        try:
+                            heads = self.heads(flat(child, within, row), row, skipped, taken)
+                        except Absent as error:
+                            found += [(place, error)] * taken
+                        else:
+                            found += [(place + [(child, split(index, within))], head)
                                       for index, head in enumerate(heads, skipped)]
-                        here += size
-                    at, some = end, min(some * 4, CLOCK_EVERY)
+                    here += size
+                at, some = end, min(some * 4, CLOCK_EVERY)
             before += rows
+        depth = sum([1 + len(lengths) for _, lengths in form.levels])
+        found = [(name + (None,) * (depth - len(name)), head)
+                 for name, head in ((named(path), head) for path, head in found)]
 
         def places():
-            if sum([held.count for _, held, _ in counted]) > MAX_LENGTH_PLACES:
+            there = [group.held for group in groups if group.outer and not group.key]
+            if sum([held.count for held in there]) > MAX_LENGTH_PLACES:
                 return None
             try:
                 return [flat(held.open(at), within, row)
-                        for _, held, _ in counted for at in range(held.count)]
+                        for held in there for at in range(held.count)]
             except Broken:
                 return None
 
         return total, whole, first, found, places
 
 
+class Group:
+    """One array whose elements are containers, in a table with 3 dimensions or more. `path` leads to
+    it: every array above it, and the indices of what lies in that. Without `outer` nothing is here,
+    or nothing that somebody counted (`is_whole`)."""
+    __slots__ = ("path", "outer", "elements", "is_whole", "held", "rows", "sizes", "bare", "key")
+
+    def __init__(self, path, outer=None, elements=None, is_whole=True):
+        self.path, self.outer, self.elements, self.is_whole = path, outer, elements, is_whole
+        self.held, self.rows = None, 0
+        # How many rows each element has, if somebody had to look, and those that have only the row of
+        # a key without any.
+        self.sizes, self.bare = None, set()
+        # The path to a key if all that is here is the row of that, which is `held` then.
+        self.key = None
+
+    def count_rows(self, held, each, several, is_whole):
+        """`held` has the elements, with `each` rows for each element of those. `several` of them
+        belong to one index of the array."""
+        self.held, self.is_whole = held, is_whole
+        self.rows = held.length() * each
+        if has_keys(self.outer):
+            self.sizes = sizes = [length * each for length in held.lengths(0, held.count)]
+            for at in range(0, len(sizes), several):
+                if not any(sizes[at:at + several]):
+                    sizes[at] = 1
+                    self.rows += 1
+                    self.bare.add(at)
+
+
+def has_keys(elements):
+    return isinstance(elements, Steps) and elements.form.key is not None
+
+
+def mark_keys(groups):
+    """A row for every key on the way to these that has none, the innermost ones first. Whether it has
+    none is only known if all of it was counted."""
+    for depth in reversed(range(max([len(group.path) for group in groups], default=0))):
+        at = 0
+        while at < len(groups):
+            path, end = groups[at].path, at + 1
+            if len(path) <= depth or not has_keys(path[depth][0]):
+                at = end
+                continue
+            outer, (index, *_) = path[depth]
+            while end < len(groups) and len(groups[end].path) > depth \
+                    and groups[end].path[depth][0] is outer \
+                    and groups[end].path[depth][1][0] == index:
+                end += 1
+            here = groups[at:end]
+            if not any([group.rows for group in here]):
+                first, is_whole = here[0], all([group.is_whole for group in here])
+                first.rows, first.key = 1, path[:depth] + [(outer, (index,))]
+                first.held = NOTHING if is_whole else Absent("limitExceeded")
+            at = end
+
+
+def named(path):
+    """What stands before a row: an index for each dimension, or the key of a map."""
+    found = ()
+    for outer, (first, *others) in path:
+        found += (outer.name(first) if isinstance(outer, Steps) else first, *others)
+    return found
+
+
+def needs_place(form):
+    """Whether where a value is tells more than its bytes: the nodes of a tree lead back to it, and a
+    short string has its characters in itself."""
+    if form.form in ("pair", "entry"):
+        return any(needs_place(inner) for _, inner in form.detail)
+    return form.form in WALKED + ("text",) \
+        or form.form in INLINE and form.detail is not None and needs_place(form.detail)
+
+
+def is_there(row):
+    return row is not None and not isinstance(row, Absent)
+
+
 def elements_from(found, column, most):
     """How many elements these rows have from `column` on, at most `most` of each."""
-    return sum([max(0, min(most, row.length - column)) for _, row in found if row is not None])
+    return sum([max(0, min(most, row.length - column)) for _, row in found if is_there(row)])
 
 
 def characters_of(elements, form, first, count):
@@ -1292,7 +1830,7 @@ def is_cut_before(form):
     """What does not fit of it is left out at its left, where the high bits are."""
     if form.form in ARRAYS:
         return form.form == "bitset" or form.detail is not None and is_cut_before(form.detail)
-    return form.form == "pair" and form.look is not None
+    return form.form in ("pair", "entry") and form.look is not None
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1302,11 +1840,14 @@ def is_cut_before(form):
 CHANGING = "changing"
 
 
+def is_array(form):
+    return form == CHANGING or form is not None and form.form in ARRAYS
+
+
 def holds_array(form):
     """Whether it is an array or has one in it, so that nobody knows how long it takes."""
-    return form == CHANGING or form is not None and (
-        form.form in ARRAYS
-        or form.form == "pair" and any(holds_array(inner) for _, inner in form.detail))
+    return is_array(form) or form is not None and form.form == "pair" \
+        and any(holds_array(inner) for _, inner in form.detail)
 
 
 # As long as any other word that stands for a value.
@@ -1325,6 +1866,10 @@ def shown(function, key, known, reader):
         if form.form == "other":
             return '"unsupported"'
         return reader.told(address, form, key)
+    except Absent as error:
+        if error.why != "coming":
+            return LIMIT_EXCEEDED
+        return '{"coming":"%s"}' % ("array" if is_array(form) else "one")
     except TooMuch:
         return LIMIT_EXCEEDED
     except Exception:  # noqa: BLE001 - the others are shown all the same
@@ -1345,27 +1890,214 @@ def told(function, view, shown):
         dumps(len(function.variables) if is_folded else None), ",".join(variables))
 
 
-def collect(layer, view, of):
-    """The message with what atc asked for of the variables at this stop."""
-    functions, is_cut = layer.functions()
+class Known:
+    """What was found out about the nodes of the program, which is true **as long as nothing changes
+    its memory**: whoever reads takes a new one after every stop and every change, so nothing of this
+    is ever old. Also what the last answer did not have yet, which comes in pieces."""
 
-    def message(values):
-        texts = ",".join(told(function, view, values) for function in functions)
-        return '{"values":{"of":%s,"values":{"tooDeep":%s,"functions":[%s]}}}\n' % (
-            dumps(of), dumps(is_cut), texts)
+    def __init__(self):
+        self.walks = {}  # By the place and the layout of the container. Those used last are last.
+        self.used = []  # Those that the last answer needed. Nobody goes on with others.
+        self.kept = 0  # How many bytes all others take.
+        self.answers = 0
+        # Containers of which something was shown at this stop before it turned out to be wrong, and
+        # those where there was no time to find that out. Nobody sees that again before the next
+        # stop, or before all of it was looked at.
+        self.wrong, self.unsure = set(), set()
+        # How long GDB went to far nodes at this stop, and to near ones for this view.
+        self.worked = self.worked_near = 0.0
+        # The last answer, and for each of its variables the walks in it, what it waits for (a walk,
+        # how many nodes, and its `Reader.rank`), and whether something of that came.
+        self.functions = self.view = self.of = None
+        self.texts, self.uses, self.waiting, self.got = {}, {}, {}, set()
+        self.stale = set()  # Those with something that does not count any more.
+        self.checks = {}  # Walks that are shown before their end is known: whether on the screen.
+        self.told_at = 0.0
 
-    order = [(function, key, known) for function in functions if function.key not in view.folded
-             for key, _, known in function.variables]
-    # What atc wants first is read whatever comes before it. Otherwise nobody could ever see an
-    # array behind others that reach the limit. A small value takes no time, and `i` has to be there
-    # however many arrays there are: also if they are in a pair. The order of the screen is another
-    # one (`told`).
-    rank = {key: at for at, key in enumerate(view.order)}
-    order.sort(key=lambda it: (holds_array(it[2].form), rank.get(it[1], len(rank))))
-    # What the functions have is looked for once, so its time does not count.
-    reader = Reader(
-        layer.read, view, time.perf_counter() + layer.seconds, MAX_LINE - len(message({})))
-    return message({key: shown(function, key, known, reader) for function, key, known in order})
+    def again(self):
+        """For the same stop, after its memory was changed."""
+        known = Known()
+        known.worked = self.worked
+        known.wrong, known.unsure = set(self.wrong), set(self.unsure)
+        for at, walk in self.walks.items():
+            known.mark(at, walk)
+        return known
+
+    def mark(self, at, walk):
+        """Somebody may have seen something of it that he must not see again."""
+        if walk.end == "unreadable":
+            self.wrong.add(at)
+        elif walk.is_unsure:
+            self.unsure.add(at)
+
+    def walk_at(self, read, address, form):
+        at = (address, form.form, *form.nodes[:-1])
+        walk = self.walks.get(at)
+        if walk is None:
+            walk = self.walks[at] = Tree(read, address, form)
+            walk.is_unsure = at in self.unsure
+            if at in self.wrong:
+                walk.fail()
+        elif walk.turn != self.answers:
+            self.kept -= walk.weight()
+            self.walks[at] = self.walks.pop(at)
+        if walk.turn != self.answers:
+            walk.turn = self.answers
+            self.used.append(walk)
+        return walk
+
+    def drop(self):
+        """What the last answer did not need goes, the oldest first, as far as it is too much."""
+        while self.kept > MAX_KEPT or len(self.walks) - len(self.used) > MAX_WALKS:
+            at = next(iter(self.walks))
+            walk = self.walks.pop(at)
+            self.kept -= walk.weight()
+            self.mark(at, walk)
+
+    def is_over(self, needed):
+        """Whether there is no time left to go so far."""
+        if needed <= SMALL:
+            return self.worked_near > NEAR_SECONDS
+        return self.worked > MAX_SECONDS
+
+    def spoil(self, walk, key=None):
+        """It turned out to be wrong, so whoever shows something of it is read again. `key` is read
+        already."""
+        self.stale.update([it for it, walks in self.uses.items() if walk in walks and it != key])
+
+    def doubt(self):
+        """There is no time to find out whether these are right, so they are not shown any longer."""
+        for walk in self.checks:
+            walk.is_unsure = True
+            self.spoil(walk)
+        self.checks = {}
+
+    def answer(self, layer, view, of):
+        """The message with what atc asked for of the variables at this stop."""
+        self.functions, self.view, self.of = layer.functions(), view, of
+        self.texts, self.uses, self.waiting, self.got = {}, {}, {}, set()
+        self.stale, self.checks = set(), {}
+        self.worked_near = 0.0
+        self.kept += sum([walk.weight() for walk in self.used])
+        self.used = []
+        self.answers += 1
+        line = self.read(layer, time.perf_counter() + WALK_SECONDS)
+        self.drop()
+        return line
+
+    def read(self, layer, walk_until):
+        """The message. What has a text already is not read again."""
+        (functions, is_cut), view = self.functions, self.view
+
+        def message(values):
+            texts = ",".join(told(function, view, values) for function in functions)
+            return '{"values":{"of":%s,"values":{"tooDeep":%s,"functions":[%s]}}}\n' % (
+                dumps(self.of), dumps(is_cut), texts)
+
+        order = [(function, key, known) for function in functions if function.key not in view.folded
+                 for key, _, known in function.variables if key not in self.texts]
+        # What atc wants first is read whatever comes before it. Otherwise nobody could ever see an
+        # array behind others that reach the limit. A small value takes no time, and `i` has to be
+        # there however many arrays there are: also if they are in a pair. The order of the screen is
+        # another one (`told`).
+        rank = {key: at for at, key in enumerate(view.order)}
+        order.sort(key=lambda it: (holds_array(it[2].form), rank.get(it[1], len(rank))))
+        # What the functions have is looked for once, so its time does not count.
+        reader = Reader(layer.read, self, time.perf_counter() + layer.seconds, walk_until,
+                        MAX_LINE - len(message(self.texts)))
+        # Everything that is near comes before what is far, so that the start of one container never
+        # waits for the end of another one.
+        left, taken = [(0, it) for it in order], {}
+        for most in (MAX_COLUMNS, SMALL, MAX_NODES):
+            later = []
+            for needed, it in left:
+                if needed > most:
+                    later.append((needed, it))
+                    continue
+                function, key, known = it
+                self.waiting.pop(key, None)
+                self.uses.pop(key, None)
+                # What was told of it is told anew.
+                room, cells = taken.pop(key, (0, 0))
+                reader.room += room
+                reader.cells += cells
+                before = reader.room, reader.cells
+                reader.most, reader.put_off = most, None
+                self.texts[key] = shown(function, key, known, reader)
+                if reader.put_off is not None:
+                    taken[key] = before[0] - reader.room, before[1] - reader.cells
+                    later.append((reader.put_off, it))
+            left = later
+            if not left or time.perf_counter() >= walk_until:
+                break
+        line = message(self.texts)
+        self.told_at = time.perf_counter()
+        return line
+
+    def is_waiting(self):
+        """Whether `go_on` has something to do."""
+        return bool(self.waiting or self.checks or self.stale)
+
+    def go_on(self, layer, seconds):
+        """A piece of what is missing. Returns a message if a variable has another value now, or will
+        not get one."""
+        start = time.perf_counter()
+        if not self.ready():
+            self.work(layer.read, start + seconds)
+            if time.perf_counter() > start + seconds / 2:
+                return None  # The message takes time as well.
+        ready = self.ready()
+        if not ready:
+            return None
+        for key in ready:
+            del self.texts[key]
+        self.got.difference_update(ready)
+        self.stale.difference_update(ready)
+        return self.read(layer, start + seconds)
+
+    def work(self, read, until):
+        """Goes on with the walks. What is on the screen comes first: what is not there yet, and then
+        whether the rest of what is shown fits to it. Of the variables, one that needs less never
+        waits for one that needs more."""
+        self.checks = {walk: is_seen for walk, is_seen in self.checks.items() if walk.end is None}
+        tasks = [(1 if is_seen else 3, 0, None, walk, walk.total)
+                 for walk, is_seen in self.checks.items()]
+        for key, them in self.waiting.items():
+            them = [it for it in them if self.can_go(*it)]
+            left = sum([needed - len(walk.nodes) for walk, needed, _ in them])
+            tasks += [(rank, left, key, walk, needed) for walk, needed, rank in them]
+        tasks.sort(key=lambda it: it[:2])
+        for _, _, key, walk, needed in tasks:
+            start = time.perf_counter()
+            if start >= until:
+                break
+            if not self.can_go(walk, needed):
+                continue
+            walk.go(read, needed, until)
+            worked = time.perf_counter() - start
+            if needed <= SMALL:
+                self.worked_near += worked
+            else:
+                self.worked += worked
+            if walk.end == "unreadable":
+                self.spoil(walk)
+            if key is not None and not self.can_go(walk, needed):
+                self.got.add(key)
+        if self.is_over(SMALL):
+            self.doubt()
+
+    def can_go(self, walk, needed, _=None):
+        return walk.end is None and len(walk.nodes) < needed and not self.is_over(needed)
+
+    def ready(self):
+        """The variables that are read again: nothing is waited for any more, or something does not
+        count any more, or a row is there. Nobody tells of every single row."""
+        ready = {key for key, them in self.waiting.items()
+                 if not any(self.can_go(*it) for it in them)}
+        ready |= self.stale
+        if time.perf_counter() >= self.told_at + PART_SECONDS:
+            ready |= self.got & self.waiting.keys()
+        return ready
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1388,6 +2120,9 @@ class View:
         self.number = int(told["view"])
         self.is_visible = told["visible"] is True
         self.order = told["order"]  # What is read first.
+        # The variables on the screen, and which rows of them. Nobody goes far for any other one.
+        self.seen = {key: range(int(row), int(row) + int(rows))
+                     for key, (row, rows) in told.get("seen", {}).items()}
         self.folded = set(told["folded"])  # The functions and the arrays that only tell their size.
         self.parts = {
             key: Part(max(0, int(row)), size(rows, MAX_ROWS),
