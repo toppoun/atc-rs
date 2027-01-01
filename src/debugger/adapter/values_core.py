@@ -613,7 +613,7 @@ class Walk:
     def __init__(self, read, address, form):
         self.nodes, self.beside, self.total = array.array("Q"), bytearray(), 0
         self.end, self.form, self.turn = None, form, 0
-        # Something of it was shown, and there was no time for the rest (`Known.doubt`).
+        # There was no time for all of it, so nothing of it is shown before that (`Known.doubt`).
         self.is_unsure = False
         try:
             self.begin(read, address + form.nodes.start)
@@ -1314,6 +1314,7 @@ class Reader:
             if rank is None:
                 raise Absent("coming")
             if not has_room or known.is_over(needed):
+                walk.is_unsure |= walk.total <= SMALL
                 raise Absent("limitExceeded")
             if needed > self.most:
                 self.put_off = min(needed, self.put_off or needed)

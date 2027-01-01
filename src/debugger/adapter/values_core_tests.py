@@ -2185,6 +2185,109 @@ class Nodes(unittest.TestCase):
         shown = [stop.ask(seen=["far"]), *stop.rest()]
         self.assertEqual(shown[-1]["far"], shown_part(range(4000), 0, 40))
 
+    SIZES = [300] * 18 + [4000] * 2
+
+    def over_the_limit(self, **limits):
+        """Rows of which nobody can verify all in time, and one that is wrong at its end. Says which of
+        them went over the limit before anything of them was there."""
+        program = self.program(cost=1e-5, NEAR_SECONDS=0.002, PART_SECONDS=0.0, **limits)
+        program.add("v", vector(set_of(INT)), [range(size) for size in self.SIZES])
+        program.add("w", vector(set_of(INT)), [range(4000)])
+        first, = struct.unpack("<Q", program.memory.read(place_of(program, "w"), 8))
+        self.WRONG["color"](program.memory, nodes_of(program, first)[3500])
+        stop, limited = Stop(program), set()
+        shown = [stop.ask(seen="w", folded=[program.key("v")], parts={
+            program.key("w"): [0, 12, 3950]}), *stop.rest()]
+        self.assertEqual(shown[-1]["w"], "[1@0,3950 0|?]")
+        had = self.check_rows(stop, limited)
+        return stop, limited, limited - had
+
+    def check_rows(self, stop, limited):
+        """Asks for all rows. Those that were over the limit at this stop (`limited`) are not there
+        again before all of them was looked at, unless they are large. Says which ones were there."""
+        had, memory = set(), stop.program.memory
+        first, = struct.unpack("<Q", memory.read(place_of(stop.program, "v"), 8))
+        start = " ".join(map(str, range(40)))
+        state = stop.ask(seen="vw", rows=20)
+        while True:
+            if state is not None:
+                ends = {at: walk.end for (at, *_), walk in stop.known.walks.items()}
+                for at, row in enumerate(state["v"].split(" ", 1)[1][:-1].split(" / ")):
+                    if row == "%d|%d:%s" % (at, self.SIZES[at], start):
+                        had.add(at)
+                        if at in limited and self.SIZES[at] <= 1000:
+                            self.assertEqual(ends[first + 48 * at], "done", at)
+                    elif row == "%d|?limitExceeded" % at:
+                        limited.add(at)
+                    else:
+                        self.assertEqual(row, "%d|?coming" % at)
+                self.assertEqual(state["w"], "[1@0,0 0|?]")
+            if not stop.known.is_waiting():
+                return had
+            state = stop.piece()
+
+    def test_what_was_over_the_limit_waits_until_it_is_verified(self):
+        """Also if nothing of it was there before that."""
+        stop, limited, never_there = self.over_the_limit()
+        self.assertEqual(limited, set(range(20)))
+        self.assertTrue({17, 18, 19} <= never_there < limited, never_there)
+        for _ in range(30):
+            had = self.check_rows(stop, limited)
+            if len(had) == 20:
+                break
+        self.assertEqual(len(had), 20)
+        # Nobody has to look at all of a large one for its start.
+        first, = struct.unpack("<Q", stop.program.memory.read(place_of(stop.program, "v"), 8))
+        ends = {at: walk.end for (at, *_), walk in stop.known.walks.items()}
+        self.assertEqual([ends[first + 48 * at] for at in range(20)], ["done"] * 18 + [None] * 2)
+        # At the next stop they are there at once.
+        stop = Stop(stop.program)
+        stop.program.core.WALK_SECONDS = 1.0
+        shown = stop.ask(seen="v", rows=20)["v"]
+        self.assertNotIn("?", shown)
+        self.assertNotIn("done", [walk.end for walk in stop.known.walks.values() if walk.total == 300])
+
+    def test_what_was_over_the_limit_waits_also_after_a_change(self):
+        """A call of a function or a new value takes what is known of the nodes, but not that."""
+        for changes in (1, 2):
+            stop, limited, _ = self.over_the_limit()
+            for _ in range(changes):
+                stop.change()
+            self.assertFalse(stop.known.walks)
+            stop.program.core.NEAR_SECONDS = 1.0
+            self.assertEqual(len(self.check_rows(stop, limited)), 20)
+
+    def test_what_was_over_the_limit_waits_also_if_nobody_remembers_its_nodes(self):
+        for limits in ({"MAX_KEPT": 0}, {"MAX_WALKS": 0}):
+            stop, limited, _ = self.over_the_limit(**limits)
+            stop.ask(seen="vw", folded=[stop.program.key(name) for name in "vw"])
+            self.assertFalse(stop.known.walks)
+            stop.program.core.NEAR_SECONDS = 1.0
+            self.assertEqual(len(self.check_rows(stop, limited)), 20)
+
+    def test_the_time_for_far_ones_goes_on_after_a_change(self):
+        """Calls of functions do not give it back, so nobody is kept busy for ever."""
+        program = self.program(cost=1e-5, MAX_SECONDS=0.02)
+        program.add("far", set_of(INT), range(4000))
+        program.add("near", set_of(INT), range(700))
+        program.add("i", INT, 7)
+        end = {"seen": ["far", "near", "i"], "parts": {program.key("far"): [0, 12, 3900]}}
+        stop, states = Stop(program), []
+        for _ in range(12):
+            states.append(stop.ask(**end)["far"])
+            stop.piece()
+            stop.piece()
+            stop.change()
+        self.check_states(states, "{}@3900 of 4000 coming", "{}@3900 of 4000 limitExceeded")
+        self.assertIn("coming", states[1])  # What is over is the time of all of them.
+        for _ in range(3):
+            shown = [stop.ask(**end), *stop.rest()]
+            self.assertEqual({it["far"] for it in shown}, {"{}@3900 of 4000 limitExceeded"})
+            self.assertEqual(shown[-1]["near"], shown_part(range(700), 0, 40))
+            self.assertEqual(shown[-1]["i"], "7")
+            stop.change()
+        self.assertIn("coming", Stop(program).ask(**end)["far"])  # The next stop.
+
     def test_what_is_on_the_screen_is_verified_first(self):
         program = self.program(cost=1e-5)
         program.add("v", vector(set_of(INT)), [range(700)] * 30)

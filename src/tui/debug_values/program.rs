@@ -286,9 +286,11 @@ fn read(
                 kind: *kind,
                 length: values.len() as u64,
                 first: part.start as u64,
-                cells: (missing.is_none())
-                    .then(|| values[part].to_vec())
-                    .unwrap_or_default(),
+                cells: if missing.is_none() {
+                    values[part].to_vec()
+                } else {
+                    Vec::new()
+                },
                 missing,
             }
         }
