@@ -29,7 +29,7 @@ use super::layout::{self, Entry, Part, RIGHT};
 use super::page::{BlockKey, Column, Place, Plan, Start};
 use super::steady::Mover;
 use super::{Answer, DebugValues, ValuesDrawn};
-use crate::debugger::{ExecutionGeneration, Shown, Values, VariableKey};
+use crate::debugger::{ExecutionGeneration, Missing, Rows, Shown, Space, Values, VariableKey};
 use crate::tui::detail_scrollbar::DetailScrollbarGeometry;
 use crate::tui::mouse::PointerPlace;
 use crate::tui::terminal::{PointerButton, PointerKind};
@@ -110,8 +110,13 @@ impl Held {
                         }
                         Shown::Table { array, .. } => self.is_table && array.total > 0,
                         Shown::Board(array) => self.is_table && array.total > 0,
-                        Shown::LimitExceeded | Shown::Folded(_) => true,
-                        Shown::One { .. } | Shown::Unsupported | Shown::Unreadable => false,
+                        Shown::LimitExceeded
+                        | Shown::Folded(_)
+                        | Shown::Coming(Space::Array | Space::Rows(_)) => true,
+                        Shown::One { .. }
+                        | Shown::Coming(Space::One | Space::Width(_))
+                        | Shown::Unsupported
+                        | Shown::Unreadable => false,
                     }
             })
     }
@@ -698,11 +703,27 @@ impl DebugValues {
         Some((line, plan.max_scroll().max(line)))
     }
 
-    /// Whether an open array was not read because of the limits, at another place than the one where
-    /// it begins. That place can be the reason, and without rows nothing leads away from there.
+    /// Whether nothing on the screen of an open array was read because of the limits, at another place
+    /// than the one where it begins. That place can be the reason, and without rows nothing leads away
+    /// from there. As long as one row is there, the array moves as any other.
     fn is_lost(&self, key: &VariableKey) -> bool {
+        fn are_lost<T>(array: &Rows<T>, seen: Range<u64>) -> bool {
+            let mut seen = (array.first..)
+                .zip(&array.rows)
+                .filter(|(at, _)| seen.contains(at))
+                .peekable();
+            seen.peek().is_some()
+                && seen.all(|(_, row)| row.missing == Some(Missing::LimitExceeded))
+        }
+        let seen = || (self.wanted_rows(key)).map_or(0..0, |(rows, _)| rows.shown);
         let is_late = |values: Arc<Values>| {
-            (values.find(key)).is_some_and(|array| array.value == Shown::LimitExceeded)
+            (values.find(key)).is_some_and(|variable| match &variable.value {
+                Shown::LimitExceeded => true,
+                Shown::Row { missing, .. } => *missing == Some(Missing::LimitExceeded),
+                Shown::Table { array, .. } => are_lost(array, seen()),
+                Shown::Board(array) => are_lost(array, seen()),
+                _ => false,
+            })
         };
         let state = &self.wanted.state;
         self.shown_values().is_some_and(is_late)

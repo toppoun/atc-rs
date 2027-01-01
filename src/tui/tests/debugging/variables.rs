@@ -87,6 +87,7 @@ impl Watch {
             reading,
             is_answered,
             answer_to,
+            heard_at: self.now,
         });
     }
 
@@ -137,16 +138,25 @@ impl Watch {
 
     /// GDB answers the newest view, and nothing is drawn yet.
     pub(super) fn answers(&self, program: &Program) {
-        let values = Arc::new(program.read(&self.view()));
+        let values = Arc::new(self.read(program, &self.view()));
         let status = ValuesStatus::Stopped(self.now);
         self.tell(status, Reading::Current(values), true);
+    }
+
+    /// As the session gives it (`Feed::take` in `values.rs`).
+    fn read(&self, program: &Program, view: &ValuesView) -> Values {
+        let mut values = program.read(view);
+        if let Some(last) = self.reading().last() {
+            values.keep_sizes(last);
+        }
+        values
     }
 
     /// GDB answers the view with this number, which can be an earlier one, and the program is there.
     pub(super) fn answers_to(&self, view: u64, program: &Program) {
         let asked = self.last().views.borrow()[view as usize - 1].clone();
         let is_newest = view == self.last().views.borrow().len() as u64;
-        let values = Reading::Current(Arc::new(program.read(&asked)));
+        let values = Reading::Current(Arc::new(self.read(program, &asked)));
         self.tell_of(view, ValuesStatus::Stopped(self.now), values, is_newest);
     }
 
@@ -598,6 +608,7 @@ fn without_variables_there_is_no_area_and_no_key() {
         reading: Reading::Nothing,
         is_answered: false,
         answer_to: None,
+        heard_at: watch.now,
     }));
     let before = watch.pane(WIDE.0, WIDE.1);
     let keys = "Tab Switch   D Re-debug   Esc Stop";

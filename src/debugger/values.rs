@@ -21,14 +21,19 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::ops::RangeInclusive;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
+use unicode_width::UnicodeWidthStr;
 
 use super::types::ExecutionGeneration;
 
 /// The most bytes of one message, in both directions (`MAX_LINE` in `values_core.py`).
 pub(super) const MAX_LINE: usize = 1024 * 1024;
+
+/// The most characters of a key (`MAX_CELL_TEXT` in `values_core.py`).
+const MAX_KEY: usize = 24;
 
 /// What stands for a character of a board that could move the others: a control character, one that
 /// is not ASCII, or one that the program has not written yet.
@@ -115,6 +120,9 @@ pub(crate) struct ValuesView {
     pub(crate) folded: BTreeSet<VariableKey>,
     /// Those of which only the number of variables comes.
     pub(crate) folded_functions: BTreeSet<FunctionKey>,
+    /// What is on the screen: the first row of each array, and how many. GDB goes far into a `set` for
+    /// nothing else, and reads these first.
+    pub(crate) seen: BTreeMap<VariableKey, (u64, u16)>,
     /// [`ArrayPart::default`] for all that are not in it.
     pub(crate) parts: BTreeMap<VariableKey, ArrayPart>,
     pub(crate) size: ViewSize,
@@ -209,6 +217,9 @@ pub(crate) struct Marks {
     /// Each row is a `stack`, or the only one is.
     #[serde(rename = "stackedColumns")]
     pub(crate) has_stacked_columns: bool,
+    /// It is a `map`: the first thing before a row is its key, and not its number.
+    #[serde(rename = "keys")]
+    pub(crate) has_keys: bool,
 }
 
 /// A value in the form of `assets/debug.hpp`. No text has a character that a terminal obeys.
@@ -225,6 +236,9 @@ pub(crate) enum Shown {
         /// The first one in `cells`.
         first: u64,
         cells: Vec<String>,
+        /// Why there are no cells, if that is not because there are no elements.
+        #[serde(default)]
+        missing: Option<Missing>,
     },
     /// The same with characters and without anything between them: a `bitset`, and an array of
     /// `char` whose type tells its length. As in a [`Self::Board`].
@@ -246,6 +260,8 @@ pub(crate) enum Shown {
     /// An array that is folded: how many elements it has, and how many each of them has if it is one
     /// itself. That is `None` if they differ or if nobody looked.
     Folded(Vec<Option<u64>>),
+    /// Another answer at the same stop has it, or says why it cannot come.
+    Coming(Space),
     /// A type that is not read at all.
     Unsupported,
     /// It cannot be read.
@@ -253,6 +269,54 @@ pub(crate) enum Shown {
     /// It did not fit in what one reading takes, for its size or for its time. What is asked for
     /// first ([`ValuesView::order`]) is mostly there.
     LimitExceeded,
+}
+
+/// The place of a value that is coming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Space {
+    /// Side by side with others, as [`Shown::One`].
+    One,
+    /// On lines of its own, as an array.
+    Array,
+    /// The same as [`Self::One`], and it was so wide before it was coming.
+    #[serde(skip)]
+    Width(usize),
+    /// The same as [`Self::Array`], and it had so many rows.
+    #[serde(skip)]
+    Rows(u64),
+}
+
+/// Why a part of an array is not there, if it is neither that it cannot be read nor that nobody asked
+/// for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Missing {
+    /// As [`Shown::Coming`].
+    Coming,
+    /// As [`Shown::LimitExceeded`].
+    LimitExceeded,
+}
+
+/// What stands before a row for one dimension of an array.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum Index {
+    Number(u64),
+    /// Of a `map`.
+    Key(String),
+    /// Nobody knows it yet, or there is none: the key before it has no rows.
+    Nothing(()),
+}
+
+impl fmt::Display for Index {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Number(index) => index.fmt(formatter),
+            Self::Key(text) => text.fmt(formatter),
+            Self::Nothing(()) => Ok(()),
+        }
+    }
 }
 
 /// What a value is, for how it is aligned.
@@ -293,9 +357,11 @@ pub(crate) struct Rows<Cells> {
 pub(crate) struct Row<Cells> {
     /// The index in every dimension but the innermost one.
     #[serde(rename = "at")]
-    pub(crate) indices: Vec<u64>,
-    /// `None` if it cannot be read.
+    pub(crate) indices: Vec<Index>,
+    /// `None` if it cannot be read, or if it is `missing`.
     pub(crate) content: Option<RowContent<Cells>>,
+    #[serde(default)]
+    pub(crate) missing: Option<Missing>,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize)]
@@ -323,9 +389,12 @@ enum Message {
     Running(u64),
     /// The program has ended after that stop.
     Exited(u64),
+    /// There can be several ones for the same question: what is coming in one is in another one.
     Values(Answer),
     /// What was asked for could not be read.
     Failed(Question),
+    /// GDB is still at work at that stop. It says so about once in a second.
+    Working(u64),
 }
 
 #[derive(Debug, Deserialize)]
@@ -351,6 +420,8 @@ struct ViewMessage<'a> {
     view: u64,
     visible: bool,
     order: &'a [VariableKey],
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    seen: &'a BTreeMap<VariableKey, (u64, u16)>,
     folded: Vec<&'a str>,
     /// The first row, how many of them, and the first column if it is known.
     parts: BTreeMap<&'a VariableKey, (u64, u16, Option<u64>)>,
@@ -392,8 +463,12 @@ impl Values {
                         length,
                         first,
                         cells,
+                        missing,
                         ..
                     } => {
+                        if missing.is_some() && !cells.is_empty() {
+                            return Err(Broken);
+                        }
                         check_part(*first, cells.len(), *length)?;
                         cells.iter_mut().for_each(make_safe);
                     }
@@ -407,12 +482,14 @@ impl Values {
                     }
                     Shown::Table { array, .. } => {
                         array.check(Vec::len)?;
+                        array.make_keys_safe();
                         for cells in array.cells() {
                             cells.iter_mut().for_each(make_safe);
                         }
                     }
                     Shown::Board(array) => {
                         array.check(|cells| cells.chars().count())?;
+                        array.make_keys_safe();
                         for cells in array.cells() {
                             *cells = cells.chars().map(drawn).collect();
                         }
@@ -422,11 +499,45 @@ impl Values {
                             return Err(Broken);
                         }
                     }
-                    Shown::Unsupported | Shown::Unreadable | Shown::LimitExceeded => {}
+                    Shown::Coming(_)
+                    | Shown::Unsupported
+                    | Shown::Unreadable
+                    | Shown::LimitExceeded => {}
                 }
             }
         }
         Ok(())
+    }
+
+    /// What is coming gets as much room as it had in `last`, so that nothing around it moves. **Only
+    /// sizes are taken from there, and never a value.**
+    pub(crate) fn keep_sizes(&mut self, last: &Self) {
+        fn size(value: &Shown) -> (u64, u64) {
+            match value {
+                Shown::Table { array, .. } => (array.longest, array.columns),
+                Shown::Board(array) => (array.longest, array.columns),
+                _ => (0, 0),
+            }
+        }
+        for variable in self.functions.iter_mut().flat_map(|it| &mut it.variables) {
+            let Some(Variable { value: before, .. }) = last.find(&variable.key) else {
+                continue;
+            };
+            match &mut variable.value {
+                // Another variable can have the same key now, and stand somewhere else.
+                Shown::Coming(space) => match (*space, before) {
+                    (Space::One, Shown::Coming(known @ Space::Width(_)))
+                    | (Space::Array, Shown::Coming(known @ Space::Rows(_))) => *space = *known,
+                    (Space::One, Shown::One { text, .. }) => *space = Space::Width(text.width()),
+                    (Space::Array, Shown::Table { array, .. }) => *space = Space::Rows(array.total),
+                    (Space::Array, Shown::Board(array)) => *space = Space::Rows(array.total),
+                    _ => {}
+                },
+                Shown::Table { array, .. } if array.is_coming() => array.keep_size(size(before)),
+                Shown::Board(array) if array.is_coming() => array.keep_size(size(before)),
+                _ => {}
+            }
+        }
     }
 }
 
@@ -436,6 +547,14 @@ impl<Cells> Rows<Cells> {
         let end = (self.column.checked_add(self.columns)).filter(|end| *end <= self.longest);
         let end = end.ok_or(Broken)?;
         for row in &self.rows {
+            if row.content.is_some() && row.missing.is_some() {
+                return Err(Broken);
+            }
+            let is_long =
+                |index: &Index| matches!(index, Index::Key(text) if text.chars().count() > MAX_KEY);
+            if row.indices.iter().any(is_long) {
+                return Err(Broken);
+            }
             if let Some(RowContent { length, cells }) = &row.content {
                 // All that it has of the part that was read.
                 let expected = end.min(*length).saturating_sub(self.column);
@@ -451,6 +570,31 @@ impl<Cells> Rows<Cells> {
         let dimensions = self.rows.first().map_or(1, |row| row.indices.len());
         let is_even = (self.rows.iter()).all(|row| row.indices.len() == dimensions);
         (dimensions > 0 && is_even).then_some(()).ok_or(Broken)
+    }
+
+    /// As long as a row is coming nobody knows the longest one, and the others could be too short for
+    /// the place to which the user moved them. So it is at least as long as the one before, `longest`,
+    /// of which so many `columns` were read.
+    fn keep_size(&mut self, (longest, columns): (u64, u64)) {
+        // Then the rows that are here have nothing behind what was read.
+        let is_read = self.column + self.columns == self.longest;
+        self.longest = self.longest.max(longest);
+        if is_read {
+            self.columns = self.columns.max(columns.min(self.longest - self.column));
+        }
+    }
+
+    /// Whether one of the rows is coming.
+    fn is_coming(&self) -> bool {
+        (self.rows.iter()).any(|row| row.missing == Some(Missing::Coming))
+    }
+
+    fn make_keys_safe(&mut self) {
+        for index in self.rows.iter_mut().flat_map(|row| &mut row.indices) {
+            if let Index::Key(text) = index {
+                make_safe(text);
+            }
+        }
     }
 
     fn cells(&mut self) -> impl Iterator<Item = &mut Cells> {
@@ -540,8 +684,11 @@ pub(crate) struct ValuesSnapshot {
     pub(crate) reading: Reading,
     /// What the values in `reading` were the answer to, if it has any.
     pub(crate) answer_to: Option<Question>,
-    /// The program stands, and what came is for the newest view: nothing is on its way.
+    /// The program stands, and what came is for the newest view. More can come for it only as far as
+    /// the values say so themselves ([`Shown::Coming`]).
     pub(crate) is_answered: bool,
+    /// When GDB told something last, also if it was only that it is at work.
+    pub(crate) heard_at: Instant,
 }
 
 /// Where the program is, as far as the variables are concerned. How a run or a session goes is told
@@ -581,6 +728,19 @@ pub(crate) enum Reading {
     Failed,
 }
 
+impl Reading {
+    /// The values that came last, whether they are old by now or not.
+    pub(crate) fn last(&self) -> Option<&Values> {
+        match self {
+            Self::Current(values)
+            | Self::Awaited {
+                last: Some(values), ..
+            } => Some(values),
+            Self::Nothing | Self::Awaited { last: None, .. } | Self::Failed => None,
+        }
+    }
+}
+
 /// What a session and its handle share about the variables. Whoever changes it holds the lock only
 /// for that; the threads of the pipes wait on `changed`.
 #[derive(Debug, Default)]
@@ -611,6 +771,7 @@ struct Run {
     answer_to: Option<Question>,
     /// The view for which an answer came at this stop, the newest one of them.
     answered: Option<u64>,
+    heard_at: Instant,
 }
 
 impl ValueStore {
@@ -630,6 +791,7 @@ impl ValueStore {
             reading: run.reading.clone(),
             answer_to: run.answer_to,
             is_answered: run.answered == Some(inner.number),
+            heard_at: run.heard_at,
         })
     }
 
@@ -682,6 +844,7 @@ impl ValueStore {
             reading: Reading::Nothing,
             answer_to: None,
             answered: None,
+            heard_at: now,
         };
         let mut inner = self.lock();
         run.reading = run.nothing_yet(inner.view.is_visible, now);
@@ -851,6 +1014,10 @@ impl Feed {
                     && views.as_ref().is_some_and(|views| views.contains(&of.view))
                     && run.answered.is_none_or(|answered| answered <= of.view)
             };
+            // One that is about another stop is late, and that is no mistake.
+            if !matches!(message, Message::Working(stop) if stop != run.stop) {
+                run.heard_at = now;
+            }
             match message {
                 // GDB leaves out what is over by the time that it is sent, so the program can have
                 // gone on several times since the last message.
@@ -868,7 +1035,10 @@ impl Feed {
                     run.end(ValuesStatus::Exited);
                     run.stop = stop;
                 }
-                Message::Values(Answer { of, values }) if is_awaited(run, of) => {
+                Message::Values(Answer { of, mut values }) if is_awaited(run, of) => {
+                    if let Some(last) = run.reading.last() {
+                        values.keep_sizes(last);
+                    }
                     run.set(Reading::Current(Arc::new(values)), Some(of));
                     run.answered = Some(of.view);
                 }
@@ -876,7 +1046,7 @@ impl Feed {
                     run.set(Reading::Failed, None);
                     run.answered = Some(of.view);
                 }
-                Message::Values(_) | Message::Failed(_) => return false,
+                Message::Values(_) | Message::Failed(_) | Message::Working(_) => return false,
                 _ => {
                     taken = Err(Broken);
                     return false;
@@ -895,6 +1065,7 @@ fn view_line(view: &ValuesView, number: u64) -> Vec<u8> {
         view: number,
         visible: view.is_visible,
         order: &view.order,
+        seen: &view.seen,
         // No function has the key of a variable.
         folded: (functions.chain(view.folded.iter().map(|key| &*key.0))).collect(),
         parts: (view.parts.iter())

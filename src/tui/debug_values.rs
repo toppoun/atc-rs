@@ -21,6 +21,11 @@
 //! when the program went on. Then the newest answer is drawn for the state of now, and what it does
 //! not have says that it is loading. Values of another run are never kept.
 //!
+//! **What is new never waits for what is coming.** An answer can have values that only another one
+//! brings ([`Shown::Coming`](crate::debugger::Shown::Coming)). It is drawn all the same, and the place
+//! of those is empty at first and says after a moment that it is loading ([`Waits`]). Only whoever
+//! moves something while the program stands keeps what was there for that moment: that is not old.
+//!
 //! **Moving the line beside the details asks for nothing.** While it is dragged, the widest area that
 //! it can give the variables is asked for, and the drawing takes what fits. So a drag asks twice,
 //! when it begins and when it ends, and never for each column.
@@ -38,7 +43,7 @@ mod page;
 pub(super) mod program;
 mod steady;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -66,6 +71,10 @@ use steady::{Mover, Steady};
 /// How long the screen stays when what should be on it is not there, and how long the values of a
 /// stop may take.
 const KEPT: Duration = Duration::from_millis(200);
+
+/// How long GDB can be silent until nobody believes any more that what is missing comes. While it is at
+/// work it says so once in a second.
+const GIVEN_UP: Duration = Duration::from_secs(10);
 
 /// How long a program can run before GDB counts as unable to tell of its variables. It is ready for
 /// that before the program begins, and atc looks at it many times in a second.
@@ -188,6 +197,17 @@ struct Version {
     state: State,
 }
 
+/// The variables of which something would be on the screen that is not there. Whether the program goes
+/// on meanwhile makes no difference, so that whoever holds `F10` down sees as well what is missing.
+pub(super) type Waits = BTreeMap<VariableKey, Wait>;
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Wait {
+    since: Instant,
+    /// It says that it is loading. That ends only when it is there.
+    pub(super) is_told: bool,
+}
+
 /// What is on the screen.
 #[derive(Debug)]
 struct Picture {
@@ -271,6 +291,11 @@ pub(super) struct DebugValues {
     /// In the place of the variables.
     message: Option<&'static str>,
     picture: Option<Picture>,
+    waits: Waits,
+    /// GDB has not told anything since then, and was not asked for anything new, although something on
+    /// the screen is missing.
+    silent: Option<Instant>,
+    is_given_up: bool,
     /// The program runs since then, and GDB has not told of itself.
     unconnected: Option<Instant>,
     /// The width of the area for the details and the variables together, once it was drawn.
@@ -353,7 +378,9 @@ impl DebugValues {
                 let values = Arc::as_ptr(&picture.answer.values);
                 (values, picture.version.number, picture.is_late)
             });
-            (it.message, picture, it.told.is_some())
+            let told = it.waits.iter().filter(|(_, wait)| wait.is_told);
+            let told = told.map(|(key, _)| key.clone()).collect::<Vec<_>>();
+            (it.message, picture, it.told.is_some(), told, it.is_given_up)
         };
         let before = look(self);
         self.is_open = sample.is_some();
@@ -367,6 +394,7 @@ impl DebugValues {
         let snapshot = hub.values().filter(|_| self.is_visible());
         // Nothing is on its way if this is the answer to what was asked for last.
         let is_answered = (snapshot.as_ref()).is_some_and(|(_, snapshot)| snapshot.is_answered);
+        let heard_at = snapshot.as_ref().map(|(_, snapshot)| snapshot.heard_at);
         let content = match snapshot {
             Some((session, snapshot)) => {
                 self.content_of(session, snapshot, hub.program_runs(), now)
@@ -401,11 +429,12 @@ impl DebugValues {
                 }
                 self.choose(answer.clone(), left, asks || !is_answered, now);
                 if !is_known && self.follow_values(now) {
-                    self.ask(hub);
+                    asks |= self.ask(hub);
                     self.choose(answer, left, true, now);
                 }
             }
         }
+        self.wait(heard_at.filter(|_| !asks), now);
         // What came before can be on the screen only now, in the place of the stop before.
         if let Some(picture) = &self.picture
             && !shown.is_some_and(|shown| Arc::ptr_eq(&shown, &picture.answer.values))
@@ -442,6 +471,9 @@ impl DebugValues {
         self.known = None;
         self.message = None;
         self.picture = None;
+        self.waits.clear();
+        self.silent = None;
+        self.is_given_up = false;
         self.unconnected = None;
         self.drawn = None;
         self.changes += 1;
@@ -582,9 +614,22 @@ impl DebugValues {
             }
         }
 
-        let covers = |version: &Version| {
-            layout::covers(&answer.values, &version.state, self.room, &self.steady)
+        let gaps = |values: &Values, version: &Version| {
+            layout::gaps(values, &version.state, self.room, &self.steady)
         };
+        // Only if the user moves something at one stop do the values stay that were there. Without that
+        // they can be other ones now: the program can be changed while it stands.
+        let moved = (old.as_ref()).filter(|picture| {
+            picture.answer.to.stop == answer.to.stop && picture.version.number != self.wanted.number
+        });
+        let empty = moved.map(|picture| gaps(&picture.answer.values, &picture.version).coming);
+        let may_be_empty =
+            |key: &VariableKey| empty.as_ref().is_none_or(|empty| empty.contains(key));
+        let covers = |version: &Version| {
+            let gaps = gaps(&answer.values, version);
+            gaps.is_read() && gaps.coming.iter().all(may_be_empty)
+        };
+        let is_coming = is_coming || !gaps(&answer.values, &self.wanted).coming.is_empty();
         let is_wanted = covers(&self.wanted);
         let found = if is_wanted {
             Some(self.wanted.clone())
@@ -649,6 +694,38 @@ impl DebugValues {
                 answer,
             },
         });
+    }
+
+    /// Counts how long each place on the screen has been empty. `heard_at` is when GDB told something
+    /// last, without one if it was asked for something new right now.
+    fn wait(&mut self, heard_at: Option<Instant>, now: Instant) {
+        let gaps = self.picture.as_ref().map(
+            |Picture {
+                 answer, version, ..
+             }| {
+                layout::gaps(&answer.values, &version.state, self.room, &self.steady)
+            },
+        );
+        let is_late = self.picture.as_ref().is_some_and(|picture| picture.is_late);
+        let layout::Gaps { coming, unread, .. } = gaps.unwrap_or_default();
+        // As long as it is not late, something else is on its way to the screen.
+        let unread = unread.iter().filter(|_| is_late);
+        let missing: Vec<_> = coming.iter().chain(unread).collect();
+        self.waits.retain(|key, _| missing.contains(&key));
+        for key in missing {
+            let wait = self.waits.entry(key.clone()).or_insert(Wait {
+                since: now,
+                is_told: false,
+            });
+            wait.is_told |= is_late || now.saturating_duration_since(wait.since) >= KEPT;
+        }
+        self.steady.wait(coming);
+
+        let is_waiting = is_late || !self.waits.is_empty();
+        let silent = self.silent.filter(|_| heard_at.is_some()).unwrap_or(now);
+        let silent = heard_at.map_or(silent, |heard_at| silent.max(heard_at));
+        self.silent = is_waiting.then_some(silent);
+        self.is_given_up = is_waiting && now.saturating_duration_since(silent) >= GIVEN_UP;
     }
 
     // -----------------------------------------------------------------------------------------
@@ -722,6 +799,8 @@ impl DebugValues {
                 room: room_of(lines),
                 steady: &self.steady,
                 is_late: picture.is_late,
+                waits: &self.waits,
+                is_given_up: self.is_given_up,
                 active: lit.map(|lit| Active {
                     block: &lit.block,
                     is_held: lit.is_held,
@@ -796,6 +875,9 @@ impl DebugValues {
         };
         if let Some(picture) = self.picture.as_mut().filter(is_wanted) {
             self.moving.retain(|key| {
+                if self.waits.contains_key(key) {
+                    return true; // Nobody knows yet where it ends.
+                }
                 let Some(entry) = drawn.entries.iter().find(|entry| entry.is_of(key)) else {
                     return true;
                 };

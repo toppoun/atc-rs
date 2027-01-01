@@ -8,19 +8,28 @@
 //! What cannot be read or did not fit counts as answered. Otherwise the same would be asked for again
 //! and again. Only the user can take an array that did not fit back to where it begins, which is
 //! asked for once then ([`Asked::forget`]).
+//!
+//! **GDB goes far into a `set` only for what is on the screen** ([`ValuesView::seen`]). So it is asked
+//! again when something comes there that it did not read for that reason, and when something leaves
+//! that is far away: nobody has to go there at every stop any more.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use super::layout::measure;
 use super::page::{Block, Content, Plan, Room, State};
 use super::steady::Steady;
 use crate::debugger::{
-    ArrayPart, Kind, Shown, Values, ValuesView, VariableKey, ViewSize, first_column, start_of,
+    ArrayPart, Kind, Rows, Shown, Space, Values, ValuesView, VariableKey, ViewSize, first_column,
+    start_of,
 };
 
 /// How many elements are asked for, in all arrays together. What is on the screen is always asked
 /// for, also if that is more.
 const MAX_ELEMENTS: u64 = 12_000;
+
+/// Whoever wants an element behind this one of a `set` has GDB go far (`SMALL` in `values_core.py`).
+const FAR: u64 = 1000;
 
 /// What was asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +37,8 @@ pub(super) struct Asked {
     pub(super) view: ValuesView,
     /// How many lines above and below the screen it has.
     margin: usize,
+    /// These count as not asked for.
+    forgotten: Vec<VariableKey>,
 }
 
 /// What it is asked for.
@@ -98,6 +109,7 @@ impl Asked {
             order: state.selected.iter().cloned().collect(),
             folded: state.folded(),
             folded_functions: state.folded_functions().clone(),
+            seen: (plan.as_ref()).map_or_else(Default::default, |plan| seen(plan, state)),
             parts: Default::default(),
             size,
         };
@@ -115,9 +127,13 @@ impl Asked {
                 view.parts.insert(array.key.clone(), part);
             }
         }
-        // Whoever comes back to another function finds the arrays where they were.
-        let is_there =
-            |key: &VariableKey| (plan.as_ref()).is_some_and(|plan| plan.find_array(key).is_some());
+        // Whoever comes back to another function finds the arrays where they were. Nobody knows what
+        // is needed of one that is coming.
+        let is_there = |key: &VariableKey| {
+            let block = plan.as_ref().and_then(|plan| plan.find_array(key));
+            let array = block.and_then(Block::array);
+            array.is_some_and(|array| !matches!(array.value, Shown::Coming(_)))
+        };
         let last = (before.into_iter())
             .flat_map(|before| &before.view.parts)
             .filter(|(key, _)| !is_there(key) && !view.folded.contains(key))
@@ -142,7 +158,11 @@ impl Asked {
             view.parts.insert(key.clone(), part);
         }
         (view.parts).retain(|_, part| *part != ArrayPart::default());
-        Self { view, margin }
+        Self {
+            view,
+            margin,
+            forgotten: Vec::new(),
+        }
     }
 
     /// Whether an array was asked for from another place than the one where it begins.
@@ -154,12 +174,17 @@ impl Asked {
     pub(super) fn forget(&mut self, key: &VariableKey) {
         self.view.order.retain(|asked| asked != key);
         self.view.parts.remove(key);
+        self.forgotten.push(key.clone());
     }
 
     /// Whether everything that is visible now was asked for, and enough of what is next to it. What
     /// is near depends on how much of it there was room for.
     pub(super) fn is_enough(&self, wanted: Wanted<'_>) -> bool {
-        let Self { view, margin } = self;
+        let Self {
+            view,
+            margin,
+            forgotten,
+        } = self;
         let state = wanted.state;
         if view.size != wanted.size
             || view.folded != state.folded()
@@ -171,7 +196,24 @@ impl Asked {
             return true;
         };
         let plan = Plan::new(values, state, wanted.room);
+        let seen = seen(&plan, state);
+        let comes = |(key, rows): (&VariableKey, &(u64, u16))| {
+            let variable = values.find(key);
+            variable.is_some_and(|it| is_missing(&it.value, *rows, view.seen.get(key)))
+        };
+        let leaves = |key: &VariableKey| {
+            let is_far = |part: &ArrayPart| part.row.max(part.column.unwrap_or_default()) >= FAR;
+            !seen.contains_key(key)
+                && view.parts.get(key).is_some_and(is_far)
+                && values.find(key).is_some()
+        };
+        if seen.iter().any(comes) || view.seen.keys().any(leaves) {
+            return false;
+        }
         near(&plan, wanted, margin / 2).iter().all(|array| {
+            if array.is_visible && forgotten.contains(array.key) {
+                return false;
+            }
             if array.did_not_fit {
                 let is_selected = state.selected.as_ref() == Some(array.key);
                 return !array.is_visible
@@ -217,7 +259,8 @@ impl Needed {
     }
 }
 
-/// The pairs and the tuples on the screen. One can have an array in it, and GDB reads it among the arrays then.
+/// The pairs and the tuples on the screen. One can have an array in it, and GDB reads it among the
+/// arrays then.
 fn pairs(plan: &Plan<'_>, state: &State) -> Vec<VariableKey> {
     let screen = plan.screen(state);
     (plan.blocks.iter())
@@ -227,9 +270,50 @@ fn pairs(plan: &Plan<'_>, state: &State) -> Vec<VariableKey> {
             _ => None,
         })
         .flatten()
-        .filter(|variable| matches!(variable.value, Shown::One { kind, .. } if kind == Kind::Pair))
+        .filter(|variable| match variable.value {
+            Shown::One { kind, .. } => kind == Kind::Pair,
+            Shown::Coming(space) => matches!(space, Space::One | Space::Width(_)),
+            _ => false,
+        })
         .map(|variable| variable.key.clone())
         .collect()
+}
+
+/// What is on the screen and can have a `set` in it, for [`ValuesView::seen`].
+fn seen(plan: &Plan<'_>, state: &State) -> BTreeMap<VariableKey, (u64, u16)> {
+    let screen = plan.screen(state);
+    let arrays = (plan.blocks.iter())
+        .filter(|block| !block.is_folded && screen.has(block))
+        .filter_map(|block| {
+            let rows = screen.rows(block);
+            let count = (rows.end - rows.start).clamp(1, u16::MAX.into());
+            Some((block.array()?.key.clone(), (rows.start, count as u16)))
+        });
+    let pairs = pairs(plan, state).into_iter().map(|key| (key, (0, 1)));
+    pairs.chain(arrays).collect()
+}
+
+/// Whether something of these rows is not there although it was asked for, and `asked`, the rows that
+/// GDB took for those on the screen, did not have it. Then there is more of it if they do.
+fn is_missing(value: &Shown, (first, count): (u64, u16), asked: Option<&(u64, u16)>) -> bool {
+    let end = |(first, count): (u64, u16)| first.saturating_add(count.into());
+    let rows = first..end((first, count));
+    let asked_rows = asked.map_or(0..0, |asked| asked.0..end(*asked));
+    let is_one = |(at, is_missing): (u64, bool)| {
+        is_missing && rows.contains(&at) && !asked_rows.contains(&at)
+    };
+    fn of<T>(array: &Rows<T>) -> impl Iterator<Item = (u64, bool)> {
+        (array.first..).zip(array.rows.iter().map(|row| row.missing.is_some()))
+    }
+    match value {
+        Shown::Coming(_)
+        | Shown::Row {
+            missing: Some(_), ..
+        } => asked.is_none(),
+        Shown::Table { array, .. } => of(array).any(is_one),
+        Shown::Board(array) => of(array).any(is_one),
+        _ => false,
+    }
 }
 
 /// The open arrays that are on the screen or not more than `margin` lines away.
@@ -245,6 +329,9 @@ fn near<'a>(plan: &'a Plan<'_>, wanted: Wanted<'_>, margin: usize) -> Vec<Near<'
     let lines = screen.lines.start.saturating_sub(margin)..screen.lines.end + margin;
     let needed = |block: &Block<'_>| {
         let array = block.array()?;
+        if matches!(array.value, Shown::Coming(_)) {
+            return None;
+        }
         let measured = measure(block, array, state, room, &screen, steady)?;
         let is_dense = matches!(array.value, Shown::Board(_) | Shown::Line { .. });
         let near = block.rows_in(&lines);

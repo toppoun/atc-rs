@@ -6,8 +6,8 @@ use super::*;
 use crate::debugger::platform::values_pipe::{Names, ValuesPipes};
 use crate::debugger::values::asking::{Answer, Asking, Patience};
 use crate::debugger::values::{
-    ArrayPart, Function, Question, Reading, Row, Rows, Shown, ValueStore, Values, ValuesSnapshot,
-    ValuesStatus, ValuesView, Variable, VariableKey, ViewSize,
+    ArrayPart, Function, Index, Missing, Question, Reading, Row, Rows, Shown, ValueStore, Values,
+    ValuesSnapshot, ValuesStatus, ValuesView, Variable, VariableKey, ViewSize, asking,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -88,12 +88,16 @@ impl Watching {
         self.store.snapshot().unwrap()
     }
 
-    /// The answer for the newest view at this stop.
+    /// The answer for the newest view at this stop, once it has everything that is coming.
     fn answer(&self) -> Reading {
         until("the values", SOON, || {
             let snapshot = self.snapshot();
             assert_ne!(snapshot.status, ValuesStatus::Unavailable);
-            snapshot.is_answered.then_some(snapshot.reading)
+            let is_coming = match &snapshot.reading {
+                Reading::Current(values) => is_coming(values),
+                _ => false,
+            };
+            (snapshot.is_answered && !is_coming).then_some(snapshot.reading)
         })
     }
 
@@ -243,9 +247,11 @@ fn status(store: &ValueStore) -> Option<ValuesStatus> {
 fn text(shown: &Shown) -> String {
     fn rows<Cells>(array: &Rows<Cells>, text: impl Fn(&Cells) -> String) -> String {
         let rows = array.rows.iter().map(|row| {
-            let indices = row.indices.iter().map(u64::to_string).collect::<Vec<_>>();
+            let indices = row.indices.iter().map(Index::to_string).collect::<Vec<_>>();
             let content = match &row.content {
-                None => "?".into(),
+                None => row
+                    .missing
+                    .map_or("?".into(), |missing| format!("?{missing:?}")),
                 Some(content) => format!("{}:{}", content.length, text(&content.cells)),
             };
             format!("{}|{content}", indices.join("."))
@@ -263,6 +269,7 @@ fn text(shown: &Shown) -> String {
             length,
             first,
             cells,
+            missing,
             ..
         } => {
             let whole = *first == 0 && cells.len() as u64 == *length;
@@ -271,7 +278,8 @@ fn text(shown: &Shown) -> String {
             } else {
                 format!("@{first} of {length}")
             };
-            format!("{{{}}}{part}", cells.join(", "))
+            let missing = missing.map_or(String::new(), |missing| format!(" {missing:?}"));
+            format!("{{{}}}{part}{missing}", cells.join(", "))
         }
         Shown::Line {
             length,
@@ -281,6 +289,7 @@ fn text(shown: &Shown) -> String {
         Shown::Table { array, .. } => rows(array, |cells| cells.join(" ")),
         Shown::Board(array) => format!("#{}", rows(array, Clone::clone)),
         Shown::Folded(lengths) => format!("folded {lengths:?}"),
+        Shown::Coming(_) => "coming".into(),
         Shown::Unsupported => "unsupported".into(),
         Shown::Unreadable => "unreadable".into(),
         Shown::LimitExceeded => "over the limit".into(),
@@ -312,6 +321,12 @@ fn line_text(function: &Function) -> String {
 fn all_text(values: &Values) -> String {
     let functions = values.functions.iter().map(line_text);
     functions.collect::<Vec<_>>().join(" || ")
+}
+
+/// Whether another answer at this stop has more.
+fn is_coming(values: &Values) -> bool {
+    let mut variables = values.functions.iter().flat_map(|it| &it.variables);
+    variables.any(|known| asking::lacks(&known.value, Missing::Coming))
 }
 
 /// Every variable of a function with its value, in the order in which they come.
@@ -1251,7 +1266,10 @@ fn gdb_values_of_large_arrays_follow_the_view_at_one_stop() {
             assert_eq!((array.total, array.is_whole), (200_000, true));
             let first = (at * 991).min(200_000 - 10);
             assert_eq!(array.first, first);
-            assert_eq!(array.rows[0].indices, [first / 2, first % 2]);
+            assert_eq!(
+                array.rows[0].indices,
+                [first / 2, first % 2].map(Index::Number)
+            );
         }
         if let Some(value) = answer.value(0, "board") {
             // Never as far as the only character that is another one.

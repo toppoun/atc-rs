@@ -7,6 +7,9 @@
 //!
 //! **Every array has a clock of its own.** One that moves by itself does not keep the others wide,
 //! and becomes narrow while another one still moves. All arrays on the screen move with the page.
+//!
+//! While something of an array is coming, its columns are not narrower than when all of it was there
+//! last ([`Steady::wait`]).
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -72,6 +75,10 @@ pub(super) struct Steady {
     /// The array whose lower edge the mouse moves. All rows that can come to the screen by that
     /// decide how wide its columns are.
     pub(super) held: Option<VariableKey>,
+    /// What every array looked like when nothing of it was coming.
+    whole: BTreeMap<VariableKey, Widths>,
+    /// Those of which something is coming now.
+    coming: Vec<VariableKey>,
 }
 
 impl Steady {
@@ -82,6 +89,8 @@ impl Steady {
             arrays: BTreeMap::new(),
             page: None,
             held: None,
+            whole: BTreeMap::new(),
+            coming: Vec::new(),
         }
     }
 
@@ -112,6 +121,9 @@ impl Steady {
 
     /// The array was drawn like this. Returns whether it is one that moves.
     pub(super) fn drawn(&mut self, key: &VariableKey, widths: &Widths) -> bool {
+        if !self.coming.contains(key) {
+            self.whole.insert(key.clone(), widths.clone());
+        }
         if self.page.is_some() {
             self.array(key, widths.clone()).is_on_page = true;
         }
@@ -135,6 +147,13 @@ impl Steady {
     /// The array looks quite different from now on, so its columns are as wide as they have to be.
     pub(super) fn forget(&mut self, key: &VariableKey) {
         self.arrays.remove(key);
+        self.whole.remove(key);
+    }
+
+    /// From now on something of these arrays is on the screen that is coming, and nothing of the others
+    /// is.
+    pub(super) fn wait(&mut self, coming: Vec<VariableKey>) {
+        self.coming = coming;
     }
 
     /// Returns whether columns can be narrower from now on.
@@ -154,7 +173,8 @@ impl Steady {
 
     /// The least width of each column.
     pub(super) fn widths(&self, key: &VariableKey) -> Option<&Widths> {
-        self.arrays.get(key).map(|array| &array.widths)
+        let moving = self.arrays.get(key).map(|array| &array.widths);
+        moving.or_else(|| self.whole.get(key).filter(|_| self.coming.contains(key)))
     }
 }
 

@@ -11,6 +11,7 @@ use crate::tui::debug_values::program::{
 use ratatui::style::{Color, Modifier};
 use std::ops::Range;
 
+mod coming;
 mod containers;
 mod limits;
 mod together;

@@ -1,8 +1,10 @@
 //! For tests: a program that stands, and what GDB reads of it for a view (`adapter/values_core.py`).
 
+use std::ops::Range;
+
 use crate::debugger::{
-    ArrayPart, Function, FunctionKey, Kind, Marks, Row, RowContent, Rows, Shown, Values,
-    ValuesView, Variable, VariableKey, first_column, start_of,
+    ArrayPart, Function, FunctionKey, Index, Kind, Marks, Missing, Row, RowContent, Rows, Shown,
+    Space, Values, ValuesView, Variable, VariableKey, first_column, start_of,
 };
 
 /// A whole value.
@@ -15,6 +17,13 @@ pub(in crate::tui) enum Whole {
     /// Its innermost rows with their indices.
     Table(Kind, Vec<(Vec<u64>, Vec<String>)>),
     Board(Vec<String>),
+    /// A `map` whose values are arrays: its innermost rows with what stands before them.
+    Keyed(Vec<(Vec<Index>, Vec<String>)>),
+    /// Nothing of it is there yet.
+    Coming(Box<Whole>),
+    /// These rows are not there for this reason, or cannot be read. An array with one dimension is the
+    /// row 0.
+    Without(Option<Missing>, Range<u64>, Box<Whole>),
     /// An array that tells this of itself.
     Marked(Marks, Box<Whole>),
     Unsupported,
@@ -83,6 +92,27 @@ pub(in crate::tui) fn table<T: ToString>(rows: impl IntoIterator<Item = Vec<T>>)
     )
 }
 
+/// A `map` from numbers to rows of them.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))] // Nothing is debugged.
+pub(in crate::tui) fn keyed<T: ToString>(
+    rows: impl IntoIterator<Item = (impl ToString, Vec<T>)>,
+) -> Whole {
+    let rows = rows.into_iter();
+    Whole::Keyed(
+        rows.map(|(key, row)| (vec![Index::Key(key.to_string())], texts(row)))
+            .collect(),
+    )
+}
+
+pub(in crate::tui) fn coming(value: Whole) -> Whole {
+    Whole::Coming(Box::new(value))
+}
+
+/// Of `value`, these rows are not there for the reason `why`.
+pub(in crate::tui) fn without(why: Missing, rows: Range<u64>, value: Whole) -> Whole {
+    Whole::Without(Some(why), rows, Box::new(value))
+}
+
 pub(in crate::tui) const HEAP: Marks = Marks {
     is_heap: true,
     ..PLAIN
@@ -99,11 +129,16 @@ pub(in crate::tui) const STACKED_COLUMNS: Marks = Marks {
     has_stacked_columns: true,
     ..PLAIN
 };
+const KEYED: Marks = Marks {
+    has_keys: true,
+    ..PLAIN
+};
 const PLAIN: Marks = Marks {
     is_heap: false,
     is_bits: false,
     has_stacked_rows: false,
     has_stacked_columns: false,
+    has_keys: false,
 };
 
 pub(in crate::tui) fn marked(marks: Marks, value: Whole) -> Whole {
@@ -143,16 +178,16 @@ impl Program {
             let is_folded = view.folded.contains(&key) && folded(value).is_some();
             let marks = marks_of(value).filter(|_| !is_folded);
             let value = if view.folded.contains(&key) {
-                folded(value).unwrap_or_else(|| read(value, view, part, false))
+                folded(value).unwrap_or_else(|| read(value, view, part, false, None))
             } else {
-                read(value, view, part, view.order.first() == Some(&key))
+                read(value, view, part, view.order.first() == Some(&key), None)
             };
             Variable {
                 key,
                 block: self.block.into(),
                 name: name.into(),
                 marks: marks
-                    .filter(|_| value != Shown::LimitExceeded)
+                    .filter(|_| !matches!(value, Shown::LimitExceeded | Shown::Coming(_)))
                     .unwrap_or_default(),
                 value,
             }
@@ -180,7 +215,7 @@ impl Program {
 }
 
 /// Which of `length` elements come if `most` are asked for from `first` on.
-fn part(length: usize, first: u64, most: u16) -> std::ops::Range<usize> {
+fn part(length: usize, first: u64, most: u16) -> Range<usize> {
     let start = start_of(first, length as u64, most) as usize;
     start..length.min(start + usize::from(most))
 }
@@ -188,7 +223,12 @@ fn part(length: usize, first: u64, most: u16) -> std::ops::Range<usize> {
 fn marks_of(value: &Whole) -> Option<Marks> {
     match value {
         Whole::Marked(marks, _) => Some(*marks),
-        Whole::Late(value) | Whole::Narrow(_, value) | Whole::Far(_, value) => marks_of(value),
+        Whole::Keyed(_) => Some(KEYED),
+        Whole::Late(value)
+        | Whole::Narrow(_, value)
+        | Whole::Far(_, value)
+        | Whole::Coming(value)
+        | Whole::Without(_, _, value) => marks_of(value),
         _ => None,
     }
 }
@@ -210,16 +250,28 @@ fn folded(value: &Whole) -> Option<Shown> {
         Whole::Row(_, values) => Some(Shown::Folded(vec![Some(values.len() as u64)])),
         Whole::Line(text) => Some(Shown::Folded(vec![Some(text.chars().count() as u64)])),
         Whole::Table(_, rows) => Some(lengths(rows, |(_, row)| row.len())),
+        Whole::Keyed(rows) => Some(lengths(rows, |(_, row)| row.len())),
         Whole::Board(rows) => Some(lengths(rows, |row| row.chars().count())),
         Whole::Late(value)
         | Whole::Narrow(_, value)
         | Whole::Far(_, value)
+        | Whole::Coming(value)
+        | Whole::Without(_, _, value)
         | Whole::Marked(_, value) => folded(value),
         Whole::One(..) | Whole::Unsupported | Whole::Unreadable => None,
     }
 }
 
-fn read(value: &Whole, view: &ValuesView, asked: ArrayPart, is_first: bool) -> Shown {
+/// Rows that are not there, and why.
+type Lacking<'a> = (Option<Missing>, &'a Range<u64>);
+
+fn read(
+    value: &Whole,
+    view: &ValuesView,
+    asked: ArrayPart,
+    is_first: bool,
+    lacking: Option<Lacking<'_>>,
+) -> Shown {
     let size = view.size;
     let column = asked.column.unwrap_or(0);
     match value {
@@ -229,11 +281,15 @@ fn read(value: &Whole, view: &ValuesView, asked: ArrayPart, is_first: bool) -> S
         },
         Whole::Row(kind, values) => {
             let part = part(values.len(), column, size.columns());
+            let missing = lacking.and_then(|(why, _)| why);
             Shown::Row {
                 kind: *kind,
                 length: values.len() as u64,
                 first: part.start as u64,
-                cells: values[part].to_vec(),
+                cells: (missing.is_none())
+                    .then(|| values[part].to_vec())
+                    .unwrap_or_default(),
+                missing,
             }
         }
         Whole::Line(text) => {
@@ -250,46 +306,89 @@ fn read(value: &Whole, view: &ValuesView, asked: ArrayPart, is_first: bool) -> S
                 column: Some(first_column(asked.column, marks.is_bits)),
                 ..asked
             };
-            read(value, view, asked, is_first)
+            read(value, view, asked, is_first, lacking)
         }
-        Whole::Table(kind, rows) => Shown::Table {
-            kind: *kind,
-            array: read_rows(rows, asked, size.columns(), Vec::len, |row, cells| {
-                row[cells].to_vec()
-            }),
+        Whole::Table(kind, rows) => {
+            let rows: Vec<_> = (rows.iter())
+                .map(|(at, row)| (at.iter().copied().map(Index::Number).collect(), row))
+                .collect();
+            Shown::Table {
+                kind: *kind,
+                array: read_rows(
+                    &rows,
+                    asked,
+                    size.columns(),
+                    lacking,
+                    |row| row.len(),
+                    |row, cells| row[cells].to_vec(),
+                ),
+            }
+        }
+        Whole::Keyed(rows) => Shown::Table {
+            kind: Kind::Number,
+            array: read_rows(
+                rows,
+                asked,
+                size.columns(),
+                lacking,
+                Vec::len,
+                |row, cells| row[cells].to_vec(),
+            ),
         },
         Whole::Board(rows) => {
             let rows: Vec<_> = (rows.iter().enumerate())
-                .map(|(at, row)| (vec![at as u64], row.chars().collect::<Vec<_>>()))
+                .map(|(at, row)| {
+                    let row = row.chars().collect::<Vec<_>>();
+                    (vec![Index::Number(at as u64)], row)
+                })
                 .collect();
             Shown::Board(read_rows(
                 &rows,
                 asked,
                 size.width(),
+                lacking,
                 Vec::len,
                 |row, cells| row[cells].iter().collect(),
             ))
         }
+        Whole::Coming(value) => Shown::Coming(match **value {
+            Whole::One(..) => Space::One,
+            _ => Space::Array,
+        }),
+        Whole::Without(why, rows, value) => read(value, view, asked, is_first, Some((*why, rows))),
         Whole::Unsupported => Shown::Unsupported,
         Whole::Unreadable => Shown::Unreadable,
-        Whole::Late(value) if is_first => read(value, view, asked, true),
-        Whole::Narrow(most, value) if size.columns() <= *most => read(value, view, asked, is_first),
+        Whole::Late(value) if is_first => read(value, view, asked, true, lacking),
+        Whole::Narrow(most, value) if size.columns() <= *most => {
+            read(value, view, asked, is_first, lacking)
+        }
         Whole::Far(last, value) if asked.row.max(column) <= *last => {
-            read(value, view, asked, is_first)
+            read(value, view, asked, is_first, lacking)
         }
         Whole::Late(_) | Whole::Narrow(..) | Whole::Far(..) => Shown::LimitExceeded,
     }
 }
 
 fn read_rows<T, Cells>(
-    rows: &[(Vec<u64>, T)],
+    rows: &[(Vec<Index>, T)],
     asked: ArrayPart,
     most: u16,
+    lacking: Option<Lacking<'_>>,
     length: impl Fn(&T) -> usize,
-    cells: impl Fn(&T, std::ops::Range<usize>) -> Cells,
+    cells: impl Fn(&T, Range<usize>) -> Cells,
 ) -> Rows<Cells> {
     let shown = part(rows.len(), asked.row, asked.rows);
-    let longest = rows.iter().map(|(_, row)| length(row)).max().unwrap_or(0);
+    // Of a row that is not there nobody knows how long it is, so the part is the one that was asked for.
+    let is_there = |at: usize| lacking.is_none_or(|(_, rows)| !rows.contains(&(at as u64)));
+    let is_lacking = shown.clone().any(|at| !is_there(at));
+    let known = (rows.iter().enumerate()).filter(|(at, _)| !is_lacking || is_there(*at));
+    let longest = known.map(|(_, (_, row))| length(row)).max().unwrap_or(0);
+    let longest = match asked.column {
+        Some(column) if is_lacking && column < 1 << 32 => {
+            longest.max(column as usize + usize::from(most))
+        }
+        _ => longest,
+    };
     let columns = part(longest, asked.column.unwrap_or(0), most);
     Rows {
         total: rows.len() as u64,
@@ -298,16 +397,17 @@ fn read_rows<T, Cells>(
         longest: longest as u64,
         column: columns.start as u64,
         columns: columns.len() as u64,
-        rows: (rows[shown].iter())
-            .map(|(indices, row)| {
+        rows: (shown.clone().zip(&rows[shown]))
+            .map(|(at, (indices, row))| {
                 let length = length(row);
                 let end = length.min(columns.end);
                 Row {
                     indices: indices.clone(),
-                    content: Some(RowContent {
+                    content: is_there(at).then(|| RowContent {
                         length: length as u64,
                         cells: cells(row, columns.start.min(end)..end),
                     }),
+                    missing: lacking.filter(|_| !is_there(at)).and_then(|(why, _)| why),
                 }
             })
             .collect(),

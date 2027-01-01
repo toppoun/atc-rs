@@ -16,13 +16,14 @@
 //! there in a bitset. So the state knows from which end the elements came then ([`Order`]), and goes
 //! back to the beginning once they come from another one ([`State::fit`]).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use unicode_width::UnicodeWidthStr;
 
 use crate::debugger::{
-    Function, FunctionKey, Kind, Shown, Values, Variable, VariableKey, ViewSize,
+    Function, FunctionKey, Kind, Shown, Space, Values, Variable, VariableKey, ViewSize,
 };
 
 /// Before everything in a function, and as wide as [`super::layout::FOLDED`].
@@ -30,6 +31,9 @@ pub(super) const INDENT: usize = 2;
 /// Between two variables on one line.
 pub(super) const GAP: usize = 4;
 pub(super) const UNSUPPORTED: &str = " (unsupported)";
+
+/// How wide a value is that is coming, as long as nobody knows better: as what says so.
+const COMING: usize = 8;
 
 /// How many variables an [`Anchor`] remembers of those behind it.
 const AFTER: usize = 16;
@@ -95,6 +99,7 @@ impl Order {
             Shown::Table { .. } | Shown::Board(_) => (Some(rows), Some(columns)),
             Shown::One { .. }
             | Shown::Folded(_)
+            | Shown::Coming(_)
             | Shown::Unsupported
             | Shown::Unreadable
             | Shown::LimitExceeded => (None, None),
@@ -609,10 +614,19 @@ pub(super) enum Content<'a> {
     /// a second line that says so.
     Title(&'a Function),
     /// `n = 4    m = 5`: which of them are on each line.
-    Short(&'a Function, Vec<(&'a str, &'a str)>, Vec<Range<usize>>),
+    Short(&'a Function, Vec<Small<'a>>, Vec<Range<usize>>),
     Variable(&'a Variable),
     /// `adj, que (unsupported)`, as above.
     Unsupported(&'a Function, Vec<&'a str>, Vec<Range<usize>>),
+}
+
+/// A variable that stands beside others.
+#[derive(Debug)]
+pub(super) struct Small<'a> {
+    pub(super) name: &'a str,
+    pub(super) text: Cow<'a, str>,
+    /// The text is only as long as the one that is coming of this variable.
+    pub(super) coming: Option<&'a VariableKey>,
 }
 
 impl Block<'_> {
@@ -738,7 +752,7 @@ impl<'a> Plan<'a> {
         if !short.is_empty() {
             let widths = short
                 .iter()
-                .map(|(name, text)| name.width() + 3 + text.width());
+                .map(|small| small.name.width() + 3 + small.text.width());
             let lines = wrap(widths.map(|width| width.min(room)), GAP, room);
             let count = lines.len();
             self.push(Content::Short(function, short, lines), false, count);
@@ -907,8 +921,12 @@ fn is_array(value: &Shown) -> bool {
         | Shown::Table { .. }
         | Shown::Board(_)
         | Shown::Folded(_)
+        | Shown::Coming(Space::Array | Space::Rows(_))
         | Shown::LimitExceeded => true,
-        Shown::One { .. } | Shown::Unsupported | Shown::Unreadable => false,
+        Shown::One { .. }
+        | Shown::Coming(Space::One | Space::Width(_))
+        | Shown::Unsupported
+        | Shown::Unreadable => false,
     }
 }
 
@@ -917,6 +935,7 @@ pub(super) fn total_rows(value: &Shown) -> Option<u64> {
     match value {
         Shown::Table { array, .. } => Some(array.total),
         Shown::Board(array) => Some(array.total),
+        Shown::Coming(Space::Rows(rows)) => Some(*rows),
         _ => None,
     }
 }
@@ -933,7 +952,7 @@ fn has_rows(value: &Shown) -> bool {
 /// they come, so one of a loop is behind those that stay.
 struct Sorted<'a> {
     /// Side by side.
-    short: Vec<(&'a str, &'a str)>,
+    short: Vec<Small<'a>>,
     /// One below the other.
     rows: Vec<&'a Variable>,
     unsupported: Vec<&'a str>,
@@ -947,9 +966,22 @@ impl<'a> Sorted<'a> {
             unsupported: Vec::new(),
         };
         for variable in &function.variables {
+            let small = |text, coming| Small {
+                name: &variable.name,
+                text,
+                coming,
+            };
             match &variable.value {
                 Shown::One { kind, text } if *kind != Kind::Text => {
-                    sorted.short.push((&variable.name, text));
+                    sorted.short.push(small(text.into(), None));
+                }
+                Shown::Coming(space @ (Space::One | Space::Width(_))) => {
+                    let width = match space {
+                        Space::Width(width) => *width,
+                        _ => COMING,
+                    };
+                    let text = " ".repeat(width).into();
+                    sorted.short.push(small(text, Some(&variable.key)));
                 }
                 Shown::Unsupported => sorted.unsupported.push(&variable.name),
                 _ => sorted.rows.push(variable),

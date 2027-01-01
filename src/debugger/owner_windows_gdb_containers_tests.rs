@@ -4,7 +4,7 @@
 //! order of the screen, or with what the program says itself.
 
 use super::*;
-use crate::debugger::values::Marks;
+use crate::debugger::values::{Index, Marks};
 use std::collections::BTreeSet;
 
 /// Everything that an array tells of itself: `heap`, `bits`, and which direction begins with the top
@@ -15,15 +15,21 @@ fn marks(variable: &Variable) -> String {
         is_bits,
         has_stacked_rows,
         has_stacked_columns,
+        has_keys,
     } = variable.marks;
     let marks = [
         (is_heap, " heap"),
         (is_bits, " bits"),
         (has_stacked_rows, " rows"),
         (has_stacked_columns, " columns"),
+        (has_keys, " keys"),
     ];
     let marks = marks.iter().filter(|(is_there, _)| *is_there);
     marks.map(|(_, name)| *name).collect()
+}
+
+fn numbers(indices: &[u64]) -> Vec<Index> {
+    indices.iter().copied().map(Index::Number).collect()
 }
 
 /// One value of every sort.
@@ -437,7 +443,7 @@ fn gdb_values_of_uneven_arrays_are_found_everywhere() {
         let start = first.min(total - 10);
         let wanted = &rows[start as usize..start as usize + 10];
         let wanted: Vec<_> = (wanted.iter())
-            .map(|[array, row]| (vec![*array, *row], vec![array.to_string()]))
+            .map(|at| (at.map(Index::Number).to_vec(), vec![at[0].to_string()]))
             .collect();
         for name in ["v", "d", "e"] {
             assert_eq!(
@@ -452,7 +458,7 @@ fn gdb_values_of_uneven_arrays_are_found_everywhere() {
             .map(|row| (vec![row / 2, row % 2], vec![(row / 2).to_string()]))
             .map(|(at, cells)| {
                 let length = if at == [2992, 1] { 9 } else { 1 };
-                (at, vec![cells[0].clone(); length])
+                (numbers(&at), vec![cells[0].clone(); length])
             });
         assert_eq!(table("f"), (start, 9, wanted.collect()), "from {first}");
     }

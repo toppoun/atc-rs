@@ -123,7 +123,8 @@ fn every_sort_of_value_is_read() {
             kind: Kind::Number,
             length: 5,
             first: 3,
-            cells: texts(&["4", "5"])
+            cells: texts(&["4", "5"]),
+            missing: None
         })
     );
     // An empty row, one that ends before the visible part, and one that cannot be read.
@@ -134,11 +135,12 @@ fn every_sort_of_value_is_read() {
         {"at": [2, 0], "content": {"length": 1, "cells": []}},
         {"at": [2, 1], "content": null}]});
     let row = |indices: [u64; 2], content: Option<(u64, &[&str])>| Row {
-        indices: indices.to_vec(),
+        indices: indices.map(Index::Number).to_vec(),
         content: content.map(|(length, cells)| RowContent {
             length,
             cells: texts(cells),
         }),
+        missing: None,
     };
     assert_eq!(
         shown(json!({"table": {"kind": "bool", "array": array}})),
@@ -316,6 +318,81 @@ fn numbers_that_do_not_fit_together_are_refused() {
     assert!(read(&both).is_err());
 }
 
+/// A whole value, an array on one line, and a row, each with the reason. Nothing that has a reason has
+/// values as well.
+#[test]
+fn what_is_missing_says_why() {
+    for (told, space) in [("one", Space::One), ("array", Space::Array)] {
+        assert_eq!(shown(json!({"coming": told})), Ok(Shown::Coming(space)));
+    }
+    let reasons = [
+        ("coming", Missing::Coming),
+        ("limitExceeded", Missing::LimitExceeded),
+    ];
+    let row = |cells: serde_json::Value, missing: &str| {
+        shown(
+            json!({"row": {"kind": "number", "length": 9, "first": 0, "cells": cells,
+                             "missing": missing}}),
+        )
+    };
+    let table = |row: serde_json::Value| {
+        let array = json!({"total": 1, "whole": true, "first": 0, "longest": 1, "column": 0,
+                           "columns": 1, "rows": [row]});
+        let Shown::Table { mut array, .. } =
+            shown(json!({"table": {"kind": "number", "array": array}}))?
+        else {
+            panic!("no table");
+        };
+        Ok(array.rows.remove(0))
+    };
+    let content = json!({"length": 1, "cells": ["7"]});
+    for (told, missing) in reasons {
+        let Ok(Shown::Row { missing: why, .. }) = row(json!([]), told) else {
+            panic!("no row");
+        };
+        assert_eq!(why, Some(missing));
+        assert_eq!(row(json!(["7"]), told), Err(Broken));
+        let found = table(json!({"at": [0], "content": null, "missing": told})).unwrap();
+        assert_eq!((found.content, found.missing), (None, Some(missing)));
+        let both = json!({"at": [0], "content": content, "missing": told});
+        assert_eq!(table(both), Err(Broken));
+    }
+    for wrong in ["unreadable", "one", ""] {
+        assert_eq!(row(json!([]), wrong), Err(Broken), "{wrong}");
+        assert_eq!(shown(json!({"coming": wrong.repeat(2)})), Err(Broken));
+    }
+    // These are only for what atc knows itself.
+    for space in [json!("width"), json!({"width": 3}), json!({"rows": 3})] {
+        assert_eq!(shown(json!({"coming": space})), Err(Broken));
+    }
+
+    // What stands before a row: a number, a key, or nothing.
+    let indices = |at: serde_json::Value| table(json!({"at": at, "content": content}));
+    let long = "x".repeat(MAX_KEY);
+    let found = indices(json!([3, "\"a\"", null, long, ""]))
+        .unwrap()
+        .indices;
+    let key = |text: &str| Index::Key(text.into());
+    let expected = [
+        Index::Number(3),
+        key("\"a\""),
+        Index::Nothing(()),
+        key(&long),
+        key(""),
+    ];
+    assert_eq!(found, expected);
+    let texts = found.iter().map(Index::to_string).collect::<Vec<_>>();
+    assert_eq!(texts, ["3", "\"a\"", "", &long, ""]);
+    for wrong in [
+        json!([-1]),
+        json!([1.5]),
+        json!([[1]]),
+        json!(["x".repeat(MAX_KEY + 1)]),
+    ] {
+        assert_eq!(indices(wrong.clone()), Err(Broken), "{wrong}");
+    }
+}
+
 #[test]
 fn what_gdb_never_writes_is_refused() {
     for line in [
@@ -370,6 +447,23 @@ fn no_text_has_a_character_that_a_terminal_obeys() {
         panic!("no board");
     };
     assert_eq!(board.rows[0].content.as_ref().unwrap().cells, "# ····");
+    // A key stands before its row as any other value.
+    let rows = json!([{"at": ["a\x1b[31m\n"], "content": {"length": 1, "cells": "#"}}]);
+    let array = json!({"total": 1, "whole": true, "first": 0, "longest": 1, "column": 0,
+                       "columns": 1, "rows": rows});
+    for value in [
+        json!({"board": array}),
+        json!({"table": {"kind": "text", "array": {
+            "total": 1, "whole": true, "first": 0, "longest": 1, "column": 0, "columns": 1,
+            "rows": [{"at": ["a\x1b[31m\n"], "content": null}]}}}),
+    ] {
+        let indices = match shown(value) {
+            Ok(Shown::Board(array)) => array.rows[0].indices.clone(),
+            Ok(Shown::Table { array, .. }) => array.rows[0].indices.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(indices, [Index::Key(r"a\x1b[31m\x0a".into())]);
+    }
 
     let message = json!({"values": {"of": {"stop": 1, "view": 1}, "values": {
         "tooDeep": true, "functions": [{
@@ -545,6 +639,114 @@ fn an_answer_counts_unless_it_is_older_than_the_last_one() {
     assert_eq!(run.snapshot().answer_to, None);
 }
 
+/// GDB tells that it is at work when it likes, and the program may have gone on by then. That is never a
+/// mistake, and changes neither the state nor the values.
+#[test]
+fn a_sign_of_life_only_tells_when_gdb_was_heard() {
+    let run = Fixture::new(visible());
+    let heard = |run: &Fixture| (run.snapshot().heard_at - run.start).as_millis();
+    let look = |run: &Fixture| {
+        (
+            run.snapshot().status,
+            run.reading(),
+            run.snapshot().answer_to,
+        )
+    };
+    let works = |at: u64, stop: u64| {
+        let before = look(&run);
+        assert_eq!(run.take(at, json!({"working": stop})), Ok(()));
+        assert_eq!(look(&run), before, "{stop} at {at}");
+    };
+    works(5, 0);
+    works(5, 1);
+    run.take(10, json!({"stopped": 1})).unwrap();
+    assert_eq!(heard(&run), 10);
+    run.answer(20, 1, 1, 7);
+    assert_eq!(heard(&run), 20);
+    let revision = run.snapshot().revision;
+    works(30, 1);
+    assert_eq!(heard(&run), 30);
+    assert_eq!(run.snapshot().revision, revision);
+    // Of another stop: nothing is heard of this one.
+    works(40, 0);
+    works(41, 2);
+    assert_eq!(heard(&run), 30);
+    run.take(50, json!({"running": 1})).unwrap();
+    works(60, 1);
+    run.take(70, json!({"stopped": 2})).unwrap();
+    works(80, 1);
+    assert_eq!(heard(&run), 70);
+    run.answer(90, 2, 1, 8);
+    run.take(100, json!({"exited": 2})).unwrap();
+    works(110, 2);
+    assert_eq!(run.snapshot().status, ValuesStatus::Exited);
+    assert!(read(&json!({"working": -1})).is_err());
+}
+
+/// What is coming keeps the room that it had, and nothing else of what was there.
+#[test]
+fn what_is_coming_has_the_size_of_before_and_no_value() {
+    let run = Fixture::new(visible());
+    let take = |stop: u64, value: serde_json::Value| {
+        run.take(stop * 10, json!({"stopped": stop})).unwrap();
+        let message = json!({"values": {"of": {"stop": stop, "view": 1}, "values": values(value)}});
+        run.take(stop * 10 + 1, message).unwrap();
+        let Reading::Current(values) = run.snapshot().reading else {
+            panic!("no values");
+        };
+        format!("{:?}", values.functions[0].variables[0].value)
+    };
+    let one = || json!({"one": {"kind": "pair", "text": "(1, あ)"}});
+    let row = |at: u64, length: Option<u64>| {
+        let content = length
+            .map(|length| json!({"length": length, "cells": vec!["9"; length.min(5) as usize]}));
+        let missing = length.is_none().then_some("coming");
+        json!({"at": [at], "content": content, "missing": missing})
+    };
+    let array = |column: u64, columns: u64, longest: u64, rows: &[serde_json::Value]| {
+        json!({"total": 7, "whole": true, "first": 0, "longest": longest, "column": column,
+               "columns": columns, "rows": rows})
+    };
+    let table = |array| json!({"table": {"kind": "number", "array": array}});
+    let coming = |space: &str| json!({"coming": space});
+
+    // Nothing was there before.
+    assert_eq!(take(1, coming("one")), "Coming(One)");
+    take(2, one());
+    assert_eq!(take(3, coming("one")), "Coming(Width(7))");
+    assert_eq!(take(4, coming("one")), "Coming(Width(7))", "still");
+    // It is another variable with the same key.
+    assert_eq!(take(5, coming("array")), "Coming(Array)");
+    take(
+        6,
+        table(array(0, 5, 5, &[row(0, Some(5)), row(1, Some(2))])),
+    );
+    assert_eq!(take(7, coming("array")), "Coming(Rows(7))");
+    assert_eq!(take(8, coming("array")), "Coming(Rows(7))", "still");
+    assert_eq!(take(9, coming("one")), "Coming(One)");
+
+    // The first rows of an array are shorter than the others were.
+    let sizes = |stop, value| {
+        let text = take(stop, table(value));
+        let of = |name: &str| {
+            let (_, rest) = text.split_once(&format!("{name}: ")).unwrap();
+            rest.split(',').next().unwrap().parse::<u64>().unwrap()
+        };
+        ["longest", "column", "columns"].map(of)
+    };
+    let (short, missing) = (row(0, Some(2)), row(1, None));
+    assert_eq!(sizes(20, array(0, 5, 9, &[row(0, Some(9))])), [9, 0, 5]);
+    let part = [short.clone(), missing.clone()];
+    assert_eq!(sizes(21, array(0, 2, 2, &part)), [9, 0, 5]);
+    assert_eq!(sizes(22, array(0, 2, 2, &part)), [9, 0, 5], "still");
+    // All rows are there, so it is as long as they are.
+    assert_eq!(sizes(23, array(0, 2, 2, &[short])), [2, 0, 2]);
+    assert_eq!(sizes(24, array(0, 2, 2, &part)), [2, 0, 2]);
+    // Of a longer one only these columns were read, and that stays so.
+    sizes(25, array(0, 5, 9, &[row(0, Some(9))]));
+    assert_eq!(sizes(26, array(0, 3, 4, &[missing])), [9, 0, 3]);
+}
+
 /// What was asked for before the variables were hidden is over, also at the same stop.
 #[test]
 fn nothing_comes_from_before_the_variables_were_hidden() {
@@ -716,6 +918,7 @@ fn the_view_is_sent_once_and_then_when_it_changes() {
                     (VariableKey::of(name), part)
                 })
                 .into(),
+            seen: Default::default(),
             size: ViewSize::of_area(90),
         },
         now,
@@ -729,19 +932,36 @@ fn the_view_is_sent_once_and_then_when_it_changes() {
                "rows": 5, "columns": 31, "board": 90, "text": 90})
     );
 
+    // What is on the screen is told if there is anything.
+    let seen = [("a", (3, 5)), ("b", (0, 1))];
+    let seen = seen.map(|(name, rows)| (VariableKey::of(name), rows));
+    store.show(
+        ValuesView {
+            seen: seen.into(),
+            ..visible()
+        },
+        now,
+    );
+    let (number, line) = feed.next_view(Some(1)).unwrap();
+    let line = serde_json::from_slice::<serde_json::Value>(&line).unwrap();
+    assert_eq!(
+        (number, &line["seen"]),
+        (2, &json!({"a": [3, 5], "b": [0, 1]}))
+    );
+
     // A new run gets it as well, and whoever waits for the one before ends.
     let waiting = feed.clone();
-    let ended = on_thread(move || waiting.next_view(Some(1)));
+    let ended = on_thread(move || waiting.next_view(Some(2)));
     let second = store.begin(generation(2), now);
     assert!(ended.recv_timeout(LIMIT).unwrap().is_none());
-    assert_eq!(second.next_view(None).unwrap().0, 1);
+    assert_eq!(second.next_view(None).unwrap().0, 2);
     let waiting = second.clone();
     let admitted = on_thread(move || waiting.wait_until_admitted());
     assert!(admitted.recv_timeout(Duration::from_millis(50)).is_err());
     second.admit();
     assert!(admitted.recv_timeout(LIMIT).unwrap());
     let waiting = second.clone();
-    let ended = on_thread(move || waiting.next_view(Some(1)));
+    let ended = on_thread(move || waiting.next_view(Some(2)));
     second.fail();
     assert!(ended.recv_timeout(LIMIT).unwrap().is_none());
 }

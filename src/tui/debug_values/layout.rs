@@ -31,11 +31,13 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 use super::page::{
-    Block, BlockKey, Content, GAP, Height, INDENT, Plan, Room, Screen, Start, State, UNSUPPORTED,
+    Block, BlockKey, Content, GAP, Height, INDENT, Plan, Room, Screen, Small, Start, State,
+    UNSUPPORTED,
 };
 use super::steady::{Steady, Widths};
+use super::{Wait, Waits};
 use crate::debugger::{
-    Function, HIDDEN, Kind, Rows, Shown, Values, Variable, VariableKey, ViewSize,
+    Function, HIDDEN, Index, Kind, Missing, Rows, Shown, Values, Variable, VariableKey, ViewSize,
 };
 use crate::tui::view::{clip_text_with_ellipsis, fit_styled_row};
 
@@ -58,6 +60,7 @@ const LEAST_BAR: usize = 10;
 const MORE: &str = "…";
 const RANGE_GAP: &str = "   ";
 const LOADING: &str = "Loading…";
+const LIMIT_EXCEEDED: &str = "(limit exceeded)";
 /// Before the elements of a `priority_queue`, which are not in the order in which they come out.
 const HEAP: &str = "heap ";
 
@@ -74,6 +77,10 @@ pub(super) struct Input<'a> {
     pub(super) steady: &'a Steady,
     /// What is not there says so. Otherwise its place is empty: it comes in a moment.
     pub(super) is_late: bool,
+    /// The same for what is not there of these variables, whatever `is_late` tells.
+    pub(super) waits: &'a Waits,
+    /// Nobody believes any more that it comes.
+    pub(super) is_given_up: bool,
     /// What the mouse is at, or holds.
     pub(super) active: Option<Active<'a>>,
     /// An array with one dimension that tells for a moment what is shown of it.
@@ -206,25 +213,63 @@ pub(super) fn page(input: Input<'_>) -> Page {
     page
 }
 
-/// Whether everything that would be on the screen was read.
-pub(super) fn covers(values: &Values, state: &State, room: Room, steady: &Steady) -> bool {
+/// What would be on the screen, as far as it is not there.
+#[derive(Debug, Default)]
+pub(super) struct Gaps {
+    /// The variables of which something is coming.
+    pub(super) coming: Vec<VariableKey>,
+    /// Those of which something was not asked for.
+    pub(super) unread: Vec<VariableKey>,
+    /// Something was folded when it was read, or open.
+    was_folded: bool,
+}
+
+impl Gaps {
+    /// Whether everything was asked for. The answer says itself what of that is coming.
+    pub(super) fn is_read(&self) -> bool {
+        self.unread.is_empty() && !self.was_folded
+    }
+}
+
+pub(super) fn gaps(values: &Values, state: &State, room: Room, steady: &Steady) -> Gaps {
+    let mut gaps = Gaps::default();
     if room.width == 0 {
-        return true;
+        return gaps;
     }
     let plan = Plan::new(values, state, room);
     let screen = plan.screen(state);
-    (plan.blocks.iter())
-        .filter(|block| screen.has(block))
-        .all(|block| match &block.content {
-            Content::Title(function) => block.is_folded || function.folded.is_none(),
+    for block in plan.blocks.iter().filter(|block| screen.has(block)) {
+        match &block.content {
+            Content::Title(function) => {
+                gaps.was_folded |= !block.is_folded && function.folded.is_some();
+            }
+            Content::Short(_, variables, lines) => {
+                let lines = (lines.iter().enumerate())
+                    .filter(|(line, _)| screen.lines.contains(&(block.start + line)));
+                let visible = lines.flat_map(|(_, line)| &variables[line.clone()]);
+                (gaps.coming).extend(visible.filter_map(|small| small.coming.cloned()));
+            }
             Content::Variable(variable) if block.is_folded => {
-                !matches!(size(&variable.value), Some(Size::Rough(_)))
+                gaps.was_folded |= matches!(size(&variable.value), Some(Size::Rough(_)));
             }
             Content::Variable(variable) => {
-                measure(block, variable, state, room, &screen, steady).is_none_or(|it| it.is_there)
+                if let Some(it) = measure(block, variable, state, room, &screen, steady) {
+                    let key = || variable.key.clone();
+                    gaps.coming.extend(it.is_coming.then(key));
+                    gaps.unread.extend((!it.is_there).then(key));
+                }
             }
-            Content::TooDeep | Content::Short(..) | Content::Unsupported(..) => true,
-        })
+            Content::TooDeep | Content::Unsupported(..) => {}
+        }
+    }
+    gaps
+}
+
+/// Whether everything that would be on the screen is there.
+#[cfg(test)]
+pub(super) fn covers(values: &Values, state: &State, room: Room, steady: &Steady) -> bool {
+    let gaps = gaps(values, state, room, steady);
+    gaps.is_read() && gaps.coming.is_empty()
 }
 
 /// An open array on the screen.
@@ -239,10 +284,12 @@ pub(super) struct Measured {
     widths: Vec<usize>,
     /// How wide the indices are, one for each dimension.
     indices: Vec<usize>,
-    /// All that is visible of it was read.
+    /// All that is visible of it was asked for.
     pub(super) is_there: bool,
     /// All columns that are visible were read, whatever the rows are.
     pub(super) has_columns: bool,
+    /// Something of it that is visible is coming.
+    pub(super) is_coming: bool,
 }
 
 /// `None` for what is no array, or was not read as one.
@@ -280,7 +327,20 @@ pub(super) fn measure(
             indices: Vec::new(),
             is_there: has_columns,
             has_columns,
+            is_coming: false,
         })
+    };
+    // Nothing is known but where it stands.
+    let unknown = |is_coming: bool| Measured {
+        seen: if is_coming { screen.rows(block) } else { 0..0 },
+        deciding: 0..0,
+        columns: Part::default(),
+        first: 0,
+        widths: Vec::new(),
+        indices: Vec::new(),
+        is_there: is_coming,
+        has_columns: false,
+        is_coming,
     };
     let table = Table {
         block,
@@ -288,16 +348,22 @@ pub(super) fn measure(
         seen: screen.rows(block),
         least: steady.widths(&variable.key),
         is_held: steady.held.as_ref() == Some(&variable.key),
+        has_keys: marks.has_keys,
     };
     match &variable.value {
         Shown::Row {
             length,
             first,
             cells,
+            missing,
             ..
         } => {
             let widths = cells.iter().map(|cell| cell.width()).collect();
-            line(*first, *length, widths, Form::ROW)
+            line(*first, *length, widths, Form::ROW).map(|measured| Measured {
+                is_there: measured.is_there || missing.is_some(),
+                is_coming: *missing == Some(Missing::Coming),
+                ..measured
+            })
         }
         Shown::Line {
             length,
@@ -311,16 +377,8 @@ pub(super) fn measure(
             Some(table.measure(array, Form::BOARD, start(array.longest)))
         }
         // It was folded when it was read.
-        Shown::Folded(_) => Some(Measured {
-            seen: 0..0,
-            deciding: 0..0,
-            columns: Part::default(),
-            first: 0,
-            widths: Vec::new(),
-            indices: Vec::new(),
-            is_there: false,
-            has_columns: false,
-        }),
+        Shown::Folded(_) => Some(unknown(false)),
+        Shown::Coming(_) => Some(unknown(true)),
         _ => None,
     }
 }
@@ -334,12 +392,18 @@ struct Table<'a> {
     least: Option<&'a Widths>,
     /// The mouse moves its lower edge.
     is_held: bool,
+    /// Keys stand before the rows, and not their numbers.
+    has_keys: bool,
 }
 
 impl Table<'_> {
     fn measure<T: Cells>(self, array: &Rows<T>, form: Form, start: Start) -> Measured {
         let Self {
-            block, room, seen, ..
+            block,
+            room,
+            seen,
+            has_keys,
+            ..
         } = self;
         // Rows that come and go at the edge of the screen move nothing to the side: as long as all
         // rows of the array fit on the screen, all of them count.
@@ -369,13 +433,13 @@ impl Table<'_> {
         let mut widths = vec![1; array.columns as usize];
         let depth = array.rows[0].indices.len();
         let mut indices = vec![1; depth];
-        if depth == 1 {
+        if depth == 1 && !has_keys {
             // Wide enough for every row, so that nothing moves when others come.
             indices[0] = digits(array.total - 1);
         }
         for row in rows {
             for (width, index) in indices.iter_mut().zip(&row.indices) {
-                *width = digits(*index).max(*width);
+                *width = index_width(index).max(*width);
             }
             if let Some(content) = &row.content {
                 content.cells.widen(&mut widths);
@@ -397,6 +461,15 @@ impl Table<'_> {
             widths: &widths,
             form,
         };
+        // GDB says why these are not there, so nobody asked for too little.
+        let (mut is_coming, mut is_all_missing) = (false, true);
+        for (_, row) in (array.first..)
+            .zip(&array.rows)
+            .filter(|(at, _)| seen.contains(at))
+        {
+            is_coming |= row.missing == Some(Missing::Coming);
+            is_all_missing &= row.missing.is_some();
+        }
         let gutter = gutter(&indices);
         let (columns, has_columns) = strip.shown(start, room.width.saturating_sub(gutter + RIGHT));
         Measured {
@@ -406,9 +479,18 @@ impl Table<'_> {
             first: array.column,
             widths,
             indices,
-            is_there: has_rows && has_columns,
+            is_there: has_rows && (has_columns || is_all_missing),
             has_columns,
+            is_coming,
         }
+    }
+}
+
+fn index_width(index: &Index) -> usize {
+    match index {
+        Index::Number(index) => digits(*index),
+        Index::Key(text) => text.width(),
+        Index::Nothing(()) => 0,
     }
 }
 
@@ -530,11 +612,14 @@ impl<'a> Drawing<'a, '_> {
             Content::Short(_, variables, lines) => {
                 let room = self.input.room.width.saturating_sub(INDENT);
                 for (index, line) in lines.iter().enumerate() {
-                    let texts = (variables[line.clone()].iter()).map(|(name, text)| {
-                        clip_text_with_ellipsis(&format!("{name} = {text}"), room)
-                    });
-                    let text = texts.collect::<Vec<_>>().join(&" ".repeat(GAP));
-                    self.put_indented(index, text, Style::new());
+                    let mut spans = vec![Span::raw(indent())];
+                    for small in &variables[line.clone()] {
+                        if spans.len() > 1 {
+                            spans.push(Span::raw(" ".repeat(GAP)));
+                        }
+                        self.small(&mut spans, small, room);
+                    }
+                    self.put(index, spans);
                 }
             }
             Content::Variable(variable) => self.variable(variable),
@@ -597,12 +682,46 @@ impl<'a> Drawing<'a, '_> {
             let noun = if count == 1 { "variable" } else { "variables" };
             spans.insert(0, Span::styled(FOLDED, GRAY));
             spans.push(Span::styled(format!("  {count} {noun}"), GRAY));
-        } else if self.block.lines > 1 && self.input.is_late {
-            self.put_indented(1, LOADING.into(), GRAY);
+        } else if self.block.lines > 1
+            && let Some(reason) = self.gap(None, None)
+        {
+            self.put_indented(1, reason.into(), GRAY);
         }
         let name_end = spans.iter().map(Span::width).sum();
         self.put(0, spans);
         self.entry(name_end);
+    }
+
+    /// What stands in the place of something that is not there, for this reason if GDB told one. Nothing
+    /// as long as it can come in a moment.
+    fn gap(&self, key: Option<&VariableKey>, missing: Option<Missing>) -> Option<&'static str> {
+        let Input {
+            is_late,
+            is_given_up,
+            waits,
+            ..
+        } = self.input;
+        if missing == Some(Missing::LimitExceeded) || is_given_up {
+            return Some(LIMIT_EXCEEDED);
+        }
+        let has_waited = |key| waits.get(key).is_some_and(|wait: &Wait| wait.is_told);
+        (is_late || key.is_some_and(has_waited)).then_some(LOADING)
+    }
+
+    /// A variable beside others: `n = 4`, in at most `room` columns. While it is coming nothing beside
+    /// it moves.
+    fn small(&self, spans: &mut Vec<Span<'static>>, small: &Small<'_>, room: usize) {
+        let text = clip_text_with_ellipsis(&format!("{} = {}", small.name, small.text), room);
+        let gap = (small.coming).and_then(|key| self.gap(Some(key), Some(Missing::Coming)));
+        let Some(gap) = gap else {
+            spans.push(Span::raw(text));
+            return;
+        };
+        let name = clip_text_with_ellipsis(&format!("{} = ", small.name), room);
+        let width = text.width().saturating_sub(name.width());
+        let gap = clip_text_with_ellipsis(gap, width);
+        spans.push(Span::raw(name));
+        spans.push(Span::styled(format!("{gap:<width$}"), GRAY));
     }
 
     /// A variable with lines of its own.
@@ -650,8 +769,8 @@ impl<'a> Drawing<'a, '_> {
                 head.push(Span::raw(format!(" = {text}")));
                 self.put(0, head);
             }
-            (Shown::Row { cells, .. }, Some(measured)) => {
-                self.row(head, variable, &measured, |head| {
+            (Shown::Row { cells, missing, .. }, Some(measured)) => {
+                self.row(head, variable, &measured, *missing, |head| {
                     let columns = &measured.columns;
                     head.push(Span::raw("{"));
                     if columns.shown.start > 0 {
@@ -671,7 +790,7 @@ impl<'a> Drawing<'a, '_> {
                 self.put(0, head);
             }
             (Shown::Line { text, .. }, Some(measured)) => {
-                self.row(head, variable, &measured, |head| {
+                self.row(head, variable, &measured, None, |head| {
                     let Measured {
                         columns, widths, ..
                     } = &measured;
@@ -699,10 +818,11 @@ impl<'a> Drawing<'a, '_> {
                 self.put(0, head);
             }
             (value, _) => {
+                let missing = matches!(value, Shown::Coming(_)).then_some(Missing::Coming);
                 if let Some(reason) = reason(value) {
                     head.push(Span::styled(reason, GRAY));
-                } else if self.input.is_late {
-                    head.push(Span::styled(format!("  {LOADING}"), GRAY));
+                } else if let Some(reason) = self.gap(Some(&variable.key), missing) {
+                    head.push(Span::styled(format!("  {reason}"), GRAY));
                 }
                 self.put(0, head);
             }
@@ -715,12 +835,13 @@ impl<'a> Drawing<'a, '_> {
         &mut self.page.entries[last]
     }
 
-    /// `a = {…, 37, 38, …}`. What is behind the ` = ` comes from `write`.
+    /// `a = {…, 37, 38, …}`. What is behind the ` = ` comes from `write`, unless it is `missing`.
     fn row(
         &mut self,
         mut head: Vec<Span<'static>>,
         variable: &Variable,
         measured: &Measured,
+        missing: Option<Missing>,
         write: impl FnOnce(&mut Vec<Span<'static>>),
     ) {
         let columns = &measured.columns;
@@ -732,8 +853,8 @@ impl<'a> Drawing<'a, '_> {
         entry.columns = columns.clone();
         entry.bar = (entry.name_end + 3 + heap).min(edge)..edge;
         if columns.shown.is_empty() && columns.total > 0 {
-            if self.input.is_late {
-                head.push(Span::styled(LOADING, GRAY));
+            if let Some(reason) = self.gap(Some(&variable.key), missing) {
+                head.push(Span::styled(reason, GRAY));
             }
             self.put(0, head);
             return;
@@ -790,6 +911,9 @@ impl<'a> Drawing<'a, '_> {
         self.put_with_range(head, range);
 
         let block = self.block;
+        let (key, has_keys) = (block.array()).map_or((None, false), |array| {
+            (Some(&array.key), array.marks.has_keys)
+        });
         for row in seen.clone() {
             let line = 1 + (row - block.rows.start) as usize;
             let is_up = row == block.rows.start && row > 0;
@@ -804,7 +928,7 @@ impl<'a> Drawing<'a, '_> {
                 .and_then(|at| array.rows.get(usize::try_from(at).ok()?));
             let indices = match read {
                 Some(read) => read.indices.clone(),
-                None if measured.indices.len() == 1 => vec![row],
+                None if measured.indices.len() == 1 && !has_keys => vec![Index::Number(row)],
                 // Nobody knows them before they are read.
                 None => Vec::new(),
             };
@@ -813,15 +937,18 @@ impl<'a> Drawing<'a, '_> {
                 *text = index.to_string();
             }
             let texts = (texts.iter().zip(&measured.indices))
-                .map(|(text, width)| format!("{text:>width$}"))
+                .map(|(text, width)| " ".repeat(width.saturating_sub(text.width())) + text)
                 .collect::<Vec<_>>();
             let mut spans = vec![
                 Span::raw(indent()),
                 Span::styled(format!("{} {edge} ", texts.join(" ")), GRAY),
             ];
+            let missing = read.and_then(|read| read.missing);
             let content = read.map(|read| read.content.as_ref());
             match content {
-                Some(None) => spans.push(Span::styled("(unreadable)", GRAY)),
+                Some(None) if missing.is_none() => {
+                    spans.push(Span::styled("(unreadable)", GRAY));
+                }
                 Some(Some(content)) if content.length == 0 => {
                     // It is empty itself, and does not only end before the visible part.
                     spans.push(Span::styled("{}", GRAY));
@@ -834,8 +961,10 @@ impl<'a> Drawing<'a, '_> {
                     let cells = cells[part].iter().zip(widths);
                     form.write(&mut spans, cells, &columns.shown, content.length);
                 }
-                _ if self.input.is_late => spans.push(Span::styled(LOADING, GRAY)),
-                _ => {}
+                _ => {
+                    let reason = self.gap(key, missing);
+                    spans.extend(reason.map(|reason| Span::styled(reason, GRAY)));
+                }
             }
             self.put(line, spans);
         }

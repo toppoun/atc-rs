@@ -1,7 +1,8 @@
 use super::super::asked::{Asked, Wanted};
 use super::super::page::Column;
 use super::super::program::{
-    BITS, HEAP, Program, STACKED_COLUMNS, Whole, bitset, key, marked, number, row, table, texts,
+    BITS, HEAP, Program, STACKED_COLUMNS, Whole, bitset, coming, key, keyed, marked, number, row,
+    table, texts, without,
 };
 use super::super::steady::Steady;
 use super::*;
@@ -9,6 +10,9 @@ use crate::debugger::{FunctionKey, ViewSize};
 
 /// Nothing moves.
 static STEADY: Steady = Steady::new();
+
+/// Nothing is missing.
+static NO_WAITS: Waits = Waits::new();
 
 /// A program on the screen, where the user moved, folded, and selected arrays.
 struct Screen {
@@ -84,7 +88,17 @@ impl Screen {
 
     /// The same while the mouse is there.
     fn page_with(&self, values: &Values, is_late: bool, active: Option<Active<'_>>) -> Page {
-        page(Input {
+        page(self.input(values, is_late, active, &NO_WAITS))
+    }
+
+    fn input<'a>(
+        &'a self,
+        values: &'a Values,
+        is_late: bool,
+        active: Option<Active<'a>>,
+        waits: &'a Waits,
+    ) -> Input<'a> {
+        Input {
             values,
             state: &self.state,
             room: self.room,
@@ -92,7 +106,9 @@ impl Screen {
             is_late,
             active,
             told: None,
-        })
+            waits,
+            is_given_up: false,
+        }
     }
 
     fn page(&self) -> Page {
@@ -313,6 +329,8 @@ fn a_row_is_as_wide_as_its_values_and_tells_where_it_goes_on() {
             steady: &STEADY,
             active: None,
             told: Some(&a),
+            waits: &NO_WAITS,
+            is_given_up: false,
         });
         text(&page)[1].clone()
     };
@@ -493,6 +511,8 @@ fn a_bitset_tells_the_numbers_of_its_bits() {
                 is_held: true,
             }),
             told: (!is_active).then_some(&key),
+            waits: &NO_WAITS,
+            is_given_up: false,
         });
         let head = entry(&page, name).head.unwrap();
         text(&page).get(head).cloned().unwrap_or_default()
@@ -991,6 +1011,141 @@ fn what_is_missing_says_why() {
     assert_eq!(
         text(&open.page_of(&values, true)),
         ["main", "  dp  Loading…", "", "  a  Loading…"]
+    );
+}
+
+/// What GDB says of a gap stands in it. What is coming is empty at first, and has the same place then.
+#[test]
+fn a_gap_says_what_gdb_tells_of_it() {
+    let rows = || table((0..4).map(|row| vec![row; 3]));
+    let line = || row(5..8);
+    let program = Program::main([
+        ("n", coming(number(4))),
+        ("m", number(5)),
+        ("a", coming(line())),
+        ("b", without(Missing::Coming, 0..1, line())),
+        ("c", without(Missing::LimitExceeded, 0..1, line())),
+        ("f", without(Missing::Coming, 1..3, rows())),
+        ("g", without(Missing::LimitExceeded, 1..2, rows())),
+        ("h", Whole::Without(None, 1..2, Box::new(rows()))),
+    ]);
+    let screen = Screen::new(program, 40);
+    let values = screen.values();
+    assert!(!covers(&values, &screen.state, screen.room, &STEADY));
+    let gaps = gaps(&values, &screen.state, screen.room, &STEADY);
+    assert!(gaps.is_read());
+    assert_eq!(
+        gaps.coming,
+        ["n", "a", "b", "f"].map(|name| key("main", name))
+    );
+
+    let since = std::time::Instant::now();
+    let waits = |is_told: bool| -> Waits {
+        let wait = |key: &VariableKey| (key.clone(), Wait { since, is_told });
+        gaps.coming.iter().map(wait).collect()
+    };
+    let lines = |waits: &Waits, is_given_up: bool| {
+        text(&page(Input {
+            is_given_up,
+            ..screen.input(&values, false, None, waits)
+        }))
+    };
+    let page = |gap: &str| {
+        let small = format!("{gap:<8.8}");
+        let [name, rest] = if gap.is_empty() {
+            ["", ""]
+        } else {
+            ["  ", " "]
+        };
+        format!(
+            "main\n  n = {small}    m = 5\n\n  a{name}{gap}\n  b ={rest}{gap}\n  c = (limit exceeded)\n\n  \
+             f\n  0 │ 0  0  0\n  1 │{rest}{gap}\n  2 │{rest}{gap}\n  3 │ 3  3  3\n\n  \
+             g\n  0 │ 0  0  0\n  1 │ (limit exceeded)\n  2 │ 2  2  2\n  3 │ 3  3  3\n\n  \
+             h\n  0 │ 0  0  0\n  1 │ (unreadable)\n  2 │ 2  2  2\n  3 │ 3  3  3"
+        )
+    };
+    for (waits, is_given_up, gap) in [
+        (waits(false), false, ""),
+        (waits(true), false, "Loading…"),
+        (waits(true), true, "(limit exceeded)"),
+    ] {
+        let lines = lines(&waits, is_given_up);
+        let expected = page(gap).replace("n = (limit e ", "n = (limit … ");
+        assert_eq!(
+            lines,
+            expected.lines().collect::<Vec<_>>(),
+            "\n{}\n",
+            lines.join("\n")
+        );
+    }
+}
+
+/// A key stands before its row, and in its place is never a number: neither before it is read, nor when
+/// nobody knows it. A key without any row is there as well.
+#[test]
+fn a_map_has_its_keys_before_its_rows() {
+    let program = Program::main([(
+        "m",
+        keyed((0..100).map(|at| (at * 1000, if at % 3 == 1 { vec![] } else { vec![at; 3] }))),
+    )]);
+    let screen = Screen::new(program, 40);
+    screen.assert(
+        "
+main
+  m
+     0 │ 0  0  0
+  1000 │ {}
+  2000 │ 2  2  2
+  3000 │ 3  3  3
+  4000 ↓ {}",
+    );
+    // From there it is not read yet.
+    let values = screen.values();
+    let screen = screen.at("m", 60, 0);
+    for (is_late, loading) in [(false, ""), (true, " Loading…")] {
+        let lines = text(&screen.page_of(&values, is_late));
+        let expected = ["↑", "│", "│", "│", "↓"]
+            .map(|edge| format!("{}{edge}{loading}", lines[2].split(['↑']).next().unwrap()));
+        assert_eq!(lines[2..], expected, "{lines:?}");
+        assert!(
+            !lines[2..]
+                .iter()
+                .any(|line| line.contains(|it: char| it.is_ascii_digit()))
+        );
+    }
+
+    // A map of maps. What of a key is not known is empty, and so is what the key has none of.
+    let at = |keys: [Option<&str>; 2]| {
+        keys.map(|key| key.map_or(Index::Nothing(()), |key| Index::Key(key.into())))
+            .to_vec()
+    };
+    let program = Program::main([(
+        "m",
+        without(
+            Missing::Coming,
+            3..4,
+            Whole::Keyed(vec![
+                (at([Some("\"あ\""), Some("1")]), texts([7, 8])),
+                (at([Some("\"あ\""), Some("200")]), texts([9])),
+                (at([Some("\"b\""), None]), vec![]),
+                (at([None, None]), texts([1])),
+            ]),
+        ),
+    )]);
+    let screen = Screen::new(program, 40);
+    let lines = text(&screen.page_of(&screen.values(), true));
+    assert_eq!(
+        lines,
+        [
+            "main",
+            "  m",
+            "  \"あ\"   1 │ 7  8",
+            "  \"あ\" 200 │ 9",
+            "   \"b\"     │ {}",
+            "           │ Loading…",
+        ],
+        "\n{}\n",
+        lines.join("\n")
     );
 }
 

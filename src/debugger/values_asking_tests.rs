@@ -11,6 +11,7 @@
 //!   sets both at once), and the same view. An answer to anything else fails, and so does one that
 //!   does not agree with those before it.
 //! - One answer has to have everything. Nothing is put together from several of them.
+//! - What GDB says is coming is not asked for again, but waited for, and it has to come.
 //! - There is a limit for how often and for how long ([`Patience`]), and every test writes how much it
 //!   needed, so that a reading that became slow is noticed.
 //!
@@ -102,23 +103,26 @@ impl Asking {
         self.questions += 1;
         let (mut of, mut newest) = first;
         let mut earlier = Vec::new();
-        let mut missing = missing_in(&newest, &earlier, check);
+        let (mut missing, mut is_coming) = missing_in(&newest, &earlier, check);
         let mut again = 0;
         while !missing.is_empty() {
-            if again == self.patience.times {
+            if again == self.patience.times && !is_coming {
                 self.give_up(&missing, again, began, "too often");
             }
             if self.since(began) >= limit {
                 self.give_up(&missing, again, began, "too long");
             }
-            again += 1;
-            self.again += 1;
-            self.most = self.most.max(again);
-            of.view = store.ask_again(view, of.view);
+            if !is_coming {
+                again += 1;
+                self.again += 1;
+                self.most = self.most.max(again);
+                of.view = store.ask_again(view, of.view);
+            }
             let next = loop {
                 // Before the look: what came in time is found, however long the look takes.
                 let is_over = self.since(began) >= limit;
-                if let Some(values) = store.answer_to(of) {
+                let values = store.answer_to(of);
+                if let Some(values) = values.filter(|values| !Arc::ptr_eq(values, &newest)) {
                     break values;
                 }
                 if is_over {
@@ -132,7 +136,7 @@ impl Asking {
             if self.since(began) >= limit {
                 self.give_up(&missing, again, began, "the answer came too late");
             }
-            missing = found;
+            (missing, is_coming) = found;
         }
         if again > 0 {
             self.waited += self.since(began);
@@ -183,6 +187,8 @@ impl std::fmt::Display for Asking {
 pub(in crate::debugger) struct Answer<'a> {
     pub(in crate::debugger) values: &'a Values,
     missing: RefCell<Vec<String>>,
+    /// As far as what is missing comes by itself.
+    coming: RefCell<Vec<String>>,
 }
 
 impl<'a> Answer<'a> {
@@ -200,7 +206,7 @@ impl<'a> Answer<'a> {
                 "no function {at}, and no reason for that: {:?}",
                 self.values
             );
-            self.miss("main".into());
+            self.miss("main".into(), Missing::LimitExceeded);
         }
         found
     }
@@ -210,36 +216,61 @@ impl<'a> Answer<'a> {
         let function = self.function(at)?;
         let found = (function.variables.iter()).find(|known| known.name == name);
         let found = found.unwrap_or_else(|| panic!("no {name} in {function:?}"));
-        if found.value == Shown::LimitExceeded {
-            self.miss(format!("{name} of {}", function.name));
-            return None;
+        for why in [Missing::LimitExceeded, Missing::Coming] {
+            if lacks(&found.value, why) {
+                self.miss(format!("{name} of {}", function.name), why);
+                return None;
+            }
         }
         Some(&found.value)
     }
 
-    fn miss(&self, what: String) {
-        let mut missing = self.missing.borrow_mut();
-        if !missing.contains(&what) {
-            missing.push(what);
+    fn miss(&self, what: String, why: Missing) {
+        let known = match why {
+            Missing::LimitExceeded => &self.missing,
+            Missing::Coming => &self.coming,
+        };
+        let mut known = known.borrow_mut();
+        if !known.contains(&what) {
+            known.push(what);
         }
     }
 }
 
-/// What is missing in `newest`, after everything that is there was checked.
+/// Whether `value`, or one of its rows, is not there for this reason.
+pub(in crate::debugger) fn lacks(value: &Shown, why: Missing) -> bool {
+    match value {
+        Shown::Coming(_) => why == Missing::Coming,
+        Shown::LimitExceeded => why == Missing::LimitExceeded,
+        Shown::Row { missing, .. } => *missing == Some(why),
+        Shown::Table { array, .. } => array.rows.iter().any(|row| row.missing == Some(why)),
+        Shown::Board(array) => array.rows.iter().any(|row| row.missing == Some(why)),
+        _ => false,
+    }
+}
+
+/// What is missing in `newest`, after everything that is there was checked, and whether all of that
+/// comes by itself.
 fn missing_in(
     newest: &Values,
     earlier: &[Arc<Values>],
     check: &dyn Fn(&Answer<'_>),
-) -> Vec<String> {
+) -> (Vec<String>, bool) {
     let answer = Answer {
         values: newest,
         missing: RefCell::default(),
+        coming: RefCell::default(),
     };
     check(&answer);
     for earlier in earlier {
         assert_agree(earlier, newest);
     }
-    answer.missing.into_inner()
+    let missing = answer.missing.into_inner();
+    if missing.is_empty() {
+        (answer.coming.into_inner(), true)
+    } else {
+        (missing, false)
+    }
 }
 
 /// Both can be answers to the same question: the same functions and variables in the same order, and
@@ -259,11 +290,23 @@ fn assert_agree(earlier: &Values, newest: &Values) {
         };
         assert_eq!(places(one), places(other), "other variables than before");
         for (one, other) in one.variables.iter().zip(&other.variables) {
-            if [one, other]
-                .iter()
-                .all(|it| it.value != Shown::LimitExceeded)
-            {
+            let is_whole = |it: &Variable| {
+                let why = [Missing::Coming, Missing::LimitExceeded];
+                !why.iter().any(|why| lacks(&it.value, *why))
+            };
+            if is_whole(one) && is_whole(other) {
                 assert_eq!(one, other, "another value than before");
+            } else if let (Shown::Table { array: one, .. }, Shown::Table { array: other, .. }) =
+                (&one.value, &other.value)
+            {
+                // The rows that both have. The longest one, and with it the column, is not known yet.
+                assert_eq!(one.total, other.total, "another number of rows than before");
+                for (one, other) in one.rows.iter().zip(&other.rows) {
+                    if let (Some(known), Some(content)) = (&one.content, &other.content) {
+                        assert_eq!(one.indices, other.indices, "another row than before");
+                        assert_eq!(known.length, content.length, "another row than before");
+                    }
+                }
             }
         }
     }
@@ -397,6 +440,8 @@ fn nobody_asks(_: u32, _: u64) -> Vec<Step> {
 struct Played {
     asking: Asking,
     time: Arc<Mutex<Duration>>,
+    /// What the debugger does after its first answer, before anybody asks again.
+    later: Vec<Step>,
 }
 
 /// What came of a question.
@@ -444,7 +489,11 @@ impl Played {
         asking.test = None;
         asking.now = Box::new(move || start + *clock.lock().unwrap());
         asking.began = start;
-        Self { asking, time }
+        Self {
+            asking,
+            time,
+            later: Vec::new(),
+        }
     }
 
     /// As the function `ask`, for one of several questions. `meanwhile` gets the store whenever an
@@ -493,8 +542,10 @@ impl Played {
         let (_, line) = feed.next_view(None).unwrap();
         let mut views = vec![without_number(line)];
         let asking = &mut self.asking;
+        let later = std::mem::take(&mut self.later);
         let values = std::thread::scope(|scope| {
             scope.spawn(|| {
+                later.into_iter().for_each(run);
                 let mut known = number;
                 while let Some((newest, line)) = feed.next_view(Some(known)) {
                     known = newest;
@@ -556,6 +607,58 @@ fn what_is_missing_is_asked_for_again() {
             ..
         } = outcome.asking;
         assert_eq!((questions, again, most, waited), (1, 1, 1, time));
+    }
+}
+
+/// A whole value and a row that are coming are waited for, and not asked for again. What has to be asked
+/// for again beside them is.
+#[test]
+fn what_is_coming_is_waited_for() {
+    let coming = || json!({"coming": "array"});
+    let rows = |last: Value| {
+        let row = |at: u64, missing: Value| {
+            let content = missing
+                .is_null()
+                .then(|| json!({"length": 1, "cells": ["7"]}));
+            json!({"at": [at], "content": content, "missing": missing})
+        };
+        let rows = [row(0, Value::Null), row(1, last)];
+        json!({"table": {"kind": "number", "array": {
+            "total": 2, "whole": true, "first": 0, "longest": 1, "column": 0, "columns": 1,
+            "rows": rows}}})
+    };
+    let first = found(one("0"), coming(), one("5"));
+    let asked = |first: Value, later: Vec<Step>, reply: &(dyn Fn(u32, u64) -> Vec<Step> + Sync)| {
+        let mut played = Played::new();
+        played.later = later;
+        let (values, views) = played.ask(first, reply, &|_| {});
+        Outcome {
+            values,
+            views,
+            asking: played.asking,
+        }
+    };
+    let later = vec![answer(1, first.clone()), answer(1, whole())];
+    let outcome = asked(first.clone(), later, &nobody_asks);
+    outcome.assert_whole();
+    assert_eq!((outcome.views.len(), outcome.asking.again), (1, 0));
+
+    // It has to come.
+    let time = Patience::OF_A_TEST.one;
+    for value in [coming(), rows(json!("coming"))] {
+        let first = found(one("0"), value, one("5"));
+        let outcome = asked(first, vec![Pass(time)], &nobody_asks);
+        outcome.assert_failed("still missing: a of down(). Asked 0 times again", 0);
+    }
+
+    // A wrong value is told in every answer, and a limit asks again.
+    let wrong = found(one("1"), coming(), one("5"));
+    asked(first.clone(), vec![answer(1, wrong)], &nobody_asks).assert_failed("left == right", 0);
+    for limited in [missing(), rows(json!("limitExceeded"))] {
+        let later = vec![answer(1, found(one("0"), limited, one("5")))];
+        let outcome = asked(first.clone(), later, &|_, view| vec![answer(view, whole())]);
+        outcome.assert_whole();
+        assert_eq!((outcome.views.len(), outcome.asking.again), (2, 1));
     }
 }
 
