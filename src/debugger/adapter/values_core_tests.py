@@ -10,6 +10,8 @@ import copy
 import json
 import math
 import os
+import random
+import re
 import struct
 import types
 import unittest
@@ -21,9 +23,23 @@ CODE = compile(TEXT, "atc-values-core", "exec")
 
 
 def load():
-    """The shared part, as the launch hook makes it from its text."""
+    """The shared part, as the launch hook makes it from its text. `mistakes` has what was raised that
+    no reading expects: on the screen that is one more value that cannot be read."""
     core = types.ModuleType("atc_values_core")
     exec(CODE, core.__dict__)
+    core.mistakes = []
+    told = core.Reader.told
+
+    def watched(*arguments):
+        try:
+            return told(*arguments)
+        except (core.TooMuch, core.Unreadable, core.Broken):
+            raise
+        except Exception as error:
+            core.mistakes.append(error)
+            raise
+
+    core.Reader.told = watched
     return core
 
 
@@ -388,7 +404,8 @@ class Function:
         address = memory.put(kind.make(memory, value) if raw is None else raw)
         try:
             form = core.CHANGING if kind.is_changing else core.form_of(kind)
-        except Exception:  # noqa: BLE001
+        except Exception as error:  # noqa: BLE001
+            core.mistakes.append(error)
             form = None
         variable = Variable(name, form, kind, address)
         self.variables.append(("%s|0|%s" % (self.key, name), block, variable))
@@ -403,8 +420,10 @@ class Function:
 
 
 class Program:
-    """A program that stands in `main`, and the layer through which it is read."""
+    """A program that stands in `main`, and the layer through which it is read. Whatever is raised
+    fails the test, also while a type is looked at, apart from what is `expected`."""
     seconds = 1.0
+    expected = ()
 
     def __init__(self, core=None):
         self.core = core or load()
@@ -420,8 +439,8 @@ class Program:
         self.clock.now += self.walk
         return self.shown, self.is_cut
 
-    def add(self, name, kind, value=None, **more):
-        return self.main.add(name, kind, value, **more)
+    def add(self, name, kind, value=None, raw=None, **more):
+        return self.main.add(name, kind, value, raw, **more)
 
     def key(self, name):
         return next(key for key, _, variable in self.main.variables if variable.name == name)
@@ -432,6 +451,8 @@ class Program:
                  "columns": 40, "board": 60, "text": 60}
         asked.update(view)
         line = self.core.collect(self, self.core.View(json.dumps(asked)), {"stop": 3, "view": 1})
+        mistakes = [it for it in self.core.mistakes if not isinstance(it, self.expected)]
+        assert not mistakes, mistakes
         assert line.endswith("\n") and line.isascii() and line.count("\n") == 1
         message = json.loads(line)["values"]
         assert message["of"] == {"stop": 3, "view": 1}
@@ -899,6 +920,95 @@ class Limits(unittest.TestCase):
         self.assertEqual(program.values(), {"a": "limitExceeded", "b": "{1}"})
         self.assertEqual(program.values(columns=3)["a"], "{0, 1, 2}@0 of 100")
 
+    def test_a_large_variable_leaves_something_for_the_others(self):
+        """Elements, arrays that are only counted, and reads: whether it fits or not, those behind it
+        have what a usual array needs."""
+        cubes, words = vector(vector(vector(INT))), vector(vector(STRING))
+        grid = vector(vector(INT)), [[1] * 200] * 160
+        names = words, [["x" * 20] * 60] * 100
+        usual = {"grid": (grid[0], [[at] * 20 for at in range(50)]),
+                 "cube": (cubes, [[[at]] for at in range(50)]),
+                 "words": (words, [["y" * 20] * 20] * 5)}
+        for name, large in (
+                ("elements", [grid] * 4), ("reads", [names] * 4),
+                # One with so many rows, and then one that takes nearly all that was left once.
+                ("counted", [(cubes, 380000), (cubes, 19990), (cubes, 380000)])):
+            with self.subTest(name):
+                program = Program()
+                for at, (kind, value) in enumerate(large):
+                    raw = None
+                    if isinstance(value, int):
+                        row = in_vector(program, 1, (INT, INT.make(program.memory, 1)))
+                        kind, raw = in_vector(program, value, in_vector(program, 1, row))
+                    program.add("large%d" % at, kind, value, raw)
+                for it, (kind, value) in usual.items():
+                    program.add(it, kind, value)
+                shown = program.values(rows=200, columns=200)
+                self.assertEqual(shown["large%d" % (len(large) - 1)], "limitExceeded")
+                self.assertFalse([it for it in usual if shown[it] == "limitExceeded"])
+                self.assertLessEqual(len(program.memory.reads), program.core.MAX_READS)
+
+    def test_the_time_is_looked_at_before_every_read(self):
+        """However slow one of them is, the program never waits for more than the next one."""
+        program = Program()
+        program.add("i", INT, 7)
+        program.add("v", vector(pair(INT, STRING)), [(1, "x" * 20)] * 150)
+        program.add("p", pair(INT, vector(STRING)), (1, ["y" * 20] * 150))
+        program.seconds = 0.02
+
+        def read(address, size):
+            program.clock.now += 0.001
+            return program.memory.read(address, size)
+
+        program.read = read
+        program.memory.reads.clear()
+        self.assertEqual(program.values(columns=200, text=1000),
+                         {"i": "7", "v": "limitExceeded", "p": "limitExceeded"})
+        self.assertLessEqual(len(program.memory.reads), 21)
+
+    def test_a_pair_with_an_array_is_read_among_the_arrays(self):
+        """Small values come first, then what atc asks for, in its order, and then the others. Only
+        the place on the screen stays."""
+        program = Program()
+        numbers = vector(INT)
+        for name, kind, value in (
+                ("p", pair(INT, numbers), (1, [2])), ("a", numbers, [3]),
+                ("q", pair(INT, pair(numbers, INT)), (1, ([4], 5))), ("b", numbers, [6]),
+                ("i", INT, 7), ("s", pair(INT, STRING), (8, "x"))):
+            program.add(name, kind, value)
+        places = {variable.address: variable.name for _, _, variable in program.main.variables}
+
+        def order(*asked):
+            program.memory.reads.clear()
+            shown = program.values(order=[program.key(name) for name in asked])
+            self.assertEqual(list(shown), list("paqbis"))
+            self.assertEqual(shown, {"p": "(1, {2})", "a": "{3}", "q": "(1, ({4}, 5))", "b": "{6}",
+                                     "i": "7", "s": '(8, "x")'})
+            return "".join(places.get(address, "") for address, _ in program.memory.reads)
+
+        self.assertEqual(order(), "ispaqb")
+        self.assertEqual(order("b", "q"), "isbqpa")
+        self.assertEqual(order("q", "s", "a"), "siqapb")
+
+    def test_what_is_selected_and_visible_is_there_between_large_ones(self):
+        """Also if these are pairs with containers."""
+        program = Program()
+        large = vector(vector(INT)), [[1] * 200] * 200
+        for name in "abc":
+            program.add(name, *large)
+            program.add(name * 2, pair(INT, large[0]), (1, large[1]))
+        program.add("selected", vector(vector(INT)), [[2] * 200] * 100)
+        program.add("visible", pair(INT, vector(INT)), (3, [4] * 500))
+        program.add("i", INT, 7)
+        for name in "def":
+            program.add(name, *large)
+            program.add(name * 2, pair(INT, large[0]), (1, large[1]))
+        order = [program.key("selected"), program.key("visible")]
+        shown = program.values(rows=200, columns=200, text=1000, board=1000, order=order)
+        self.assertTrue(shown["selected"].startswith("[100@0,0 0|200:2 2"), shown["selected"][:60])
+        self.assertTrue(shown["visible"].startswith("(3, {4, 4"), shown["visible"][:60])
+        self.assertEqual((shown["i"], shown["a"], shown["f"]), ("7", *["limitExceeded"] * 2))
+
     def test_the_time_begins_once_the_variables_are_known(self):
         program = Program()
         program.add("a", vector(INT), [1, 2])
@@ -915,6 +1025,253 @@ class Limits(unittest.TestCase):
         self.assertEqual(program.values(), limited)
         del program.seconds
         self.assertEqual(program.values(), {"a": "{1, 2}", "i": "7", "m": "unsupported"})
+
+
+def view_of(width):
+    """What atc asks for when the variables have so many columns (`ViewSize::of_area`)."""
+    return {"rows": 10, "columns": min(width // 3 + 1, 200), "board": width, "text": width}
+
+
+def in_pair(program, first, second):
+    """A `pair` of two that are given by their types and bytes."""
+    (one, raw), (other, more) = first, second
+    kind = pair(one, other)
+    place = kind.members["second"][0]
+    return kind, (raw.ljust(place, b"\0") + more).ljust(kind.size, b"\0")
+
+
+def in_vector(program, count, element):
+    """A `vector` with the same element again and again."""
+    kind, raw = element
+    start = program.memory.put(raw * count)
+    end = start + len(raw) * count
+    return vector(kind), struct.pack("<3Q", start, end, end)
+
+
+def nested(program, depth, count=40, beside=None):
+    """A `vector` in a `vector` and so on, each in a pair with `beside` if that is given. There are only
+    a few bytes, however deep it is."""
+    value = INT, INT.make(program.memory, 5)
+    for _ in range(depth):
+        value = in_vector(program, count, value)
+        value = value if beside is None else in_pair(program, beside, value)
+    return value
+
+
+class Nesting(unittest.TestCase):
+    """Values that lie in each other on one line: what has no room there is not read."""
+    maxDiff = None
+    WIDTHS = (80, 120, 200, 1000)
+
+    def heavy(self, program):
+        """Each of them took all the time of a reading once, and `i` was not read any more."""
+        number = INT, INT.make(program.memory, 1)
+        word = STRING, STRING.make(program.memory, "ab")
+        words = in_vector(program, 90, (STRING, STRING.make(program.memory, "abcdefgh")))
+        return {
+            "p": (in_pair(program, number, nested(program, 2)), "(1, {{5, 5, "),
+            "q": (in_pair(program, word, words), '("ab", {"abcdefgh", "abc'),
+            "r": (in_pair(program, nested(program, 3), number), "({{{5, 5, "),
+            "s": (in_pair(program, word, in_vector(program, 70, in_pair(program, word, words))),
+                  '("ab", {("ab", {"abcdefgh", '),
+        }
+
+    def test_small_values_are_there_behind_deep_ones(self):
+        """In the function in which it stopped and in `main`, for every width."""
+        program = Program()
+        solve = Function(program, "solve", False)
+        program.shown = [solve, program.main]
+        starts = {}
+        for function in program.shown:
+            for name, ((kind, raw), start) in self.heavy(program).items():
+                function.add(name, kind, raw=raw)
+                starts[name] = start
+            function.add("i", INT, 7)
+            function.add("j", INT, 8)
+        for width in self.WIDTHS:
+            program.memory.reads.clear()
+            functions = program.answer(**view_of(width))["functions"]
+            self.assertLess(len(program.memory.reads), 500, width)
+            self.assertEqual([it["name"] for it in functions], ["solve", "main"])
+            for function in functions:
+                shown = {it["name"]: text(it["value"]) for it in function["variables"]}
+                self.assertEqual((shown.pop("i"), shown.pop("j")), ("7", "8"), width)
+                self.assertEqual(shown.keys(), starts.keys())
+                for name, found in shown.items():
+                    self.assertTrue(found.startswith(starts[name]), (width, name, found[:60]))
+                    self.assertEqual((len(found), found[-1]), (width, "\u2026"))
+
+    def test_one_more_level_does_not_multiply_the_reads(self):
+        """What is read for it is the way down to the elements that have room."""
+        for is_mixed in (False, True):
+            for width in self.WIDTHS:
+                counts = []
+                for depth in range(1, 9):
+                    program = Program()
+                    word = STRING, STRING.make(program.memory, "ab")
+                    kind, raw = nested(program, depth, beside=word if is_mixed else None)
+                    number = INT, INT.make(program.memory, 1)
+                    kind, raw = in_pair(program, number, (kind, raw))
+                    program.add("p", kind, raw=raw)
+                    program.memory.reads.clear()
+                    shown = program.values(**view_of(width))["p"]
+                    start = '("ab", {' if is_mixed else "{"
+                    self.assertTrue(shown.startswith("(1, " + start * depth + "5, 5"), shown[:99])
+                    counts.append(len(program.memory.reads))
+                # The second level has as many of the first one as there is room for. From there on
+                # every level is one more thing on the way down.
+                self.assertLess(counts[1], 30, (width, counts))
+                for before, count in zip(counts[1:], counts[2:]):
+                    self.assertLessEqual(count, before + 3, (width, counts))
+
+    def test_no_more_of_a_long_text_is_read_than_there_is_room(self):
+        long = "abc" * 1000000
+        one = pair(INT, STRING)
+        cases = (
+            (STRING, long, '"abcabc'), (one, (1, long), '(1, "abcabc'),
+            (pair(STRING, STRING), (long, long), '("abcabc'),
+            (pair(INT, vector(STRING)), (1, [long] * 3), '(1, {"abcabc'),
+            (pair(INT, pair(INT, one)), (1, (2, (3, long))), '(1, (2, (3, "abcabc'),
+            (vector(one), [(1, long)] * 3, '{(1, "abcabc'))
+        for width in self.WIDTHS:
+            for kind, value, start in cases:
+                program = Program()
+                program.add("v", kind, value)
+                program.memory.reads.clear()
+                shown = program.values(**view_of(width))["v"]
+                self.assertTrue(shown.startswith(start), (kind.name, shown[:60]))
+                size = sum(size for _, size in program.memory.reads)
+                # No character has more than 4 bytes.
+                self.assertLessEqual(size, 4 * width + 200, (kind.name, width))
+
+    def test_a_text_with_wide_characters_fills_its_room(self):
+        program = Program()
+        program.add("s", STRING, "\U0001d54f" * 1000)
+        program.add("p", pair(INT, STRING), (1, "\u3042" * 1000))
+        for width in self.WIDTHS:
+            shown = program.values(**view_of(width))
+            self.assertEqual(shown["s"], '"' + "\U0001d54f" * (width - 2) + "\u2026")
+            self.assertEqual(shown["p"], '(1, "' + "\u3042" * (width - 6) + "\u2026")
+
+    def test_whatever_is_left_out_has_a_sign(self):
+        """Values of any types, and as much of each as has room: that is the beginning of the whole
+        text, or has a sign for what is missing."""
+        draw = Draw(1)
+        program = Program()
+        cuts = 0
+        for _ in range(1500):
+            kind = pair(draw.kind(draw.below(4)), draw.kind(draw.below(4)))
+            value = draw.value(kind)
+            whole = written(program.core, kind, value)
+            program.main.variables.clear()
+            program.add("v", kind, value)
+            most = draw.one_of(2, 3, 5, 10, 24, 60, 200, 1000)
+            shown = program.values(text=most)["v"]
+            self.assertLessEqual(len(shown), most)
+            self.assertTrue(is_start(shown, whole, len(shown) == most),
+                            (kind.name, most, shown, whole[:500]))
+            cuts += "\u2026" in shown
+        self.assertTrue(500 < cuts < 1400, cuts)
+
+    def test_what_needs_no_escape_is_written_as_it_is(self):
+        """The short way for texts without such characters gives what the long one does."""
+        draw, core = Draw(2), load()
+        for _ in range(3000):
+            raw = "".join(draw.one_of(*"ab \u3042\"'\\\n\x7f\u200b\u00ad")
+                          for _ in range(draw.below(6))).encode() + draw.one_of(b"", b"", b"\xe3")
+            for quote in "'\"":
+                inner = "".join(core.escaped(it, quote) for it in raw.decode("utf-8", "replace"))
+                self.assertEqual(core.quoted(raw, quote), quote + inner + quote)
+
+
+class Draw:
+    """Types and values that are the same in every run."""
+
+    def __init__(self, seed):
+        self.random = random.Random(seed)
+
+    def below(self, end):
+        return self.random.randrange(end)
+
+    def one_of(self, *choices):
+        return self.random.choice(choices)
+
+    def kind(self, depth):
+        if depth == 0 or self.below(7) == 0:
+            return self.one_of(INT, LONG, BOOL, CHAR, STRING, DOUBLE, modint(),
+                               bitset(self.one_of(1, 7, 70, 300)))
+        inner = self.kind(depth - 1)
+        make = self.one_of(
+            vector, vector, deque, lambda it: std_array(it, self.one_of(1, 3)),
+            lambda it: pair(it, self.kind(depth - 1)), lambda it: pair(self.kind(depth - 1), it),
+            lambda it: adapter("std::stack", deque(it)), lambda it: adapter("std::queue", deque(it)),
+            lambda it: adapter("std::priority_queue", vector(it)))
+        # An array of characters has no quotes, and is drawn with a dot for each of some others.
+        return vector(inner) if inner is CHAR else make(inner)
+
+    def value(self, kind):
+        if kind.sort == "bool":
+            return self.below(2)
+        if kind.sort == "int":
+            return self.below(10 ** self.one_of(1, 2, 6)) * self.one_of(1, -1)
+        if kind.sort == "char":
+            return self.one_of(*"ab\n'")
+        if kind.sort == "float":
+            return self.below(1000) / 7
+        if kind is STRING:
+            return "".join(self.one_of(*"ab\u3042\"\n") for _ in range(self.one_of(0, 2, 9, 30, 400)))
+        if kind.name.startswith("std::pair"):
+            return tuple(self.value(it) for it in kind.arguments)
+        if kind.name.startswith("std::bitset"):
+            return "".join(self.one_of(*"01") for _ in range(kind.arguments[0]))
+        if kind.name.startswith("atcoder"):
+            return self.below(7)
+        count = kind.arguments[1] if kind.name.startswith("std::array") else \
+            self.one_of(0, 1, 2, 3, 12)
+        return [self.value(kind.arguments[0]) for _ in range(count)]
+
+
+def written(core, kind, value):
+    """All of a value, as it stands on one line if there is room."""
+    if kind.sort == "bool":
+        return "true" if value else "false"
+    if kind.sort == "char":
+        return core.quoted(value.encode(), "'")
+    if kind.sort == "float":
+        return "%g" % value
+    if kind is STRING:
+        return core.quoted(value.encode(), '"')
+    if kind.name.startswith("std::pair"):
+        return "(%s)" % ", ".join(
+            written(core, it, one) for it, one in zip(kind.arguments, value))
+    if kind.sort == "int" or not isinstance(value, list):  # Also a bitset and a modint.
+        return str(value)
+    element = kind.arguments[0]
+    value = value[::-1] if kind.name.startswith("std::stack") else value
+    return "%s{%s}" % ("heap " if kind.name.startswith("std::priority_queue") else "", ", ".join(
+        str(it) if element is BOOL else written(core, element, it) for it in value))
+
+
+def is_start(shown, whole, is_full):
+    """Whether `shown` is `whole`, or the beginning of it with a sign at its end, where a sign with bits
+    behind it stands for the bits before them. What comes behind an element that was cut is not
+    compared: nobody can tell there where it begins."""
+    place = 0
+    is_cut = is_full and shown.endswith("\u2026")
+    for part in re.split("(\u2026[01]*)", shown[:-1] if is_cut else shown):
+        if part == "\u2026":
+            return True
+        if part.startswith("\u2026"):
+            bits = re.match("[01]*", whole[place:]).group()
+            # The end of the text can lie in the middle of them.
+            if not (bits.endswith(part[1:]) or is_cut and part[1:] in bits):
+                return False
+            place += len(bits)
+        elif whole.startswith(part, place):
+            place += len(part)
+        else:
+            return False
+    return is_cut or place == len(whole)
 
 
 class Memories(unittest.TestCase):
@@ -981,6 +1338,7 @@ class Memories(unittest.TestCase):
         program = Program()
         texts = STRING.make(program.memory, "x" * 100) + struct.pack("<2Q16x", (1 << 64) - 5, 100)
         start = program.memory.put(texts)
+        program.expected = OverflowError
         program.add("v", vector(STRING), raw=struct.pack("<3Q", start, start + 64, start + 64))
         program.add("i", INT, 7)
         self.assertEqual(program.values(), {"v": "unreadable", "i": "7"})
@@ -1001,6 +1359,7 @@ class Variables(unittest.TestCase):
                                 (AttributeError("bitpos"), "unreadable"),
                                 (TypeError("no fields"), "unreadable")):
             program = Program()
+            program.expected = type(error)
             program.add("a", vector(INT), [1])
             program.add("v", Raising("class", "std::vector<own>", 24, arguments=(error,)),
                         raw=bytes(24))

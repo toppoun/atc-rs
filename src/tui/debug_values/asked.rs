@@ -12,10 +12,10 @@
 use std::ops::Range;
 
 use super::layout::measure;
-use super::page::{Block, Plan, Room, State};
+use super::page::{Block, Content, Plan, Room, State};
 use super::steady::Steady;
 use crate::debugger::{
-    ArrayPart, Shown, Values, ValuesView, VariableKey, ViewSize, first_column, start_of,
+    ArrayPart, Kind, Shown, Values, ValuesView, VariableKey, ViewSize, first_column, start_of,
 };
 
 /// How many elements are asked for, in all arrays together. What is on the screen is always asked
@@ -101,6 +101,8 @@ impl Asked {
             parts: Default::default(),
             size,
         };
+        view.order
+            .extend(plan.iter().flat_map(|plan| pairs(plan, state)));
         for is_visible in [true, false] {
             for array in near.iter().filter(|array| array.is_visible == is_visible) {
                 if state.selected.as_ref() != Some(array.key) {
@@ -213,6 +215,21 @@ impl Needed {
                 .is_some_and(|shown| read.start <= shown.start && shown.end <= read.end);
         has_rows && has_columns
     }
+}
+
+/// The pairs on the screen. One can have an array in it, and GDB reads it among the arrays then.
+fn pairs(plan: &Plan<'_>, state: &State) -> Vec<VariableKey> {
+    let screen = plan.screen(state);
+    (plan.blocks.iter())
+        .filter(|block| screen.has(block))
+        .filter_map(|block| match block.content {
+            Content::Short(function, ..) => Some(&function.variables),
+            _ => None,
+        })
+        .flatten()
+        .filter(|variable| matches!(variable.value, Shown::One { kind, .. } if kind == Kind::Pair))
+        .map(|variable| variable.key.clone())
+        .collect()
 }
 
 /// The open arrays that are on the screen or not more than `margin` lines away.

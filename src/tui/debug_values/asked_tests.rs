@@ -245,3 +245,40 @@ fn the_screen_comes_before_what_is_near_it() {
     assert!(!asked.view.parts.contains_key(&key("solve", "a")));
     assert_eq!(asked.view.folded, [key("solve", "a")].into());
 }
+
+/// GDB reads a pair with an array in it among the arrays, so a visible one comes before what is not
+/// on the screen. Nobody knows which pairs these are, and for the others the place makes no difference.
+#[test]
+fn pairs_on_the_screen_come_before_the_arrays_near_it() {
+    let pair = || Whole::One(Kind::Pair, "(1, {2})".into());
+    let program = Program::main([
+        ("n", Whole::One(Kind::Number, "1".into())),
+        ("p", pair()),
+        ("a", grid(5, 5)),
+        ("b", grid(5, 5)),
+        ("c", grid(5, 5)),
+    ])
+    .called("solve", [("q", pair())]);
+    let values = program.read(&Default::default());
+    let order = |state: &State, height| {
+        let room = Room { width: 80, height };
+        Asked::new(wanted(Some(&values), state, room), None)
+            .view
+            .order
+    };
+    let main = |name| key("main", name);
+    let mut state = State::default();
+    assert_eq!(order(&state, 10), [main("p"), main("a"), main("b")]);
+    state.selected = Some(main("b"));
+    assert_eq!(order(&state, 10), [main("b"), main("p"), main("a")]);
+    // Behind everything of `main`, the pair of the other function is there, and that of `main` is not.
+    let room = Room {
+        width: 80,
+        height: 10,
+    };
+    let plan = Plan::new(&values, &state, room);
+    state.scroll_to(&plan, plan.max_scroll());
+    let seen = order(&state, 10);
+    assert!(seen.contains(&key("solve", "q")), "{seen:?}");
+    assert!(!seen.contains(&main("p")), "{seen:?}");
+}

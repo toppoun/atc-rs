@@ -943,6 +943,139 @@ fn gdb_values_of_large_containers_push_nothing_out() {
     }
 }
 
+/// Pairs with containers in containers, before the variables that everybody looks at. Each of the four
+/// had so many parts once that the time of a reading was over, and then `i` and `j` were not there.
+const DEEP: &str = r#"#include <bits/stdc++.h>
+using namespace std;
+template <class T> using V = vector<T>;
+int solve(int n) {
+    pair<int, V<V<int>>> p = {1, V<V<int>>(60, V<int>(60, 5))}; pair<string, V<string>> q = {"ab", V<string>(90, "abcdefgh")};
+    pair<V<V<V<int>>>, int> r = {V<V<V<int>>>(60, V<V<int>>(60, V<int>(60, 5))), 1}; pair<string, V<pair<string, V<string>>>> s = {"ab", {70, {"cd", V<string>(70, "abcdefgh")}}};
+    int i = 0, j = 0;
+    for (i = 0; i < n; ++i) {
+        j = 2 * i;
+        n += j == -1;  // DEEP
+    }
+    return p.first + r.second + q.second.size() + s.second.size();
+}
+int main() {
+    pair<int, V<V<int>>> p = {1, V<V<int>>(60, V<int>(60, 5))}; pair<string, V<string>> q = {"ab", V<string>(90, "abcdefgh")};
+    pair<V<V<V<int>>>, int> r = {V<V<V<int>>>(60, V<V<int>>(60, V<int>(60, 5))), 1}; pair<string, V<pair<string, V<string>>>> s = {"ab", {70, {"cd", V<string>(70, "abcdefgh")}}};
+    int i = 7, j = 8;
+    return solve(100) + i + j + p.first + r.second + q.second.size() + s.second.size() == 0;
+}
+"#;
+
+/// Only what has room on the line of a value is read, so it does not matter how deep the rest lies.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_that_lie_deep_in_each_other_leave_the_small_ones() {
+    let _quiet = quiet();
+    let bare = Bare::of(DEEP);
+    let mut watching = Watching::at(&bare, "", line_in(DEEP, "DEEP"));
+    let mut asking = Asking::new("deep");
+    let starts = [
+        ("p", "(1, {{5, 5, 5"),
+        ("q", r#"("ab", {"abcdefgh", "abc"#),
+        ("r", "({{{5, 5, 5"),
+        ("s", r#"("ab", {("cd", {"abcdefgh", "#),
+    ];
+    let check = |answer: &Answer<'_>, width: u16, step: u64| {
+        for (at, [i, j]) in [[step, 2 * step], [7, 8]].into_iter().enumerate() {
+            let Some(function) = answer.function(at) else {
+                continue;
+            };
+            let names = function.variables.iter().map(|known| &known.name[..]);
+            let names = names.filter(|name| *name != "n").collect::<Vec<_>>();
+            assert_eq!(names, ["p", "q", "r", "s", "i", "j"]);
+            for (name, number) in [("i", i), ("j", j)] {
+                // They do not even come later.
+                let value = text(&named(answer.values, at, name).value);
+                assert_eq!(value, number.to_string(), "{name} with {width}");
+            }
+            for (name, start) in starts {
+                let Some(value) = answer.value(at, name) else {
+                    continue;
+                };
+                let value = text(value);
+                assert!(value.starts_with(start), "{name} with {width}: {value}");
+                assert!(value.ends_with('…'), "{name} with {width}: {value}");
+                assert_eq!(value.chars().count(), usize::from(width));
+            }
+        }
+    };
+    let mut step = 0;
+    for width in [80, 120, 200, 1000] {
+        let size = ViewSize::of_area(width);
+        watching.ask(
+            &mut asking,
+            |view| view.size = size,
+            |answer| check(answer, width, step),
+        );
+        for _ in 0..5 {
+            assert!(watching.step("next") && watching.step("next"));
+            step += 1;
+            watching.ask_after(&mut asking, "next", |answer| check(answer, width, step));
+        }
+    }
+}
+
+/// As many long texts as an area has room for that is 200 columns wide and 76 lines high. Each of them
+/// lies somewhere else, so that is the most that one reading looks for.
+const TEXTS: &str = r#"#include <bits/stdc++.h>
+using namespace std;
+int main() {
+    vector<vector<string>> table(120, vector<string>(120)); for (int i = 0; i < 120; ++i) for (int j = 0; j < 120; ++j) table[i][j] = string(17, 'x') + to_string(100 + i);
+    vector<int> after = {1, 2}; int i = 0;
+    return table.size() + after[0] + i == 0;  // TEXTS
+}
+"#;
+
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_of_a_large_table_of_long_texts_are_all_there() {
+    let _quiet = quiet();
+    let bare = Bare::of(TEXTS);
+    let mut watching = Watching::at(&bare, "", line_in(TEXTS, "TEXTS"));
+    let mut asking = Asking::new("texts");
+    let key = named(&watching.values(), 0, "table").key.clone();
+    for first in [0, 1, 44] {
+        let part = ArrayPart {
+            row: first,
+            rows: 76,
+            column: None,
+        };
+        watching.ask(
+            &mut asking,
+            |view| {
+                view.size = ViewSize::of_area(200);
+                view.order = vec![key.clone()];
+                view.parts = BTreeMap::from([(key.clone(), part)]);
+            },
+            |answer| {
+                assert_eq!(text(&named(answer.values, 0, "i").value), "0");
+                if let Some(value) = answer.value(0, "after") {
+                    assert_eq!(text(value), "{1, 2}");
+                }
+                let Some(value) = answer.value(0, "table") else {
+                    return;
+                };
+                let Shown::Table { array, .. } = value else {
+                    panic!("{value:?}");
+                };
+                assert_eq!((array.total, array.first), (120, first));
+                assert_eq!(array.rows.len(), 76);
+                for (at, row) in array.rows.iter().enumerate() {
+                    let wanted = format!("\"{}{}\"", "x".repeat(17), 100 + first as usize + at);
+                    let cells = &row.content.as_ref().unwrap().cells;
+                    assert_eq!(cells.len(), 67);
+                    assert!(cells.iter().all(|cell| *cell == wanted), "{cells:?}");
+                }
+            },
+        );
+    }
+}
+
 /// As with `-D_GLIBCXX_DEBUG`: the containers of the library are other ones then.
 const CHECKED: &str = r#"#define _GLIBCXX_DEBUG
 #include <bits/stdc++.h>

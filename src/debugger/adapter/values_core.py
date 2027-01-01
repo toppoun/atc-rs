@@ -56,9 +56,11 @@ import math
 import struct
 import time
 
-# The most elements of arrays that one reading gives. Characters without anything between them do
-# not count.
-MAX_CELLS = 32000
+# One reading has limits for everything together, however deep the values lie in each other, and one
+# variable gets a part of what is left (`Reader.told`): the others have to be there as well.
+#
+# The most elements of arrays. Characters without anything between them do not count.
+MAX_CELLS = 36000
 # The most that a view gets of one array, whatever atc asks for.
 MAX_ROWS = 1000
 MAX_COLUMNS = 200
@@ -68,11 +70,14 @@ MAX_CELL_TEXT = 24
 # The most arrays that are looked through to count the rows of one with 3 dimensions or more. What
 # takes longer than to count a vector counts as several of them: each piece of a deque has a place
 # of its own, and every deque that lies above other containers is opened.
-MAX_COUNTED = 400000
+MAX_COUNTED = 450000
 PIECE_WEIGHT = 60
 OPEN_WEIGHT = 60
 # The same for each deque that lies before the rows that are read, if they differ in length.
 PASS_WEIGHT = 12
+# The most reads of the memory. A large one counts as several of them.
+MAX_READS = 11000
+READ_UNIT = 16384
 # The most rows whose lengths are looked at to find the longest one, and in how many places of the
 # memory they may lie.
 MAX_LENGTHS = 10000
@@ -293,7 +298,10 @@ def escaped(character, quote):
 
 
 def quoted(raw, quote):
-    text = "".join(escaped(character, quote) for character in raw.decode("utf-8", "replace"))
+    text = raw.decode("utf-8", "replace")
+    # Mostly there is nothing to escape, and one look at all of it takes much less time.
+    if not text.isprintable() or quote in text or "\\" in text:
+        text = "".join(escaped(character, quote) for character in text)
     return quote + text + quote
 
 
@@ -810,9 +818,15 @@ class Reader:
         self.room = room
         self.cells = MAX_CELLS
         self.counted = MAX_COUNTED
+        self.reads = MAX_READS
 
     def bytes_at(self, address, size):
-        return self.read(address, size) if size else b""
+        if not size:
+            return b""
+        self.reads -= 1 + size // READ_UNIT
+        if self.reads < 0 or time.perf_counter() > self.deadline:
+            raise TooMuch
+        return self.read(address, size)
 
     def spend(self, cells=0, counted=0):
         """What does not fit takes nothing, so that something smaller after it still does."""
@@ -823,15 +837,22 @@ class Reader:
 
     def told(self, address, form, key):
         """The value at `address` for the message. Every value is measured on its own, so that one
-        with long texts leaves the others their place."""
-        cells = self.cells
+        with long texts leaves the others their place. **No variable gets all that is left**: one
+        that reaches the limit would take it from all that come after it."""
+        cells, counted, reads = self.cells, self.counted, self.reads
+        given = cells * 8 // 9, counted * 8 // 9, reads // 2
+        self.cells, self.counted, self.reads = given
+        has_fitted = False
         try:
             text = self.variable(address, form, key)
             if len(text) > self.room:
                 raise TooMuch
-        except TooMuch:
-            self.cells = cells
-            raise
+            has_fitted = True
+        finally:
+            # Nobody gets to see the elements of one that did not fit, so they are left for others.
+            self.cells = cells - (given[0] - self.cells if has_fitted else 0)
+            self.counted += counted - given[1]
+            self.reads += reads - given[2]
         self.room -= len(text)
         return text
 
@@ -936,7 +957,11 @@ class Reader:
         """One value, in at most `most` characters."""
         return cut(self.whole_text(raw, form, most), most)
 
-    def whole_text(self, raw, form, most):
+    def whole_text(self, raw, form, room, aim=None):
+        """One value. **What has no `room` is not looked at**, however deep it lies: the text has more
+        characters than that then, and only so many of them count. What is cut at its left
+        (`is_cut_before`) gets `aim` characters, or else the whole room."""
+        aim = room if aim is None else aim
         name, detail = form.form, form.detail
         if name == "number":
             return str(struct.unpack("<" + detail, raw)[0])
@@ -952,46 +977,74 @@ class Reader:
         if name == "modint":
             return str(struct.unpack_from("<I", raw, detail)[0])
         if name == "pair":
-            if form.look is not None:
-                return self.pair_text(raw, detail, most)
-            return "(%s)" % ", ".join(
-                self.whole_text(raw[place:place + inner.size], inner, most)
-                for place, inner in detail)
+            return self.record_text(raw, form, room, aim)
         if name == "text":
             start, length = text_head(raw)
             # No character has more than 4 bytes, so there is enough to be cut.
-            return quoted(self.bytes_at(start, min(length, 4 * most)), '"')
+            return quoted(self.bytes_at(start, min(length, 4 * room)), '"')
         # A container in a pair.
         self.spend()
         elements = self.open(raw, form)
         length = elements.length
+        before = "heap {" if form.is_heap else "{"
         if length == 0:
-            return "heap {}" if form.is_heap else "{}"
+            return before + "}"
         if name == "bitset":
-            shown = length if length <= most else max(1, most - 1)
+            shown = length if length <= aim else max(1, aim - 1)
             return (MORE if shown < length else "") + elements.digits(length - shown, shown)
         if form.look == "line":
-            return drawn(elements.raw(0, min(length, most + 1)))
+            return drawn(elements.raw(0, min(length, room + 1)))
         # An element has 3 characters with its comma, or more.
-        count = min(length, most // 3 + 1)
-        room = most
-        if detail is not None and is_cut_before(detail):
+        count = min(length, room // 3 + 1)
+        if name == "bits" or detail.form in ("number", "bool"):
+            return before + ", ".join(self.cells_of(elements, form, 0, count)) + "}"
+        most = None
+        if is_cut_before(detail):
             # At least two of them are there, if there are two.
-            room = max(2, (most - 2) // min(count, 2) - 2)
-        cells = self.cells_of(elements, form, 0, count, room)
-        return ("heap {%s}" if form.is_heap else "{%s}") % ", ".join(cells)
+            most = max(2, (aim - 2) // min(count, 2) - 2)
+        size, text = detail.size, before
+        # Mostly the first ones fill the room.
+        for first, end in ((0, min(count, 8)), (min(count, 8), count)):
+            if first == end or len(text) > room:
+                break
+            held = elements.raw(first, end - first)
+            for at in range(first, end):
+                if at:
+                    text += ", "
+                if len(text) > room:
+                    break
+                one = held[(at - first) * size:(at - first + 1) * size]
+                text += self.whole_text(one, detail, room - len(text)) if most is None \
+                    else self.text(one, detail, most)
+        return text + "}"
 
-    def pair_text(self, raw, members, most):
-        """What is cut at its left gets the room that the other one leaves."""
-        texts = [None, None]
-        late = [is_cut_before(form) for _, form in members]
-        for at in sorted((0, 1), key=late.__getitem__):
-            place, form = members[at]
-            room = most
-            if late[at]:
-                others = sum(len(text) for text in texts if text is not None)
-                room = max(2, (most - 4 - others) // texts.count(None))
-            texts[at] = self.whole_text(raw[place:place + form.size], form, room)
+    def record_text(self, raw, form, room, aim):
+        """The members of a pair, one behind the other. What is cut at its left gets the room that the
+        others leave, so they come first."""
+        members = form.detail
+        if form.look is None:  # None of them is cut at its left.
+            text = "("
+            for index, (place, inner) in enumerate(members):
+                if index:
+                    text += ", "
+                if len(text) > room:  # Nobody will see it, as below.
+                    break
+                text += self.whole_text(raw[place:place + inner.size], inner, room - len(text))
+            return text + ")"
+        texts = [""] * len(members)
+        late = [is_cut_before(inner) for _, inner in members]
+        waiting = sum(late)
+        around = 2 * len(members)  # Everything that is not in a member.
+        for index in sorted(range(len(members)), key=late.__getitem__):
+            place, inner = members[index]
+            left = room - 1 - 2 * index - sum(map(len, texts[:index]))
+            if left < 0:  # Nobody will see it. The text is too long already, so it is cut.
+                continue
+            wanted = None
+            if late[index]:
+                wanted = max(2, (aim - around - sum(map(len, texts))) // waiting)
+                waiting -= 1
+            texts[index] = self.whole_text(raw[place:place + inner.size], inner, left, wanted)
         return "(%s)" % ", ".join(texts)
 
     def cells_of(self, elements, form, first, count, most=MAX_CELL_TEXT):
@@ -1217,8 +1270,11 @@ def is_cut_before(form):
 CHANGING = "changing"
 
 
-def is_array(form):
-    return form == CHANGING or form is not None and form.form in ARRAYS
+def holds_array(form):
+    """Whether it is an array or has one in it, so that nobody knows how long it takes."""
+    return form == CHANGING or form is not None and (
+        form.form in ARRAYS
+        or form.form == "pair" and any(holds_array(inner) for _, inner in form.detail))
 
 
 # As long as any other word that stands for a value.
@@ -1269,10 +1325,11 @@ def collect(layer, view, of):
     order = [(function, key, known) for function in functions if function.key not in view.folded
              for key, _, known in function.variables]
     # What atc wants first is read whatever comes before it. Otherwise nobody could ever see an
-    # array behind others that reach the limit. A value that is no array takes no time, and `i` has
-    # to be there however many arrays there are.
+    # array behind others that reach the limit. A small value takes no time, and `i` has to be there
+    # however many arrays there are: also if they are in a pair. The order of the screen is another
+    # one (`told`).
     rank = {key: at for at, key in enumerate(view.order)}
-    order.sort(key=lambda it: (is_array(it[2].form), rank.get(it[1], len(rank))))
+    order.sort(key=lambda it: (holds_array(it[2].form), rank.get(it[1], len(rank))))
     # What the functions have is looked for once, so its time does not count.
     reader = Reader(
         layer.read, view, time.perf_counter() + layer.seconds, MAX_LINE - len(message({})))
