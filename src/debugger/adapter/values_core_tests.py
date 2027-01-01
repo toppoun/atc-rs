@@ -256,6 +256,39 @@ def pair(first, second):
                 arguments=(first, second), members={"first": (0, first), "second": (place, second)})
 
 
+def tuple_bases(elements, places, at=0):
+    """What lies around the elements from `at` on: each of them is in a base of its own, and those
+    behind it are in another one."""
+    if at == len(elements):
+        return ()
+    element = elements[at]
+    head = Type("class", "std::_Head_base<%d>" % at, element.size, align=element.align,
+                arguments=(at, element), members={"_M_head_impl": (0, element)})
+    rest = tuple_bases(elements, places, at + 1)
+    behind = Type("class", "std::_Tuple_impl<%d>" % (at + 1), places[at], bases=rest)
+    return (*(((0, behind),) if rest else ()), (places[at], head))
+
+
+def tuple_of(*elements):
+    """The last element lies first, as libstdc++ has it."""
+    places, end = [], 0
+    for element in reversed(elements):
+        places.insert(0, aligned(end, element))
+        end = places[0] + element.size
+    align = max([element.align for element in elements], default=1)
+    size = -(-end // align) * align or 1
+
+    def make(memory, values):
+        raw = bytearray(size)
+        for element, place, value in zip(elements, places, values):
+            raw[place:place + element.size] = element.make(memory, value)
+        return bytes(raw)
+
+    impl = Type("class", "std::_Tuple_impl<0>", size, bases=tuple_bases(elements, places))
+    return Type("class", of("std::tuple", *elements), size, make, align=align, arguments=elements,
+                bases=((0, impl),))
+
+
 def array(element, count, **more):
     """An array of C."""
     return Type("array", "", element.size * count, align=element.align, element=element,
@@ -524,11 +557,16 @@ class Types(unittest.TestCase):
             (STRING, "y" * 500, '"' + "y" * 58 + "\u2026"),
             (modint(), 5, "5"), (modint("dynamic_modint"), 6, "6"),
             (pair(INT, STRING), (1, "z"), '(1, "z")'),
-            (pair(INT, pair(LONG, CHAR)), (1, (2, "c")), "(1, (2, 'c'))"))
+            (pair(INT, pair(LONG, CHAR)), (1, (2, "c")), "(1, (2, 'c'))"),
+            (tuple_of(INT, STRING, CHAR), (1, "z", "c"), """(1, "z", 'c')"""),
+            (tuple_of(CHAR, LONG, BOOL, SHORT), ("a", 2, 1, 3), "('a', 2, true, 3)"),
+            (tuple_of(LONG), (5,), "(5)"), (tuple_of(), (), "()"),
+            (tuple_of(INT, tuple_of(INT, pair(CHAR, INT))), (1, (2, ("c", 3))),
+             "(1, (2, ('c', 3)))"))
 
     def test_what_is_not_supported(self):
         for kind in (MAP, ENUM, pointer(INT), vector(MAP), deque(pointer(INT)), array(ENUM, 2),
-                     pair(INT, MAP), std_array(MAP, 0), vector(vector(ENUM)),
+                     pair(INT, MAP), tuple_of(INT, MAP), tuple_of(pointer(INT)), std_array(MAP, 0), vector(vector(ENUM)),
                      adapter("std::queue", vector(MAP)),
                      Type("class", "Edge", 16), Type("class", "std::vector<int>", 24),
                      Type("class", "std::pair<int, int>", 8), Type("bool", "Wide", 4),
@@ -613,6 +651,22 @@ class Types(unittest.TestCase):
             (pair(INT, array(CHAR, 4)), (1, "ab\0\0"), "(1, ab··)"),
             (vector(pair(INT, vector(INT))), [(1, [2]), (3, [])], "{(1, {2}), (3, {})}"))
 
+    def test_tuples_in_containers_and_containers_in_tuples(self):
+        three = tuple_of(INT, INT, INT)
+        far = "1" * 100
+        self.check(
+            (vector(three), [(1, 2, 3), (4, 5, 6)], "{(1, 2, 3), (4, 5, 6)}"),
+            (vector(vector(tuple_of(INT, CHAR))), [[(1, "a")], []], "[2@0,0 0|1:(1, 'a') / 1|0:]"),
+            (deque(three), [(1, 2, 3)], "{(1, 2, 3)}"), (array(three, 1), [(1, 2, 3)], "{(1, 2, 3)}"),
+            (adapter("std::priority_queue", vector(three)), [(4, 5, 6), (1, 2, 3)],
+             "{(4, 5, 6), (1, 2, 3)} heap"),
+            (tuple_of(INT, vector(INT), deque(INT)), (1, [2, 3], []), "(1, {2, 3}, {})"),
+            (tuple_of(vector(three), STRING), ([(1, 2, 3)], "x"), '({(1, 2, 3)}, "x")'),
+            # What is cut at its left gets the room that the others leave, wherever it stands.
+            (tuple_of(INT, bitset(100), STRING), (1, far, "ab"), '(1, \u2026%s, "ab")' % ("1" * 48)),
+            (tuple_of(bitset(100), bitset(100), INT), (far, far, 7),
+             "(\u2026%s, \u2026%s, 7)" % ("1" * 25, "1" * 26)))
+
     def test_large_deques(self):
         """The elements lie in many pieces, and every part of them is found."""
         for element, size in ((INT, 1000), (pair(LONG, LONG), 100), (array(LONG, 70), 9)):
@@ -648,6 +702,8 @@ class Members(unittest.TestCase):
         (bitset(70, UNSIGNED), "0" * 69 + "1", "'%s1'@10 of 70 bits" % ("0" * 59), ()),
         (std_array(INT, 2), [1, 2], "{1, 2}", ()),
         (pair(INT, INT), (1, 2), "(1, 2)", ()),
+        (tuple_of(INT, INT), (1, 2), "(1, 2)", ()),
+        (tuple_of(INT, vector(INT), INT), (1, [2], 3), "(1, {2}, 3)", ()),
         (adapter("std::queue", deque(INT)), [1, 2], "{1, 2}", ()),
         (modint(), 5, "5", ()),
     )
@@ -711,6 +767,28 @@ class Members(unittest.TestCase):
             program = Program()
             program.add("b", it, "000000001")
             self.assertEqual(program.values(), {"b": shown})
+
+    def test_every_element_of_a_tuple_is_found_once(self):
+        """By the number that its base has, and as many as the type says."""
+        kinds = INT, INT, INT
+        good = tuple_of(*kinds)
+        (_, impl), = good.made_from
+        places = [8, 4, 0]
+
+        def numbered(*numbers):
+            bases = tuple((place, Type("class", "std::_Head_base<%d>" % at, 4, arguments=(number, INT),
+                                       members={"_M_head_impl": (0, INT)}))
+                          for at, (number, place) in enumerate(zip(numbers, places)))
+            kind = copy.copy(good)
+            kind.made_from = ((0, Type("class", impl.name, impl.size, bases=bases)),)
+            return kind
+
+        for numbers, shown in (((0, 1, 2), "(1, 2, 3)"), ((0, 1), "unsupported"),
+                               ((0, 1, 1), "unsupported"), ((0, 2, 1), "unsupported"),
+                               ((1, 2, 3), "unsupported"), ((), "unsupported")):
+            program = Program()
+            program.add("t", numbered(*numbers), raw=good.make(program.memory, (1, 2, 3)))
+            self.assertEqual(program.values(), {"t": shown}, numbers)
 
     def test_members_of_the_same_name_deep_inside(self):
         """What lies around them is the same."""
@@ -974,21 +1052,22 @@ class Limits(unittest.TestCase):
         for name, kind, value in (
                 ("p", pair(INT, numbers), (1, [2])), ("a", numbers, [3]),
                 ("q", pair(INT, pair(numbers, INT)), (1, ([4], 5))), ("b", numbers, [6]),
-                ("i", INT, 7), ("s", pair(INT, STRING), (8, "x"))):
+                ("i", INT, 7), ("s", tuple_of(INT, STRING), (8, "x")),
+                ("t", tuple_of(INT, numbers, INT), (9, [8], 7))):
             program.add(name, kind, value)
         places = {variable.address: variable.name for _, _, variable in program.main.variables}
 
         def order(*asked):
             program.memory.reads.clear()
             shown = program.values(order=[program.key(name) for name in asked])
-            self.assertEqual(list(shown), list("paqbis"))
+            self.assertEqual(list(shown), list("paqbist"))
             self.assertEqual(shown, {"p": "(1, {2})", "a": "{3}", "q": "(1, ({4}, 5))", "b": "{6}",
-                                     "i": "7", "s": '(8, "x")'})
+                                     "i": "7", "s": '(8, "x")', "t": "(9, {8}, 7)"})
             return "".join(places.get(address, "") for address, _ in program.memory.reads)
 
-        self.assertEqual(order(), "ispaqb")
-        self.assertEqual(order("b", "q"), "isbqpa")
-        self.assertEqual(order("q", "s", "a"), "siqapb")
+        self.assertEqual(order(), "ispaqbt")
+        self.assertEqual(order("b", "t", "q"), "isbtqpa")
+        self.assertEqual(order("q", "s", "a"), "siqapbt")
 
     def test_what_is_selected_and_visible_is_there_between_large_ones(self):
         """Also if these are pairs with containers."""
@@ -1132,7 +1211,9 @@ class Nesting(unittest.TestCase):
             (pair(STRING, STRING), (long, long), '("abcabc'),
             (pair(INT, vector(STRING)), (1, [long] * 3), '(1, {"abcabc'),
             (pair(INT, pair(INT, one)), (1, (2, (3, long))), '(1, (2, (3, "abcabc'),
-            (vector(one), [(1, long)] * 3, '{(1, "abcabc'))
+            (vector(one), [(1, long)] * 3, '{(1, "abcabc'),
+            (tuple_of(INT, STRING, STRING), (1, long, long), '(1, "abcabc'),
+            (tuple_of(INT, vector(tuple_of(STRING, INT))), (1, [(long, 2)] * 3), '(1, {("abcabc'))
         for width in self.WIDTHS:
             for kind, value, start in cases:
                 program = Program()
@@ -1204,6 +1285,7 @@ class Draw:
         make = self.one_of(
             vector, vector, deque, lambda it: std_array(it, self.one_of(1, 3)),
             lambda it: pair(it, self.kind(depth - 1)), lambda it: pair(self.kind(depth - 1), it),
+            lambda it: tuple_of(self.kind(depth - 1), it, self.kind(0)), tuple_of,
             lambda it: adapter("std::stack", deque(it)), lambda it: adapter("std::queue", deque(it)),
             lambda it: adapter("std::priority_queue", vector(it)))
         # An array of characters has no quotes, and is drawn with a dot for each of some others.
@@ -1220,7 +1302,7 @@ class Draw:
             return self.below(1000) / 7
         if kind is STRING:
             return "".join(self.one_of(*"ab\u3042\"\n") for _ in range(self.one_of(0, 2, 9, 30, 400)))
-        if kind.name.startswith("std::pair"):
+        if kind.name.startswith(("std::pair", "std::tuple")):
             return tuple(self.value(it) for it in kind.arguments)
         if kind.name.startswith("std::bitset"):
             return "".join(self.one_of(*"01") for _ in range(kind.arguments[0]))
@@ -1241,7 +1323,7 @@ def written(core, kind, value):
         return "%g" % value
     if kind is STRING:
         return core.quoted(value.encode(), '"')
-    if kind.name.startswith("std::pair"):
+    if kind.name.startswith(("std::pair", "std::tuple")):
         return "(%s)" % ", ".join(
             written(core, it, one) for it, one in zip(kind.arguments, value))
     if kind.sort == "int" or not isinstance(value, list):  # Also a bitset and a modint.
@@ -1258,13 +1340,15 @@ def is_start(shown, whole, is_full):
     compared: nobody can tell there where it begins."""
     place = 0
     is_cut = is_full and shown.endswith("\u2026")
-    for part in re.split("(\u2026[01]*)", shown[:-1] if is_cut else shown):
+    parts = re.split("(\u2026[01]*)", shown[:-1] if is_cut else shown)
+    for at, part in enumerate(parts):
         if part == "\u2026":
             return True
         if part.startswith("\u2026"):
             bits = re.match("[01]*", whole[place:]).group()
-            # The end of the text can lie in the middle of them.
-            if not (bits.endswith(part[1:]) or is_cut and part[1:] in bits):
+            # The text, or that of the element with them, can also end in the middle of them.
+            is_last = is_cut or "\u2026" in parts[at + 1:]
+            if not (bits.endswith(part[1:]) or is_last and part[1:] in bits):
                 return False
             place += len(bits)
         elif whole.startswith(part, place):

@@ -1076,6 +1076,91 @@ fn gdb_values_of_a_large_table_of_long_texts_are_all_there() {
     }
 }
 
+/// What a program writes with this header of atc is what the screen has to show.
+const DEBUG_HEADER: &str = include_str!("../../assets/debug.hpp");
+
+/// Behind [`DEBUG_HEADER`]. The program says what each of the variables behind `SAY` holds.
+const TUPLES: &str = r#"
+#include <bits/stdc++.h>
+using namespace std;
+#define SAY(name) (cerr << #name << ' ', atc_debug::detail::print_value(cerr, name), cerr << '\n');
+template <class T> using V = vector<T>;
+using T3 = tuple<int, int, int>;
+struct None {};
+int all(const T3& constant, tuple<string, int>&& moved) {
+    SAY(constant) SAY(moved)
+    return get<0>(constant);  // ARGUMENTS
+}
+int main() {
+    tuple<int, string, char> mixed = {1, "a\"b", 'c'}; tuple<> nothing; tuple<long long> one = {1ll << 40}; tuple<char, char, int, char> packed = {'a', 'b', 3, 'd'}; tuple<char, long long, char, short, double> gaps = {'x', -5, 'y', 7, .5};
+    tuple<bool, float, unsigned, __int128> numbers = {true, 2.5f, 4000000000u, (__int128)1 << 100}; tuple<int, tuple<int, tuple<int, string>>> deep = {1, {2, {3, "x"}}}; tuple<T3, pair<int, tuple<char, int>>, int> both = {{1, 2, 3}, {4, {'z', 5}}, 6};
+    pair<tuple<int, int>, tuple<>> in_pair = {{1, 2}, {}}; const T3 fixed = {7, 8, 9}; auto made = make_tuple(1, 2.5, 'q'); auto [x, y, z] = T3{1, 2, 3}; T3& same = get<0>(both); tuple<string, string> texts = {string(5, 'a'), string(40, 'b')};
+    V<T3> v = {{1, 2, 3}, {4, 5, 6}}; deque<T3> d(v.begin(), v.end()); array<T3, 2> a = {v[0], v[1]}; T3 raw[2] = {v[1], v[0]}; queue<T3> q(d); stack<T3> st(d); V<tuple<int, V<int>>> lists = {{1, {2, 3}}, {4, {}}};
+    tuple<V<int>, deque<string>, array<int, 2>, int> holds = {{1, 2}, {"x", "yz"}, {3, 4}, 5}; tuple<V<T3>, V<V<int>>> rows = {v, {{1}, {2, 3}}}; tuple<int, queue<int>, stack<int>> adapters = {1, queue<int>({1, 2}), stack<int>({1, 2})}; tuple<int, bitset<5>, int> bits = {1, 5, 2}; tuple<int, V<bool>> flags; get<0>(flags) = 9;
+    V<V<tuple<int, char>>> table = {{{1, 'a'}, {2, 'b'}}, {}, {{3, 'c'}}}; priority_queue<T3, V<T3>, greater<T3>> heap; heap.push({3, 1, 1}); heap.push({1, 2, 2});
+    int n = 1; tuple<int&, int&> tied(n, n); tuple<int, None> empty_one; tuple<int, int*> pointed = {1, nullptr}; tuple<int, list<int>> other = {1, {1}}; V<tuple<int, None>> others(2);
+    SAY(mixed) SAY(nothing) SAY(one) SAY(packed) SAY(gaps) SAY(numbers) SAY(deep) SAY(both) SAY(in_pair) SAY(fixed) SAY(made) SAY(same) SAY(texts) SAY(v) SAY(d) SAY(a) SAY(raw) SAY(q) SAY(st) SAY(lists) SAY(holds) SAY(rows) SAY(adapters) SAY(bits)
+    return x + y + z + all(v[0], {"x", 1}) + heap.size() + table.size() == 0;  // TUPLES
+}
+"#;
+
+/// Any elements in a tuple, in the order in which the program has them, and tuples in any container.
+#[test]
+#[ignore = "needs MSYS2's g++ and GDB and a built atc.exe; see the module"]
+fn gdb_values_of_tuples_are_those_of_the_debug_header() {
+    let _quiet = quiet();
+    let source = format!("{DEBUG_HEADER}{TUPLES}");
+    let bare = Bare::of(&source);
+    let mut watching = Watching::at(&bare, "", line_in(&source, "TUPLES"));
+    let mut asking = Asking::new("tuples");
+    let mut compared = 0;
+    for (width, others) in [(1000, true), (200, false)] {
+        let size = ViewSize::of_area(width);
+        let said = std::fs::read_to_string(&watching.errors).unwrap();
+        watching.ask(
+            &mut asking,
+            |view| view.size = size,
+            |answer| {
+                for line in said.lines() {
+                    let (name, wanted) = line.split_once(' ').unwrap();
+                    if let Some(value) = answer.value(0, name) {
+                        let value = text(value);
+                        assert_eq!(value.split(" columns").next(), Some(wanted), "{name}");
+                    }
+                }
+                for (name, wanted) in [
+                    (
+                        "table",
+                        "[3@0,0 0|2:(1, 'a') (2, 'b') / 1|0: / 2|1:(3, 'c')]",
+                    ),
+                    ("heap", "{(1, 2, 2), (3, 1, 1)}"),
+                    ("flags", "(9, {})"),
+                    ("x", "1"),
+                    ("tied", "unsupported"),
+                    ("empty_one", "unsupported"),
+                    ("pointed", "unsupported"),
+                    ("other", "unsupported"),
+                    ("others", "unsupported"),
+                ] {
+                    if let Some(value) = answer.value(0, name).filter(|_| others) {
+                        assert_eq!(text(value), wanted, "{name}");
+                    }
+                }
+            },
+        );
+        compared += said.lines().count();
+    }
+    assert_eq!(compared, 2 * 24);
+    drop(watching);
+
+    let watching = Watching::at(&bare, "", line_in(&source, "ARGUMENTS"));
+    let values = watching.values();
+    assert_eq!(
+        line_text(&values.functions[0]),
+        r#"all: constant=(1, 2, 3) moved=("x", 1)"#
+    );
+}
+
 /// As with `-D_GLIBCXX_DEBUG`: the containers of the library are other ones then.
 const CHECKED: &str = r#"#define _GLIBCXX_DEBUG
 #include <bits/stdc++.h>

@@ -264,6 +264,7 @@ pub(crate) enum Kind {
     Bool,
     Character,
     Text,
+    /// Or a `tuple`.
     Pair,
 }
 

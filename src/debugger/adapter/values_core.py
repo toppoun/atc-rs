@@ -117,8 +117,8 @@ class Unreadable(Exception):
 #   wide               whether it is signed (128 bits)
 #   bool, char, text   None
 #   modint             the place of its value
-#   pair               (place, form) of both members. `look` is `late` if there is something in it
-#                      that is cut at its left (`is_cut_before`)
+#   pair               (place, form) of every member, also of a `tuple`. `look` is `late` if there
+#                      is something in one that is cut at its left (`is_cut_before`)
 #   vector, deque      the form of its elements
 #   array              the same: an array of C, or a `std::array`
 #   bits               None (`vector<bool>`)
@@ -568,11 +568,9 @@ def make_library_form(kind):
     if name.startswith("std::__cxx11::basic_string<char,") and size == 32 and fits(kind, TEXT):
         return Form("text", size, "text", None)
     if name.startswith("std::pair<"):
-        members = [member(kind, "first"), member(kind, "second")]
-        if any(form.form == "other" for _, form in members):
-            return None
-        look = "late" if any(is_cut_before(form) for _, form in members) else None
-        return Form("pair", size, "pair", members, look=look)
+        return record(size, [member(kind, "first"), member(kind, "second")])
+    if name.startswith("std::tuple<"):
+        return make_tuple_form(kind)
     if name.startswith("std::array<"):
         inner, count = kind.argument(0), kind.number(1)
         element = form_of(inner)
@@ -600,6 +598,40 @@ def make_library_form(kind):
         return held._replace(size=size, is_backward=name.startswith("std::stack<"),
                              is_heap=name.startswith("std::priority_queue<"))
     return None
+
+
+def record(size, members):
+    if any(form.form == "other" for _, form in members):
+        return None
+    look = "late" if any(is_cut_before(form) for _, form in members) else None
+    return Form("pair", size, "pair", members, look=look)
+
+
+def heads_of(kind, at=0):
+    """The elements of a `tuple`, each as its number, its place, and its type. Every one of them is
+    the only member of a base, which has the number as its first argument."""
+    for place, base in kind.bases():
+        held = base.member("_M_head_impl")
+        if held is None:
+            yield from heads_of(base, at + place)
+        else:
+            yield base.number(0), at + place + held[0], held[1]
+
+
+def make_tuple_form(kind):
+    heads = sorted(heads_of(kind), key=lambda it: it[0])
+    members, behind = [], kind.size
+    for at, (number, place, inner) in enumerate(heads):
+        # The last one lies first, and no two of them in the same bytes.
+        if number != at or place + inner.size > behind or not inner == kind.argument(at):
+            return None
+        members.append((place, form_of(inner)))
+        behind = place
+    try:
+        kind.argument(len(heads))
+    except RuntimeError:
+        return record(kind.size, members)
+    return None  # There is one more, and it was not found.
 
 
 def text_head(raw):

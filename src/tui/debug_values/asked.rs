@@ -217,7 +217,7 @@ impl Needed {
     }
 }
 
-/// The pairs on the screen. One can have an array in it, and GDB reads it among the arrays then.
+/// The pairs and the tuples on the screen. One can have an array in it, and GDB reads it among the arrays then.
 fn pairs(plan: &Plan<'_>, state: &State) -> Vec<VariableKey> {
     let screen = plan.screen(state);
     (plan.blocks.iter())
